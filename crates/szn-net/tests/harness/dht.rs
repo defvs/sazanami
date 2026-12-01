@@ -1,9 +1,9 @@
 //! The DHT (SPEC §8): provider records through the SQLite record store, 20 per key with replacement, the caps per
-//! peer and per IP, budget eviction, and the announce budget's order.
+//! peer and per IP, budget eviction, the announce budget's order, and provides that reached no peer made again.
 //!
 //! One node runs Kademlia in server mode; the providers run in client mode, so their `AddProvider` goes to it.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
 use szn_model::{Announce, FeedClass, PublicKey, TocId, VersionId};
@@ -18,6 +18,7 @@ over_all_nets!(twenty_per_key, replacement_scenario);
 over_all_nets!(caps_per_peer_and_ip, caps_scenario);
 over_all_nets!(budget_eviction, budget_scenario);
 over_all_nets!(announce_order, announce_order_scenario);
+over_all_nets!(missed_provides_again, missed_scenario);
 
 async fn provider(net: Net, name: &str, k: &TestNode, per_hour: u32, announces: Vec<Announce>) -> TestNode {
     let p = TestNode::builder(net, name).kad_client().per_hour(per_hour).start().await;
@@ -35,19 +36,32 @@ async fn stats(k: &TestNode) -> StoreStats {
 }
 
 /// Waits until `p` has provided `n` keys and `k` has handled each (stored, refused or evicted since `before`, the
-/// stats taken before `p` started); returns the count stored.
+/// stats taken before `p` started); returns the count stored. The limits only stop a hang: thousands of provides
+/// take about 5 s, but several times longer when the disk is busy (SQLite's checkpoints wait on fsync), and a
+/// provide that reached no peer is made again at the announcer's next run.
 async fn settle(k: &TestNode, p: &TestNode, n: u64, before: StoreStats) -> u64 {
-    until("all keys provided", Duration::from_secs(120), || async {
+    let t0 = Instant::now();
+    until("all keys provided", Duration::from_secs(300), || async {
         p.node.announce_status().is_some_and(|s| s.provided.len() as u64 >= n && s.in_flight == 0)
     })
     .await;
+    let provided_in = t0.elapsed();
     let id = p.id();
-    until("all records handled", Duration::from_secs(60), || async {
+    let t1 = Instant::now();
+    loop {
         let st = stats(k).await;
-        peer_keys(k, id).await + (st.refused - before.refused) + (st.evicted - before.evicted) >= n
-    })
-    .await;
-    peer_keys(k, id).await
+        let mine = peer_keys(k, id).await;
+        let handled = mine + (st.refused - before.refused) + (st.evicted - before.evicted);
+        if handled >= n {
+            return mine;
+        }
+        assert!(
+            t1.elapsed() < Duration::from_secs(120),
+            "{handled} of {n} records handled 120 s after the provides ({mine} stored, {st:?}; provides took \
+             {provided_in:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn tocs(seed: u32, n: u32) -> Vec<Announce> {
@@ -187,4 +201,25 @@ async fn announce_order_scenario(net: Net) {
     assert_eq!(peer_keys(&k, p.id()).await, 1, "one provide this hour so far");
     p.stop().await;
     k.stop().await;
+}
+
+/// Provides that reached no peer (the only one stopped) are not counted as done: the keys are provided again once a
+/// peer answers.
+async fn missed_scenario(net: Net) {
+    let k1 = TestNode::builder(net, "missed-k1").kad_server().start().await;
+    let p = provider(net, "missed-p", &k1, 100_000, Vec::new()).await;
+    until("routing", Duration::from_secs(10), || async { p.node.routing_peers().await.unwrap() > 0 }).await;
+    k1.stop().await;
+    *p.announces.announces.lock().unwrap() = tocs(7, 20);
+    // A run provides all 20 keys at once (the bucket holds 8,333); a key missing afterwards was forgotten.
+    until("a provide that reached no peer", Duration::from_secs(60), || async {
+        p.node.announce_status().is_some_and(|s| s.plan.kept.len() == 20 && s.provided.len() < 20)
+    })
+    .await;
+    let k2 = TestNode::builder(net, "missed-k2").kad_server().start().await;
+    let before = stats(&k2).await;
+    p.connect(&k2).await;
+    assert_eq!(settle(&k2, &p, 20, before).await, 20);
+    p.stop().await;
+    k2.stop().await;
 }

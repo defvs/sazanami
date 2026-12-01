@@ -1,0 +1,139 @@
+{
+ "description": "Piece bounds (SPEC §4): bytes [b0, b1) of S and the frames [f0, f1) that cover them, for every piece; and the 1 MiB grid over a blob.",
+ "spec": "§4",
+ "generator": "tools/vectors/gen.py",
+ "tracks": [
+  {
+   "name": "16-bit stereo, 4 pieces",
+   "bits": 16,
+   "channels": 2,
+   "frame_size": 4,
+   "frames": 1000000,
+   "size": 4000016,
+   "pieces": [
+    {
+     "k": 0,
+     "b0": 0,
+     "b1": 1048576,
+     "f0": 0,
+     "f1": 262140
+    },
+    {
+     "k": 1,
+     "b0": 1048576,
+     "b1": 2097152,
+     "f0": 262140,
+     "f1": 524284
+    },
+    {
+     "k": 2,
+     "b0": 2097152,
+     "b1": 3145728,
+     "f0": 524284,
+     "f1": 786428
+    },
+    {
+     "k": 3,
+     "b0": 3145728,
+     "b1": 4000016,
+     "f0": 786428,
+     "f1": 1000000
+    }
+   ]
+  },
+  {
+   "name": "24-bit stereo, 3 pieces",
+   "bits": 24,
+   "channels": 2,
+   "frame_size": 6,
+   "frames": 500000,
+   "size": 3000016,
+   "pieces": [
+    {
+     "k": 0,
+     "b0": 0,
+     "b1": 1048576,
+     "f0": 0,
+     "f1": 174760
+    },
+    {
+     "k": 1,
+     "b0": 1048576,
+     "b1": 2097152,
+     "f0": 174760,
+     "f1": 349523
+    },
+    {
+     "k": 2,
+     "b0": 2097152,
+     "b1": 3000016,
+     "f0": 349522,
+     "f1": 500000
+    }
+   ]
+  },
+  {
+   "name": "16-bit stereo, size exactly 2 MiB",
+   "bits": 16,
+   "channels": 2,
+   "frame_size": 4,
+   "frames": 524284,
+   "size": 2097152,
+   "pieces": [
+    {
+     "k": 0,
+     "b0": 0,
+     "b1": 1048576,
+     "f0": 0,
+     "f1": 262140
+    },
+    {
+     "k": 1,
+     "b0": 1048576,
+     "b1": 2097152,
+     "f0": 262140,
+     "f1": 524284
+    }
+   ]
+  },
+  {
+   "name": "24-bit stereo, one piece",
+   "bits": 24,
+   "channels": 2,
+   "frame_size": 6,
+   "frames": 1000,
+   "size": 6016,
+   "pieces": [
+    {
+     "k": 0,
+     "b0": 0,
+     "b1": 6016,
+     "f0": 0,
+     "f1": 1000
+    }
+   ]
+  }
+ ],
+ "blobs": [
+  {
+   "size": 2621447,
+   "pieces": [
+    {
+     "k": 0,
+     "b0": 0,
+     "b1": 1048576
+    },
+    {
+     "k": 1,
+     "b0": 1048576,
+     "b1": 2097152
+    },
+    {
+     "k": 2,
+     "b0": 2097152,
+     "b1": 2621447
+    }
+   ]
+  }
+ ]
+}

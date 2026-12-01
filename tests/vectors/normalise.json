@@ -1,0 +1,107 @@
+{
+ "description": "Search normalisation (SPEC §11): input and output. Whitespace is Unicode White_Space.",
+ "spec": "§11",
+ "generator": "tools/vectors/gen.py",
+ "cases": [
+  {
+   "input": "あいうえお",
+   "output": "アイウエオ"
+  },
+  {
+   "input": "ｱｲｳｴｵ",
+   "output": "アイウエオ"
+  },
+  {
+   "input": "ｶﾞｷﾞｸﾞ",
+   "output": "ガギグ"
+  },
+  {
+   "input": "ﾎﾟｯﾌﾟ",
+   "output": "ポップ"
+  },
+  {
+   "input": "１２３ＡＢＣ",
+   "output": "123abc"
+  },
+  {
+   "input": "Ｔｏｕｈｏｕ　Ｐｒｏｊｅｃｔ",
+   "output": "touhou project"
+  },
+  {
+   "input": "東方〜幻想郷",
+   "output": "東方~幻想郷"
+  },
+  {
+   "input": "東方～幻想郷",
+   "output": "東方~幻想郷"
+  },
+  {
+   "input": "a⁓b",
+   "output": "a~b"
+  },
+  {
+   "input": "a~b",
+   "output": "a~b"
+  },
+  {
+   "input": "ゲーム",
+   "output": "ゲーム"
+  },
+  {
+   "input": "ｹﾞｰﾑ",
+   "output": "ゲーム"
+  },
+  {
+   "input": "ゲ―ム",
+   "output": "ゲーム"
+  },
+  {
+   "input": "ゲ‐ム",
+   "output": "ゲーム"
+  },
+  {
+   "input": "  Hello   World  ",
+   "output": "hello world"
+  },
+  {
+   "input": "a\tb\nc",
+   "output": "a b c"
+  },
+  {
+   "input": "Straße",
+   "output": "strasse"
+  },
+  {
+   "input": "ΣΊΣΥΦΟΣ",
+   "output": "σίσυφοσ"
+  },
+  {
+   "input": "ゔゕゖ",
+   "output": "ヴヵヶ"
+  },
+  {
+   "input": "Ⅷ",
+   "output": "viii"
+  },
+  {
+   "input": "㈱テスト",
+   "output": "(株)テスト"
+  },
+  {
+   "input": "Ǆ",
+   "output": "dž"
+  },
+  {
+   "input": "",
+   "output": ""
+  },
+  {
+   "input": "東方Project ～ 幻想郷",
+   "output": "東方project ~ 幻想郷"
+  },
+  {
+   "input": "ＴＥＳＴ－０００１",
+   "output": "test-0001"
+  }
+ ]
+}

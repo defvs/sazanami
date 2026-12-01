@@ -1,0 +1,76 @@
+{
+ "description": "version_id (SPEC §4) = BLAKE3(`hashed`): the tracks of all discs in (disc, track) order, track 0 left out. The test pcm_ids are BLAKE3(\"szn test track <disc>.<n>\"). The second case holds the same tracks on one disc: disc boundaries are not hashed, so the ID is equal.",
+ "spec": "§4",
+ "generator": "tools/vectors/gen.py",
+ "cases": [
+  {
+   "name": "2-disc record with a track 0 on disc 1",
+   "tracks": [
+    {
+     "disc": 1,
+     "n": 0,
+     "pcm_id": "41560c98b7fea701e7ccc99d59a47fa4927c1262d86060f811216c635c1871a1"
+    },
+    {
+     "disc": 1,
+     "n": 1,
+     "pcm_id": "aa9a28aec90865af67cd23134baf6e690c541e15f2ab3aca41841daf0601726b"
+    },
+    {
+     "disc": 1,
+     "n": 2,
+     "pcm_id": "f1d78bd291d1a055ad00e75ac30a2abf557968f1303d3477708615557984ab52"
+    },
+    {
+     "disc": 1,
+     "n": 3,
+     "pcm_id": "48622f8c7922edc353e01ff57a1d453a2337e092eca896e0268dd7581ef1d64f"
+    },
+    {
+     "disc": 2,
+     "n": 1,
+     "pcm_id": "1bce8d48b3ece9fc60bcf37f5fc4bddcf381cf9c53eb0ca141388f7ee9a52b19"
+    },
+    {
+     "disc": 2,
+     "n": 2,
+     "pcm_id": "b94d590ece5fa6018858eb7a365f007b2b3277c3856a448768edaa29b2132944"
+    }
+   ],
+   "hashed": "535a563105000000aa9a28aec90865af67cd23134baf6e690c541e15f2ab3aca41841daf0601726bf1d78bd291d1a055ad00e75ac30a2abf557968f1303d3477708615557984ab5248622f8c7922edc353e01ff57a1d453a2337e092eca896e0268dd7581ef1d64f1bce8d48b3ece9fc60bcf37f5fc4bddcf381cf9c53eb0ca141388f7ee9a52b19b94d590ece5fa6018858eb7a365f007b2b3277c3856a448768edaa29b2132944",
+   "version_id": "5f5c57db3ee4a0cad2e1ccc75c7b921c14cf8ba43f9067fdedf8e090b71e2fab"
+  },
+  {
+   "name": "the same tracks on one disc, without track 0",
+   "tracks": [
+    {
+     "disc": 1,
+     "n": 1,
+     "pcm_id": "aa9a28aec90865af67cd23134baf6e690c541e15f2ab3aca41841daf0601726b"
+    },
+    {
+     "disc": 1,
+     "n": 2,
+     "pcm_id": "f1d78bd291d1a055ad00e75ac30a2abf557968f1303d3477708615557984ab52"
+    },
+    {
+     "disc": 1,
+     "n": 3,
+     "pcm_id": "48622f8c7922edc353e01ff57a1d453a2337e092eca896e0268dd7581ef1d64f"
+    },
+    {
+     "disc": 1,
+     "n": 4,
+     "pcm_id": "1bce8d48b3ece9fc60bcf37f5fc4bddcf381cf9c53eb0ca141388f7ee9a52b19"
+    },
+    {
+     "disc": 1,
+     "n": 5,
+     "pcm_id": "b94d590ece5fa6018858eb7a365f007b2b3277c3856a448768edaa29b2132944"
+    }
+   ],
+   "hashed": "535a563105000000aa9a28aec90865af67cd23134baf6e690c541e15f2ab3aca41841daf0601726bf1d78bd291d1a055ad00e75ac30a2abf557968f1303d3477708615557984ab5248622f8c7922edc353e01ff57a1d453a2337e092eca896e0268dd7581ef1d64f1bce8d48b3ece9fc60bcf37f5fc4bddcf381cf9c53eb0ca141388f7ee9a52b19b94d590ece5fa6018858eb7a365f007b2b3277c3856a448768edaa29b2132944",
+   "version_id": "5f5c57db3ee4a0cad2e1ccc75c7b921c14cf8ba43f9067fdedf8e090b71e2fab"
+  }
+ ]
+}

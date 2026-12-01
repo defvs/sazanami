@@ -1,0 +1,37 @@
+//! Shared types and traits of Sazanami: IDs, keys, entries and record types (SPEC §1, §5), audio facts and pieces
+//! (§2–§4), and the storage traits the network layer works against (§8, §9).
+//!
+//! Phase A0 defines the types and trait signatures. A3 adds here the entry encoding with the strict CBOR check,
+//! signing, bech32m key text, the validity rules, and the path rules and name mapping (§10).
+
+#![warn(missing_docs)]
+
+pub mod audio;
+pub mod draft;
+pub mod entry;
+pub mod error;
+pub mod id;
+#[cfg(any(test, feature = "test-util"))]
+pub mod mem;
+pub mod release;
+pub mod store;
+
+pub use audio::{
+    AccurateRip, CdTrackPosition, CdValues, FileRef, PcmFormat, PieceAudio, PieceBitmap, PieceDecoder, PieceSource,
+    TrackAudioFacts, TrackHolding, TrackShape,
+};
+pub use draft::{BlobSource, DraftBlob, DraftTrack, FindingKind, ReleaseDraft, ReviewFinding, Severity, TextSpan};
+pub use entry::{
+    Block, Device, Entry, EntryBody, EntryType, KeyTarget, Note, NoteKind, NoteTarget, Profile, Retract, Revoke,
+    SignedEntry, Trust,
+};
+pub use error::{Error, Result};
+pub use id::{BlobHash, ContentId, EntryId, HexPrefix, KeyRole, PcmId, PublicKey, Signature, TocId, VersionId};
+pub use release::{
+    CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,
+    ReleaseKind, TagsFile, TagsSnapshot, TocEntry, Track,
+};
+pub use store::{
+    Announce, AnnounceSource, BlobStore, EntryBundle, EntryState, EntryStore, FeedClass, FindKeys, FindPage, FindQuery,
+    InsertOutcome, OutboardSlice, OutboardStore, PendingReason, RejectReason, SyncItem,
+};

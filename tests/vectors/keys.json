@@ -1,0 +1,108 @@
+{
+ "description": "Key text (SPEC §1): bech32m of the 32-byte ed25519 public key, HRP szn (identity) or szd (device). The fingerprint is the 16 data characters after `szn1` (`szd1` for devices). `invalid` strings must be rejected by a decoder expecting `expected_hrp`.",
+ "spec": "§1",
+ "generator": "tools/vectors/gen.py",
+ "valid": [
+  {
+   "name": "rfc8032-test-1",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+   "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+   "szn": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "szd": "szd16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqg0dams",
+   "fingerprint": "6adfsqvzky9t042t",
+   "device_fingerprint": "6adfsqvzky9t042t"
+  },
+  {
+   "name": "rfc8032-test-2",
+   "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+   "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+   "szn": "szn184qp0slggwy44y4hp2n56xm7hjwfstx09mzfdrxqe42lz2h5vcxqau5g5l",
+   "szd": "szd184qp0slggwy44y4hp2n56xm7hjwfstx09mzfdrxqe42lz2h5vcxqyqsrev",
+   "fingerprint": "84qp0slggwy44y4h",
+   "device_fingerprint": "84qp0slggwy44y4h"
+  },
+  {
+   "name": "rfc8032-test-3",
+   "seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+   "public": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+   "szn": "szn1l3gumrnzrzs68rdy0mgqyv8stqypdmgnhges8tzaawg32jyssqjscvamj9",
+   "szd": "szd1l3gumrnzrzs68rdy0mgqyv8stqypdmgnhges8tzaawg32jyssqjspseslk",
+   "fingerprint": "l3gumrnzrzs68rdy",
+   "device_fingerprint": "l3gumrnzrzs68rdy"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "bad checksum",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkq",
+   "expected_hrp": "szn",
+   "reason": "bad checksum"
+  },
+  {
+   "name": "mixed case",
+   "text": "szn16adfsqVzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "expected_hrp": "szn",
+   "reason": "not lowercase"
+  },
+  {
+   "name": "wrong hrp",
+   "text": "szx16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqa5g2le",
+   "expected_hrp": "szn",
+   "reason": "wrong hrp"
+  },
+  {
+   "name": "device key where an identity key is expected",
+   "text": "szd16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqg0dams",
+   "expected_hrp": "szn",
+   "reason": "wrong hrp"
+  },
+  {
+   "name": "identity key where a device key is expected",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "expected_hrp": "szd",
+   "reason": "wrong hrp"
+  },
+  {
+   "name": "bech32 checksum, not bech32m",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqy0e6np",
+   "expected_hrp": "szn",
+   "reason": "bech32 checksum, not bech32m"
+  },
+  {
+   "name": "31 bytes",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ygf4tyv",
+   "expected_hrp": "szn",
+   "reason": "wrong length"
+  },
+  {
+   "name": "33 bytes",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydqq40ge2e",
+   "expected_hrp": "szn",
+   "reason": "wrong length"
+  },
+  {
+   "name": "nonzero padding bits",
+   "text": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydpv9art3",
+   "expected_hrp": "szn",
+   "reason": "nonzero padding"
+  },
+  {
+   "name": "character outside the charset",
+   "text": "szn16adfsqvzky9t042tbmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "expected_hrp": "szn",
+   "reason": "bad character"
+  },
+  {
+   "name": "no separator",
+   "text": "szn6adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "expected_hrp": "szn",
+   "reason": "no separator"
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "expected_hrp": "szn",
+   "reason": "no separator"
+  }
+ ]
+}

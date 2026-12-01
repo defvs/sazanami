@@ -1,0 +1,29 @@
+[package]
+name = "szn-net"
+description = "Sazanami: libp2p swarm, DHT record store, peer protocols, downloads"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+szn-model = { workspace = true }
+libp2p = { workspace = true }
+negentropy = { workspace = true }
+bao-tree = { workspace = true }
+blake3 = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "fs"] }
+futures = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+szn-model = { workspace = true, features = ["test-util"] }
+szn-vectors = { path = "../szn-vectors" }
+tempfile = { workspace = true }

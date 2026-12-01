@@ -1,0 +1,25 @@
+[package]
+name = "szn-rip"
+description = "Sazanami: cue and log parsing, log scoring, AccurateRip client, importer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+szn-model = { workspace = true }
+szn-audio = { workspace = true }
+blake3 = { workspace = true }
+encoding_rs = { workspace = true }
+chardetng = { workspace = true }
+zip = { workspace = true }
+ureq = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+szn-model = { workspace = true, features = ["test-util"] }
+szn-vectors = { path = "../szn-vectors" }
+tempfile = { workspace = true }
+proptest = { workspace = true }

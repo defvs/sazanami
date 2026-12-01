@@ -1,0 +1,25 @@
+[package]
+name = "szn-vectors"
+description = "Sazanami: loader for the golden test vectors (tests/vectors), and their cross-check against third-party crates"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+hex = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+bao-tree = { workspace = true }
+crc32fast = { workspace = true }
+md-5 = { workspace = true }
+ed25519-dalek = { workspace = true }
+ciborium = { workspace = true }
+bech32 = { workspace = true }
+icu_normalizer = { workspace = true }
+icu_casemap = { workspace = true }
+symphonia = { workspace = true }

@@ -1,0 +1,112 @@
+{
+ "description": "toc_id (SPEC §3) = BLAKE3(`hashed`). The first TOC is the 3-track disc of cd.json.",
+ "spec": "§3",
+ "generator": "tools/vectors/gen.py",
+ "cases": [
+  {
+   "name": "3-track audio CD (the disc of cd.json)",
+   "toc": [
+    {
+     "n": 1,
+     "lba": 0,
+     "audio": true
+    },
+    {
+     "n": 2,
+     "lba": 13,
+     "audio": true
+    },
+    {
+     "n": 3,
+     "lba": 22,
+     "audio": true
+    }
+   ],
+   "leadout": 34,
+   "first_audio": 1,
+   "last_audio": 3,
+   "hashed": "535a543103010000000001020d0000000103160000000122000000",
+   "toc_id": "2745e37001fc515b91f18af3fff2d5ac56c17757cd1879c71ff375c53a8bdb59"
+  },
+  {
+   "name": "3-track audio CD",
+   "toc": [
+    {
+     "n": 1,
+     "lba": 0,
+     "audio": true
+    },
+    {
+     "n": 2,
+     "lba": 21503,
+     "audio": true
+    },
+    {
+     "n": 3,
+     "lba": 44125,
+     "audio": true
+    }
+   ],
+   "leadout": 70000,
+   "first_audio": 1,
+   "last_audio": 3,
+   "hashed": "535a54310301000000000102ff53000001035dac00000170110100",
+   "toc_id": "284217f88c04becd002ca57f1d0b8988b9da7db843902df5eeb35914b7aec883"
+  },
+  {
+   "name": "enhanced CD (data track last)",
+   "toc": [
+    {
+     "n": 1,
+     "lba": 0,
+     "audio": true
+    },
+    {
+     "n": 2,
+     "lba": 18000,
+     "audio": true
+    },
+    {
+     "n": 3,
+     "lba": 36000,
+     "audio": true
+    },
+    {
+     "n": 4,
+     "lba": 60000,
+     "audio": false
+    }
+   ],
+   "leadout": 90000,
+   "first_audio": 1,
+   "last_audio": 3,
+   "hashed": "535a54310401000000000102504600000103a08c0000010460ea000000905f0100",
+   "toc_id": "fde818efb97d3d45a9c418ff42d0b78025005ba5c6646abe7be469c644095a41"
+  },
+  {
+   "name": "mixed-mode CD (data track first)",
+   "toc": [
+    {
+     "n": 1,
+     "lba": 0,
+     "audio": false
+    },
+    {
+     "n": 2,
+     "lba": 20000,
+     "audio": true
+    },
+    {
+     "n": 3,
+     "lba": 40000,
+     "audio": true
+    }
+   ],
+   "leadout": 65000,
+   "first_audio": 2,
+   "last_audio": 3,
+   "hashed": "535a54310301000000000002204e00000103409c000001e8fd0000",
+   "toc_id": "ca761c9e8382101e4bc5238f103d672d03550eb431afbbc9c8dd0037b90f7b62"
+  }
+ ]
+}

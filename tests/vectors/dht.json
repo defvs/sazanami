@@ -1,0 +1,31 @@
+{
+ "description": "DHT provider record keys (SPEC §8) = BLAKE3(namespace || id).",
+ "spec": "§8",
+ "generator": "tools/vectors/gen.py",
+ "cases": [
+  {
+   "namespace": "szn/v1/version",
+   "id": "5f5c57db3ee4a0cad2e1ccc75c7b921c14cf8ba43f9067fdedf8e090b71e2fab",
+   "id_is": "version_id of version.json case 1",
+   "key": "39858152ffdbe7fdea1f600ae4cefda29215ce2144201114af0a3e1f43fbd0a1"
+  },
+  {
+   "namespace": "szn/v1/toc",
+   "id": "2745e37001fc515b91f18af3fff2d5ac56c17757cd1879c71ff375c53a8bdb59",
+   "id_is": "toc_id of toc.json case 1",
+   "key": "644b3ec377c0724f3bf8022673de149a842eb1e54339ae75a8bd3d37f171c2b4"
+  },
+  {
+   "namespace": "szn/v1/feed",
+   "id": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+   "id_is": "author key rfc8032-test-1",
+   "key": "f5df5762f321f36308127523368d039d3c5457d32bf750aed6961aedae9d49e1"
+  },
+  {
+   "namespace": "szn/v1/mirror",
+   "id": "",
+   "id_is": "no id",
+   "key": "54a401724f3b1071c905deccfb05b9f031cce1cf5c30c9e42f8602aa59384084"
+  }
+ ]
+}

@@ -3,3 +3,4 @@
 *.sqlite-*
 *.db
 /scratch/
+__pycache__/

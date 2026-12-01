@@ -10,8 +10,10 @@ record the result here. Byte-level examples for every format are in the golden v
   any unique prefix of 8+ hex characters.
 - Keys: **bech32m** (BIP-350) of the 32-byte ed25519 public key, lowercase. Identity (root) keys use the HRP `szn`,
   device keys `szd`. A key is 62 characters: `szn1`, 52 data characters, 6 checksum characters. Decoders reject mixed
-  case, a wrong checksum, a wrong HRP or a wrong length.
-- Fingerprint shown to users: the first 16 data characters after `szn1` (80 bits). The profile page shows the full key.
+  case, a wrong checksum (a bech32 checksum included), a wrong HRP, a wrong length or nonzero padding bits. Whether an
+  all-uppercase key is accepted (BIP-350 allows it) is open; the vectors do not test it.
+- Fingerprint shown to users: the first 16 data characters after `szn1` (80 bits), or after `szd1` for a device key.
+  The profile page shows the full key.
 - Follow link: `sazanami://follow/<key>`; the CLI also accepts a bare key.
 
 ## 2. Canonical PCM and `pcm_id`
@@ -30,7 +32,7 @@ Samples: interleaved frames (stereo: left, right). Each sample is the signed int
 LSB-aligned (never shifted to the top of a container), sign-extended to `bits/8` bytes, two's complement,
 little-endian.
 
-`S` without its header is exactly the data FLAC hashes for its STREAMINFO MD5 (verified on 77 16-bit and on 24-bit
+`S` without its header is exactly the data FLAC hashes for its STREAMINFO MD5 (verified on 105 16-bit and 46 24-bit
 sample tracks).
 
 `pcm_id = BLAKE3(S)`.
@@ -120,9 +122,11 @@ Entries are **deterministic CBOR** (RFC 8949 §4.2.1):
 - definite lengths only; shortest-form integers and lengths;
 - map keys are text strings, at every depth, sorted by the bytewise order of their encodings (for text keys this is
   shorter first, then bytewise);
-- no duplicate keys; no tags, floats, `null` or `undefined`; booleans allowed; text is valid UTF-8;
+- no duplicate keys; no tags, floats, `null`, `undefined` or other simple values; booleans allowed; text is valid
+  UTF-8;
 - an optional field is omitted, never `null`;
-- nesting depth at most 16.
+- nesting depth at most 16, counting maps and arrays: the entry map is depth 1, a map or array in it depth 2;
+- nothing after the top-level item.
 
 A receiver decodes `entry_bytes` to a generic value, re-encodes it under these rules, and rejects the entry unless the
 bytes are identical. Unknown keys are kept and ignored (forward compatibility). Maximum entry size: 256 KiB.
@@ -493,16 +497,20 @@ For anything taken from a record (record validity, §5):
 - no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, any case, with or without
   an extension), and none ending in `.` or a space;
 - at most 255 bytes per component and 1024 bytes per path;
-- no two paths of one record equal after NFC and Unicode case folding.
+- no two paths of one record equal after NFC and Unicode default (full) case folding.
 
 `folder`, `container.zip` and `container.root` are single components.
 
-At import, and for fallback names, names are mapped to meet these rules:
-- `\ : * ? " < > | /` become their full-width forms `＼ ： ＊ ？ ＂ ＜ ＞ ｜ ／`;
-- control characters are removed;
-- trailing dots and spaces are removed;
-- a name is truncated to 255 bytes at a character boundary;
-- a reserved name gets a trailing `_`.
+At import, and for fallback names, each name (one component) is mapped to meet these rules, in this order:
+1. NFC;
+2. `\ : * ? " < > | /` become their full-width forms `＼ ： ＊ ？ ＂ ＜ ＞ ｜ ／`;
+3. control characters are removed;
+4. the name is truncated to 255 bytes at a character boundary;
+5. trailing dots and spaces are removed;
+6. a reserved name gets `_` after its reserved part, before the first dot (`CON` → `CON_`, `con.txt` → `con_.txt`);
+7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again.
+
+A name that maps to an empty string (`...`, or only control characters) has no rule yet (open question).
 
 A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
 
@@ -523,8 +531,9 @@ The same function normalises indexed text and queries:
 2. Unicode default case folding.
 3. Hiragana U+3041–U+3096 → katakana (+0x60).
 4. U+301C, U+FF5E, U+2053 and `~` → `~`.
-5. U+30FC, U+FF0D, U+2015, U+2010 → U+30FC.
-6. Runs of whitespace → one space; trim.
+5. U+30FC, U+FF0D, U+2015, U+2010 → U+30FC. (Step 1 has already turned U+FF0D into `-`, which is not folded, so
+   U+FF0D never reaches this step. Whether `-` should fold too is open.)
+6. Runs of whitespace (Unicode `White_Space`, as Rust's `char::is_whitespace`) → one space; trim.
 
 Indexed fields: title, artist, the Latin fields, catalog, event, label, folder, and track titles and artists. Queries
 of 3 or more characters after normalisation use FTS5 trigram `MATCH`. Shorter queries use `LIKE` on the normalised
@@ -569,20 +578,22 @@ Other keys keep their name upper-cased. Values are written as UTF-8.
 ## Appendix A. Golden test vectors
 
 Byte-exact examples live in `tests/vectors/`, one JSON file per set, with byte strings in lowercase hex. They are
-generated once by an independent reference script (`tools/vectors/`, Python) and cross-checked against the Rust crates.
-Every crate's tests read them. Changing a vector is a format change and goes into this spec in the same commit.
+generated by an independent reference script (`tools/vectors/gen.py`, Python; setup and use in
+`tools/vectors/README.md`) and cross-checked against third-party Rust crates (`crates/szn-vectors/tests/crosscheck.rs`).
+Every crate's tests read them through the `szn-vectors` crate. Changing a vector is a format change and goes into this
+spec in the same commit. Each file has a `description` of its fields.
 
 | File | Contents |
 |---|---|
-| `pcm.json` | `S` header bytes, `S` hash input and `pcm_id` for: 16-bit 44100 Hz stereo, 24-bit 96000 Hz stereo, 16-bit 48000 Hz mono; plus a 24-bit FLAC input whose decoder output needs the shift (§2) |
-| `cd.json` | crc32, crc32_skip_zero, ar1 and ar2 for a synthetic 3-track 44100/16/2 disc (first, middle, last track; one track with zero samples) and for a 1-track disc |
-| `toc.json` | `toc_id` for a 3-track audio TOC, an enhanced CD (data track last) and a mixed-mode CD (data track first) |
-| `version.json` | `version_id` for a 2-disc record, including a track 0 that is left out |
-| `entries.json` | for `device`, `revoke` (with `keep`), `profile`, `release`, `trust`, `note`, `retract`: hex `entry_bytes`, `entry_id`, the signature with the RFC 8032 test key 1 seed as root and test key 2 as device, and the wire array |
-| `cbor_reject.json` | encodings receivers must reject: unsorted keys, duplicate keys, indefinite length, non-shortest integer, tag, float, `null`, non-text key |
-| `keys.json` | bech32m text and fingerprint for the test keys; invalid strings (bad checksum, mixed case, wrong HRP) |
+| `pcm.json` | header, whole `S`, `pcm_id` and MD5 of `S` without header for 16-bit 44100 Hz stereo, 24-bit 96000 Hz stereo and 16-bit 48000 Hz mono; two FLAC files (16- and 24-bit, VERBATIM subframes) with the first decoder `i32` values (shifted, §2), the first samples and the `S` hash |
+| `cd.json` | crc32, crc32_skip_zero, ar1, ar2 and `pcm_id` for a synthetic 3-track 44100/16/2 disc (first, middle with zero frames and zero left or right samples, last) and a 1-track disc; the image crc32 and crc32_skip_zero of each disc |
+| `toc.json` | `toc_id` and the hashed bytes for the 3-track disc of `cd.json`, a 3-track audio CD, an enhanced CD (data track last) and a mixed-mode CD (data track first), with the first and last audio track |
+| `version.json` | `version_id` and the hashed bytes for a 2-disc record with a track 0 (left out), and for the same tracks on one disc |
+| `entries.json` | the three test keys; every entry type (`device` with and without label, `profile`, `release` cd and digital, `trust`, `untrust`, `block`, `unblock`, `note` metadata and same_release, `retract`, `revoke` with `keep` and with `keep_blob`): diagnostic notation, `entry_bytes`, `entry_id`, the signature and the wire array; the blobs they name (log, cue, playlist, pictures, thumb, tags snapshot, keep list) |
+| `cbor_reject.json` | 21 encodings receivers must reject (unsorted keys, also nested; duplicate key; indefinite map, array, text and bytes; non-shortest integer and length; tag; half and double floats; `null`; `undefined`; other simple value; integer and byte-string keys; invalid UTF-8; trailing bytes; truncated; depth 17), each validly signed; 3 the check must pass (base entry, unknown key, depth 16) |
+| `keys.json` | seed, public key, `szn`/`szd` text and both fingerprints for RFC 8032 test keys 1–3; 12 strings a decoder must reject, with the reason |
 | `dht.json` | each DHT key in §8 for fixed IDs |
-| `outboard.json` | post-order outboard bytes (or their BLAKE3 when long) and root for inputs of 0, 1, 16 KiB, 16 KiB + 1, and 1 MiB + 16 bytes |
-| `pieces.json` | `b0`, `b1`, `f0`, `f1` for pieces 0, 1 and last of a 16-bit stereo and a 24-bit stereo track |
-| `paths.json` | names and their mapped forms (§10), and paths that make a record invalid |
-| `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width digits and the wave dash forms |
+| `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
+| `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
+| `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide and sets that do not |
+| `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash and long vowel forms, case folding and whitespace |

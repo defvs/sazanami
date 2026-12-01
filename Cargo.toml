@@ -1,0 +1,86 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# cargo-fuzz targets live in crates/<crate>/fuzz as standalone packages.
+exclude = ["crates/*/fuzz"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.cargo]
+# Phase A0 declares every crate's dependencies before the code that uses them exists. Set back to "warn" once Phase A
+# is merged.
+unused_dependencies = "allow"
+
+# Every third-party dependency is pinned here, with an exact version. Crates use `dep = { workspace = true }` and may
+# add features (`features = [...]`), never another version. Change a version only here, and commit Cargo.lock.
+[workspace.dependencies]
+# Our crates
+szn-audio = { path = "crates/szn-audio" }
+szn-rip = { path = "crates/szn-rip" }
+szn-model = { path = "crates/szn-model" }
+szn-store = { path = "crates/szn-store" }
+szn-net = { path = "crates/szn-net" }
+szn-daemon = { path = "crates/szn-daemon" }
+
+# Hashes, signatures, encodings
+blake3 = "=1.8.9"
+bao-tree = { version = "=0.17.0", default-features = false }
+crc32fast = "=1.5.6"
+md-5 = "=0.11.0"
+ed25519-dalek = "=3.0.0"
+getrandom = "=0.4.3"
+rand = "=0.10.4"
+ciborium = "=0.2.2"
+bech32 = "=0.12.0"
+age = "=0.12.1"
+hex = "=0.4.3"
+zstd = "=0.14.5"
+
+# Text
+encoding_rs = "=0.8.44"
+chardetng = "=1.0.0"
+icu_normalizer = "=2.4.0"
+icu_casemap = "=2.4.0"
+
+# Audio, files, images
+symphonia = { version = "=0.6.1", default-features = false, features = ["flac", "wav", "aiff", "alac", "isomp4", "pcm"] }
+flacenc = { version = "=0.5.1", default-features = false }
+lofty = "=0.25.5"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+
+# Storage
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+
+# Network
+libp2p = { version = "=0.57.1", features = [
+  "tokio", "macros", "ed25519", "tcp", "quic", "dns", "noise", "yamux", "identify", "ping", "kad", "mdns", "relay",
+  "dcutr", "autonat", "upnp", "request-response", "cbor",
+] }
+negentropy = "=0.5.3"
+tokio = "=1.54.1"
+futures = "=0.3.34"
+bytes = "=1.12.2"
+ureq = "=3.5.2"
+axum = "=0.8.9"
+
+# Plumbing
+thiserror = "=2.0.21"
+anyhow = "=1.0.105"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+toml = "=1.2.3"
+dirs = "=7.0.0"
+clap = { version = "=4.6.10", features = ["derive"] }
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+
+# Tests
+tempfile = "=3.27.0"
+proptest = "=1.12.0"

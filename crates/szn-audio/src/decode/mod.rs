@@ -13,6 +13,8 @@ pub trait Sink {
     fn format(&mut self, format: PcmFormat) -> Result<()>;
     /// Interleaved samples, LSB-aligned, whole frames.
     fn samples(&mut self, samples: &[i32]) -> Result<()>;
+    /// Called before any samples when the file carries an MD5 of all its samples.
+    fn file_has_md5(&mut self) {}
 }
 
 /// The container formats v1 reads.

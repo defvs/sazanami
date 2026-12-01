@@ -18,20 +18,14 @@ use crate::flacmeta::StreamInfo;
 use crate::{enc, sym};
 
 /// Decodes the audio frames of a FLAC stream whose metadata has been read (`frames` starts at the first frame
-/// header). For each packet, `on_packet(first sample number, samples)` gets interleaved LSB-aligned samples and
-/// returns whether to go on.
+/// header). For each packet, `on_packet(first sample number, bytes of the frame, samples)` gets interleaved
+/// LSB-aligned samples and returns whether to go on.
 pub fn decode_frames(
     streaminfo: &StreamInfo,
     frames: impl Read + Send + Sync,
-    mut on_packet: impl FnMut(u64, &[i32]) -> Result<bool>,
+    mut on_packet: impl FnMut(u64, usize, &[i32]) -> Result<bool>,
 ) -> Result<()> {
-    let mut prefix = Vec::with_capacity(42);
-    prefix.extend_from_slice(b"fLaC");
-    prefix.extend_from_slice(&[0x80, 0, 0, 34]);
-    prefix.extend_from_slice(&streaminfo.to_bytes());
-    let src = Cursor::new(prefix).chain(frames);
-    let mss = MediaSourceStream::new(Box::new(ReadOnlySource::new(src)), Default::default());
-    let mut reader = FlacReader::try_new(mss, FormatOptions::default()).map_err(sym)?;
+    let Some(mut reader) = frame_reader(streaminfo, frames)? else { return Ok(()) };
     let params = reader
         .tracks()
         .first()
@@ -54,7 +48,51 @@ pub fn decode_frames(
             }
             *s >>= shift;
         }
-        if !on_packet(ts, &buf)? {
+        if !on_packet(ts, packet.data.len(), &buf)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// symphonia's reader over the frames, or `None` when there are none (symphonia refuses a stream without frames).
+fn frame_reader<'s>(
+    streaminfo: &StreamInfo,
+    mut frames: impl Read + Send + Sync + 's,
+) -> Result<Option<FlacReader<'s>>> {
+    let mut first = [0u8; 1];
+    let got = loop {
+        match frames.read(&mut first) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if got == 0 {
+        return Ok(None);
+    }
+    let mut prefix = Vec::with_capacity(43);
+    prefix.extend_from_slice(b"fLaC");
+    prefix.extend_from_slice(&[0x80, 0, 0, 34]);
+    prefix.extend_from_slice(&streaminfo.to_bytes());
+    prefix.push(first[0]);
+    let src = Cursor::new(prefix).chain(frames);
+    let mss = MediaSourceStream::new(Box::new(ReadOnlySource::new(src)), Default::default());
+    FlacReader::try_new(mss, FormatOptions::default()).map(Some).map_err(eof_is_damage)
+}
+
+/// Splits the audio frames of a FLAC stream into frames without decoding them. For each one, `on_frame(first sample
+/// number, samples per channel, bytes)` returns whether to go on. Frames symphonia cannot frame are dropped, so
+/// callers check that the byte counts add up.
+pub fn demux_frames(
+    streaminfo: &StreamInfo,
+    frames: impl Read + Send + Sync,
+    mut on_frame: impl FnMut(u64, u64, usize) -> Result<bool>,
+) -> Result<()> {
+    let Some(mut reader) = frame_reader(streaminfo, frames)? else { return Ok(()) };
+    while let Some(packet) = reader.next_packet().map_err(eof_is_damage)? {
+        let ts = u64::try_from(packet.pts.get()).map_err(|_| enc("negative FLAC timestamp"))?;
+        if !on_frame(ts, packet.dur.get(), packet.data.len())? {
             break;
         }
     }

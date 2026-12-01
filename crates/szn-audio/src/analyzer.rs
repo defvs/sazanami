@@ -44,12 +44,15 @@ pub fn detect(file: &FileRef) -> Result<Option<Kind>> {
             return Ok(Some(k));
         }
         let Some(id3) = flacmeta::id3v2_len(&head[..n]) else { return Ok(None) };
-        let skip = id3 - n as u64;
+        let mut after = [0u8; 16];
+        let kept = head.get(id3 as usize..n).unwrap_or(&[]);
+        after[..kept.len()].copy_from_slice(kept);
+        let skip = id3.saturating_sub(n as u64);
         if std::io::copy(&mut r.take(skip), &mut std::io::sink())? != skip {
             return Ok(None);
         }
-        let n = read_up_to(r, &mut head)?;
-        Ok(decode::sniff_after_id3(&head[..n]))
+        let m = kept.len() + read_up_to(r, &mut after[kept.len()..])?;
+        Ok(decode::sniff_after_id3(&after[..m]))
     })
 }
 
@@ -163,6 +166,12 @@ impl AnalysisSink {
 }
 
 impl Sink for AnalysisSink {
+    fn file_has_md5(&mut self) {
+        if !self.single_whole() {
+            self.whole_md5 = Some(md5::Md5::new());
+        }
+    }
+
     fn format(&mut self, format: PcmFormat) -> Result<()> {
         if self.format.is_some() {
             return Err(enc("format given twice"));
@@ -210,31 +219,33 @@ impl Sink for AnalysisSink {
     }
 }
 
-/// The result of decoding, before the slices are checked.
-struct Decoded {
-    sink: AnalysisSink,
-    orig: OrigFile,
+/// What decoding a whole file gives besides the samples.
+pub struct Decoded {
+    /// The file's size and hash.
+    pub orig: OrigFile,
     /// The file's own MD5 of its samples (FLAC, WavPack, TAK).
-    pcm_md5: Option<[u8; 16]>,
+    pub pcm_md5: Option<[u8; 16]>,
     /// A checksum checked otherwise (APE).
-    other_check: Option<bool>,
+    pub other_check: Option<bool>,
 }
 
 impl Analyzer {
-    fn decode_file(&self, file: &FileRef, kind: Kind, mut sink: AnalysisSink) -> Result<Decoded> {
+    /// Decodes a whole file of a known kind to `sink`, with the checks of [`AudioAnalyzer::analyze`] on the
+    /// stream (sample numbers, counts) but not the embedded checksum, which is returned.
+    pub fn decode_file(&self, file: &FileRef, kind: Kind, sink: &mut dyn Sink) -> Result<Decoded> {
         match kind {
             Kind::Flac => {
                 let (md5, orig) = source::stream(file, |r| {
                     let meta = flacmeta::read_meta(r, Keep::StreamInfo)?;
                     let si = meta.streaminfo;
                     let format = check_format(si.rate, si.bits, si.channels).map_err(unsupported)?;
-                    if si.has_md5() && !sink.single_whole() {
-                        sink.whole_md5 = Some(md5::Md5::new());
+                    if si.has_md5() {
+                        sink.file_has_md5();
                     }
                     sink.format(format)?;
                     let ch = u64::from(format.channels);
                     let mut next = 0u64;
-                    flac::decode_frames(&si, &mut *r, |ts, samples| {
+                    flac::decode_frames(&si, &mut *r, |ts, _, samples| {
                         if ts != next {
                             return Err(enc(format!(
                                 "FLAC frames do not follow each other at sample {next} (next frame at {ts})"
@@ -252,15 +263,15 @@ impl Analyzer {
                     }
                     Ok(si.has_md5().then_some(si.md5))
                 })?;
-                Ok(Decoded { sink, orig, pcm_md5: md5, other_check: None })
+                Ok(Decoded { orig, pcm_md5: md5, other_check: None })
             }
             Kind::Wav | Kind::Aiff => {
                 let ((), orig) = source::stream(file, |r| {
                     let h = if kind == Kind::Wav { riff::wav_header(r)? } else { riff::aiff_header(r)? };
-                    riff::decode_pcm(r, &h, &mut sink)?;
+                    riff::decode_pcm(r, &h, sink)?;
                     Ok(())
                 })?;
-                Ok(Decoded { sink, orig, pcm_md5: None, other_check: None })
+                Ok(Decoded { orig, pcm_md5: None, other_check: None })
             }
             Kind::Mp4 => {
                 let o = source::open(&self.config, file)?;
@@ -268,7 +279,7 @@ impl Analyzer {
                 let len = o.len;
                 let (decoded, orig) = std::thread::scope(|s| {
                     let hash = (orig_known.is_none()).then(|| s.spawn(|| source::hash_file(file)));
-                    let decoded = alac::decode(o.reader, len, &mut sink);
+                    let decoded = alac::decode(o.reader, len, sink);
                     let orig = match hash {
                         Some(h) => h.join().map_err(|_| enc("hash thread panicked")).and_then(|r| r),
                         None => Ok(orig_known.unwrap()),
@@ -281,13 +292,13 @@ impl Analyzer {
                 {
                     return Err(enc(format!("ALAC decoded to {frames} frames, the container says {c}")));
                 }
-                Ok(Decoded { sink, orig: orig?, pcm_md5: None, other_check: None })
+                Ok(Decoded { orig: orig?, pcm_md5: None, other_check: None })
             }
             Kind::WavPack | Kind::Ape | Kind::Tak | Kind::Tta => self.decode_ffmpeg(file, kind, sink),
         }
     }
 
-    fn decode_ffmpeg(&self, file: &FileRef, kind: Kind, mut sink: AnalysisSink) -> Result<Decoded> {
+    fn decode_ffmpeg(&self, file: &FileRef, kind: Kind, sink: &mut dyn Sink) -> Result<Decoded> {
         // `opened` keeps the temporary file of an unpacked member alive until decoding ends.
         let mut opened = source::open_local(&self.config, file)?;
         let (len, orig) = (opened.len, opened.orig);
@@ -311,12 +322,12 @@ impl Analyzer {
             }
             None => (None, None),
         };
-        if pcm_md5.is_some() && !sink.single_whole() {
-            sink.whole_md5 = Some(md5::Md5::new());
+        if pcm_md5.is_some() {
+            sink.file_has_md5();
         }
         let (frames, orig) = std::thread::scope(|s| {
             let hash = orig.is_none().then(|| s.spawn(|| source::hash_file(file)));
-            let frames = ffmpeg::decode(&self.config, &path, format, &mut sink);
+            let frames = ffmpeg::decode(&self.config, &path, format, sink);
             let orig = match hash {
                 Some(h) => h.join().map_err(|_| enc("hash thread panicked")).and_then(|r| r),
                 None => Ok(orig.unwrap()),
@@ -330,7 +341,7 @@ impl Analyzer {
         {
             return Err(enc(format!("{} decoded to {frames} frames, the header says {c}", kind.name())));
         }
-        Ok(Decoded { sink, orig: orig?, pcm_md5, other_check: other })
+        Ok(Decoded { orig: orig?, pcm_md5, other_check: other })
     }
 }
 
@@ -361,12 +372,13 @@ impl AudioAnalyzer for Analyzer {
             }
         }
         let kind = detect(file)?.ok_or_else(|| unsupported(NOT_AUDIO))?;
-        let mut d = self.decode_file(file, kind, AnalysisSink::new(slices))?;
-        let format = d.sink.format.ok_or_else(|| enc("no audio"))?;
-        let total = d.sink.pos;
-        let whole_md5: Option<[u8; 16]> = d.sink.whole_md5.take().map(|m| m.finalize().into());
+        let mut sink = AnalysisSink::new(slices);
+        let d = self.decode_file(file, kind, &mut sink)?;
+        let format = sink.format.ok_or_else(|| enc("no audio"))?;
+        let total = sink.pos;
+        let whole_md5: Option<[u8; 16]> = sink.whole_md5.take().map(|m| m.finalize().into());
         let mut tracks = Vec::with_capacity(slices.len());
-        for s in d.sink.slices {
+        for s in sink.slices {
             let end = s.end.unwrap_or(total);
             if end > total || s.start >= end {
                 return Err(invalid(format!("slice [{}, {end}) outside the file's {total} frames", s.start)));

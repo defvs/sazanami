@@ -102,7 +102,8 @@ def truncate(s):
 
 HIRAGANA = range(0x3041, 0x3097)
 TILDES = {"\u301c", "\uff5e", "\u2053", "~"}
-LONG_VOWELS = {"\u30fc", "\uff0d", "\u2015", "\u2010"}
+LONG_VOWELS = {"\u30fc", "\u2015", "\u2014", "\u2010"}
+MINUS = "\u2212"
 
 
 def normalise(text):
@@ -111,7 +112,7 @@ def normalise(text):
     s = s.casefold()
     s = "".join(chr(ord(ch) + 0x60) if ord(ch) in HIRAGANA else ch for ch in s)
     s = "".join("~" if ch in TILDES else ch for ch in s)
-    s = "".join("\u30fc" if ch in LONG_VOWELS else ch for ch in s)
+    s = "".join("\u30fc" if ch in LONG_VOWELS else "-" if ch == MINUS else ch for ch in s)
     out, space = [], False
     for ch in s:
         if ch in WHITE_SPACE:

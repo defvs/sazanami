@@ -247,7 +247,7 @@ fn decode_key(s: &str, hrp: &str) -> Result<[u8; 32], (&'static str, bool)> {
         Ok(c) => c,
         Err(E::Parse(U::Char(CharError::MissingSeparator))) => return Err(("no separator", true)),
         Err(E::Parse(U::Char(CharError::InvalidChar(_)))) => return Err(("bad character", true)),
-        Err(E::Parse(U::Char(CharError::MixedCase))) => return Err(("not lowercase", true)),
+        Err(E::Parse(U::Char(CharError::MixedCase))) => return Err(("mixed case", true)),
         Err(E::Parse(_)) => return Err(("parse error", true)),
         Err(E::Checksum(_)) if CheckedHrpstring::new::<Bech32>(s).is_ok() => {
             return Err(("bech32 checksum, not bech32m", true));
@@ -255,10 +255,7 @@ fn decode_key(s: &str, hrp: &str) -> Result<[u8; 32], (&'static str, bool)> {
         Err(E::Checksum(_)) => return Err(("bad checksum", true)),
         Err(_) => return Err(("other error", true)),
     };
-    if s.chars().any(|c| c.is_ascii_uppercase()) {
-        return Err(("not lowercase", false));
-    }
-    if checked.hrp().as_str() != hrp {
+    if checked.hrp().as_str().to_ascii_lowercase() != hrp {
         return Err(("wrong hrp", false));
     }
     if checked.validate_segwit_padding().is_err() {
@@ -285,6 +282,11 @@ fn keys() {
         assert_eq!(&szd[4..20], text(&k["device_fingerprint"]));
         assert_eq!(decode_key(&szn, "szn"), Ok(pk));
         assert_eq!(decode_key(&szd, "szd"), Ok(pk));
+    }
+    for k in array(&v["accepted"]) {
+        let s = text(&k["text"]);
+        assert_eq!(s, s.to_uppercase());
+        assert_eq!(decode_key(s, text(&k["expected_hrp"])), Ok(hash(&k["public"])), "{}", k["name"]);
     }
     let mut by_crate = Vec::new();
     for k in array(&v["invalid"]) {
@@ -626,7 +628,8 @@ fn normalise(s: &str) -> String {
     let mapped = s.chars().map(|c| match c {
         '\u{3041}'..='\u{3096}' => char::from_u32(c as u32 + 0x60).unwrap(),
         '\u{301c}' | '\u{ff5e}' | '\u{2053}' => '~',
-        '\u{ff0d}' | '\u{2015}' | '\u{2010}' => '\u{30fc}',
+        '\u{2015}' | '\u{2014}' | '\u{2010}' => '\u{30fc}',
+        '\u{2212}' => '-',
         c => c,
     });
     let mapped: String = mapped.collect();

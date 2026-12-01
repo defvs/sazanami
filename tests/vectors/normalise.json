@@ -102,6 +102,18 @@
   {
    "input": "ＴＥＳＴ－０００１",
    "output": "test-0001"
+  },
+  {
+   "input": "ゲ—ム",
+   "output": "ゲーム"
+  },
+  {
+   "input": "TEST−0001",
+   "output": "test-0001"
+  },
+  {
+   "input": "a-b",
+   "output": "a-b"
   }
  ]
 }

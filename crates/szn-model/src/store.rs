@@ -128,7 +128,8 @@ pub trait EntryStore: Send + Sync {
 
     /// The reconciliation set for these authors (SPEC §9): every held entry by them that passed the signature and
     /// encoding checks, except those invalid by revocation, waiting for a keep-list blob, or not yet valid by the
-    /// clock rule.
+    /// clock rule. Entries signed by a device key with no known `device` entry are left out too: they cannot be
+    /// checked yet.
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>>;
 
     /// The held entries among `ids`, with their key entries and small blobs (a `Get` response).

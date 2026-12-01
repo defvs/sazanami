@@ -10,8 +10,8 @@ record the result here. Byte-level examples for every format are in the golden v
   any unique prefix of 8+ hex characters.
 - Keys: **bech32m** (BIP-350) of the 32-byte ed25519 public key, lowercase. Identity (root) keys use the HRP `szn`,
   device keys `szd`. A key is 62 characters: `szn1`, 52 data characters, 6 checksum characters. Decoders reject mixed
-  case, a wrong checksum (a bech32 checksum included), a wrong HRP, a wrong length or nonzero padding bits. Whether an
-  all-uppercase key is accepted (BIP-350 allows it) is open; the vectors do not test it.
+  case, a wrong checksum (a bech32 checksum included), a wrong HRP, a wrong length or nonzero padding bits. A key in
+  all upper case is accepted, as BIP-350 allows (QR codes); keys are always printed in lower case.
 - Fingerprint shown to users: the first 16 data characters after `szn1` (80 bits), or after `szd1` for a device key.
   The profile page shows the full key.
 - Follow link: `sazanami://follow/<key>`; the CLI also accepts a bare key.
@@ -256,8 +256,9 @@ A release is invalid unless:
 - on a disc with `cd`, every track n ≥ 1 is an audio track of its TOC;
 - `rate` > 0, `bits` is 16 or 24, `channels` is 1 or 2, `frames` > 0;
 - every `path`, `folder`, `container.zip` and `container.root` follows the path rules (§10); `path` is present on
-  every file except `tags` and `thumb`; `files[].path` values are unique; tracks may share a path only on image
-  discs;
+  every file except `tags` and `thumb`; among all track and file paths of the record, no path equals another or is
+  a folder of another after NFC and full case folding (`a` with `a/b`), except that tracks of one image disc share
+  their image's path;
 - there are at most 10,000 files.
 
 `supersedes` is honoured only when the target is a `release` by the same author; otherwise it is ignored and the
@@ -494,7 +495,7 @@ For anything taken from a record (record validity, §5):
 - UTF-8 in NFC, `/` separators, relative;
 - components non-empty, not `.` or `..`;
 - no control characters (U+0000–U+001F, U+007F) and none of `\ : * ? " < > |`;
-- no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, any case, with or without
+- no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, COM¹–COM³, LPT1–LPT9, LPT¹–LPT³, any case, with or without
   an extension), and none ending in `.` or a space;
 - at most 255 bytes per component and 1024 bytes per path;
 - no two paths of one record equal after NFC and Unicode default (full) case folding.
@@ -508,9 +509,8 @@ At import, and for fallback names, each name (one component) is mapped to meet t
 4. the name is truncated to 255 bytes at a character boundary;
 5. trailing dots and spaces are removed;
 6. a reserved name gets `_` after its reserved part, before the first dot (`CON` → `CON_`, `con.txt` → `con_.txt`);
-7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again.
-
-A name that maps to an empty string (`...`, or only control characters) has no rule yet (open question).
+7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again;
+8. a name that is empty after these steps (`...`, or only control characters) becomes `_`.
 
 A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
 
@@ -531,8 +531,8 @@ The same function normalises indexed text and queries:
 2. Unicode default case folding.
 3. Hiragana U+3041–U+3096 → katakana (+0x60).
 4. U+301C, U+FF5E, U+2053 and `~` → `~`.
-5. U+30FC, U+FF0D, U+2015, U+2010 → U+30FC. (Step 1 has already turned U+FF0D into `-`, which is not folded, so
-   U+FF0D never reaches this step. Whether `-` should fold too is open.)
+5. U+30FC, U+2015, U+2014, U+2010 → U+30FC; U+2212 → `-`. (Decoders map CP932 0x815C to U+2015 or U+2014 and
+   0x817C to U+FF0D, which step 1 turns into `-`, or U+2212.) `-` itself is not folded to U+30FC.
 6. Runs of whitespace (Unicode `White_Space`, as Rust's `char::is_whitespace`) → one space; trim.
 
 Indexed fields: title, artist, the Latin fields, catalog, event, label, folder, and track titles and artists. Queries

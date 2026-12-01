@@ -17,8 +17,9 @@ pub mod release;
 pub mod store;
 
 pub use audio::{
-    AccurateRip, CdTrackPosition, CdValues, FileRef, PcmFormat, PieceAudio, PieceBitmap, PieceDecoder, PieceSource,
-    TrackAudioFacts, TrackHolding, TrackShape,
+    AccurateRip, AudioAnalyzer, AudioProbe, CdTrackPosition, CdValues, EmbeddedChecksum, FileAnalysis, FileRef,
+    PcmFormat, PieceAudio, PieceBitmap, PieceDecoder, PieceSource, TrackAudioFacts, TrackHolding, TrackShape,
+    TrackSlice,
 };
 pub use draft::{BlobSource, DraftBlob, DraftTrack, FindingKind, ReleaseDraft, ReviewFinding, Severity, TextSpan};
 pub use entry::{

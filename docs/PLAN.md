@@ -240,8 +240,10 @@ tests read the golden vectors.
 
 On top of the common ones. "Vectors" means every case of the file passes through the package's own code (not the
 cross-check's). Tests that use the owner's samples read them in place and skip with a message when the folder is
-missing. Trait implementations: A1 implements `PieceSource`, `PieceDecoder` and `OutboardStore`; A3 implements
-`EntryStore`, `BlobStore` and `AnnounceSource`. Until the others' crates are merged, tests use `szn_model::mem`.
+missing. Trait implementations: A1 implements `PieceSource`, `PieceDecoder`, `OutboardStore` and `AudioAnalyzer`;
+A3 implements `EntryStore`, `BlobStore` and `AnnounceSource`. Until the others' crates are merged, tests use
+`szn_model::mem` or a fake. The importer (A2) reaches audio only through `AudioAnalyzer`; A1 implements it first, the
+main session merges it into `main` as soon as it passes, and A2 then merges `main` to run its sample tests.
 
 **A1 audio**
 - Vectors: `pcm.json` (header, `S`, `pcm_id` and MD5 of every case; both `flac_inputs` decoded by A1's FLAC path to
@@ -290,6 +292,9 @@ missing. Trait implementations: A1 implements `PieceSource`, `PieceDecoder` and 
 - Fuzz targets: the EAC and XLD log parsers, the cue parser, ZIP name decoding.
 
 **A3 model and store**
+- New vector cases, added to `tools/vectors/gen.py` and the cross-check with the SPEC rules settled after A0: an
+  all-uppercase key accepted (§1); a name mapping to empty becomes `_`, `COM¹` and `LPT³` reserved (§10); a track path
+  equal to a file path and `a` with `a/b` invalid (§5); U+2014 and U+2212 folded, `-` not folded (§11).
 - Vectors: `entries.json` (each entry built from the typed `Entry` encodes to `entry_bytes`, signs to `sig` and
   `wire`, and decodes back to the same `Entry`; the tags snapshot and keep-list blobs encode byte-exact),
   `cbor_reject.json` (all 21 refused by the strict check, the 3 `accept` cases pass; through `EntryStore::insert`
@@ -385,10 +390,3 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 
 - Publicly reachable node for Phase C: a small VPS, or a port forward to the VM.
 - Licence for the repository.
-- From A0 (SPEC §1, §10, §11; the vectors leave these cases out):
-  - Should a key in all upper case be accepted, as BIP-350 allows? Decoders now refuse any upper case.
-  - What should a name become when mapping leaves nothing (`...`, only control characters)?
-  - Should a record be invalid when one path is also a folder of another (`a` and `a/b`), or when a track's `path`
-    equals a file's `path`?
-  - Should `COM¹`–`COM³` and `LPT¹`–`LPT³` count as reserved names (Windows treats them so)?
-  - Search normalisation: U+FF0D becomes `-` before the long-vowel step; should `-` fold to `ー` too?

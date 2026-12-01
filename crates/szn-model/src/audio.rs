@@ -185,6 +185,80 @@ pub trait PieceDecoder: Send + Sync {
     fn decode_piece(&self, track: &TrackShape, k: u32, piece: &PieceAudio) -> Result<Vec<u8>>;
 }
 
+/// One track to cut from an audio file, for [`AudioAnalyzer::analyze`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrackSlice {
+    /// The track's first frame in the file (0 for a track file).
+    pub start: u64,
+    /// The frame after the track's last one; `None` for the end of the file.
+    pub end: Option<u64>,
+    /// Compute [`CdValues`] (SPEC §3). Ignored unless the file is 44100/16/2.
+    pub cd: bool,
+    /// The track's AccurateRip position; `None` for track 0 (HTOA) or when the TOC is unknown, which leaves
+    /// [`CdValues::ar`] empty.
+    pub ar_position: Option<CdTrackPosition>,
+}
+
+/// The result of checking a file's own checksum against its decoded audio (SPEC §12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EmbeddedChecksum {
+    /// The file carries no checksum (or a zero FLAC MD5).
+    Absent,
+    /// The checksum matches.
+    Match,
+    /// The checksum does not match: the import is blocked.
+    Mismatch,
+}
+
+/// What the importer learns from cheap header reads of one audio file, before decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioProbe {
+    /// The format v1 would store, or the reason the file is refused (SPEC §2, §12).
+    pub format: std::result::Result<PcmFormat, String>,
+    /// Frame count from the container header, when it has one.
+    pub frames: Option<u64>,
+    /// The file's tags as the snapshot stores them; `path`, `disc` and `n` are left empty for the importer.
+    pub tags: crate::release::TagsFile,
+}
+
+/// What decoding one audio file gives the importer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileAnalysis {
+    /// The format of every track cut from the file.
+    pub format: PcmFormat,
+    /// Frames in the whole file.
+    pub frames: u64,
+    /// Size and BLAKE3 of the file's bytes (`orig`).
+    pub orig: crate::release::OrigFile,
+    /// The file's own checksum against the decoded audio.
+    pub checksum: EmbeddedChecksum,
+    /// One element per requested slice, in order.
+    pub tracks: Vec<TrackAudioFacts>,
+}
+
+/// The audio work the importer (`szn-rip`, A2) needs from `szn-audio` (A1). A1 implements it; A2 codes and tests
+/// against it with a fake until A1's implementation is merged.
+///
+/// Calls block (file reads, decoding): async callers use `tokio::task::spawn_blocking`.
+pub trait AudioAnalyzer: Send + Sync {
+    /// Header and tag reads only, no decoding. Embedded pictures get their blob hash in `tags.pictures`.
+    fn probe(&self, file: &FileRef) -> Result<AudioProbe>;
+
+    /// Decodes the file once and returns the facts of each slice (SPEC §2, §3) with the file-level checks of SPEC
+    /// §12. A file v1 refuses gives [`Error::Unsupported`] with the reason; slices outside the file give
+    /// [`Error::Invalid`].
+    ///
+    /// [`Error::Unsupported`]: crate::Error::Unsupported
+    /// [`Error::Invalid`]: crate::Error::Invalid
+    fn analyze(&self, file: &FileRef, slices: &[TrackSlice]) -> Result<FileAnalysis>;
+
+    /// The data of picture `index` embedded in `file` (for [`crate::draft::BlobSource::Embedded`]).
+    fn embedded_picture(&self, file: &FileRef, index: u32) -> Result<Vec<u8>>;
+
+    /// The release thumbnail made from a cover image's bytes: a JPEG at most 256 px on its longest side (SPEC §5).
+    fn thumbnail(&self, image: &[u8]) -> Result<Vec<u8>>;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

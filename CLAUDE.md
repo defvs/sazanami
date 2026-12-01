@@ -38,7 +38,10 @@ vector (`tests/vectors/`, SPEC Appendix A) is a format change.
 
 - Cargo build folders go on the VM disk, one per worktree:
   `export CARGO_TARGET_DIR=/home/dev/.cache/cargo-targets/sazanami-<worktree-name>`. Remove it with your worktree.
-- `cargo fmt`, `cargo clippy`, and `cargo test` for your crates pass before you report.
+- `cargo fmt`, `cargo clippy`, and `cargo test` for your crates pass before you report. Use the system toolchain's
+  binaries: `/usr/bin/cargo-fmt --all` and `/usr/bin/cargo-clippy clippy --workspace --all-targets -- -D warnings`
+  (plain `cargo fmt`/`cargo clippy` hit rustup proxies in `~/.cargo/bin` that want a missing nightly). Fuzzing:
+  `RUSTC_BOOTSTRAP=1 cargo fuzz run <target>`.
 
 ## Machine (shared dev VM, 10 cores, 47 GB)
 

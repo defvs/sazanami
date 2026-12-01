@@ -231,14 +231,15 @@ async fn status(State(app): State<Arc<App>>) -> R {
     .await?;
     v["api"] = json!(app.addr.get());
     v["version"] = json!(env!("CARGO_PKG_VERSION"));
-    if let Some(n) = &app.net {
-        v["net"] = n.status();
+    if let Some(n) = app.net.clone() {
+        v["net"] = blocking(move || Ok(n.status())).await?;
     }
     Ok(Json(v))
 }
 
 async fn peers(State(app): State<Arc<App>>) -> R {
-    Ok(Json(net(&app)?.peers()))
+    let n = net(&app)?;
+    Ok(Json(blocking(move || Ok(n.peers())).await?))
 }
 
 #[derive(Deserialize)]
@@ -459,7 +460,8 @@ async fn get_route(State(app): State<Arc<App>>, Json(b): Json<GetRequest>) -> R 
 }
 
 async fn downloads(State(app): State<Arc<App>>) -> R {
-    Ok(Json(net(&app)?.downloads()))
+    let n = net(&app)?;
+    Ok(Json(blocking(move || Ok(n.downloads())).await?))
 }
 
 async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>, Json(_): Json<Value>) -> R {

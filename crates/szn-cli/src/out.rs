@@ -118,43 +118,73 @@ pub fn status(v: &Value) {
         for a in n["listen"].as_array().into_iter().flatten() {
             println!("Listening {}", s(a));
         }
-        println!("Peers     {} connected", n["peers"]);
-        if let Some(a) = n.get("announce") {
-            println!("Announce  {a}");
+        let relayed = n["relayed_only"].as_u64().unwrap_or(0);
+        println!(
+            "Peers     {} connected{}, {} in the DHT routing table",
+            n["connected"],
+            if relayed > 0 { format!(" ({relayed} through a relay only)") } else { String::new() },
+            n["routing_peers"]
+        );
+        let a = &n["announce"];
+        if a.is_object() {
+            println!(
+                "Announce  {} keys provided, {} planned, {} over the budget, {} in flight",
+                a["provided"], a["kept"], a["dropped"], a["in_flight"]
+            );
         }
-        if let Some(sv) = n.get("serving") {
-            println!("Serving   {sv}");
+        let sv = &n["serving"];
+        println!("Serving   {} pieces served, {} refused requests", sv["pieces_served"], sv["refused_requests"]);
+        let ls = &n["last_sync"];
+        if ls.is_object() {
+            println!(
+                "Sync      {}: {} authors with {} peers, {} new entries",
+                time(&ls["at_ms"]),
+                ls["authors"],
+                ls["peers"].as_array().map_or(0, |p| p.len()),
+                ls["stored"]
+            );
+        }
+        if n["downloads_running"].as_u64().unwrap_or(0) > 0 {
+            println!("Downloads {} running", n["downloads_running"]);
         }
     }
 }
 
 /// `szn peers`.
 pub fn peers(v: &Value) {
-    let list = v["peers"].as_array().cloned().unwrap_or_default();
-    if list.is_empty() && v.get("connected").is_some() {
-        println!("Dialled {}", s(&v["connected"]));
+    if let Some(p) = v["peer"].as_str() {
+        println!("Connected to {p}");
         return;
     }
+    let list = v["peers"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         println!("No peers connected.");
     }
     for p in list {
         println!(
-            "{}  {}",
-            s(&p["peer_id"]),
-            p["addrs"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(" ")).unwrap_or_default()
+            "{}  {}{}",
+            s(&p["peer"]),
+            p["addrs"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+            if p["relayed_only"] == true { "  (relayed)" } else { "" }
         );
     }
 }
 
 /// `szn sync`.
 pub fn sync(v: &Value) {
+    if v["authors"] == 0 {
+        println!("No feeds to sync: follow someone first (szn follow <key>).");
+        return;
+    }
     for p in v["peers"].as_array().into_iter().flatten() {
         let err = p["error"].as_str().map(|e| format!("  ! {e}")).unwrap_or_default();
-        println!("{}  {} new entries, {} blobs{err}", short(&p["peer_id"]), p["inserted"], p["blobs"]);
+        println!("{}  {} new entries{err}", s(&p["peer"]), p["stored"]);
     }
     if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
         println!("No peers to sync with.");
+    }
+    for q in v["over_quota"].as_array().into_iter().flatten() {
+        println!("Over quota, not synced: {} ({} entries)", s(&q["author"]), q["entries"]);
     }
 }
 
@@ -615,17 +645,25 @@ pub fn devices(v: &Value) {
 
 /// `szn get` started.
 pub fn download_started(v: &Value) {
-    println!("Download {}  → {}", s(&v["id"]), s(&v["output"]));
+    let what = if v["state"] == "rebuilding" {
+        "everything is here; writing".to_string()
+    } else {
+        format!(
+            "fetching {} of {} tracks and {} of {} files",
+            v["tracks_fetched"], v["tracks"], v["files_fetched"], v["files"]
+        )
+    };
+    println!("Download {}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
 }
 
 /// One download's progress line.
 pub fn download_line(d: &Value) -> String {
     let total = d["bytes_total"].as_u64().unwrap_or(0);
     let done = d["bytes_done"].as_u64().unwrap_or(0);
-    let pct = (done * 100).checked_div(total).unwrap_or(0);
+    let pct = (done * 100).checked_div(total).unwrap_or(if d["state"] == "done" { 100 } else { 0 });
     format!(
-        "{}  {:<9} {:>3}%  {} / {}  {} peer(s)  {}",
-        short(&d["id"]),
+        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}",
+        d["id"].to_string(),
         s(&d["state"]),
         pct,
         bytes(done),
@@ -643,8 +681,17 @@ pub fn downloads(v: &Value) {
     }
     for d in list {
         println!("{}", download_line(&d));
+        if let Some(o) = d["output"].as_str() {
+            println!("     → {o}");
+        }
         if let Some(e) = d["error"].as_str() {
-            println!("      ! {e}");
+            println!("     ! {e}");
+        }
+        for m in d["missing"].as_array().into_iter().flatten() {
+            println!("     missing: {}", s(m));
+        }
+        for n in d["notes"].as_array().into_iter().flatten() {
+            println!("     note: {}", s(n));
         }
     }
 }

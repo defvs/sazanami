@@ -34,6 +34,8 @@ pub struct Config {
     pub assume_reachable: bool,
     /// Provider announces per hour (SPEC §8).
     pub announce_per_hour: u32,
+    /// How often the announcer runs, seconds (it also runs at once after a publish or a mirror change).
+    pub announce_tick_secs: u64,
     /// DHT record store disk budget, bytes.
     pub record_budget: u64,
     /// Peers served at once.
@@ -45,6 +47,9 @@ pub struct Config {
     pub download_dir: Option<PathBuf>,
     /// Whether the download folder is shared with peers.
     pub download_dir_shared: bool,
+    /// Bytes to leave free on the download folder's disk, on top of what a download needs (SPEC §10: 2 × the
+    /// estimate + 1 GiB).
+    pub download_keep_free: u64,
     /// Feed sync with connected peers, every this many seconds.
     pub sync_interval_secs: u64,
     /// Library rescan, every this many minutes (0: never; the watcher still runs).
@@ -78,11 +83,13 @@ impl Default for Config {
             data_relay: false,
             assume_reachable: false,
             announce_per_hour: 300,
+            announce_tick_secs: 60,
             record_budget: 1_000_000_000,
             upload_slots: 8,
             upload_rate: 0,
             download_dir: None,
             download_dir_shared: true,
+            download_keep_free: 0,
             sync_interval_secs: 300,
             rescan_minutes: 60,
             watch: true,

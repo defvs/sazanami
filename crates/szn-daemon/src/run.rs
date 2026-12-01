@@ -124,8 +124,8 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
         .await;
     workers.stop();
     let _ = std::fs::remove_file(&api_file);
-    if let Some(n) = &app.net {
-        n.shutdown();
+    if let Some(n) = app.net.clone() {
+        let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
     }
     result.map_err(Into::into)
 }

@@ -643,7 +643,7 @@ fn get(ctx: &Ctx, a: GetArgs) -> Result<()> {
         ctx.print(&v, out::download_started);
         return Ok(());
     }
-    let id = v["id"].as_str().context("no download ID")?.to_owned();
+    let id = v["id"].as_u64().context("no download ID")?.to_string();
     if !ctx.json {
         out::download_started(&v);
     }
@@ -656,7 +656,7 @@ fn wait_download(ctx: &Ctx, c: &Client, id: &str) -> Result<()> {
         let all = c.get("/api/downloads")?;
         let d = all["downloads"]
             .as_array()
-            .and_then(|l| l.iter().find(|d| d["id"].as_str().is_some_and(|x| x.starts_with(id))))
+            .and_then(|l| l.iter().find(|d| d["id"].as_u64().is_some_and(|x| x.to_string() == id)))
             .cloned()
             .with_context(|| format!("no download {id}"))?;
         let state = d["state"].as_str().unwrap_or_default().to_owned();
@@ -669,7 +669,15 @@ fn wait_download(ctx: &Ctx, c: &Client, id: &str) -> Result<()> {
         }
         match state.as_str() {
             "done" => {
-                ctx.print(&d, |d| println!("Done: {}", d["output"].as_str().unwrap_or_default()));
+                ctx.print(&d, |d| {
+                    println!("Done: {}", d["output"].as_str().unwrap_or_default());
+                    for m in d["missing"].as_array().into_iter().flatten() {
+                        println!("  missing: {}", m.as_str().unwrap_or_default());
+                    }
+                    for n in d["notes"].as_array().into_iter().flatten() {
+                        println!("  note: {}", n.as_str().unwrap_or_default());
+                    }
+                });
                 return Ok(());
             }
             "failed" | "cancelled" => {

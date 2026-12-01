@@ -13,6 +13,7 @@ pub mod error;
 pub mod id;
 #[cfg(any(test, feature = "test-util"))]
 pub mod mem;
+pub mod paths;
 pub mod release;
 pub mod store;
 
@@ -28,6 +29,7 @@ pub use entry::{
 };
 pub use error::{Error, Result};
 pub use id::{BlobHash, ContentId, EntryId, HexPrefix, KeyRole, PcmId, PublicKey, Signature, TocId, VersionId};
+pub use paths::{PathCollision, PathRule, check_collisions, check_component, check_path, map_name};
 pub use release::{
     CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,
     ReleaseKind, TagsFile, TagsSnapshot, TocEntry, Track,

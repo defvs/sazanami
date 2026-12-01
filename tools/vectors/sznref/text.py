@@ -2,7 +2,8 @@
 
 import unicodedata
 
-RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+RESERVED = ({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in "123456789\u00b9\u00b2\u00b3"}
+            | {f"LPT{i}" for i in "123456789\u00b9\u00b2\u00b3"})
 FORBIDDEN = set('\\:*?"<>|')
 FULLWIDTH = {c: chr(ord(c) + 0xFEE0) for c in '\\:*?"<>|/'}
 
@@ -55,18 +56,43 @@ def collision_key(p):
     return unicodedata.normalize("NFC", p).casefold()
 
 
+def collision_error(paths):
+    """None if no two of `paths` are equal and none is a folder of another after NFC and case folding (SPEC §5),
+    else the reason."""
+    keys = [collision_key(p) for p in paths]
+    if len(set(keys)) < len(keys):
+        return "paths equal"
+    for k in keys:
+        parts = k.split("/")
+        if any("/".join(parts[:i]) in keys for i in range(1, len(parts))):
+            return "path is a folder of another"
+    return None
+
+
+def record_paths_error(discs, files):
+    """The release rule of SPEC §5 over all track and file paths: each disc is (layout, [track paths]); the tracks
+    of one image disc share their image's path, so each distinct path of an image disc counts once."""
+    paths = []
+    for layout, tracks in discs:
+        if layout == "image":
+            paths += list(dict.fromkeys(tracks))
+        else:
+            paths += tracks
+    return collision_error(paths + files)
+
+
 def map_name(name):
     """Maps one name (a single component) to meet the path rules, in the order SPEC §10 lists."""
-    s = unicodedata.normalize("NFC", name)
+    s = "".join(ch for ch in name if not is_control(ch))
+    s = unicodedata.normalize("NFC", s)
     s = "".join(FULLWIDTH.get(ch, ch) for ch in s)
-    s = "".join(ch for ch in s if not is_control(ch))
     s = truncate(s).rstrip(". ")
     if is_reserved(s):
         base, dot, ext = s.partition(".")
         s = base + "_" + dot + ext
         if len(s.encode("utf-8")) > 255:
             s = truncate(s).rstrip(". ")
-    return s
+    return s or "_"
 
 
 def truncate(s):

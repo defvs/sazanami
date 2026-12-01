@@ -509,7 +509,8 @@ fn is_control(c: char) -> bool {
 fn is_reserved(component: &str) -> bool {
     let base = component.split('.').next().unwrap();
     let names = ["CON", "PRN", "AUX", "NUL"].map(String::from).into_iter();
-    let numbered = (1..=9).flat_map(|i| [format!("COM{i}"), format!("LPT{i}")]);
+    let digits = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '\u{b9}', '\u{b2}', '\u{b3}'];
+    let numbered = digits.into_iter().flat_map(|i| [format!("COM{i}"), format!("LPT{i}")]);
     names.chain(numbered).any(|r| r.eq_ignore_ascii_case(base))
 }
 
@@ -545,7 +546,8 @@ fn path_error(p: &str) -> Option<&'static str> {
 
 fn map_name(name: &str) -> String {
     let full_width = |c: char| if "\\:*?\"<>|/".contains(c) { char::from_u32(c as u32 + 0xFEE0).unwrap() } else { c };
-    let s: String = nfc(name).chars().map(full_width).filter(|&c| !is_control(c)).collect();
+    let without_controls: String = name.chars().filter(|&c| !is_control(c)).collect();
+    let s: String = nfc(&without_controls).chars().map(full_width).collect();
     let mut s = truncate_and_trim(s);
     if is_reserved(&s) {
         let at = s.find('.').unwrap_or(s.len());
@@ -554,7 +556,7 @@ fn map_name(name: &str) -> String {
             s = truncate_and_trim(s);
         }
     }
-    s
+    if s.is_empty() { "_".to_string() } else { s }
 }
 
 /// Cuts `s` to at most 255 bytes at a character boundary, then removes trailing dots and spaces.
@@ -583,15 +585,39 @@ fn paths() {
     for p in array(&v["invalid"]) {
         assert_eq!(path_error(text(&p["path"])), Some(text(&p["reason"])), "{:?}", p["path"]);
     }
-    let key = |p: &szn_vectors::Value| fold(&nfc(text(p)));
     for set in array(&v["colliding"]) {
-        let keys: BTreeSet<String> = array(set).iter().map(key).collect();
-        assert!(keys.len() < array(set).len(), "{set}");
+        let paths: Vec<&str> = array(&set["paths"]).iter().map(text).collect();
+        assert_eq!(collision(&paths), Some(text(&set["reason"])), "{set}");
     }
     for set in array(&v["not_colliding"]) {
-        let keys: BTreeSet<String> = array(set).iter().map(key).collect();
-        assert_eq!(keys.len(), array(set).len(), "{set}");
+        let paths: Vec<&str> = array(set).iter().map(text).collect();
+        assert_eq!(collision(&paths), None, "{set}");
     }
+    for r in array(&v["records"]) {
+        // SPEC §5: all track and file paths; the tracks of one image disc share their image's path.
+        let mut paths: Vec<&str> = Vec::new();
+        for disc in array(&r["discs"]) {
+            let mut tracks: Vec<&str> = array(&disc["tracks"]).iter().map(text).collect();
+            if disc["layout"] == "image" {
+                let mut seen = BTreeSet::new();
+                tracks.retain(|p| seen.insert(*p));
+            }
+            paths.extend(tracks);
+        }
+        paths.extend(array(&r["files"]).iter().map(text));
+        assert_eq!(collision(&paths), r["reason"].as_str(), "{}", r["name"]);
+    }
+}
+
+/// Two paths equal after NFC and full case folding, or one a folder of another (SPEC §5).
+fn collision(paths: &[&str]) -> Option<&'static str> {
+    let keys: Vec<String> = paths.iter().map(|p| fold(&nfc(p))).collect();
+    let set: BTreeSet<&String> = keys.iter().collect();
+    if set.len() < keys.len() {
+        return Some("paths equal");
+    }
+    let folder = keys.iter().any(|k| keys.iter().any(|f| k.starts_with(&format!("{f}/"))));
+    folder.then_some("path is a folder of another")
 }
 
 fn normalise(s: &str) -> String {

@@ -1,5 +1,5 @@
 {
- "description": "Path rules and name mapping (SPEC §10). `map`: names and their mapped forms. `valid` and `invalid`: single paths. `colliding`: sets of paths that make a record invalid together (equal after NFC and full Unicode case folding); `not_colliding`: sets that do not.",
+ "description": "Path rules and name mapping (SPEC §10). `map`: names and their mapped forms. `valid` and `invalid`: single paths. `colliding`: sets of paths that make a record invalid together (two equal after NFC and full Unicode case folding, or one a folder of another), with the reason; `not_colliding`: sets that do not. `records`: the release rule of SPEC §5 over a record's track paths (per disc, with its layout) and file paths; `reason` is null when the record's paths are valid together (the tracks of one image disc share their image's path).",
  "spec": "§10",
  "generator": "tools/vectors/gen.py",
  "map": [
@@ -78,6 +78,50 @@
   {
    "name": "con.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx y",
    "mapped": "con_.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "name": "...",
+   "mapped": "_"
+  },
+  {
+   "name": "\u0001\u0002",
+   "mapped": "_"
+  },
+  {
+   "name": " . ",
+   "mapped": "_"
+  },
+  {
+   "name": "",
+   "mapped": "_"
+  },
+  {
+   "name": "COM¹.txt",
+   "mapped": "COM¹_.txt"
+  },
+  {
+   "name": "lpt³",
+   "mapped": "lpt³_"
+  },
+  {
+   "name": "Com²",
+   "mapped": "Com²_"
+  },
+  {
+   "name": "COM⁴.txt",
+   "mapped": "COM⁴.txt"
+  },
+  {
+   "name": "e\u0001́",
+   "mapped": "é"
+  },
+  {
+   "name": "≮",
+   "mapped": "≮"
+  },
+  {
+   "name": "a\u0000/b",
+   "mapped": "a／b"
   }
  ],
  "valid": [
@@ -93,7 +137,10 @@
   "é.flac",
   "file.with.dots.flac",
   "LPT0.txt",
-  "Ａ：Ｂ.flac"
+  "Ａ：Ｂ.flac",
+  "COM⁴.txt",
+  "COM¹x.txt",
+  "_"
  ],
  "invalid": [
   {
@@ -231,21 +278,63 @@
   {
    "path": "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd/ef",
    "reason": "path over 1024 bytes"
+  },
+  {
+   "path": "COM¹",
+   "reason": "reserved name"
+  },
+  {
+   "path": "lpt³.log",
+   "reason": "reserved name"
+  },
+  {
+   "path": "Scans/Com².jpg",
+   "reason": "reserved name"
   }
  ],
  "colliding": [
-  [
-   "Cover.jpg",
-   "cover.JPG"
-  ],
-  [
-   "Scans/Back.jpg",
-   "scans/back.jpg"
-  ],
-  [
-   "Straße.flac",
-   "STRASSE.flac"
-  ]
+  {
+   "paths": [
+    "Cover.jpg",
+    "cover.JPG"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "paths": [
+    "Scans/Back.jpg",
+    "scans/back.jpg"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "paths": [
+    "Straße.flac",
+    "STRASSE.flac"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "paths": [
+    "a",
+    "a/b"
+   ],
+   "reason": "path is a folder of another"
+  },
+  {
+   "paths": [
+    "Scans",
+    "SCANS/Back.jpg"
+   ],
+   "reason": "path is a folder of another"
+  },
+  {
+   "paths": [
+    "x/y/z.jpg",
+    "X/Y"
+   ],
+   "reason": "path is a folder of another"
+  }
  ],
  "not_colliding": [
   [
@@ -255,6 +344,233 @@
   [
    "Scans/a.jpg",
    "SCANS/b.jpg"
+  ],
+  [
+   "a b",
+   "a/b"
+  ],
+  [
+   "Scans.jpg",
+   "Scans/Back.jpg"
+  ],
+  [
+   "ab/c",
+   "a"
   ]
+ ],
+ "records": [
+  {
+   "name": "track path equal to a file path",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.flac",
+      "02.flac"
+     ]
+    }
+   ],
+   "files": [
+    "01.flac",
+    "a.log"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "name": "track path equal to a file path after case folding",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.FLAC"
+     ]
+    }
+   ],
+   "files": [
+    "01.flac"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "name": "two tracks with one path",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.flac",
+      "01.flac"
+     ]
+    }
+   ],
+   "files": [],
+   "reason": "paths equal"
+  },
+  {
+   "name": "tracks of two discs with one path",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.flac"
+     ]
+    },
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.flac"
+     ]
+    }
+   ],
+   "files": [],
+   "reason": "paths equal"
+  },
+  {
+   "name": "a file inside a track's path",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "a"
+     ]
+    }
+   ],
+   "files": [
+    "a/b.jpg"
+   ],
+   "reason": "path is a folder of another"
+  },
+  {
+   "name": "a file inside another file's path",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "01.flac"
+     ]
+    }
+   ],
+   "files": [
+    "Scans",
+    "Scans/Back.jpg"
+   ],
+   "reason": "path is a folder of another"
+  },
+  {
+   "name": "tracks of an image disc share the image path",
+   "discs": [
+    {
+     "layout": "image",
+     "tracks": [
+      "CD.flac",
+      "CD.flac",
+      "CD.flac"
+     ]
+    }
+   ],
+   "files": [
+    "CD.cue",
+    "CD.log"
+   ],
+   "reason": null
+  },
+  {
+   "name": "two image discs with one image path",
+   "discs": [
+    {
+     "layout": "image",
+     "tracks": [
+      "CD.flac",
+      "CD.flac"
+     ]
+    },
+    {
+     "layout": "image",
+     "tracks": [
+      "CD.flac",
+      "CD.flac"
+     ]
+    }
+   ],
+   "files": [],
+   "reason": "paths equal"
+  },
+  {
+   "name": "image path equal to a file path",
+   "discs": [
+    {
+     "layout": "image",
+     "tracks": [
+      "CD.flac",
+      "CD.flac"
+     ]
+    }
+   ],
+   "files": [
+    "cd.flac"
+   ],
+   "reason": "paths equal"
+  },
+  {
+   "name": "image disc tracks whose paths differ in case",
+   "discs": [
+    {
+     "layout": "image",
+     "tracks": [
+      "CD.flac",
+      "cd.flac"
+     ]
+    }
+   ],
+   "files": [],
+   "reason": "paths equal"
+  },
+  {
+   "name": "disc folders",
+   "discs": [
+    {
+     "layout": "tracks",
+     "tracks": [
+      "Disc 1/01.flac",
+      "Disc 1/02.flac"
+     ]
+    },
+    {
+     "layout": "tracks",
+     "tracks": [
+      "Disc 2/01.flac"
+     ]
+    }
+   ],
+   "files": [
+    "Disc 1/disc1.log",
+    "Disc 2/disc2.log",
+    "Scans/Back.jpg"
+   ],
+   "reason": null
+  },
+  {
+   "name": "image discs with their own image",
+   "discs": [
+    {
+     "layout": "image",
+     "tracks": [
+      "CD1.flac",
+      "CD1.flac"
+     ]
+    },
+    {
+     "layout": "image",
+     "tracks": [
+      "CD2.flac",
+      "CD2.flac"
+     ]
+    }
+   ],
+   "files": [
+    "CD1.cue",
+    "CD2.cue"
+   ],
+   "reason": null
+  }
  ]
 }

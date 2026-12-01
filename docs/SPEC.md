@@ -498,14 +498,16 @@ For anything taken from a record (record validity, §5):
 - no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, COM¹–COM³, LPT1–LPT9, LPT¹–LPT³, any case, with or without
   an extension), and none ending in `.` or a space;
 - at most 255 bytes per component and 1024 bytes per path;
-- no two paths of one record equal after NFC and Unicode default (full) case folding.
+- no two paths of one record equal after NFC and Unicode default (full) case folding, and none a folder of another
+  (`a` with `a/b`); the tracks of one image disc share their image's path (§5).
 
 `folder`, `container.zip` and `container.root` are single components.
 
 At import, and for fallback names, each name (one component) is mapped to meet these rules, in this order:
-1. NFC;
-2. `\ : * ? " < > | /` become their full-width forms `＼ ： ＊ ？ ＂ ＜ ＞ ｜ ／`;
-3. control characters are removed;
+1. control characters are removed;
+2. NFC (after step 1, so that removing a control character cannot leave a name out of NFC: `e` U+0001 U+0301
+   becomes `é`);
+3. `\ : * ? " < > | /` become their full-width forms `＼ ： ＊ ？ ＂ ＜ ＞ ｜ ／`;
 4. the name is truncated to 255 bytes at a character boundary;
 5. trailing dots and spaces are removed;
 6. a reserved name gets `_` after its reserved part, before the first dot (`CON` → `CON_`, `con.txt` → `con_.txt`);
@@ -595,5 +597,5 @@ spec in the same commit. Each file has a `description` of its fields.
 | `dht.json` | each DHT key in §8 for fixed IDs |
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
-| `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide and sets that do not |
+| `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide (equal, or one a folder of another) and sets that do not; records' track and file paths, per disc with its layout, valid together or not (§5) |
 | `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash and long vowel forms, case folding and whitespace |

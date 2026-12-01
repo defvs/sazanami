@@ -648,6 +648,8 @@ def gen_paths():
         "AC/DC", "Title: Subtitle?", 'a\\b*c"d<e>f|g', "tab\there\u0001", "name...", "name . . ", "CON", "con.txt",
         "Aux", "com1.flac", "LPT9.log", "CON.", "été", "あ" * 100, "a" * 254 + " b", "COM10.flac",
         "ok name.flac", "con." + "x" * 251, "con." + "x" * 249 + " y",
+        "...", "\u0001\u0002", " . ", "", "COM\u00b9.txt", "lpt\u00b3", "Com\u00b2", "COM\u2074.txt",
+        "e\u0001\u0301", "<\u0338", "a\u0000/b",
     ]
     mapped = []
     for n in names:
@@ -656,7 +658,7 @@ def gen_paths():
         mapped.append({"name": n, "mapped": m})
     valid = ["01. タイトル.flac", "Scans/Back.jpg", "COM10.flac", "CONSOLE.txt", "con_.txt", ".hidden",
              " leading space.flac", "a" * 255, "/".join(["d" * 255] * 3 + ["d" * 254, "e"]), "é.flac",
-             "file.with.dots.flac", "LPT0.txt", "Ａ：Ｂ.flac"]
+             "file.with.dots.flac", "LPT0.txt", "Ａ：Ｂ.flac", "COM\u2074.txt", "COM\u00b9x.txt", "_"]
     for p in valid:
         assert text.path_error(p) is None, p
     assert len(valid[8].encode()) == 1024
@@ -664,30 +666,58 @@ def gen_paths():
                "a:b.flac", "a*b.flac", "a?b.flac", 'a"b.flac', "a<b.flac", "a>b.flac", "a|b.flac", "a\u0000b",
                "a\u001fb", "a\u007fb", "tab\there", "CON", "con.txt", "Nul.tar.gz", "Scans/PRN.jpg", "com1",
                "lpt9.log", "aux", "name.", "name ", "Scans./a.jpg", "dir /a.jpg", "é.flac", "a" * 256,
-               "/".join(["d" * 255] * 3 + ["d" * 254, "ef"])]
+               "/".join(["d" * 255] * 3 + ["d" * 254, "ef"]), "COM\u00b9", "lpt\u00b3.log", "Scans/Com\u00b2.jpg"]
     inv = []
     for p in invalid:
         e = text.path_error(p)
         assert e is not None, p
         inv.append({"path": p, "reason": e})
-    sets = [["Cover.jpg", "cover.JPG"], ["Scans/Back.jpg", "scans/back.jpg"], ["Straße.flac", "STRASSE.flac"]]
+    sets = [["Cover.jpg", "cover.JPG"], ["Scans/Back.jpg", "scans/back.jpg"], ["Straße.flac", "STRASSE.flac"],
+            ["a", "a/b"], ["Scans", "SCANS/Back.jpg"], ["x/y/z.jpg", "X/Y"]]
+    colliding = []
     for s in sets:
         assert all(text.path_error(p) is None for p in s)
-        assert len({text.collision_key(p) for p in s}) < len(s)
-    ok_sets = [["Ａ.flac", "A.flac"], ["Scans/a.jpg", "SCANS/b.jpg"]]
+        colliding.append({"paths": s, "reason": text.collision_error(s)})
+        assert colliding[-1]["reason"] is not None
+    ok_sets = [["Ａ.flac", "A.flac"], ["Scans/a.jpg", "SCANS/b.jpg"], ["a b", "a/b"], ["Scans.jpg", "Scans/Back.jpg"],
+               ["ab/c", "a"]]
     for s in ok_sets:
-        assert len({text.collision_key(p) for p in s}) == len(s)
+        assert text.collision_error(s) is None
+    records = []
+    for name, discs, files in [
+        ("track path equal to a file path", [("tracks", ["01.flac", "02.flac"])], ["01.flac", "a.log"]),
+        ("track path equal to a file path after case folding", [("tracks", ["01.FLAC"])], ["01.flac"]),
+        ("two tracks with one path", [("tracks", ["01.flac", "01.flac"])], []),
+        ("tracks of two discs with one path", [("tracks", ["01.flac"]), ("tracks", ["01.flac"])], []),
+        ("a file inside a track's path", [("tracks", ["a"])], ["a/b.jpg"]),
+        ("a file inside another file's path", [("tracks", ["01.flac"])], ["Scans", "Scans/Back.jpg"]),
+        ("tracks of an image disc share the image path", [("image", ["CD.flac"] * 3)], ["CD.cue", "CD.log"]),
+        ("two image discs with one image path", [("image", ["CD.flac"] * 2), ("image", ["CD.flac"] * 2)], []),
+        ("image path equal to a file path", [("image", ["CD.flac"] * 2)], ["cd.flac"]),
+        ("image disc tracks whose paths differ in case", [("image", ["CD.flac", "cd.flac"])], []),
+        ("disc folders", [("tracks", ["Disc 1/01.flac", "Disc 1/02.flac"]), ("tracks", ["Disc 2/01.flac"])],
+         ["Disc 1/disc1.log", "Disc 2/disc2.log", "Scans/Back.jpg"]),
+        ("image discs with their own image", [("image", ["CD1.flac"] * 2), ("image", ["CD2.flac"] * 2)],
+         ["CD1.cue", "CD2.cue"]),
+    ]:
+        assert all(text.path_error(p) is None for _, t in discs for p in t + files)
+        records.append({"name": name, "discs": [{"layout": layout, "tracks": t} for layout, t in discs],
+                        "files": files, "reason": text.record_paths_error(discs, files)})
     return {
         "description": "Path rules and name mapping (SPEC §10). `map`: names and their mapped forms. `valid` and "
                        "`invalid`: single paths. `colliding`: sets of paths that make a record invalid together "
-                       "(equal after NFC and full Unicode case folding); `not_colliding`: sets that do not.",
+                       "(two equal after NFC and full Unicode case folding, or one a folder of another), with the "
+                       "reason; `not_colliding`: sets that do not. `records`: the release rule of SPEC §5 over a "
+                       "record's track paths (per disc, with its layout) and file paths; `reason` is null when the "
+                       "record's paths are valid together (the tracks of one image disc share their image's path).",
         "spec": "§10",
         "generator": GENERATOR,
         "map": mapped,
         "valid": valid,
         "invalid": inv,
-        "colliding": sets,
+        "colliding": colliding,
         "not_colliding": ok_sets,
+        "records": records,
     }
 
 

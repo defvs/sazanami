@@ -100,8 +100,10 @@ impl Announcer {
 
     /// Saves the outcome of a step.
     pub fn save(conn: &Connection, step: &Step, now: u64) -> Result<()> {
+        // One transaction: a step can hold thousands of keys.
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
         for k in &step.provide {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO announced (key, last_ms) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET last_ms = excluded.last_ms",
                 params![k.0.as_slice(), now as i64],
@@ -109,8 +111,15 @@ impl Announcer {
             .map_err(db_err)?;
         }
         for k in &step.stop {
-            conn.execute("DELETE FROM announced WHERE key = ?1", [k.0.as_slice()]).map_err(db_err)?;
+            tx.execute("DELETE FROM announced WHERE key = ?1", [k.0.as_slice()]).map_err(db_err)?;
         }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Forgets that `k` was provided (its provide reached no peer), so that the next step provides it again.
+    pub fn forget(&mut self, conn: &Connection, k: &DhtKey) -> Result<()> {
+        self.last.remove(k);
+        conn.execute("DELETE FROM announced WHERE key = ?1", [k.0.as_slice()]).map_err(db_err)?;
         Ok(())
     }
 
@@ -281,5 +290,26 @@ mod tests {
         assert_eq!(b.last().len(), a.last().len());
         let s3 = b.step(&small, now + 2000);
         assert!(s3.provide.iter().all(|k| !a.last().contains_key(k)));
+    }
+
+    /// A key whose provide reached no peer is forgotten, in memory and on disk, and is due again at the next step.
+    #[test]
+    fn forget_provides_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::records::open_db(&dir.path().join("net.sqlite")).unwrap();
+        let mut a = Announcer::load(&conn, 300).unwrap();
+        let now = 1_796_126_400_000u64;
+        let p = plan(mixed(), 300);
+        let s = a.step(&p, now);
+        Announcer::save(&conn, &s, now).unwrap();
+        let missed = s.provide[3];
+        a.forget(&conn, &missed).unwrap();
+        assert!(!a.last().contains_key(&missed));
+        assert!(!Announcer::load(&conn, 300).unwrap().last().contains_key(&missed));
+        // An hour later the bucket is full again: the forgotten key is provided first, as it ranks before the keys
+        // never provided.
+        let s2 = a.step(&p, now + HOUR_MS);
+        assert_eq!(s2.provide[0], missed);
+        assert!(s2.provide[1..].iter().all(|k| !s.provide.contains(k)));
     }
 }

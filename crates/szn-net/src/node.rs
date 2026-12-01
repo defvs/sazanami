@@ -212,7 +212,8 @@ pub struct PeerInfo {
 pub struct AnnounceStatus {
     /// The last plan.
     pub plan: AnnouncePlan,
-    /// Last provide time of each key (Unix ms).
+    /// Last provide time of each key (Unix ms). A key whose provide reached no peer is left out until it is
+    /// provided again.
     pub provided: HashMap<DhtKey, u64>,
     /// Provides started by the last run, in order.
     pub last_step: Vec<DhtKey>,
@@ -705,17 +706,28 @@ impl Task {
                 }
             }
             kad::Event::OutboundQueryProgressed { id, result: QueryResult::StartProviding(r), stats, .. } => {
-                match r {
-                    Err(e) => tracing::debug!("providing: {e:?}"),
-                    Ok(ok) => tracing::debug!(
-                        "provided {}: {} requests, {} succeeded, {} failed",
-                        crate::feed::hex(ok.key.as_ref()),
-                        stats.num_requests(),
-                        stats.num_successes(),
-                        stats.num_failures()
-                    ),
-                }
+                // Kademlia reports a provide whose lookup reached no peer as a success: it sent the record to
+                // the peers that answered, none.
+                let missed = match r {
+                    Err(e) => {
+                        tracing::debug!("providing: {e:?}");
+                        Some(e.into_key())
+                    }
+                    Ok(ok) => {
+                        tracing::debug!(
+                            "provided {}: {} requests, {} succeeded, {} failed",
+                            crate::feed::hex(ok.key.as_ref()),
+                            stats.num_requests(),
+                            stats.num_successes(),
+                            stats.num_failures()
+                        );
+                        (stats.num_successes() == 0).then_some(ok.key)
+                    }
+                };
                 if self.providing.remove(&id) {
+                    if let Some(key) = missed {
+                        self.provide_missed(&key);
+                    }
                     self.pump_provides();
                 }
             }
@@ -793,6 +805,20 @@ impl Task {
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
             st.in_flight = self.providing.len() + self.provide_queue.len();
+        }
+    }
+
+    /// A provide reached no peer (the peers timed out or could not be reached): the announcer provides the key
+    /// again at its next run, within the budget.
+    fn provide_missed(&mut self, key: &kad::RecordKey) {
+        let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
+        tracing::debug!("provide of {} reached no peer", crate::feed::hex(&k.0));
+        let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
+        if let Err(e) = self.announcer.forget(conn, &k) {
+            tracing::warn!("saving announces: {e}");
+        }
+        if let Some(st) = self.status.lock().unwrap().as_mut() {
+            st.provided.remove(&k);
         }
     }
 
@@ -889,7 +915,11 @@ fn build_swarm(
                 .set_publication_interval(None)
                 .set_replication_interval(None)
                 .set_record_ttl(None)
-                .disjoint_query_paths(true);
+                .disjoint_query_paths(true)
+                // Kademlia sends a provider record without waiting for an answer, and a stream that times out
+                // loses it silently. Streams get the 30 s of the other request protocols (§9) rather than libp2p's
+                // 10 s, so that a peer stalled for some seconds (a slow disk) does not lose records.
+                .set_substreams_timeout(OTHER_TIMEOUT);
             let mut kad = kad::Behaviour::with_config(id, store, kc);
             kad.set_mode(kad_mode.map(|s| if s { kad::Mode::Server } else { kad::Mode::Client }));
             let relay_server = relay_on.then(|| {

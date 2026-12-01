@@ -348,7 +348,8 @@ Order, with the reasons shown:
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
-implementation later uses a new protocol name (`/szn/kad/2`).
+implementation later uses a new protocol name (`/szn/kad/2`). Kademlia streams time out after 30 s, like the
+request protocols other than audio (§9).
 
 Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes with no terminator:
 
@@ -368,6 +369,8 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 **Announcing**:
 - Republish every 22 hours; provider records live 48 hours.
 - Spread republishes evenly over the period.
+- A provide whose lookup reached no peer (all timed out or could not be reached) did not happen: the key is provided
+  again at the next announce run, within the budget.
 - Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). As each key is provided again
   every 22 hours, the budget keeps `22 × announce_per_hour` keys. Keys beyond the budget are dropped in this order of
   priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys (most recently used first),

@@ -76,11 +76,11 @@ pub fn entry(node: &Node, text: &str) -> Result<EntryId> {
     }
 }
 
-/// A release of the user's own identity (for `supersedes`).
+/// A release by one of the node's identities (for `supersedes`; signing checks it is the identity acted as).
 pub fn own_release(node: &Node, text: &str) -> Result<EntryId> {
     let id = entry(node, text)?;
     match crate::show::valid_entry(node, &id)? {
-        Some(e) if e.author == node.identity && matches!(e.body, EntryBody::Release(_)) => Ok(id),
+        Some(e) if node.device_of(&e.author).is_some() && matches!(e.body, EntryBody::Release(_)) => Ok(id),
         Some(_) => bail!("{text} is not one of your releases"),
         None => bail!("{text} is not a valid entry"),
     }

@@ -145,7 +145,7 @@ pub(crate) type Keys = HashMap<PublicKey, KeyState>;
 /// Above this many cached key states the cache starts over.
 const KEYS_CACHE_MAX: usize = 4096;
 
-fn key_state<'a>(conn: &Connection, keys: &'a mut Keys, author: &PublicKey) -> Result<&'a KeyState> {
+pub(crate) fn key_state<'a>(conn: &Connection, keys: &'a mut Keys, author: &PublicKey) -> Result<&'a KeyState> {
     if !keys.contains_key(author) {
         if keys.len() >= KEYS_CACHE_MAX {
             keys.clear();

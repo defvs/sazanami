@@ -709,3 +709,100 @@ fn social_actions() {
     assert_eq!(d.get("/api/status")["own_entries"], published.len() + 1, "and the device entry");
     d.stop();
 }
+
+/// Several identities on one node (SPEC §10, Phase B2): an identity added without its root key waits for its
+/// `device` entry before it can sign; `as` picks the identity by key, fingerprint or profile name; a revoked device
+/// key cannot sign any more.
+#[test]
+fn identities_and_acting_as() {
+    use szn_model::{Device, EntryBody, Revoke, SecretKey, fingerprint};
+    let d = Daemon::start("");
+    let list = d.get("/api/identities");
+    let ids = list["identities"].as_array().unwrap();
+    assert_eq!(ids.len(), 1, "{list}");
+    let main = ids[0]["key"].as_str().unwrap().to_owned();
+    assert_eq!((ids[0]["main"].clone(), ids[0]["state"].as_str()), (json!(true), Some("active")));
+    assert_eq!(ids[0]["device"], d.get("/api/status")["device"]);
+
+    // A group identity whose root key the test holds, as a founder elsewhere would.
+    let root = SecretKey::from_seed(&[61; 32]);
+    let group = key_to_text(&root.public(), KeyRole::Identity);
+    let fp = fingerprint(&root.public(), KeyRole::Identity);
+    let joined = d.post("/api/identities", json!({ "key": group }));
+    assert_eq!(
+        (joined["state"].as_str(), joined["new"].clone(), joined["main"].clone()),
+        (Some("waiting"), json!(true), json!(false))
+    );
+    let device = joined["device"].as_str().unwrap().to_owned();
+    assert!(device.starts_with("szd1"));
+    assert_eq!(joined["device_fp"].as_str().unwrap(), &device[4..20]);
+    let again = d.post("/api/identities", json!({ "key": group }));
+    assert_eq!((again["device"].as_str(), again["new"].clone()), (Some(device.as_str()), json!(false)));
+    assert_eq!(d.get("/api/status")["identities"], 2);
+
+    // Before the founder adds the device key, signing as the group is refused.
+    let msg = d.post_refused("/api/profile", json!({ "name": "Harbour Choir", "as": fp }), 400);
+    assert!(msg.contains("waiting for the founder") && msg.contains(&device), "{msg}");
+    let msg = d.post_refused("/api/trust", json!({ "key": identity(7), "as": group }), 400);
+    assert!(msg.contains("waiting for the founder"), "{msg}");
+
+    // The founder's `device` entry, signed with the root key.
+    let dev_key = szn_model::key_from_text(&device, KeyRole::Device).unwrap();
+    let add = szn_daemon::state::sign_root(&root, EntryBody::Device(Device { key: dev_key, label: None })).unwrap();
+    let r = d.post("/api/entries", json!({ "wire": hex::encode(add.to_wire()) }));
+    assert_eq!(r["outcome"], "Stored", "{r}");
+    let ids = d.get("/api/identities");
+    assert_eq!(ids["identities"][1]["state"], "active", "{ids}");
+
+    // Acting as the group: by fingerprint prefix, by full key, by profile name (any case).
+    let p = d.post("/api/profile", json!({ "name": "Harbour Choir", "as": &fp[..6] }));
+    let e = d.get(&format!("/api/entries/{}", p["entry"].as_str().unwrap()));
+    assert_eq!((e["author"]["key"].as_str(), e["status"].as_str()), (Some(group.as_str()), Some("valid")), "{e}");
+    assert_eq!(d.get(&format!("/api/profile?as={group}"))["name"], "Harbour Choir");
+    assert_eq!(d.get("/api/profile"), Value::Null, "the main identity has no profile");
+    assert_eq!(d.get("/api/link?as=harbour%20choir")["key"], group.as_str());
+    assert_eq!(d.get("/api/link")["key"], main.as_str());
+    let t = d.post("/api/trust", json!({ "key": identity(7), "as": "Harbour Choir" }));
+    let e = d.get(&format!("/api/entries/{}", t["entry"].as_str().unwrap()));
+    assert_eq!(e["author"]["key"], group.as_str());
+    let msg = d.post_refused("/api/trust", json!({ "key": group, "as": group }), 400);
+    assert_eq!(msg, "that is your own identity");
+    let msg = d.post_refused("/api/profile", json!({ "name": "x", "as": "Nobody Here" }), 400);
+    assert!(msg.starts_with("no identity of this node is called Nobody Here; it holds "), "{msg}");
+    let msg = d.post_refused("/api/profile", json!({ "name": "x", "as": identity(8) }), 400);
+    assert!(msg.contains("is not an identity of this node"), "{msg}");
+
+    // A release signed as the group; retracting it needs `as`.
+    let spec = RipSpec { log: None, cue: false, ..tidewater(Layout::Tracks, Codec::FlacInternal) };
+    let rip = write_rip(&d.dir("rips").join(ALBUM), &spec).unwrap();
+    let (id, v) = d.import(&rip.dir);
+    assert_eq!(v["state"], "ready", "{v}");
+    let signed = d.post(&format!("/api/import/{id}/sign"), json!({ "as": fp }));
+    let entry = signed["entry"].as_str().unwrap().to_owned();
+    assert_eq!(d.get(&format!("/api/entries/{entry}"))["author"]["key"], group.as_str());
+    let msg = d.post_refused("/api/retract", json!({ "entry": entry }), 400);
+    assert!(msg.contains("retract it with --as"), "{msg}");
+    d.post("/api/retract", json!({ "entry": entry, "as": fp }));
+
+    // Devices of the group: this node's is marked.
+    let devs = d.get(&format!("/api/devices?as={fp}"));
+    assert_eq!(devs["identity"], group.as_str());
+    assert_eq!(devs["devices"][0]["this"], true, "{devs}");
+    let signed_by = d.get(&format!("/api/devices/{}/entries?as={fp}", szn_daemon::client::query(&device)));
+    let types: Vec<&str> = signed_by.as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["profile", "trust", "release", "retract"]);
+
+    // The founder revokes the device key: the node can no longer sign as the group.
+    let rev = szn_daemon::state::sign_root(
+        &root,
+        EntryBody::Revoke(Revoke { key: dev_key, keep: Some(vec![]), keep_blob: None }),
+    )
+    .unwrap();
+    d.post("/api/entries", json!({ "wire": hex::encode(rev.to_wire()) }));
+    assert_eq!(d.get("/api/identities")["identities"][1]["state"], "revoked");
+    let msg = d.post_refused("/api/note", json!({ "target": entry, "kind": "comment", "text": "x", "as": fp }), 400);
+    assert!(msg.contains("was revoked"), "{msg}");
+    // The main identity signs as before.
+    d.post("/api/profile", json!({ "name": "Fictional Listener" }));
+    d.stop();
+}

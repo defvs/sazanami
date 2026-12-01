@@ -32,22 +32,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create an identity (root key, to move offline) and this computer's device key; or join an identity.
+    /// Set up this node: a new identity (root key, to move offline, and its 24 recovery words) and this computer's
+    /// device key; or an existing identity, from its root key file or its words.
     Init {
-        /// Encrypt the new root key file with a passphrase (asked, or $SZN_PASSPHRASE).
+        /// Encrypt the root key file with a passphrase (asked, or $SZN_PASSPHRASE).
         #[arg(long)]
         passphrase: bool,
         /// Join an existing identity: this computer becomes one more device of the root key in FILE.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["passphrase", "root_key_out"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["passphrase", "root_key_out", "recover"])]
         root_key: Option<PathBuf>,
-        /// Where to write the new root key [default: ~/sazanami-root.key].
+        /// Restore the root key from its 24 words (asked, or read from standard input), write it to --root-key-out
+        /// and set this node up with it.
+        #[arg(long)]
+        recover: bool,
+        /// Where to write the root key [default: ~/sazanami-root.key].
         #[arg(long, value_name = "FILE")]
         root_key_out: Option<PathBuf>,
         /// A label for this device (public).
         #[arg(long)]
         label: Option<String>,
     },
-    /// Devices of the identity: list, add or revoke (add and revoke need the root key file).
+    /// The identities of this node: list, new, join, and the recovery words of a root key file.
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    /// Devices of an identity: list, add or revoke (add and revoke need the root key file).
     #[command(subcommand)]
     Device(DeviceCmd),
     /// Run the node.
@@ -130,9 +138,16 @@ enum Cmd {
     Profile {
         #[command(subcommand)]
         cmd: Option<ProfileCmd>,
+        /// Another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY", global = true)]
+        as_: Option<String>,
     },
     /// Your follow link.
-    Link,
+    Link {
+        /// Another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
+    },
     /// Trust a key (one level: their releases count for you).
     Trust(RegisterArgs),
     /// Take back a trust.
@@ -156,11 +171,17 @@ enum Cmd {
         /// The other release (same_release).
         #[arg(long)]
         other: Option<String>,
+        /// Sign as another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
     },
     /// Retract one of your entries.
     Retract {
         /// The entry.
         entry: String,
+        /// Sign as another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
     },
     /// Serve orphan lookups for every feed held, and announce the mirror key.
     Mirror {
@@ -179,10 +200,60 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
-enum DeviceCmd {
-    /// The identity's devices.
+enum IdentityCmd {
+    /// The identities of this node and whether each can sign.
     List,
-    /// Authorise a device key (szd1…) made by `szn init` elsewhere.
+    /// Make a new identity on this node (a group, say): its root key file, its 24 recovery words and a device key.
+    New {
+        /// Encrypt the root key file with a passphrase (asked, or $SZN_PASSPHRASE).
+        #[arg(long)]
+        passphrase: bool,
+        /// Where to write the root key [default: ~/sazanami-<fingerprint>.key].
+        #[arg(long, value_name = "FILE")]
+        root_key_out: Option<PathBuf>,
+        /// A label for this device (public).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Add an identity made elsewhere to this node, with a new device key. Without its root key, it prints the
+    /// device key to send to whoever holds the root key (szn device add); with it, the device is added at once.
+    Join {
+        /// The identity's szn1… key or follow link.
+        #[arg(required_unless_present_any = ["root_key", "recover"])]
+        key: Option<String>,
+        /// The identity's root key file: add the device at once.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["recover", "passphrase", "root_key_out"])]
+        root_key: Option<PathBuf>,
+        /// Restore the root key from its 24 words (asked, or read from standard input), write it to --root-key-out
+        /// and add the device at once.
+        #[arg(long)]
+        recover: bool,
+        /// With --recover: where to write the root key [default: ~/sazanami-<fingerprint>.key].
+        #[arg(long, value_name = "FILE", requires = "recover")]
+        root_key_out: Option<PathBuf>,
+        /// With --recover: encrypt the root key file with a passphrase.
+        #[arg(long, requires = "recover")]
+        passphrase: bool,
+        /// A label for this device (public).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Print the 24 recovery words of a root key file.
+    Words {
+        /// The root key file.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    /// An identity's devices.
+    List {
+        /// Another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
+    },
+    /// Authorise a device key (szd1…) made by `szn init` or `szn identity join` elsewhere.
     Add {
         /// The device key.
         key: String,
@@ -192,6 +263,9 @@ enum DeviceCmd {
         /// A label.
         #[arg(long)]
         label: Option<String>,
+        /// Do not ask before adding.
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Revoke a device: its entries become invalid except those kept.
     Revoke {
@@ -211,6 +285,9 @@ enum DeviceCmd {
     Entries {
         /// The device key.
         key: String,
+        /// Another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
     },
 }
 
@@ -341,6 +418,9 @@ struct RegisterArgs {
     /// Why (published with the entry).
     #[arg(long)]
     reason: Option<String>,
+    /// Sign as another identity of this node (szn identity list).
+    #[arg(long = "as", value_name = "IDENTITY")]
+    as_: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -423,9 +503,10 @@ fn absolute(p: &Path) -> PathBuf {
 
 fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Init { passphrase, root_key, root_key_out, label } => {
-            keycmd::init(ctx, passphrase, root_key.as_deref(), root_key_out, label)
+        Cmd::Init { passphrase, root_key, recover, root_key_out, label } => {
+            keycmd::init(ctx, passphrase, root_key.as_deref(), recover, root_key_out, label)
         }
+        Cmd::Identity(c) => keycmd::identity(ctx, c),
         Cmd::Device(c) => keycmd::device(ctx, c),
         Cmd::Daemon { listen } => daemon(ctx, listen),
         Cmd::Stop => {
@@ -494,9 +575,9 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             ctx.print(&v, out::following);
             Ok(())
         }
-        Cmd::Profile { cmd } => profile(ctx, cmd),
-        Cmd::Link => {
-            let v = ctx.client()?.get("/api/link")?;
+        Cmd::Profile { cmd, as_ } => profile(ctx, cmd, as_),
+        Cmd::Link { as_ } => {
+            let v = ctx.client()?.get(&format!("/api/link{}", as_query(&as_)))?;
             ctx.print(&v, |v| {
                 println!("{}", v["link"].as_str().unwrap_or_default());
                 eprintln!("Key {}  ({})", v["key"].as_str().unwrap_or_default(), v["fp"].as_str().unwrap_or_default());
@@ -507,7 +588,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Cmd::Untrust(a) => register(ctx, "untrust", a),
         Cmd::Block(a) => register(ctx, "block", a),
         Cmd::Unblock(a) => register(ctx, "unblock", a),
-        Cmd::Note { target, kind, text, fields, other } => {
+        Cmd::Note { target, kind, text, fields, other, as_ } => {
             let kind = match kind {
                 NoteKindArg::Preferred => "preferred",
                 NoteKindArg::BadRip => "bad_rip",
@@ -518,13 +599,13 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             let fields = pairs(&fields)?;
             let v = ctx.client()?.post(
                 "/api/note",
-                &json!({ "target": target, "kind": kind, "text": text, "fields": fields, "other": other }),
+                &json!({ "target": target, "kind": kind, "text": text, "fields": fields, "other": other, "as": as_ }),
             )?;
             ctx.print(&v, |v| println!("Note {}", v["entry"].as_str().unwrap_or_default()));
             Ok(())
         }
-        Cmd::Retract { entry } => {
-            let v = ctx.client()?.post("/api/retract", &json!({ "entry": entry }))?;
+        Cmd::Retract { entry, as_ } => {
+            let v = ctx.client()?.post("/api/retract", &json!({ "entry": entry, "as": as_ }))?;
             ctx.print(&v, |v| println!("Retract {}", v["entry"].as_str().unwrap_or_default()));
             Ok(())
         }
@@ -553,6 +634,21 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Asks a yes/no question at the terminal; anything but `y` or `yes` (a plain Enter included) is no.
+fn ask(question: &str) -> Result<bool> {
+    use std::io::Write;
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// `?as=…` for a GET of the API, or nothing.
+fn as_query(as_: &Option<String>) -> String {
+    as_.as_deref().map(|a| format!("?as={}", query(a))).unwrap_or_default()
 }
 
 /// `NAME=VALUE` pairs.
@@ -735,11 +831,11 @@ fn downloads(ctx: &Ctx, cmd: Option<DownloadsCmd>) -> Result<()> {
     Ok(())
 }
 
-fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>) -> Result<()> {
+fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>, as_: Option<String>) -> Result<()> {
     let c = ctx.client()?;
     match cmd {
         None => {
-            let v = c.get("/api/profile")?;
+            let v = c.get(&format!("/api/profile{}", as_query(&as_)))?;
             ctx.print(&v, |v| {
                 if v.is_null() {
                     println!("No profile; set one with szn profile set --name <name>");
@@ -760,7 +856,7 @@ fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>) -> Result<()> {
                 Some(p) => Some(hex::encode(std::fs::read(&p).with_context(|| format!("{}", p.display()))?)),
                 None => None,
             };
-            let v = c.post("/api/profile", &json!({ "name": name, "about": about, "avatar": avatar }))?;
+            let v = c.post("/api/profile", &json!({ "name": name, "about": about, "avatar": avatar, "as": as_ }))?;
             ctx.print(&v, |v| println!("Profile {}", v["entry"].as_str().unwrap_or_default()));
         }
     }
@@ -768,7 +864,7 @@ fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>) -> Result<()> {
 }
 
 fn register(ctx: &Ctx, what: &str, a: RegisterArgs) -> Result<()> {
-    let v = ctx.client()?.post(&format!("/api/{what}"), &json!({ "key": a.key, "text": a.reason }))?;
+    let v = ctx.client()?.post(&format!("/api/{what}"), &json!({ "key": a.key, "text": a.reason, "as": a.as_ }))?;
     ctx.print(&v, |v| println!("{} {}", what, v["entry"].as_str().unwrap_or_default()));
     Ok(())
 }

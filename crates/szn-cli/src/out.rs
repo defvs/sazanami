@@ -4,7 +4,7 @@ use std::io::IsTerminal;
 
 use serde_json::Value;
 
-fn s(v: &Value) -> &str {
+pub fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
 
@@ -90,6 +90,9 @@ pub fn status(v: &Value) {
     let name = v["name"].as_str().map(|n| format!("  \"{n}\"")).unwrap_or_default();
     println!("Identity  {}  ({}){name}", s(&v["identity"]), s(&v["fp"]));
     println!("Device    {}", s(&v["device"]));
+    if v["identities"].as_u64().is_some_and(|n| n > 1) {
+        println!("Others    {} more identities (szn identity list)", v["identities"].as_u64().unwrap_or(1) - 1);
+    }
     println!("API       http://{}   version {}", s(&v["api"]), s(&v["version"]));
     println!("Data      {}", s(&v["data_dir"]));
     println!("Downloads {}", s(&v["download_dir"]));
@@ -640,6 +643,19 @@ pub fn devices(v: &Value) {
             d["label"].as_str().map(|l| format!("  \"{l}\"")).unwrap_or_default(),
             if d["revoked"] == true { "  REVOKED" } else { "" }
         );
+    }
+}
+
+/// `szn identity list`.
+pub fn identities(v: &Value) {
+    for i in v["identities"].as_array().into_iter().flatten() {
+        let name = i["name"].as_str().map(|n| format!("  \"{n}\"")).unwrap_or_default();
+        let state = match s(&i["state"]) {
+            "waiting" => "  waiting for its device key to be added (szn device add)",
+            "revoked" => "  device key revoked",
+            _ => "",
+        };
+        println!("{} {}  ({}){name}{state}", if i["main"] == true { "*" } else { " " }, s(&i["key"]), s(&i["fp"]));
     }
 }
 

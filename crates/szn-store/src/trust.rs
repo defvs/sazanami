@@ -29,8 +29,11 @@ pub enum AuthorClass {
 /// The trust sets of SPEC §6.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrustSets {
-    /// The user's identity, when set.
+    /// The user's main identity, when set.
     pub own: Option<PublicKey>,
+    /// Every identity this node holds a device key for, the main one first. Their feeds are replicated without a
+    /// quota, announced and never pruned; trust, ranking and search still follow the main identity's follows only.
+    pub local: Vec<PublicKey>,
     /// Followed keys in priority order, the user's own identity first.
     pub followed: Vec<PublicKey>,
     /// `followed` ∪ keys with an active `trust` from a followed key, minus `blocked`.
@@ -57,6 +60,11 @@ impl TrustSets {
         } else {
             AuthorClass::Unknown
         }
+    }
+
+    /// Whether `key` is one of this node's identities.
+    pub fn is_local(&self, key: &PublicKey) -> bool {
+        self.local.contains(key)
     }
 
     /// Whether records by `key` count (the user, followed or trusted).
@@ -121,6 +129,21 @@ pub(crate) fn own(conn: &Connection) -> Result<Option<PublicKey>> {
     get_meta(conn, "identity")?.map(|v| b32(&v).map(PublicKey)).transpose()
 }
 
+/// This node's identities: the main one first, then the others in the order added.
+pub(crate) fn local(conn: &Connection) -> Result<Vec<PublicKey>> {
+    let own = own(conn)?;
+    let mut st = conn.prepare_cached("SELECT key FROM identities ORDER BY added").db()?;
+    let rows = st.query_map([], |r| r.get::<_, Vec<u8>>(0)).db()?;
+    let mut out: Vec<PublicKey> = own.into_iter().collect();
+    for k in rows {
+        let k = PublicKey(b32(&k.db()?)?);
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
 /// The trust sets from the follows and the active `trust` and `block` entries.
 pub(crate) fn sets(conn: &Connection) -> Result<TrustSets> {
     let own = own(conn)?;
@@ -148,7 +171,7 @@ pub(crate) fn sets(conn: &Connection) -> Result<TrustSets> {
     let blocked: HashSet<PublicKey> = blocked_by.keys().copied().collect();
     trusted_by.retain(|k, _| !blocked.contains(k));
     let trusted = followed_set.iter().chain(trusted_by.keys()).copied().collect();
-    Ok(TrustSets { own, followed, trusted, blocked, trusted_by, blocked_by })
+    Ok(TrustSets { own, local: local(conn)?, followed, trusted, blocked, trusted_by, blocked_by })
 }
 
 /// A replicated author's quota (SPEC §6).
@@ -180,7 +203,7 @@ pub struct QuotaUse {
     pub blob_bytes: u64,
     /// The most entries on one UTC day (by `ts`).
     pub busiest_day: u64,
-    /// `None` for the user (no limit).
+    /// `None` for the user's identities (no limit).
     pub quota: Option<Quota>,
 }
 
@@ -193,7 +216,7 @@ impl QuotaUse {
     }
 }
 
-fn quota_use(conn: &Connection, author: &PublicKey, class: AuthorClass) -> Result<QuotaUse> {
+fn quota_use(conn: &Connection, author: &PublicKey, class: AuthorClass, local: bool) -> Result<QuotaUse> {
     let entries: i64 = conn
         .prepare_cached(&format!("SELECT count(*) FROM entries WHERE author = ?1 AND {IN_SYNC_SET}"))
         .db()?
@@ -217,6 +240,7 @@ fn quota_use(conn: &Connection, author: &PublicKey, class: AuthorClass) -> Resul
         .query_row([author.0], |r| r.get(0))
         .db()?;
     let quota = match class {
+        _ if local => None,
         AuthorClass::Own => None,
         AuthorClass::Followed => Some(FOLLOWED_QUOTA),
         _ => Some(TRUSTED_QUOTA),
@@ -273,14 +297,20 @@ impl Store {
         sets(&g.conn)
     }
 
-    /// The replicated authors (the user, followed keys in priority order, then other trusted keys by key) with what
-    /// they use of their quotas.
+    /// The replicated authors (the user, followed keys in priority order, other trusted keys by key, then this
+    /// node's other identities) with what they use of their quotas.
     pub fn replicated(&self) -> Result<Vec<QuotaUse>> {
         let g = self.fresh()?;
         let t = sets(&g.conn)?;
         let mut others: Vec<PublicKey> = t.trusted.iter().filter(|k| !t.followed.contains(k)).copied().collect();
         others.sort();
-        t.followed.iter().chain(&others).map(|k| quota_use(&g.conn, k, t.class(k))).collect()
+        let local = t.local.iter().filter(|k| !t.trusted.contains(k));
+        t.followed
+            .iter()
+            .chain(&others)
+            .chain(local)
+            .map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k)))
+            .collect()
     }
 
     /// The authors to sync now: the replicated authors that are not at or over a quota.

@@ -11,10 +11,12 @@ use szn_model::Result;
 use crate::Db;
 
 /// Schema version in `PRAGMA user_version`.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
+-- The identities this node holds a device key for, the main one (meta `identity`) included, in the order added.
+CREATE TABLE identities (key BLOB PRIMARY KEY, added INTEGER NOT NULL) WITHOUT ROWID;
 
 -- Every entry ID the node knows. ts and v are u64 values stored with their bits as i64.
 CREATE TABLE entries (

@@ -165,7 +165,7 @@ fn cached(conn: &Connection) -> Result<Vec<Cached>> {
     let mut out = Vec::new();
     for a in authors {
         let author = PublicKey(b32(&a)?);
-        if trust.is_trusted(&author) {
+        if trust.is_trusted(&author) || trust.is_local(&author) {
             continue;
         }
         let rows = st

@@ -114,11 +114,19 @@ Every third-party dependency is pinned to an exact version in the root `Cargo.to
 ## CLI (target)
 
 ```
-szn init [--passphrase]            create root key (to move offline), its recovery phrase and this device's key
-szn init --recover                 restore a root key from its 24 words                       (Phase B2)
-szn identity join <key>            add an identity whose root key is elsewhere; prints the new device key (Phase B2)
---as <identity>                    on commands that sign: act as another identity of this node (Phase B2)
-szn device add|revoke|list         (add and revoke need the root key file; revoke --keep <entries…>)
+szn init [--passphrase] [--root-key-out <file>]   create the root key (to move offline), show its 24 recovery words
+                                   once, and make this computer's device key
+szn init --root-key <file> | --recover             set the node up with an existing identity: its root key file, or
+                                   its 24 words (the root key file is written back)
+szn identity list                  this node's identities (the main one first) and whether each can sign
+szn identity new [--passphrase] [--root-key-out <file>]   another identity on this node (a group): root key, words
+szn identity join <key> [--root-key <file> | --recover]   an identity made elsewhere: a new device key for it; without
+                                   its root key, prints the device key and fingerprint for the founder's device add
+szn identity words <root key file> the 24 recovery words of a root key
+--as <identity>                    on commands that sign (and link, profile, device list|entries): act as another
+                                   identity of this node, by key, start of its fingerprint, or profile name
+szn device add|revoke|list|entries (add and revoke need the root key file; add shows the device's fingerprint and
+                                   asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
 szn ui                             print a one-time login link for the web UI
 szn library add <dir> --share|--no-share | list | remove | scan | status
@@ -351,7 +359,7 @@ command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
 
-Command names above are a sketch; this phase settles them.
+The command names above are settled by this phase.
 
 - **Recovery phrase.** Every root key can be written down as 24 words (BIP-39 English list) and restored from them.
   `szn init` shows the words once. Device and node keys need no backup: a lost device key is revoked and replaced

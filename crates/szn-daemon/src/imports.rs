@@ -317,7 +317,8 @@ impl Imports {
     }
 
     /// Signs a ready draft: stores its blobs, signs the release with the device key, sets its ranking facts.
-    pub fn sign(node: &Arc<Node>, id: u64) -> Result<Value> {
+    pub fn sign(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
+        let identity = node.resolve_as(as_)?;
         let (path, draft, dropped) = {
             let jobs = node.imports.lock();
             let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
@@ -341,6 +342,12 @@ impl Imports {
         let mut release = draft.release.clone();
         release.files.retain(|f| f.path.as_deref().is_none_or(|p| !dropped_by(&dropped, p)));
         check_release(&release).map_err(|e| anyhow!("the record is not valid: {e}"))?;
+        if let Some(old) = release.supersedes
+            && let Some(e) = crate::show::valid_entry(node, &old)?
+            && e.author != identity
+        {
+            bail!("it supersedes {}, a release by {}: sign it with --as", old.to_hex(), node.label(&e.author));
+        }
         let in_library = node.store.roots()?.iter().any(|r| path.starts_with(&r.path));
         let mut wanted: Vec<_> = release.files.iter().map(|f| f.blob).collect();
         if let Some(t) = &draft.tags {
@@ -361,7 +368,7 @@ impl Imports {
             }
         }
         let version = version_id(&release);
-        let entry = node.publish(EntryBody::Release(Box::new(release.clone())))?;
+        let entry = node.publish_as(&identity, EntryBody::Release(Box::new(release.clone())))?;
         let facts = crate::checks::record_facts(&*node.blobs, &release, node.config.accuraterip.then_some(&node.ar));
         node.store.set_record_facts(&entry, facts)?;
         if in_library {

@@ -484,18 +484,33 @@ Upload slots (default 8 peers) and the upload rate are settings.
 ### Rebuilding the release
 
 - Output goes to `<download dir>/<folder>/` (or `<container.zip>`), with the release's relative paths, file names and
-  every file.
-- A ZIP gets the top folder `container.root` when the record has one, and none otherwise.
+  every file. Nothing appears there until every file has been written and checked: the work is done in a hidden
+  folder beside it, then renamed into place. An existing folder or ZIP of that name is an error, unless the rebuild
+  is asked to replace it (a rebuild run again when missing files have arrived).
+- A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
+  every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
+  files are deflated.
 - Audio is written as FLAC with the snapshot's vendor string, comments in order, pictures and CUESHEET block
-  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes.
-- Each written file is decoded and its `pcm_id` checked before the download is reported done.
-- `--layout image` writes the image as defined in §3. For a track-layout rip it also writes a cue generated from the
-  TOC and says so.
-- When the record has no folder or paths, files go to `<artist> - <title> [<catalog>]/NN. <title>.flac`, with
-  characters mapped as below.
-- With "apply corrections" on, followed keys' `metadata` notes replace the matching tags (§5).
-- Blobs not found: write what is available, list what is missing, keep looking in the background, add files as they
-  arrive.
+  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track whose path
+  does not end in `.flac` (a WAV or WavPack rip) is written as FLAC at that path with the extension `.flac`, and the
+  user is told. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER,
+  ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
+- The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
+  `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
+- `--layout image` writes the image as defined in §3. For a track-layout rip it writes each `cd` disc as one FLAC
+  file, `<artist> - <title>.flac` (` (Disc N)` added on releases of several discs, ` (image i)` when the name or its
+  cue's is taken) in the folder of the disc's first track, with a cue of the same name generated from the tracks'
+  `frames` (§3: the record's lengths, not the TOC; track 0 becomes track 1's INDEX 00; a position not on a sector
+  boundary is rounded down, and the user is told), and says so. The image's tags are the snapshot's for the first
+  track after track 0, without TITLE, TRACKNUMBER, TRACKTOTAL, TOTALTRACKS and ISRC, with ARTIST set to the album
+  artist and no CUESHEET block; track corrections are not applied to it.
+- When the record has no folder or paths, files go to `<artist> - <title> [<catalog>]/NN. <title>.flac` (no
+  ` [<catalog>]` without a catalog, `Disc N/` folders on releases of several discs, `Track NN` for a track without a
+  title, the image name above for an image disc), with characters mapped as below.
+- With "apply corrections" on, followed keys' `metadata` notes replace the matching tags (§5): a corrected comment
+  takes the place of the first comment of that name, and an empty value deletes it.
+- Blobs not found: write what is available, list what is missing (a file, the audio of a track, a picture embedded in
+  an audio file), keep looking in the background, add files as they arrive.
 
 ### Path rules
 

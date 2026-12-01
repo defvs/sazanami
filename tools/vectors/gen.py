@@ -18,7 +18,7 @@ import blake3 as blake3_pkg  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat  # noqa: E402
 
-from sznref import audio, bech32m, blake3_ref, cbor, flac, text  # noqa: E402
+from sznref import audio, bech32m, bip39, blake3_ref, cbor, flac, text  # noqa: E402
 from sznref.cbor import Raw, head  # noqa: E402
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -315,6 +315,109 @@ def gen_keys():
         "generator": GENERATOR,
         "valid": valid,
         "accepted": accepted,
+        "invalid": inv,
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------- phrase.json
+
+# The 256-bit English vectors of BIP-39's reference implementation (github.com/trezor/python-mnemonic, vectors.json):
+# entropy, words.
+BIP39_STANDARD = [
+    ("0000000000000000000000000000000000000000000000000000000000000000",
+     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon "
+     "abandon abandon abandon abandon abandon abandon abandon abandon abandon art"),
+    ("7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+     "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner "
+     "thank year wave sausage worth title"),
+    ("8080808080808080808080808080808080808080808080808080808080808080",
+     "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid "
+     "letter advice cage absurd amount doctor acoustic bless"),
+    ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+     "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"),
+    ("68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+     "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple "
+     "dilemma loan word shrug inflict delay length"),
+    ("9f6a2878b2520799a44ef18bc7df394e7061a224d2c33cd015b157d746869863",
+     "panda eyebrow bullet gorilla call smoke muffin taste mesh discover soft ostrich alcohol speed nation flash "
+     "devote level hobby quick inner drive ghost inside"),
+    ("066dca1a2bb7e8a1db2832148ce9933eea0f3ac9548d793112d9a95c9407efad",
+     "all hour make first leader extend hole alien behind guard gospel lava path output census museum junior mass "
+     "reopen famous sing advance salt reform"),
+    ("f585c11aec520db57dd353c69554b21a89b20fb0650966fa0a9d6f74fd989d8f",
+     "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group "
+     "space point ten exist slush involve unfold"),
+]
+
+
+def gen_phrase():
+    standard = []
+    for entropy, words in BIP39_STANDARD:
+        e = bytes.fromhex(entropy)
+        assert len(e) == 32 and bip39.to_words(e) == words and bip39.from_words(words) == e
+        standard.append({"entropy": entropy, "words": words})
+    keys = []
+    for k in KEYS:
+        words = bip39.to_words(k.seed)
+        assert len(words.split(" ")) == bip39.PHRASE_WORDS and bip39.from_words(words) == k.seed
+        szn = bech32m.encode("szn", k.pub)
+        keys.append({"name": k.name, "words": words, "seed": k.seed.hex(), "public": k.pub.hex(), "szn": szn,
+                     "fingerprint": szn[4:20]})
+    w1 = keys[0]["words"].split(" ")
+    w2 = keys[1]["words"].split(" ")
+    accepted = [
+        ("upper case", " ".join(w1).upper(), KEYS[0]),
+        ("each word capitalised", " ".join(x.capitalize() for x in w1), KEYS[0]),
+        ("mixed case within words",
+         "".join(c.upper() if i % 3 == 0 else c for i, c in enumerate(" ".join(w2))), KEYS[1]),
+        ("tabs, newlines and extra spaces",
+         "  " + "\n".join("\t".join(w1[i:i + 4]) + "   " for i in range(0, 24, 4)) + "\n\n", KEYS[0]),
+        ("Windows line ends, six words a line", "\r\n".join(" ".join(w2[i:i + 6]) for i in range(0, 24, 6)) + "\r\n",
+         KEYS[1]),
+        ("no-break and ideographic spaces", "\u00a0".join(w1[:12]) + "\u3000" + "\u3000".join(w1[12:]), KEYS[0]),
+    ]
+    acc = []
+    for name, s, k in accepted:
+        assert bip39.from_words(s) == k.seed, name
+        acc.append({"name": name, "text": s, "seed": k.seed.hex()})
+    prefix_at = next(i for i, x in enumerate(w1) if len(x) > 4)
+    assert w1[prefix_at][:4] not in bip39.INDEX
+    last = bip39.WORDS[(bip39.INDEX[w1[23]] + 1) % 2048]
+    assert w1[0] != w1[1] and "abandom" not in bip39.INDEX
+    invalid = [
+        ("23 words", " ".join(w1[:23])),
+        ("25 words", " ".join(w1 + w1[:1])),
+        ("empty", ""),
+        ("only whitespace", " \t\n"),
+        ("numbered words", " ".join(f"{i + 1}. {x}" for i, x in enumerate(w1))),
+        ("unknown word", " ".join(w1[:6] + ["abandom"] + w1[7:])),
+        ("4-letter prefix", " ".join(w1[:prefix_at] + [w1[prefix_at][:4]] + w1[prefix_at + 1:])),
+        ("last word changed", " ".join(w1[:23] + [last])),
+        ("first two words swapped", " ".join([w1[1], w1[0]] + w1[2:])),
+    ]
+    inv = []
+    for name, s in invalid:
+        try:
+            bip39.from_words(s)
+            raise AssertionError("accepted " + name)
+        except bip39.PhraseError as e:
+            inv.append({"name": name, "text": s, "reason": e.reason, **e.detail})
+    return {
+        "description": "Recovery phrase of a root key (SPEC §5): the 32-byte ed25519 seed is the BIP-39 entropy; its "
+                       "264 bits with the checksum (the first byte of SHA-256 of the seed) are 24 indices of 11 bits "
+                       "into the BIP-39 English list (`word_list`). `standard` are BIP-39's own 256-bit English "
+                       "vectors; `keys` are the RFC 8032 test keys of keys.json: words, seed, public key, `szn` text "
+                       "and fingerprint. `accepted` texts (words split on Unicode White_Space, ASCII case ignored) "
+                       "decode to `seed`. `invalid` texts must be refused; `reason` is the first check that fails, in "
+                       "this order: `count` (not 24 words; `count` is the number found), `unknown word` (the first one: "
+                       "`position` from 1, `word` as typed), `checksum`.",
+        "spec": "§5",
+        "generator": GENERATOR,
+        "word_list": {"file": "crates/szn-model/src/bip39_english.txt", "words": len(bip39.WORDS),
+                      "sha256": bip39.LIST_SHA256},
+        "standard": standard,
+        "keys": keys,
+        "accepted": acc,
         "invalid": inv,
     }
 
@@ -767,6 +870,7 @@ def main():
         "entries.json": gen_entries(cd_vec, toc_vec),
         "cbor_reject.json": gen_cbor_reject(),
         "keys.json": gen_keys(),
+        "phrase.json": gen_phrase(),
         "dht.json": gen_dht(version_vec, toc_vec),
         "outboard.json": gen_outboard(),
         "pieces.json": gen_pieces(),

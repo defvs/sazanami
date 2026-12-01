@@ -125,6 +125,25 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   with a passphrase (age v1, scrypt recipient).
 - **Device key**: one per computer; signs every other entry.
 
+### Recovery phrase
+
+A root key can be written down as 24 words and restored from them. Device keys have no phrase.
+
+- Encoding: the root key's 32-byte ed25519 seed (the RFC 8032 secret key) is the BIP-39 entropy, used as it is. The
+  256 bits of the seed, then an 8-bit checksum, the first byte of SHA-256 of the seed, make 264 bits; read most
+  significant bit first, they are 24 indices of 11 bits into the BIP-39 English word list (2048 words, SHA-256
+  `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`; the copy in
+  `crates/szn-model/src/bip39_english.txt`). This is BIP-39's mnemonic for 256 bits of entropy; there is no PBKDF2
+  seed step, no extra passphrase and no BIP-32 derivation. The phrase is printed as the 24 words in lower case,
+  joined by single spaces.
+- Parsing: the text is split on runs of Unicode White_Space (leading and trailing whitespace ignored), and each token
+  is lowered in ASCII. Only whole words of the list are accepted: no 4-letter prefixes, no numbering. Checks, in this
+  order: 24 words (else the number found); each word in the list (else the first that is not, with its position
+  from 1); the checksum.
+- The phrase encodes the seed, not the key file: it restores the root key exactly (the same seed, hence the same
+  `szn1…` key), whether its file was encrypted or not. The passphrase of an age-encrypted root key file is not part of
+  the phrase.
+
 ### Encoding
 
 Entries are **deterministic CBOR** (RFC 8949 §4.2.1):
@@ -801,6 +820,7 @@ spec in the same commit. Each file has a `description` of its fields.
 | `entries.json` | the three test keys; every entry type (`device` with and without label, `profile`, `release` cd and digital, `trust`, `untrust`, `block`, `unblock`, `note` metadata and same_release, `retract`, `revoke` with `keep` and with `keep_blob`): diagnostic notation, `entry_bytes`, `entry_id`, the signature and the wire array; the blobs they name (log, cue, playlist, pictures, thumb, tags snapshot, keep list) |
 | `cbor_reject.json` | 21 encodings receivers must reject (unsorted keys, also nested; duplicate key; indefinite map, array, text and bytes; non-shortest integer and length; tag; half and double floats; `null`; `undefined`; other simple value; integer and byte-string keys; invalid UTF-8; trailing bytes; truncated; depth 17), each validly signed; 3 the check must pass (base entry, unknown key, depth 16) |
 | `keys.json` | seed, public key, `szn`/`szd` text and both fingerprints for RFC 8032 test keys 1–3; 2 keys in all upper case a decoder accepts; 12 strings a decoder must reject, with the reason |
+| `phrase.json` | the BIP-39 English list's SHA-256; BIP-39's eight 256-bit English vectors (entropy, words); the recovery phrase, seed, public key, `szn` text and fingerprint of RFC 8032 test keys 1–3; 6 texts a decoder accepts (all upper case, capitalised, mixed case; tabs, newlines and extra spaces; Windows line ends; no-break and ideographic spaces); 9 it must refuse, with the reason (23, 25 and 48 words, empty, only whitespace, an unknown word, a 4-letter prefix, a changed last word, two words swapped) |
 | `dht.json` | each DHT key in §8 for fixed IDs |
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |

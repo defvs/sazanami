@@ -1,0 +1,40 @@
+[package]
+name = "szn-audio-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: the main workspace excludes crates/*/fuzz.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+szn-audio = { path = ".." }
+szn-model = { path = "../../szn-model" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "piece_decoder"
+path = "fuzz_targets/piece_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "flac_tags"
+path = "fuzz_targets/flac_tags.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_reader"
+path = "fuzz_targets/zip_reader.rs"
+test = false
+doc = false
+bench = false

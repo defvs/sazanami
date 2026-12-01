@@ -2,14 +2,16 @@
 
 Exact formats that every implementation must agree on. Why each choice was made: [DESIGN.md](DESIGN.md).
 Anything marked **(verify)** must be checked against real logs or reference implementations before it is frozen;
-record the result here.
+record the result here. Byte-level examples for every format are in the golden vectors (Appendix A).
 
 ## 1. Text encodings
 
 - Hashes (`pcm_id`, `version_id`, `toc_id`, `entry_id`, blob hashes): 32 bytes, lowercase hex in text. The CLI accepts
   any unique prefix of 8+ hex characters.
-- Identity (root) keys: `szn1` + base32 (RFC 4648 alphabet, lowercase, no padding) of the 32-byte ed25519 public key.
-  Fingerprint shown to users: the first 8 characters after `szn1`. Device keys are shown the same way with `szd1`.
+- Keys: **bech32m** (BIP-350) of the 32-byte ed25519 public key, lowercase. Identity (root) keys use the HRP `szn`,
+  device keys `szd`. A key is 62 characters: `szn1`, 52 data characters, 6 checksum characters. Decoders reject mixed
+  case, a wrong checksum, a wrong HRP or a wrong length.
+- Fingerprint shown to users: the first 16 data characters after `szn1` (80 bits). The profile page shows the full key.
 - Follow link: `sazanami://follow/<key>`; the CLI also accepts a bare key.
 
 ## 2. Canonical PCM and `pcm_id`
@@ -20,59 +22,112 @@ The canonical stream `S` of a track is a 16-byte header followed by the samples:
 |---|---|---|
 | 0 | 4 | ASCII `SZP1` |
 | 4 | 4 | sample rate, u32 LE |
-| 8 | 2 | bits per sample, u16 LE (8, 16, 24 or 32; the source's real bit depth) |
-| 10 | 2 | channels, u16 LE (source channel order) |
+| 8 | 2 | bits per sample, u16 LE: 16 or 24 |
+| 10 | 2 | channels, u16 LE: 1 or 2 |
 | 12 | 4 | reserved, 0 |
 
-Samples: interleaved frames; each sample is signed two's complement, little-endian, in `ceil(bits/8)` bytes
-(unsigned 8-bit WAV is converted to signed). Float PCM is rejected.
+Samples: interleaved frames (stereo: left, right). Each sample is the signed integer value of the source sample,
+LSB-aligned (never shifted to the top of a container), sign-extended to `bits/8` bytes, two's complement,
+little-endian.
+
+`S` without its header is exactly the data FLAC hashes for its STREAMINFO MD5 (verified on 77 16-bit and on 24-bit
+sample tracks).
 
 `pcm_id = BLAKE3(S)`.
 
-**Frame size** = channels × ceil(bits/8) bytes. A CD track (44100 Hz, 16-bit, stereo) has 4-byte frames; 588 frames
-make one CD sector.
+**Bits** = the valid bits per sample the source declares:
+
+| Source | Bits from | Sample values |
+|---|---|---|
+| FLAC | STREAMINFO bits per sample | as decoded. symphonia returns them shifted left by `32 − bits`: shift right arithmetically |
+| WAV | `wValidBitsPerSample` if the format is `WAVE_FORMAT_EXTENSIBLE`, else `wBitsPerSample` | container value shifted right arithmetically by (container bits − valid bits). A nonzero bit below the valid bits rejects the file |
+| AIFF | `sampleSize` | as for WAV, big-endian container |
+| ALAC | bit depth in the magic cookie | as decoded |
+| TAK, APE, WavPack, TTA (ffmpeg) | `bits_per_raw_sample` from ffprobe | ffmpeg `s16` as is; ffmpeg `s32` shifted right arithmetically by `32 − bits` |
+
+v1 accepts only bits 16 or 24 and 1 or 2 channels. Everything else is rejected at import: 8-bit, 20-bit and other
+depths, 32-bit, float PCM, more than 2 channels, a sample rate of 0. Nothing is measured: a 24-bit file whose low byte
+is always zero stays 24-bit.
+
+**Frame size** `fs` = channels × bits/8 bytes. A CD track (44100 Hz, 16-bit, stereo) has 4-byte frames; 588 frames
+make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
 
 ## 3. CD values
 
-- **TOC**: the list of all tracks on the disc, in order, each `{n, lba, audio: bool}`, plus the lead-out LBA. LBAs
-  exclude the 150-sector lead-in (track 1 usually starts at 0). Data tracks are listed (enhanced CDs).
+- **TOC**: the list of all tracks on the disc, in order, each `{n, lba, audio: bool}`, plus the lead-out LBA. An LBA
+  is the track's index 01 position; LBAs exclude the 150-sector lead-in (track 1 usually starts at 0). Data tracks are
+  listed (enhanced and mixed-mode CDs).
 - `toc_id = BLAKE3("SZT1" || u8 track_count || for each track: u8 n, u32 LE lba, u8 audio || u32 LE leadout)`.
 - Derived IDs (for lookups only): MusicBrainz DiscID, AccurateRip disc IDs (id1, id2, CDDB ID), CTDB TOC string.
-  **(verify)** against MusicBrainz and AccurateRip reference code, with data tracks.
-- **Track boundaries**: track n spans from its index 01 to the next track's index 01 (gaps appended to the previous
-  track). Audio before track 1 index 01, if present, is track 0 (HTOA).
-- **crc32**: CRC-32 (IEEE 802.3) over the track's sample bytes (S without its header): EAC "Copy CRC" with null
-  samples included, XLD "CRC32 hash". **crc32_skip_zero**: the same with all-zero samples skipped: XLD "CRC32 hash
-  (skip zero)". **(verify)** exact zero-skipping unit (sample vs frame) against real logs.
-- **ar1, ar2**: AccurateRip v1 and v2 CRCs per track, with the usual skip of the first 5 sectors (minus one frame) of
-  the first track and the last 5 sectors of the last track. **(verify)** against CUETools / whipper.
-- **Image rips**: the log's range CRC is over the whole image's sample bytes; per-track values are computed from the
-  slices defined by the cue.
+  **(verify)** against MusicBrainz and AccurateRip reference code, with data tracks first and last.
+- **First and last audio track**: the lowest- and highest-numbered audio tracks of the TOC. On a mixed-mode CD (track
+  1 is data) the first audio track is track 2.
+- **Track boundaries**: track n spans from its index 01 to the index 01 of the next TOC entry (gaps appended to the
+  previous track). The last audio track ends at the lead-out, or, when a data track follows, at that track's LBA
+  minus 11400 **(verify)**.
+- **Track 0 (HTOA)**: the audio between LBA 0 and track 1's index 01, when track 1 is an audio track and its index 01
+  is above 0. Track 0 is not in the TOC.
+- **crc32**: CRC-32 (IEEE 802.3, as zlib `crc32`) over the track's sample bytes (`S` without its header). Equals EAC
+  "Copy CRC" when the log says "Null samples used in CRC calculations: Yes" (verified: 77/77 sample tracks), and XLD
+  "CRC32 hash".
+- **crc32_skip_zero**: the same CRC over the sample bytes with every 16-bit sample (one channel, 2 bytes) whose value
+  is 0 left out. Whole frames are not the unit (the two differ on every sample track). Equals EAC "Copy CRC" when the
+  log says "Null samples used in CRC calculations: No" (CUETools' EAC-compatible code does this), and XLD "CRC32 hash
+  (skip zero)" **(verify)** with an XLD log.
+- **ar1, ar2**: AccurateRip v1 and v2 CRCs. Let the track have n frames, let `w_i` be frame i (1-based) read as a u32
+  LE (left sample in the low 16 bits), and let `lo` = 2940 on the first audio track, else 1, and `hi` = n − 2940 on
+  the last audio track, else n. Then:
+  - `ar1 = (Σ_{i=lo..hi} w_i·i) mod 2^32`
+  - `ar2 = (Σ_{i=lo..hi} ((w_i·i) mod 2^32 + floor(w_i·i / 2^32))) mod 2^32`
+
+  Verified: ar2 matches 34/34 log values on 3 sample albums; on 2 of them track 1 matches only with `lo` = 2940. ar1
+  follows CUETools' code; no sample log carries a v1 value. Mixed-mode and enhanced CDs **(verify)**.
+- crc32, crc32_skip_zero, ar1 and ar2 exist only for tracks of `cd` releases at 44100/16/2. ar1 and ar2 are never
+  given for track 0.
+- **Image rips**: the image is the concatenation of the disc's tracks' sample bytes (`S` without header) in order,
+  track 0 first when present. The log's range CRC is over the whole image. At import the cue gives the slices; after
+  import, the record's `frames` define them and the cue is never used for slicing.
 
 ## 4. Version, blob and piece IDs
 
-- `version_id = BLAKE3("SZV1" || u32 LE track_count || pcm_id…)`, tracks ordered by (disc, track number), including
-  track 0 when present.
-- Blob hash = BLAKE3 of the blob's bytes. Blobs (logs, cues, playlists, pictures, scans, tags snapshots, thumbnails)
-  are stored exactly as found or made, never re-encoded.
-- **Pieces**: piece k of a track is bytes `[k × 2^20, (k+1) × 2^20)` of S (the last one shorter; piece 0 includes the
-  header). Blobs over 1 MiB use the same piece grid over their bytes.
-- **Outboard**: the bao-tree outboard of S (or of a blob) with 16 KiB blocks. **(verify)** and record the exact
-  bao-tree outboard layout used, so implementations agree.
+- `version_id = BLAKE3("SZV1" || u32 LE track_count || pcm_id…)`, over the tracks of all discs in record order, which
+  is (disc n, track n) order. Track 0 is left out (it stays in the record and is rebuilt).
+- Blob hash = BLAKE3 of the blob's bytes. Blobs (logs, cues, playlists, pictures, scans, tags snapshots, thumbnails,
+  keep lists) are hashed and sent exactly as found or made. Nodes may store them compressed (zstd) on disk.
+- **Pieces**: piece k of a track is bytes `[b0, b1)` of `S`, where `b0 = k·2^20` and `b1 = min(L, b0 + 2^20)`, with
+  `L = 16 + frames·fs`. Piece 0 includes the header. The frames that cover piece k are `[f0, f1)`:
+  - `f0 = (max(b0, 16) − 16) div fs`
+  - `f1 = ceil((b1 − 16) / fs)`
+
+  Blobs over 1 MiB use the same 1 MiB grid over their bytes (no header, no frames).
+- **Outboard**: the bao-tree 0.17 post-order outboard (`PostOrderMemOutboard`, `BlockSize::from_chunk_log(4)`, so 16
+  KiB blocks) of `S` or of a blob. Its root equals the BLAKE3 hash. It holds, for every tree node above block level in
+  post-order, the 64-byte pair (left child hash ‖ right child hash), with no length prefix. Its length is
+  `64 × (ceil(size / 16384) − 1)` bytes, and 0 for data of 16 KiB or less (verified: 209,856 bytes for 53,736,176
+  bytes of data). Data of 16 KiB or less is checked against its hash directly.
 
 ## 5. Keys, entries, feeds
 
 ### Keys
 
-- **Root key**: the identity. Signs only `device` and `revoke` entries.
-- **Device key**: one per computer; signs every other entry. Valid when a `device` entry from the root authorises it
-  and no `revoke` entry revokes it.
+- **Root key**: the identity. Signs only `device` and `revoke` entries. The key file is mode 0600 and may be encrypted
+  with a passphrase (age v1, scrypt recipient).
+- **Device key**: one per computer; signs every other entry.
 
 ### Encoding
 
-Entries are **deterministic CBOR** (RFC 8949 §4.2.1): definite lengths, shortest integer forms, map keys sorted
-bytewise by their encoding, no floats, no tags. Text keys. Unknown keys are kept and ignored (forward compatibility).
-Maximum entry size: 64 KiB.
+Entries are **deterministic CBOR** (RFC 8949 §4.2.1):
+- definite lengths only; shortest-form integers and lengths;
+- map keys are text strings, at every depth, sorted by the bytewise order of their encodings (for text keys this is
+  shorter first, then bytewise);
+- no duplicate keys; no tags, floats, `null` or `undefined`; booleans allowed; text is valid UTF-8;
+- an optional field is omitted, never `null`;
+- nesting depth at most 16.
+
+A receiver decodes `entry_bytes` to a generic value, re-encodes it under these rules, and rejects the entry unless the
+bytes are identical. Unknown keys are kept and ignored (forward compatibility). Maximum entry size: 256 KiB.
+
+The tags snapshot and keep-list blobs use the same rules.
 
 ```
 entry = {
@@ -85,30 +140,71 @@ entry = {
 }
 ```
 
-- Signature: ed25519 (RFC 8032, strict verification) by `signer` over `"SZE1" || entry_bytes`.
+- Signature: ed25519 (RFC 8032, strict verification: ed25519-dalek `verify_strict`) by `signer` over
+  `"SZE1" || entry_bytes`.
 - On the wire and on disk: CBOR array `[entry_bytes: bstr, sig: bstr(64)]`.
 - `entry_id = BLAKE3(entry_bytes)`.
-- Whenever an entry signed by a device key is sent, the `device` entry authorising it is sent along (once per batch).
-- Entries are standalone: no sequence numbers, no chain. "Latest" means highest `(ts, entry_id)`.
+- Entries are standalone: no sequence numbers, no chain.
+
+### Validity
+
+An entry is valid when all of these hold:
+1. The signature verifies, the encoding passes the check above, and the entry is at most 256 KiB.
+2. `v` is 1. Entries with another `v` are stored and relayed, not interpreted.
+3. `device` and `revoke`: signer == author. Every other type: signer != author, and the signer is a valid device of
+   the author (rule 6).
+4. `device.key` and `revoke.key` differ from the author.
+5. Revocation is permanent and ignores timestamps: a later `device` entry does not re-authorise a revoked key. Several
+   `device` entries for one key are allowed; the label of the latest is shown.
+6. An entry signed by device key D is valid only if a valid `device {key: D}` by the author exists and, when one or
+   more valid `revoke {key: D}` exist, the entry's ID is in the union of their keep lists.
+7. A `retract` names an entry of the same author whose type is not `device`, `revoke` or `retract`; otherwise it is
+   invalid. Retracts are permanent.
+8. The entry is not "from the future" (see Clocks).
+
+Entries with an unknown `type` are valid when rules 1–3 and 8 hold; they are stored and relayed, not interpreted. An
+unknown value in a known enum: a file `role` reads as `other`, a release `kind` reads as `other`, and a `note` with an
+unknown `kind` or `target` variant is ignored.
+
+When a `revoke` or a keep-list blob arrives, every derived view is recomputed: trust sets, notes, supersede and
+retract state, groups, ranking, announces.
+
+Every response that carries an entry signed by a device key also carries every `device` and `revoke` entry of that
+author and their keep-list blobs (once per response).
+
+### Clocks
+
+- A receiver treats an entry with `ts` more than 10 minutes ahead of its own clock as not yet valid: stored, not
+  interpreted, not relayed, until its clock reaches `ts − 10 min`.
+- A signing client sets `ts = max(now_ms, 1 + the highest ts among the identity's entries in the same register)`.
+  Registers: (author, `trust`/`untrust`, key), (author, `block`/`unblock`, key), (author, `profile`).
+- The **active** entry of a register is the valid, non-retracted entry with the highest `(ts, entry_id)`, entry_id
+  compared bytewise. If there is none, nothing is active.
 
 ### Entry types
 
 **`device`** (signed by the root) `{ "key": bstr(32), "label"?: tstr }`
+The label is omitted by default (the UI shows the device fingerprint); the user may set one.
 
-**`revoke`** (signed by the root) `{ "key": bstr(32), "keep"?: blob_hash }`
-Entries signed by the revoked device key are dropped, except those whose IDs are listed in the `keep` blob (a CBOR
-array of entry IDs, made by one of the identity's remaining devices).
+**`revoke`** (signed by the root) `{ "key": bstr(32), "keep"?: [bstr(32)], "keep_blob"?: blob_hash }`
+Entries signed by the revoked device key are invalid, except those whose IDs are listed in `keep` or in the
+`keep_blob` (a CBOR array of entry IDs, used when the list does not fit in the entry). A node may delete invalid
+entries but keeps their IDs, so it does not fetch them again. The keep-list blob travels with the revoke. While it is
+missing, the device's entries are hidden and not relayed, but stay stored and are re-checked when it arrives.
 
-**`profile`** (latest wins) `{ "name": tstr, "about"?: tstr, "domain"?: tstr, "avatar"?: blob_hash }`
+**`profile`** (active entry wins) `{ "name": tstr, "about"?: tstr, "avatar"?: blob_hash }`
+The avatar is a JPEG or PNG of at most 256 KiB and travels with the profile.
 
 **`release`**
 ```
 {
-  "kind": "cd" / "digital",
-  "folder": tstr,                              ; original release folder (or ZIP name without .zip)
+  "kind": "cd" / "digital" / "vinyl" / "cassette" / "other",
+  "folder": tstr,                              ; original release folder (or ZIP name without .zip), one component
+  "container"?: { "zip": tstr, "root"?: tstr },  ; the ZIP's file name, and its single top folder if it has one
   "title": tstr, "artist": tstr,               ; artist = circle for doujin
-  "title_latin"?: tstr, "artist_latin"?: tstr, ; romanised forms for search
-  "catalog"?: tstr, "event"?: tstr, "date"?: tstr, "label"?: tstr,
+  "title_latin"?: tstr, "artist_latin"?: tstr, ; romanised or Latin forms for search
+  "catalog"?: tstr, "event"?: tstr, "label"?: tstr,
+  "date"?: tstr,                               ; ISO 8601: YYYY, YYYY-MM or YYYY-MM-DD
   "ids"?: { "mb_release"?: tstr, "mb_release_group"?: tstr, "vgmdb"?: tstr },
   "claimed_ripper"?: tstr, "comment"?: tstr,
   "digital"?: { "store": tstr, "url"?: tstr, "as_downloaded": bool },
@@ -123,21 +219,48 @@ array of entry IDs, made by one of the identity's remaining devices).
                     "orig"?: { "size": uint, "blake3": bstr(32) },   ; original file as imported
                     "crc32"?: uint, "crc32_skip_zero"?: uint, "ar1"?: uint, "ar2"?: uint } ]
   } ],
-  "files": [ { "path": tstr,                             ; relative, "/" separators
+  "files": [ { "path"?: tstr,                            ; relative, "/" separators; omitted for tags and thumb
                "role": "log" / "cue" / "playlist" / "cover" / "scan" / "booklet" / "tags" / "thumb" / "other",
                "disc"?: uint, "blob": bstr(32), "size": uint } ],
   "supersedes"?: bstr(32)                      ; entry_id of an older release by the same author
 }
 ```
 - `as_downloaded` is true only when the importer says the files are exactly as the store sent them.
-- For image rips, `path` on each track names the image file; the cue gives the slices.
-- The `tags` file (one per release, path empty) is a CBOR blob:
-  `{ "tracks": [ { "path": tstr, "vendor": tstr, "comments": [[key, value]…], "pictures": [ { "type": uint,
-  "mime": tstr, "desc": tstr, "width": uint, "height": uint, "depth": uint, "colors": uint, "blob": bstr(32) } ] } ] }`
-  with comments in their original order. Non-FLAC sources map their tags to Vorbis comment names.
-- The `thumb` file (path empty) is a JPEG of at most 256 px on its longest side, made from the cover.
+- Relative paths are below `container.root` when the release came from a ZIP with a top folder, else below the ZIP
+  root or the release folder.
+- For image rips, `path` on each track names the image file; the tracks' `frames` give the slices (§3).
+- The `tags` file (one per release, no path) is a CBOR blob:
+  ```
+  { "v": 1,
+    "files": [ { "path"?: tstr, "disc"?: uint, "n"?: uint,   ; the audio file: by path, or by disc and track
+                 "vendor": bstr,                             ; raw vendor string (empty for non-FLAC sources)
+                 "comments": [bstr],                         ; raw "KEY=value" bytes, in their original order
+                 "pictures": [ { "type": uint, "mime": tstr, "desc": bstr, "width": uint, "height": uint,
+                                 "depth": uint, "colors": uint, "blob": bstr(32) } ],
+                 "cuesheet"?: bstr } ] }                     ; raw FLAC CUESHEET block, if any
+  ```
+  One element per audio file of the release (one for an image file), in the order the tracks list them. Comments are
+  copied as raw bytes, even when they are not UTF-8 or have no `=`. PICTURE fields are copied verbatim, never
+  recomputed (the CD samples have 0×0). FLAC comments named `METADATA_BLOCK_PICTURE` or `COVERART` stay in
+  `comments`. Non-FLAC tags map to Vorbis comment names (§12).
+- The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover.
 
-**`trust`** `{ "key": bstr(32), "topics"?: [tstr], "note"?: tstr }`
+A release is invalid unless:
+- `discs[].n` are strictly increasing, starting at 1; at most 99 discs;
+- `tracks[].n` are strictly increasing within a disc; at most 999 tracks per disc; track 0 only on discs with `cd`;
+- `cd` is present on every disc of a `cd` release and on no other; `digital` is present iff `kind` is `digital`;
+- on a disc with `cd`, every track n ≥ 1 is an audio track of its TOC;
+- `rate` > 0, `bits` is 16 or 24, `channels` is 1 or 2, `frames` > 0;
+- every `path`, `folder`, `container.zip` and `container.root` follows the path rules (§10); `path` is present on
+  every file except `tags` and `thumb`; `files[].path` values are unique; tracks may share a path only on image
+  discs;
+- there are at most 10,000 files.
+
+`supersedes` is honoured only when the target is a `release` by the same author; otherwise it is ignored and the
+record stays valid. A release is hidden while at least one valid, non-retracted release supersedes it. When several
+releases supersede one record and are themselves not superseded, all of them are shown.
+
+**`trust`** `{ "key": bstr(32), "note"?: tstr }`
 **`untrust`** `{ "key": bstr(32) }`
 **`block`** `{ "key": bstr(32), "reason"?: tstr }`
 **`unblock`** `{ "key": bstr(32) }`
@@ -145,73 +268,321 @@ array of entry IDs, made by one of the identity's remaining devices).
 **`note`**
 ```
 { "target": { "entry": bstr(32) } / { "version": bstr(32) } / { "track": bstr(32) } / { "toc": bstr(32) },
-  "kind": "preferred" / "bad_rip" / "metadata" / "same_release" / "duplicate" / "comment",
+  "kind": "preferred" / "bad_rip" / "metadata" / "same_release" / "comment",
   "text"?: tstr,
-  "fields"?: { tstr => tstr },     ; for "metadata": corrected title, artist, catalog… (album or per track)
-  "other"?: target }               ; for "same_release" and "duplicate"
+  "fields"?: { tstr => tstr },     ; for "metadata"
+  "other"?: target }               ; for "same_release"
 ```
+- A target map has exactly one key.
+- `metadata` fields use upper-case Vorbis comment names. With an `entry` or `version` target only album fields count:
+  `ALBUM`, `ALBUMARTIST`, `DATE`, `CATALOGNUMBER`, `LABEL`, `EVENT`. With a `track` target only track fields count:
+  `TITLE`, `ARTIST`, `COMPOSER`, `LYRICIST`, `ARRANGER`, `GENRE`, `COMMENT`, and any other name that is not an album
+  field. An empty value deletes the key.
+- The release fields `title`, `artist` and `catalog` are shown as corrected by `ALBUM`, `ALBUMARTIST` and
+  `CATALOGNUMBER`.
 
-**`retract`** `{ "entry": bstr(32) }` (entries of the same author only)
+**`retract`** `{ "entry": bstr(32) }` (validity rule 7)
 
 ## 6. Trust computation (local)
 
 - `followed` = keys the user follows, in the user's priority order (local setting, not published).
-- `blocked` = the user's own blocks ∪ active `block` entries of followed keys, minus keys the user follows directly.
-- `trusted` = (`followed` ∪ keys with an active `trust` from a followed key) − `blocked`.
-- "Active" = the latest `trust`/`untrust` (or `block`/`unblock`) entry for that key from that author, not retracted.
+- `blocked` = the user's own blocks ∪ keys with an active `block` from a followed key, minus keys the user follows
+  directly.
+- `trusted` = (`followed` ∪ keys with an active `trust` from a followed key) − `blocked`. A key both trusted and
+  blocked by followed keys is blocked.
 - One level only: trusts made by trusted-but-not-followed keys are not applied.
-- `follow <key> --topic t` applies only that key's trusts that carry topic `t`.
-- Conflicting notes (metadata, preferred) from followed keys: the higher key in the priority order wins.
-- Replicated feeds = `followed` ∪ `trusted`.
-- Ranking counts trusted signers only; unknown signers are listed but never raise a version.
+- Notes (`preferred`, `bad_rip`, `metadata`) count only from followed keys. Conflicting notes: the higher key in the
+  priority order wins. Notes from other keys are shown, never applied.
+- Replicated feeds = `followed` ∪ `trusted`, with per-author quotas. Quotas count the entries in the reconciliation
+  set (§9) and the small blobs they reference. Over a quota, the node stops syncing that author, keeps what it holds
+  and shows a warning.
 
-## 7. DHT and bootstrap
+| Author | Entries | Small blobs | New entries per UTC day |
+|---|---|---|---|
+| the user | no limit | no limit | no limit |
+| followed | 200,000 | 1 GB | 20,000 |
+| trusted, not followed | 20,000 | 100 MB | 2,000 |
 
-libp2p Kademlia, protocol `/szn/kad/1`. Provider record keys are `BLAKE3(namespace || id)`:
+## 7. Album groups and ranking (local)
 
-| Namespace | id | Providers are peers that… |
+### Groups
+
+A shared `pcm_id` never groups albums. Group edges join records that are both valid and authored by the user or a
+trusted key:
+1. same `version_id`;
+2. same `toc_id`;
+3. same `ids.mb_release`, or same `ids.vgmdb`;
+4. a `same_release` note from a trusted key joining its `target` and `other`.
+
+Groups are the connected components of these edges. A record by an unknown author joins the group of the first
+trusted record it matches by rule 1, 2, then 3, or forms its own group, and never joins two groups. The release page
+shows the reason for each edge.
+
+### Ranking versions within a group
+
+Before the user holds a version's audio, only records by the user or by trusted authors give it "verified", a bound
+log or a log score; claimed values from unknown authors are shown, never used. Once the user holds the audio, binding
+and AccurateRip are recomputed from the real PCM.
+
+A note's target applies to:
+- `version`: that version;
+- `entry`: that release's version;
+- `track`: every version holding that `pcm_id` (ranking only);
+- `toc`: nothing in ranking.
+
+For each followed key, only its latest (highest `(ts, entry_id)`) non-retracted `preferred` or `bad_rip` note on a
+version counts. When followed keys disagree on a version, the higher key in the priority order wins.
+
+Order, with the reasons shown:
+1. A followed key's `bad_rip` sends the version to the bottom, flagged.
+2. A followed key's `preferred` sends it to the top.
+3. Verified accurate: AccurateRip match on every track, or a bound log scoring 100.
+4. Number of distinct trusted **authors** (not signers) with a record of this version.
+5. Best log score.
+
+## 8. DHT and bootstrap
+
+libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
+implementation later uses a new protocol name (`/szn/kad/2`).
+
+Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes with no terminator:
+
+| Namespace | id | Announced by |
 |---|---|---|
-| `szn/v1/version` | version_id | hold any track of that version in a shared folder |
-| `szn/v1/recs` | pcm_id | hold records mentioning that track: authors, and nodes in mirror mode |
-| `szn/v1/toc` | toc_id | hold records with that TOC: authors, and nodes in mirror mode |
-| `szn/v1/feed` | author key | hold that feed |
+| `szn/v1/version` | version_id | nodes holding at least one verified piece of a track of that version (library or download store), for versions of records by the user or a trusted author |
+| `szn/v1/toc` | toc_id | authors of records with that TOC, for their own records |
+| `szn/v1/feed` | author key | nodes holding that author's feed (the author included) |
+| `szn/v1/mirror` | none (the key is `BLAKE3("szn/v1/mirror")`) | nodes in mirror mode |
 
-Single orphan tracks are not announced in v1.
+**Record store**:
+- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records closest to expiry.
+- At most 20 providers per key. When a key is full, a new provider replaces the existing one with the oldest refresh
+  if it is older than 24 hours, else a random one.
+- At most 2,000 keys stored per remote peer ID and 10,000 per remote IP address.
 
-**Bootstrap**, in order: the peer cache from earlier runs; BitTorrent mainline DHT `get_peers` on infohash
-`BLAKE3("szn/v1/bootstrap")[0..20]` (publicly reachable nodes announce there; joiners dial the addresses without a
-known peer ID); the built-in address list. Publicly reachable nodes run a libp2p relay server.
+**Announcing**:
+- Republish every 22 hours; provider records live 48 hours.
+- Spread republishes evenly over the period.
+- Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). Keys beyond the budget are
+  dropped in this order of priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys
+  (most recently used first), feeds of followed keys, other feeds.
 
-## 8. Peer protocols
+**Lookups**:
+- Use disjoint query paths and do not stop at the first 20 providers.
+- Peers learned from `Have` responses (§9) are used alongside the DHT.
+- **Orphan lookups**: local database, then connected peers (`Find`), then up to 5 providers of `szn/v1/mirror`
+  (`Find`), then providers of `szn/v1/toc` when a TOC is known.
+- Single orphan tracks are not announced.
+
+**Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. Publicly
+reachable nodes:
+- listen on IPv4 and IPv6, TCP and QUIC;
+- run a libp2p relay server with the default limits;
+- optionally run a data relay (setting, off by default) with higher circuit limits.
+
+Nodes use AutoNAT v2 per address and DCUtR. The UI shows when a peer is reachable only through a relay.
+
+## 9. Peer protocols
 
 libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`; semantics:
 
-- **`/szn/feed/1`**: Negentropy set reconciliation over `(ts, entry_id)` for a set of authors; then `Get {entry_ids}`
-  → entries (with the `device` entries they need) and the small blobs they reference (`log`, `cue`, `playlist`,
-  `tags`, `thumb`).
-- **`/szn/recs/1`**: `Find {pcm_ids | toc_ids}` → entries (any author) that mention them, with device entries.
-- **`/szn/have/1`**: `Have {pcm_ids}` → per track: complete, or a bitmap of the pieces the peer can serve.
-- **`/szn/audio/1`**: `Outboard {pcm_id}` → the outboard (the receiver checks it against `pcm_id`, with the length
-  from the record); `Piece {pcm_id, k}` → a complete FLAC stream holding the whole frames that cover piece k. The
-  receiver decodes it, cuts piece k's exact bytes from the decoded S, and checks them against the outboard.
-- **`/szn/blob/1`**: `Get {hash}` → bytes (≤ 1 MiB, checked against the hash); larger blobs use `Outboard` and
-  `Piece` with raw bytes.
-- Downloaders serve verified pieces from their download store at once (stored as the FLAC pieces received, served
-  without re-encoding), and from the finished files afterwards.
-- A peer that sends data failing verification is dropped for the rest of the download.
-- Limits: maximum message size, concurrent requests per peer, upload slots, upload rate (settings).
+- **`/szn/feed/1`**: Negentropy set reconciliation.
+  - Items are `(ts, entry_id)`.
+  - The set is every entry the node holds by the listed authors that passed the signature and encoding checks,
+    except entries that are invalid by revocation, waiting for a keep-list blob, or not yet valid by the clock rule.
+    Retracted, superseded, unknown-type and other-`v` entries stay in the set.
+  - A node fetches only entry IDs it neither holds nor has recorded as invalid. Entries failing the signature or
+    encoding checks are never stored, and the peer that sent them is dropped for the session.
+  - Each message carries `session: u64` and the authors (at most 1,000 per session). The responder keeps at most 8
+    sessions per peer, each for 60 s after its last message. `frame_size_limit` = 60,000.
+  - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
+    blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
+- **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
+  mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
+  `authors_first` come first, then the responder's own trusted authors. Receivers keep entries by authors outside
+  their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them
+  (follow, download, import).
+- **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
+  - per track, complete or a bitmap of the pieces the peer can serve;
+  - per blob, held or not;
+  - when `version` is given, up to 30 other peers known to serve it (peer ID and addresses).
+- **`/szn/audio/1`**:
+  - `Outboard {id, offset, len}`, with `id` a `pcm_id` or blob hash and `len` ≤ 4 MiB, returns `{size, data}`:
+    the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
+    - The receiver fetches the whole outboard from one peer and checks its root against `id` with that `size`.
+    - It then checks `size` against the record (`16 + frames·fs`) or the blob's `size`.
+    - A size mismatch means the record is wrong, not the peer.
+  - `PieceAudio {pcm_id, k}` returns `{first_frame, flac}`, a complete FLAC stream such that:
+    - `f0 − 65535 ≤ first_frame ≤ f0`;
+    - the stream decodes to m frames with `f1 ≤ first_frame + m ≤ f1 + 65535`;
+    - its STREAMINFO rate, bits and channels equal the record's (total samples and MD5 may be 0).
 
-## 9. Local files and API
+    The first FLAC frame may carry any frame or sample number, so senders can pass original FLAC frames through
+    without re-encoding. The receiver:
+    1. checks STREAMINFO;
+    2. stops and rejects once the limits are exceeded;
+    3. places the decoded frames at byte offset `16 + first_frame·fs` of `S` (the header comes from the record);
+    4. cuts `[b0, b1)`;
+    5. checks the piece against the outboard.
+  - `PieceBlob {hash, k}` returns `{data}`, the raw bytes of blob piece k.
+- **`/szn/blob/1`**: `Get {hash}` returns the bytes of a blob of at most 1 MiB, checked against the hash. Larger
+  blobs use `Outboard` and `PieceBlob`. A peer that announces a version serves every blob of the records it holds for
+  that version.
+- Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
+  received, served without re-encoding), and from the finished files afterwards.
+- A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
+  failures.
+
+**Limits** (fixed, not settings):
+
+| What | Limit |
+|---|---|
+| request size | 1 MiB |
+| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses at most 4 MiB) |
+| timeout, `/szn/audio/1` | 120 s |
+| timeout, other protocols | 30 s |
+| requests in flight to one peer | 4 per protocol |
+| inbound requests served at once per peer | 8; more are refused as busy |
+
+Upload slots (default 8 peers) and the upload rate are settings.
+
+## 10. Local files, downloads and API
 
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device key, blobs,
-  outboard cache, download store). Every command takes `--data-dir` for tests and multiple local nodes.
-- `szn init` writes the root key to a separate file the user is told to move offline, and authorises a first device
-  key. Key files are mode 0600.
-- Downloads go to `<download dir>/<folder>/` (or `<folder>.zip`) with the release's relative paths, file names, tags
-  snapshot (pictures re-embedded) and every file. When the record has no folder or paths: `<artist> - <title>
-  [<catalog>]/NN. <title>.flac`. With "apply corrections" on, followed curators' `metadata` notes overwrite the
-  matching tags.
-- **Path rules** for anything taken from a record: relative only, `/` separators, no `..` or `.` components, no empty
-  components, no NUL or control characters, at most 255 bytes per component; anything else is replaced or refused.
-- **Local API**: HTTP on 127.0.0.1 only; every request needs the token from the data folder in an `Authorization`
-  header; the Host header must be `127.0.0.1:<port>` or `localhost:<port>`; no CORS headers.
+  outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
+  local nodes.
+- The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
+  NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
+- `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
+  §5), and authorises a first device key with no label. Key files are mode 0600.
+
+### Downloads
+
+- The download dir is a library folder (shared by default; a setting).
+- `get <version>` rebuilds from the top-ranked record of that version; `--record <entry>` picks another.
+- Before starting, the daemon checks free space. It needs at least 2 × the estimate + 1 GiB. The estimate is:
+  - the sum of the tracks' `orig.size` when all are present, else 0.7 × the PCM bytes;
+  - plus the sizes of the record's files.
+- Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
+  pieces again.
+- `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
+  partial files.
+
+### Rebuilding the release
+
+- Output goes to `<download dir>/<folder>/` (or `<container.zip>`), with the release's relative paths, file names and
+  every file.
+- A ZIP gets the top folder `container.root` when the record has one, and none otherwise.
+- Audio is written as FLAC with the snapshot's vendor string, comments in order, pictures and CUESHEET block
+  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes.
+- Each written file is decoded and its `pcm_id` checked before the download is reported done.
+- `--layout image` writes the image as defined in §3. For a track-layout rip it also writes a cue generated from the
+  TOC and says so.
+- When the record has no folder or paths, files go to `<artist> - <title> [<catalog>]/NN. <title>.flac`, with
+  characters mapped as below.
+- With "apply corrections" on, followed keys' `metadata` notes replace the matching tags (§5).
+- Blobs not found: write what is available, list what is missing, keep looking in the background, add files as they
+  arrive.
+
+### Path rules
+
+For anything taken from a record (record validity, §5):
+- UTF-8 in NFC, `/` separators, relative;
+- components non-empty, not `.` or `..`;
+- no control characters (U+0000–U+001F, U+007F) and none of `\ : * ? " < > |`;
+- no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9, any case, with or without
+  an extension), and none ending in `.` or a space;
+- at most 255 bytes per component and 1024 bytes per path;
+- no two paths of one record equal after NFC and Unicode case folding.
+
+`folder`, `container.zip` and `container.root` are single components.
+
+At import, and for fallback names, names are mapped to meet these rules:
+- `\ : * ? " < > | /` become their full-width forms `＼ ： ＊ ？ ＂ ＜ ＞ ｜ ／`;
+- control characters are removed;
+- trailing dots and spaces are removed;
+- a name is truncated to 255 bytes at a character boundary;
+- a reserved name gets a trailing `_`.
+
+A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
+
+### Local API
+
+- HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
+  unencrypted.
+- Every request needs the token from the data folder, either in an `Authorization` header or in a session cookie.
+- `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
+  session cookie.
+- Requests that change state must have a JSON content type.
+- The Host header must be `127.0.0.1:<port>`, `localhost:<port>` or a configured name. No CORS headers.
+
+## 11. Search normalisation
+
+The same function normalises indexed text and queries:
+1. NFKC.
+2. Unicode default case folding.
+3. Hiragana U+3041–U+3096 → katakana (+0x60).
+4. U+301C, U+FF5E, U+2053 and `~` → `~`.
+5. U+30FC, U+FF0D, U+2015, U+2010 → U+30FC.
+6. Runs of whitespace → one space; trim.
+
+Indexed fields: title, artist, the Latin fields, catalog, event, label, folder, and track titles and artists. Queries
+of 3 or more characters after normalisation use FTS5 trigram `MATCH`. Shorter queries use `LIKE` on the normalised
+column, because trigram `MATCH` returns nothing for them. The library index keeps raw ZIP name bytes, so names can
+be decoded again.
+
+## 12. Import
+
+- Each audio file is decoded once to compute `pcm_id`, its length and the CD values. The file's own checksum is
+  checked when it has one:
+  - the FLAC STREAMINFO MD5 (when not zero) against MD5 of `S` without header;
+  - the WavPack, TAK and APE embedded MD5.
+
+  A mismatch blocks signing.
+- Before ffmpeg is used, the container header is parsed:
+  - WavPack files with the hybrid, DSD or float flags are rejected (ffmpeg would decode only the lossy part of a
+    hybrid file);
+  - float TAK, APE or TTA files are rejected.
+
+  The decoded frame count must equal the container's.
+- `folder` comes from the folder or ZIP name. A name of the form `[YYYY.MM.DD] [Circle] [CATALOG] Title` is parsed
+  into `date`, `catalog`, and `artist_latin` and `title_latin` (when they differ from the tags), editable before
+  signing.
+- For releases other than `cd`, tracks are numbered 1..N in file order when track numbers are missing or repeated. The
+  original numbers stay in the tags snapshot.
+- **Import review**, before signing:
+  - shows every file of the release with its role;
+  - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL
+    highlighted;
+  - lets the user drop files or edit fields. The audio itself and the log bytes are never changed.
+- Non-FLAC tags map to Vorbis comment names, in source order:
+
+| Source | Mapping |
+|---|---|
+| APEv2 (TAK, APE, WavPack, TTA) | key upper-cased; `YEAR`→`DATE`, `TRACK`→`TRACKNUMBER`, `DISC`→`DISCNUMBER`, `ALBUM ARTIST`→`ALBUMARTIST`; binary cover items → pictures |
+| ID3v2 (AIFF, WAV, TTA) | `TIT2` TITLE, `TPE1` ARTIST, `TALB` ALBUM, `TPE2` ALBUMARTIST, `TRCK` TRACKNUMBER, `TPOS` DISCNUMBER, `TDRC`/`TYER` DATE, `TCON` GENRE, `TCOM` COMPOSER, `COMM` COMMENT, `TXXX:<desc>` desc upper-cased; `APIC` → pictures |
+| MP4 (ALAC) | `©nam` TITLE, `©ART` ARTIST, `©alb` ALBUM, `aART` ALBUMARTIST, `trkn` TRACKNUMBER and TRACKTOTAL, `disk` DISCNUMBER and DISCTOTAL, `©day` DATE, `©gen` GENRE, `©wrt` COMPOSER, `©cmt` COMMENT, `----:com.apple.iTunes:<name>` name upper-cased; `covr` → pictures (type 3) |
+| RIFF INFO (WAV) | `INAM` TITLE, `IART` ARTIST, `IPRD` ALBUM, `ICRD` DATE, `IGNR` GENRE, `ICMT` COMMENT, `ITRK` TRACKNUMBER |
+
+Other keys keep their name upper-cased. Values are written as UTF-8.
+
+## Appendix A. Golden test vectors
+
+Byte-exact examples live in `tests/vectors/`, one JSON file per set, with byte strings in lowercase hex. They are
+generated once by an independent reference script (`tools/vectors/`, Python) and cross-checked against the Rust crates.
+Every crate's tests read them. Changing a vector is a format change and goes into this spec in the same commit.
+
+| File | Contents |
+|---|---|
+| `pcm.json` | `S` header bytes, `S` hash input and `pcm_id` for: 16-bit 44100 Hz stereo, 24-bit 96000 Hz stereo, 16-bit 48000 Hz mono; plus a 24-bit FLAC input whose decoder output needs the shift (§2) |
+| `cd.json` | crc32, crc32_skip_zero, ar1 and ar2 for a synthetic 3-track 44100/16/2 disc (first, middle, last track; one track with zero samples) and for a 1-track disc |
+| `toc.json` | `toc_id` for a 3-track audio TOC, an enhanced CD (data track last) and a mixed-mode CD (data track first) |
+| `version.json` | `version_id` for a 2-disc record, including a track 0 that is left out |
+| `entries.json` | for `device`, `revoke` (with `keep`), `profile`, `release`, `trust`, `note`, `retract`: hex `entry_bytes`, `entry_id`, the signature with the RFC 8032 test key 1 seed as root and test key 2 as device, and the wire array |
+| `cbor_reject.json` | encodings receivers must reject: unsorted keys, duplicate keys, indefinite length, non-shortest integer, tag, float, `null`, non-text key |
+| `keys.json` | bech32m text and fingerprint for the test keys; invalid strings (bad checksum, mixed case, wrong HRP) |
+| `dht.json` | each DHT key in §8 for fixed IDs |
+| `outboard.json` | post-order outboard bytes (or their BLAKE3 when long) and root for inputs of 0, 1, 16 KiB, 16 KiB + 1, and 1 MiB + 16 bytes |
+| `pieces.json` | `b0`, `b1`, `f0`, `f1` for pieces 0, 1 and last of a 16-bit stereo and a 24-bit stereo track |
+| `paths.json` | names and their mapped forms (§10), and paths that make a record invalid |
+| `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width digits and the wave dash forms |

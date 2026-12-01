@@ -24,24 +24,35 @@ The database is not a table that everyone edits. It is a growing pile of signed 
 
 - `pcm_id` = BLAKE3 of the decoded PCM in a fixed layout, with a small format header (rate, bits, channels).
   It survives tags, renames, moves, compression level, and FLAC/WavPack/TAK/APE/WAV conversions.
+- The layout without the header is exactly what FLAC hashes for its built-in MD5, so every FLAC file carries a free
+  check of its own `pcm_id` input. Import checks it, and the library uses it as a cache hint.
+- Bits are the source's declared valid bits, stored as plain integer values. v1 takes 16-bit and 24-bit, mono or
+  stereo; 8-bit, 20-bit, 32-bit, float and multichannel audio are rejected. Nothing is measured: a 24-bit file of
+  16-bit audio stays 24-bit (a different version, like another pressing).
 - BLAKE3 is a Merkle tree inside, so the same hash verifies any piece of a track during transfer (bao).
 - CD tracks also carry the CRC32 used by EAC/XLD logs and the AccurateRip v1/v2 CRCs. These link our data to logs
-  and to the AccurateRip and CTDB databases.
+  and to the AccurateRip and CTDB databases. The formulas reproduce every value in the owner's sample logs.
 - Each track in a record also carries the size and BLAKE3 of the **original file** as imported. For digital purchases
   that is the store's file; for rips, the ripper's file. It enables corroboration (two buyers with identical files)
   and, later, byte-exact rebuilds.
 - Lossy files (MP3, AAC) are out of the MVP. Later: a hash of the audio frames with tags stripped.
-- Float PCM is rejected in v1.
 
 ## Releases, versions, album groups
 
-- A **release record** describes one rip or one purchase: kind (`cd` or `digital`), discs, tracks (`pcm_id` each),
-  every other file of the release (log, cue, playlists, cover, scans) as content-addressed blobs with their relative
-  paths, the original tags, and claimed metadata.
+- A **release record** describes one rip or one purchase: kind (`cd`, `digital`, `vinyl`, `cassette`, `other`),
+  discs, tracks (`pcm_id` each), every other file of the release (log, cue, playlists, cover, scans) as
+  content-addressed blobs with their relative paths, the original tags, the ZIP shape it came in, and claimed
+  metadata.
 - A **version** is a list of track `pcm_id`s. Two records with the same audio share a version, with no merging step.
-  `version_id` = hash of the ordered track list.
-- An **album group** is computed locally: records join a group when they share a TOC, a MusicBrainz or VGMdb ID, a
-  catalog number, any `pcm_id`, or a followed curator's `same_release` note.
+  `version_id` = hash of the ordered track list. Hidden track one audio (track 0) stays in the record but is left out
+  of `version_id`, because many rips skip it and it is often silence; leaving it in would split one disc into two
+  swarms.
+- An **album group** is computed locally from strong links only: the same version, the same TOC, the same
+  MusicBrainz or VGMdb ID, or a trusted curator's `same_release` note. Only records by trusted keys make links.
+- A shared `pcm_id` never groups albums. Identical audio on two albums (a best-of, a compilation, a reissue) is
+  expected and good: those tracks share one swarm. In the UI the shared track appears in each album with that album's
+  own metadata and log status, and an "also on" link to the other albums.
+- Catalog numbers alone never group albums: doujin catalog numbers collide.
 
 ```
 Album X  (one group)
@@ -55,7 +66,8 @@ Album X  (one group)
 ```
 
 A CD rip and a 16/44 download of the same master rarely have identical PCM (different track boundaries and offsets),
-so they are usually separate versions in one group. Offset-tolerant matching (as CTDB does) comes later.
+so they are usually separate versions. Without a shared TOC or ID they join one group only through a curator's
+`same_release` note. Offset-tolerant matching (as CTDB does) comes later.
 
 ## Rip records and verification
 
@@ -67,7 +79,8 @@ No record field is trusted as "100%". Each client checks:
 1. **Log score**: parse the log (EAC in English and Japanese, XLD; more later) and score it with rules modelled on
    the community log checkers. The result is a score plus the list of deductions.
 2. **Binding**: the log's per-track CRC (or range CRC for image rips) equals the CRC32 of the actual PCM. This proves
-   the log belongs to these tracks.
+   the log belongs to these tracks. Before the user holds the audio, binding can only compare the log with the
+   record's claimed CRCs, so it counts only for records by trusted keys.
 3. **TOC**: the TOC in the log equals the record's TOC.
 4. **AccurateRip** (optional, on by default): look the TOC up and compare v1/v2 CRCs. Independent confirmation.
 
@@ -77,22 +90,25 @@ defences are the AccurateRip match and independent trusted rips with the same PC
 **Digital releases** have no log. Their evidence: the store and URL, the original file hashes (when the importer says
 the files are as downloaded), and corroboration by trusted buyers.
 
-**Fake lossless** (a lossy file converted to FLAC): a simple spectral check warns at import and after download. It
-matters most for digital releases.
-
 ## Tags and artwork
 
-- At import, the app takes a **tags snapshot** of every audio file: all tags in their original order, the vendor
-  string, and embedded pictures (stored once each as blobs, by hash; the CD samples embed the same image as
-  `Cover.jpg`).
+- At import, the app takes a **tags snapshot** of every audio file: every Vorbis comment as raw bytes in its original
+  order, the raw vendor string, the FLAC CUESHEET block, and embedded pictures (stored once each as blobs, by hash;
+  the CD samples embed the same image as `Cover.jpg`). Raw bytes, because old Japanese rips sometimes hold Shift-JIS
+  in Vorbis comments, and tag libraries drop or reorder what they do not understand.
 - Every non-audio file of the release is kept with its **relative path**: `Cover.jpg`, `Scans/Back.jpg`, the `.m3u`,
-  the log and cue. The release's original folder name is kept too.
+  the log and cue. The release's original folder name is kept too, and for ZIPs the ZIP's name and whether it had a
+  top folder (the scene's CD rip ZIPs do; Bandcamp ZIPs do not).
 - A download rebuilds the release as it was published: same folder name and layout, same file names, same tags in
-  the same order, same embedded pictures, same scans. Optionally as a ZIP, the way the scene shares releases.
+  the same order with the same vendor string, same embedded pictures, same scans. Optionally as a ZIP of the same
+  shape, the way the scene shares releases.
 - Corrections from followed curators (`metadata` notes) are not applied by default. A setting applies them on top of
   the original tags. The release page always shows them.
 - The importer also makes a small **thumbnail** (about 15 KB) from the cover for search results and lists.
-- The importer sees the tags snapshot before signing, in case tags hold anything private.
+- **Import review**: before signing, the importer sees every file of the release, the log and the tags snapshot, with
+  anything that looks like a file path, user name, e-mail address or URL highlighted. Logs often hold the ripper's
+  Windows paths and cannot be edited without breaking their checksum; store ZIPs may hold buyer-specific files. The
+  user can drop a file before signing.
 - Files are never byte-identical to the original (the audio is re-encoded); the audio, tags, pictures and every
   other file are. Byte-exact rebuilds (re-encoding with the same libFLAC version and settings, checked against the
   original file hash) come later; they would also allow cross-seeding the scene's torrents.
@@ -100,16 +116,17 @@ matters most for digital releases.
 ## Identity
 
 - An identity is a **root key** (ed25519). Its public key is the ID. It is kept offline; it only signs device keys
-  and revocations.
+  and revocations. Its file can be encrypted with a passphrase.
 - Each computer has its own **device key**, signed by the root key. Device keys sign entries. One identity can run on
-  several computers at once without conflicts.
-- A lost or stolen computer: the root key revokes that device key, listing which of its entries stay valid. Losing
-  the root key loses the identity (followers must follow a new one).
+  several computers at once without conflicts. Device labels are public, so the default label is empty; the UI shows
+  the device's fingerprint.
+- A lost or stolen computer: the root key revokes that device key, listing which of its entries stay valid.
+  Revocation is permanent. A device can never retract a revocation or authorise another device. Losing the root key
+  loses the identity (followers must follow a new one).
+- Keys are written in bech32m (`szn1…`), so a typo is caught by the checksum.
 - The **username** is a label in the profile, not unique. The app always shows it with something that pins the key:
-  a short fingerprint, "followed by N you follow", or a verified domain.
+  an 80-bit fingerprint (16 characters; shorter ones can be matched by grinding keys), or "followed by N you follow".
 - **Follow links** carry the key. Curators post them where their community knows them.
-- **Domain check**: a profile may name a domain; the app fetches `https://<domain>/.well-known/sazanami.json` and
-  shows "✓ domain" when it lists the key.
 - **Nicknames**: the user can rename any key locally.
 - The network (libp2p) node key is separate from both, so transport and identity can change independently.
 
@@ -117,15 +134,19 @@ matters most for digital releases.
 
 - A **curator** is any key whose trust entries people choose to apply. Following a key copies its feed and applies
   its trust lists and notes.
-- Curator entries: `trust` (optionally by topic), `untrust`, `block`, `unblock`, and notes: `preferred`, `bad_rip`,
-  `metadata` (corrections), `same_release`, `duplicate`, `comment`.
+- Curator entries: `trust`, `untrust`, `block`, `unblock`, and notes: `preferred`, `bad_rip`, `metadata`
+  (corrections), `same_release`, `comment`.
 - **Trusted set** = keys I follow + keys trusted by keys I follow (one level), minus blocked keys. A block from a
   followed curator wins over another curator's trust; my own direct follow wins over any curator's block.
 - The user orders the keys they follow; when two disagree (metadata corrections, preferred versions), the higher one
-  wins.
+  wins. Ranking notes and corrections count only from followed keys; `same_release` notes from any trusted key link
+  albums.
+- Latest-wins entries (trust, block, profile) use the signer's clock, which can be wrong. Receivers ignore entries
+  dated more than 10 minutes in the future, and a signing client always dates a new entry after the identity's last
+  entry on the same subject, so the user's last action wins across devices.
 - No global reputation: anyone can make keys, so reputation would be gamed. Trust is always local.
 - **Unknown signers count for nothing in ranking.** Anyone can make 100 keys to fake agreement. They are shown, marked
-  unknown.
+  unknown, and their claims (log, CRCs, AccurateRip values) never make a version "verified".
 - **Log stealing** (re-signing someone else's log): the same log blob under two keys shows the trusted or
   first-seen signer. Cannot be fully prevented without timestamps.
 
@@ -136,115 +157,162 @@ Default order, with the reasons shown to the user:
 1. A followed curator's `bad_rip` note sends a version to the bottom, flagged.
 2. A followed curator's `preferred` note sends it to the top.
 3. Verified accurate (AccurateRip match on all tracks, or a bound log scoring 100).
-4. Number of distinct trusted signers.
+4. Number of distinct trusted authors (people, not their devices).
 5. Best log score.
 
 ## Superseding and retracting
 
 - Only the author can replace their own record: a new record with `supersedes: <old entry>` (fix a typo, add scans).
-  Apps hide the old one.
-- `retract` hides one of the author's own entries.
+  Apps hide the old one while a non-retracted replacement exists.
+- `retract` hides one of the author's own entries (not device entries, revocations or other retractions).
 - Nobody can change or delete another key's records. "A better rip exists" is ranking, not superseding.
 
 ## Distribution
 
 - Each identity publishes **standalone signed entries**, not a chain. Each entry is valid on its own, so it can be
-  passed along alone (orphan lookups) and two devices can post at once.
+  passed along alone (orphan lookups) and two devices can post at once. A device's entries always travel with that
+  identity's device and revocation entries, so a revoked device is recognised everywhere.
+- Entries are strict deterministic CBOR: a receiver re-encodes each entry and rejects it unless the bytes match, so
+  all implementations accept exactly the same entries.
 - Following a key = replicating its entries. Peers compare what they hold with **set reconciliation** (Negentropy)
-  and send only the difference. Anyone can relay entries; every entry is checked on arrival.
-- Logs, cues, tags snapshots and thumbnails travel **with** the entries (small: about 20 KB per release), so a
-  release's provenance survives as long as anyone holds the feed. Covers at full size and scans are fetched on demand.
-- **The DHT only holds pointers** (libp2p Kademlia provider records): who serves a version's audio, who holds records
-  mentioning a `pcm_id` or TOC, who holds a given feed. It cannot search text.
+  and send only the difference. Anyone can relay entries; every entry is checked on arrival. A node remembers the
+  IDs of entries it rejected (for example from a revoked device), so it does not fetch them again; it neither relays
+  them nor counts them against quotas.
+- Logs, cues, tags snapshots and thumbnails travel **with** the entries, so a release's provenance survives as long
+  as anyone holds the feed. Covers at full size and scans are fetched on demand from peers serving the release.
+- **The DHT only holds pointers** (libp2p Kademlia provider records): who serves a version's audio, who holds a feed,
+  who authored records for a TOC, and which nodes are mirrors. It cannot search text. libp2p's default record store
+  caps a node at 1,024 keys, so Sazanami plugs in its own SQLite-backed store. Announces are limited to these few kinds
+  of keys and to a budget per hour, because each provide is a full DHT lookup and must be repeated before it expires.
+  Our own Kademlia implementation may come later; the protocol name (`/szn/kad/1`) lets it replace this one with a
+  version bump.
 - **Orphan lookups** go: local database first (most records arrive with followed feeds), then connected peers (they
-  search the feeds they hold), then DHT pointers (announced by authors and by always-on mirror nodes).
-- **Search is local**: SQLite full-text search over the replicated records, with trigram indexing and normalisation
-  (full-width/half-width, hiragana/katakana) so Japanese works; queries under 3 characters fall back to a substring
-  scan. Romanised title fields help Latin-script queries. A public search website
-  stays possible but is not needed.
-- **Growth** is capped by the number of releases that exist: about 20 KB per release with logs and thumbnails, so
-  100k releases come to about 2 GB (0.7 GB without thumbnails, which is a setting).
-- **Spam** never reaches the disk: only followed feeds are replicated. Records from unknown keys arrive only when the
-  user looks up a track they own, and are shown as unknown.
+  search the feeds they hold), then mirror nodes, found under one DHT key. Per-track pointers would mean millions of
+  DHT keys for a mirror. Records found this way from unknown keys go into a size-capped cache, kept only when the user
+  acts on them.
+- **Search is local**: SQLite full-text search over the replicated records, with trigram indexing and one
+  normalisation (full-width/half-width, hiragana/katakana, wave dash variants) for both index and queries, so
+  Japanese works; queries under 3 characters fall back to a substring scan. Romanised and Latin title fields (often
+  taken from the scene's folder names) help Latin-script queries. A public search website stays possible but is not
+  needed.
+- **Growth** is capped by the number of releases that exist: about 35–40 KB per release (a UTF-16 log of 8–17 KB,
+  cue, playlist, tags snapshot, record, and a 15 KB thumbnail). Blobs are stored compressed with zstd (logs shrink
+  about 6×), so 100k releases come to about 2 GB on disk, about 0.6 GB without thumbnails (a setting).
+- **Spam** stays small: only followed and trusted feeds are replicated, each with a quota on entries and blob bytes
+  (lower for keys trusted by a curator than for keys the user follows). Records from unknown keys arrive only when
+  the user looks up a track they own, and are shown as unknown.
 
 ## Bootstrap and reachability
 
 - Known peers are remembered between restarts.
-- New nodes also find each other through BitTorrent's mainline DHT (millions of nodes): publicly reachable Sazanami
-  nodes announce under a fixed key; a new node looks it up and dials those addresses.
-- A short list of bootstrap addresses ships with the app as a last resort; none of them is required.
-- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down.
+- A short list of bootstrap addresses ships with the app; it is dialled in parallel with the remembered peers. Finding
+  peers through BitTorrent's mainline DHT comes later.
+- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down. Hole punching
+  fails in about 30 % of attempts between NATed peers, and default relays carry only 128 KiB per connection, so
+  volunteers can turn on a data relay mode with higher limits.
+- Nodes listen on IPv6 as well as IPv4: many Japanese connections reach the internet natively over IPv6 and share
+  IPv4 behind the ISP's NAT.
 
 ## Transfer
 
 - Tracks are split into fixed **pieces** of 1 MiB of canonical PCM. A download first fetches the track's hash tree
   (outboard, about 0.4 % of the PCM size) and checks it against `pcm_id`, then fetches pieces from several peers.
-- The sender decodes its own file (any format, inside a ZIP or not), encodes the frames covering the piece as a small
-  FLAC stream and sends it. The receiver decodes, cuts the exact piece, and checks it against the hash tree.
+- The sender sends a small FLAC stream holding the frames that cover the piece, and says which sample it starts at.
+  A FLAC source passes its original frames through without decoding; other sources are decoded and encoded. The
+  receiver decodes, cuts the exact piece, and checks it against the hash tree.
 - So peers with FLAC -8, FLAC -5, WavPack or TAK share one swarm.
-- **Downloaders upload too**: a verified piece is offered to others at once, like BitTorrent. A new release spreads
-  from one ripper to a hundred downloaders without the ripper uploading a hundred copies.
-- A peer announces a version when it holds **any** of its tracks; "have" maps say which pieces it can serve. A
-  downloader looks up every version that contains the tracks it wants, so a CD version and a digital version that
-  share tracks share a swarm.
-- Peers that send data failing verification are dropped. Upload speed limits and upload slots are settings.
+- Senders cannot seek inside a deflated ZIP member (the scene deflates FLACs in ZIPs all the time, for no gain) or in
+  an ffmpeg pipe, so the first request for such a track decodes it once into a local FLAC cache (size-capped, least
+  recently used first out) and later pieces come from there.
+- **Downloaders upload too**: a verified piece is offered to others at once, like BitTorrent. A downloader announces
+  the version as soon as its first piece is verified. A new release spreads from one ripper to a hundred downloaders
+  without the ripper uploading a hundred copies.
+- A peer announces a version when it holds **any** of its tracks; "have" maps say which pieces it can serve, and also
+  list other peers serving the version (peer exchange). A downloader looks up every version that contains the tracks
+  it wants, so a CD version and a digital version that share tracks share a swarm.
+- Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
+  limits and upload slots are settings; requests per peer are capped.
+- Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
+  and can be listed and cancelled.
+- Each written file is decoded and checked against its `pcm_id` before a download is reported done.
 
 ## Library
 
-- Library folders are added with an explicit choice: shared or not shared.
+- Library folders are added with an explicit choice: shared or not shared. The download folder is a library folder.
 - ZIP files are read like folders: audio inside (stored or deflated) is hashed and served without unpacking. Entry
-  names without the UTF-8 flag are decoded by detection (CP932 is common).
-- Decode every supported file, hash the PCM. Cache by (device, inode, size, mtime), and by "hash of the raw audio
-  bytes → `pcm_id`" so a tag edit needs no decode.
+  names without the UTF-8 flag are decoded by detection (CP932 is common); the raw name bytes are kept.
+- Decode every supported file, hash the PCM, and check the file's own MD5 when it has one. Cache by (library root,
+  relative path, size, mtime), with a quick content probe to recognise moved files, and by "hash of the raw audio
+  bytes → `pcm_id`" so a tag edit needs no decode. ZIP members are cached by their central directory entry (name,
+  CRC32, sizes), so a cached ZIP is never read again. Device and inode numbers are not used: they change on network
+  mounts after every remount, and the owner's library lives on a NAS.
 - Image rips: a single file plus a cue (separate or embedded) is split virtually into tracks; each track is
   (file, first frame, frame count).
-- Watch library folders for changes; never write to the user's files.
+- Watch library folders for changes, and rescan them periodically, because changes made by other machines on a
+  network mount are not reported. Never write to the user's files.
 - Rip folders and ZIPs (audio plus log/cue) and store downloads are offered for import: the user signs a record for
   them (signer vs. claimed ripper).
+- The node's own data (SQLite, keys, caches) must be on a local disk; the daemon refuses a network file system there,
+  because SQLite's locking does not work over it.
 
 ## Security
 
-- Paths from records (folder names, relative paths, file names) are cleaned before writing: no absolute paths, no
-  `..`, no control characters. Downloads never write outside the download folder.
-- The local API listens on 127.0.0.1 only, needs a token in a header, checks the Host header (DNS rebinding) and
-  sends no CORS headers, so web pages in the user's browser cannot call it.
-- Data from peers is decoded only by pure-Rust code (symphonia for FLAC). ffmpeg only ever reads the user's own
-  files.
-- Message sizes, request counts per peer and decoded sizes are capped.
+- Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
+  the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
+  case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
+  ZIP members with absolute paths or `..`.
+- The local API listens on 127.0.0.1 by default, needs a token (in a header, or in a cookie set through a one-time
+  login link, so the web UI can load images), checks the Host header (DNS rebinding) and sends no CORS headers, so web
+  pages in the user's browser cannot call it. A LAN option exists for headless machines such as a NAS.
+- Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
+  with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
+  with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
+  would decode wrongly without saying so.
+- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (right after the MVP)
 
-- On the public network, anyone holding the records can derive the DHT keys and list the IPs serving a release, as
-  with BitTorrent.
+- The public network is the default. On it, anyone holding the records can derive the DHT keys and list the IPs
+  serving a release, as with BitTorrent. Lookups also tell other nodes which tracks a user holds.
 - Next after the MVP: private groups with a group secret, member certificates, hidden DHT keys (`HMAC(secret, id)`),
   encrypted records, one node key per group, and a friend-to-friend mode. Sharing is per library folder and per
   group, so a track fetched in a private group is never announced publicly.
+- Later: rotating the public node key so announces cannot be linked over time, and lookups that do not reveal the
+  exact track.
 
 ## Gotchas
 
 - **Gaps**: "append to previous", "leave out" and HTOA give different per-track PCM for the same disc. The standard
-  split is at TOC index 01 (what AccurateRip uses); HTOA is track 0. Records for other splits still work, they are just
-  a different version. Alias hashes for other splits come later.
+  split is at TOC index 01 (what AccurateRip uses); HTOA is track 0 and is not part of the version. Records for other
+  splits still work, they are just a different version. Alias hashes for other splits come later.
+- **Mixed-mode CDs** (game soundtracks with game data in track 1): the first audio track is track 2, and there is no
+  track 0.
 - **Wrong offset or another pressing**: different PCM, correctly a different version.
-- **Encodings**: EAC logs are UTF-16LE (old ones may be Shift-JIS); cue sheets are often Shift-JIS or lossy ANSI
-  (the samples' cues replace Japanese characters); ZIP entry names may be CP932. Detect, keep the original bytes as
-  the blob, and prefer tags over the cue for titles.
-- **Hi-res digital**: no TOC, no log; grouped by IDs, catalog number, or curator notes.
-- **TAK/APE/TTA**: decoded through ffmpeg (bit-exact for lossless codecs; the log CRCs prove it).
+- **Encodings**: EAC logs are UTF-16LE (old ones may be Shift-JIS); cue sheets are often Shift-JIS or lossy ANSI (the
+  samples' cues replace Japanese characters and name `.wav` files), so cues give slices at import only and titles come
+  from tags; ZIP entry names may be CP932. Detect, keep the original bytes as the blob. CP932 0x8160 decodes to two
+  different tildes depending on the decoder, so search folds them together.
+- **Titles with `/` and `:`**: rippers' tools replace them differently in file names; Sazanami keeps the original file
+  names from the record and maps unsafe characters to their full-width forms only when it must make a name.
+- **Hi-res digital**: no TOC, no log; grouped by IDs or curator notes. The 24-bit samples are true 24-bit.
+- **TAK/APE/TTA**: decoded through ffmpeg (bit-exact for lossless codecs; the log CRCs prove it). The true bit depth
+  comes from ffprobe, not from ffmpeg's output format.
 
 ## Stack
 
 - **Rust** for everything.
-- **libp2p** (rust-libp2p): Kademlia provider records ("who has X") built in, QUIC + TCP, Noise, relay, hole punching
-  (DCUtR), AutoNAT, UPnP, mDNS, request-response. Chosen over iroh because iroh has no built-in "who has X" DHT. Our
-  own Kademlia protocol name.
-- **mainline** (BitTorrent DHT client) for bootstrap rendezvous only.
-- **negentropy** for set reconciliation of entries.
-- **blake3** and **bao-tree** for hashes and verified pieces.
+- **libp2p** (rust-libp2p): Kademlia provider records ("who has X") built in, with our own record store, QUIC + TCP,
+  Noise, relay, hole punching (DCUtR), AutoNAT v2, UPnP (IPv4 only), mDNS, request-response. Chosen over iroh because
+  iroh has no built-in "who has X" DHT. Our own Kademlia protocol name.
+- **negentropy** for set reconciliation of entries, with sessions kept on the responder because request-response is
+  one request, one response.
+- **blake3** and **bao-tree** for hashes and verified pieces (post-order outboards).
 - **symphonia** for FLAC, WAV, AIFF, ALAC; **ffmpeg** subprocess for TAK, APE, WavPack, TTA (local files only).
-- **flacenc** for FLAC output (pure Rust), **lofty** for tags, **zip** for ZIP reading and writing, **image** for
-  thumbnails.
-- **ed25519-dalek** for signatures, **ciborium** for deterministic CBOR.
+- **flacenc** for FLAC output (pure Rust, up to 24-bit). FLAC metadata blocks (Vorbis comments, pictures, cue sheet)
+  are read and written directly; **lofty** only reads tags from non-FLAC files.
+- **zip** for ZIP reading and writing, **image** for thumbnails, **zstd** for blob storage.
+- **ed25519-dalek** for signatures, **ciborium** for CBOR (with our own canonical check), **bech32** for key text,
+  **age** for the root key passphrase.
 - **SQLite** (rusqlite, bundled, FTS5 with trigram) for the library, entries and search.
 - **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon.
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
@@ -253,4 +321,4 @@ Default order, with the reasons shown to the user:
 
 Soulseek (folder sharing, no content IDs), AccurateRip and CTDB (PCM checksums, no transfer), BitTorrent (pieces,
 partial seeding; v2 per-file Merkle roots, but over file bytes), Hypercore and Secure Scuttlebutt (signed feeds),
-Nostr (keys as identity, standalone events, Negentropy sync, NIP-05 domain handles), IPFS (Kademlia provider records).
+Nostr (keys as identity, standalone events, Negentropy sync), IPFS (Kademlia provider records).

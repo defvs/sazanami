@@ -2,14 +2,26 @@
 
 Peer-to-peer sharing of music libraries by audio hash, with signed provenance records. Read docs/DESIGN.md (what and
 why), docs/SPEC.md (exact formats, the contract between crates) and docs/PLAN.md (MVP scope and phases) before
-starting. Keep the docs you touch current; a format change goes into SPEC.md in the same commit.
+starting. Keep the docs you touch current; a format change goes into SPEC.md in the same commit, and a changed golden
+vector (`tests/vectors/`, SPEC Appendix A) is a format change.
 
 ## Layout
 
 - Main repo: /workspace/sazanami/repo (branch `main`). Worktrees: /workspace/sazanami/wt/<name>.
 - Owner's samples: /workspace/sazanami/samples (`cd/`, `digital/`), read-only. Copy what you need to mutate into
   your scratch folder. Never commit audio, logs, cues or scans from there (they are the owner's music).
-- Scratch and test data: /workspace/sazanami/scratch/<your-name>/.
+- Where data goes (/workspace is an NFS share; SQLite's locking does not work on it):
+
+  | What | Where |
+  |---|---|
+  | SQLite databases, and node data dirs (`--data-dir`) that hold them, for tests and the multi-node harness | local disk: `/home/dev/.cache/sazanami/<your-name>/` |
+  | Temporary databases in unit tests | the system temp dir (`tempfile`), which is local |
+  | GB-size data: download outputs, test libraries, mutated copies of samples, large fixtures | `/workspace/sazanami/scratch/<your-name>/` |
+  | Cargo build folders | `/home/dev/.cache/cargo-targets/sazanami-<worktree-name>` |
+
+  Never put a SQLite database or a node data dir under /workspace. Node data dirs also hold the download store and
+  caches: keep the cache size settings low in tests, delete data dirs when done, and keep 30 GB free on `/` (`df -h
+  /`).
 
 ## Git
 
@@ -34,8 +46,8 @@ starting. Keep the docs you touch current; a format change goes into SPEC.md in 
   jobs over about 2 GB: `heavy run --mem <N>G --label sazanami-<you>:<what> -- <cmd>`.
 - No CPU or thread caps.
 - Kill only by PID, never `pkill -f`. Use run_in_background or until-loops, not foreground sleep loops.
-- Large data goes under /workspace, not /home/dev or /tmp (Cargo targets excepted). Check `df -h /workspace` before
-  writing more than 2 GB; keep 15 GB free.
+- Large data goes under /workspace, not /home/dev or /tmp (Cargo targets, SQLite databases and node data dirs
+  excepted; see Layout). Check `df -h /workspace` before writing more than 2 GB; keep 15 GB free.
 - The owner's email is never sent anywhere (User-Agent headers included); use a generic client name. Never print, log
   or commit secrets.
 

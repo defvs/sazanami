@@ -88,7 +88,7 @@ pub fn max_stream_frames(piece: &TrackPiece, first_frame: u64) -> u64 {
 pub fn cut(track: &TrackShape, k: u32, first_frame: u64, samples: &[u8]) -> Result<Vec<u8>> {
     let piece = TrackPiece::new(track, k).ok_or_else(|| Error::Invalid(format!("no piece {k}")))?;
     let fs = track.format.frame_size();
-    if samples.len() as u64 % fs != 0 {
+    if !(samples.len() as u64).is_multiple_of(fs) {
         return Err(Error::Invalid("samples are not whole frames".into()));
     }
     check_stream_bounds(&piece, first_frame, samples.len() as u64 / fs)?;

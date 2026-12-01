@@ -3,7 +3,7 @@
 //! A session is a sealed Negentropy set of the entries by its authors, built on its first message and kept for 60 s
 //! after its last one, at most 8 per peer. Each message carries the session's authors; a message with other authors
 //! rebuilds the session's set (the initiator reuses its session IDs this way, so that it never holds more than 8
-//! sessions at a responder).
+//! sessions at a responder), and so does a message arriving when the set is over 10 s old.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -43,13 +43,22 @@ pub fn storage(items: &[SyncItem]) -> Result<NegentropyStorageVector, negentropy
 struct Session {
     digest: [u8; 32],
     neg: Option<Negentropy<'static, NegentropyStorageVector>>,
+    built: Instant,
     last: Instant,
 }
+
+/// The responder rebuilds a session's set when it is older than this. Negentropy's responder keeps no state between
+/// messages besides the set, so a rebuild mid-reconciliation is safe; it keeps a reused session ID from answering
+/// from an old set.
+const SET_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A peer's sessions by session ID.
+type PeerSessions = HashMap<u64, Arc<Mutex<Session>>>;
 
 /// The responder's sessions.
 #[derive(Default)]
 pub struct FeedSessions {
-    table: Mutex<HashMap<PeerId, HashMap<u64, Arc<Mutex<Session>>>>>,
+    table: Mutex<HashMap<PeerId, PeerSessions>>,
 }
 
 impl FeedSessions {
@@ -87,7 +96,7 @@ impl FeedSessions {
                     if mine.len() >= SESSIONS_PER_PEER {
                         return FeedResponse::Refused(Refusal::SessionLimit);
                     }
-                    let s = Arc::new(Mutex::new(Session { digest, neg: None, last: now }));
+                    let s = Arc::new(Mutex::new(Session { digest, neg: None, built: now, last: now }));
                     mine.insert(session, s.clone());
                     s
                 }
@@ -95,7 +104,7 @@ impl FeedSessions {
         };
         let mut s = slot.lock().unwrap();
         s.last = now;
-        if s.neg.is_none() || s.digest != digest {
+        if s.neg.is_none() || s.digest != digest || now.saturating_duration_since(s.built) >= SET_MAX_AGE {
             let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
             let items = match store.sync_items(&authors) {
                 Ok(i) => i,
@@ -108,6 +117,7 @@ impl FeedSessions {
                 Ok(n) => {
                     s.neg = Some(n);
                     s.digest = digest;
+                    s.built = now;
                 }
                 Err(e) => {
                     tracing::warn!("feed: building the set: {e}");

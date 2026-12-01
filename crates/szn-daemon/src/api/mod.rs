@@ -63,18 +63,31 @@ pub trait NetApi: Send + Sync {
 pub struct GetRequest {
     /// A version, a release entry or a track.
     pub target: String,
+    /// More tracks to download: track IDs, or numbers (`N` on disc 1, `D.N`). With none and a version or release
+    /// target, every track.
+    #[serde(default)]
+    pub tracks: Vec<String>,
     /// The record to rebuild from (default: the top-ranked one).
     pub record: Option<String>,
     /// Output folder (default: the download dir).
     pub to: Option<std::path::PathBuf>,
-    /// Write a ZIP even when the record has none... (`true`), or a folder (`false`); default as the record.
+    /// Write the release as one ZIP, as published (default: a folder).
     pub zip: Option<bool>,
+    /// The name template (default: the `download_name` setting; empty: the original layout).
+    pub name: Option<String>,
+    /// Which extras: `auto`, `none`, `all` or kinds (default: the `download_extras` setting).
+    pub extras: Option<String>,
+    /// Extras to leave out, by release path.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// Embed the release's cover in tracks without one (default: the `download_embed_cover` setting).
+    pub embed_cover: Option<bool>,
     /// `tracks` (default) or `image`.
     pub layout: Option<String>,
     /// Apply followed keys' metadata corrections.
     #[serde(default)]
     pub apply_corrections: bool,
-    /// Replace an existing output.
+    /// Replace files that exist with other bytes.
     #[serde(default)]
     pub replace: bool,
 }

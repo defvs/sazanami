@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod quota;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -21,8 +22,8 @@ use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
 use szn_audio::trackcache::TrackCache;
-use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, TocId};
-use szn_net::{DhtKey, DownloadState, NodeConfig, Stores};
+use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, Release, TocId, version_id};
+use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 
@@ -41,6 +42,10 @@ const MIRRORS: usize = 5;
 const FIND_PAGES: usize = 10;
 /// How long a provider lookup may take.
 const PROVIDER_WAIT: Duration = Duration::from_secs(10);
+/// How long `get` waits for a tags snapshot it does not hold.
+const PREFETCH_TAGS: Duration = Duration::from_secs(120);
+/// How long `get` waits for embedded pictures whose size the record does not give.
+const PREFETCH_PICTURES: Duration = Duration::from_secs(60);
 
 /// The network starter `szn daemon` uses.
 pub fn starter() -> Option<NetStarter> {
@@ -463,7 +468,20 @@ impl Net {
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
         let p2p = self.p2p()?;
         let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store())?;
-        if let Err(e) = self.node.library.scan_paths(std::slice::from_ref(&rebuilt.path)) {
+        // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
+        let scan: Vec<PathBuf> = if job.zip {
+            vec![rebuilt.path.clone()]
+        } else {
+            let mut dirs = HashSet::new();
+            rebuilt
+                .written
+                .iter()
+                .chain(&rebuilt.unchanged)
+                .map(|p| job.out_dir.join(p))
+                .filter(|p| dirs.insert(p.parent().map(Path::to_path_buf)))
+                .collect()
+        };
+        if let Err(e) = self.node.library.scan_paths(&scan) {
             tracing::warn!("indexing {}: {e:#}", rebuilt.path.display());
         }
         if let Some(did) = job.download {
@@ -475,6 +493,8 @@ impl Net {
         self.jobs.update(id, |j| {
             j.state = "done".into();
             j.output = Some(rebuilt.path.clone());
+            j.written = rebuilt.written.clone();
+            j.unchanged = rebuilt.unchanged.clone();
             j.missing = rebuilt.missing.iter().map(|m| format!("{}: {}", m.path, m.what)).collect();
             j.notes = rebuilt.notes.clone();
             j.finished_ms = Some(now_ms());
@@ -482,6 +502,36 @@ impl Net {
         p2p.announce_now();
         tracing::info!("download {id} written to {}", rebuilt.path.display());
         Ok(())
+    }
+
+    /// Fetches a few blobs before a download is planned, waiting at most `wait`; the download is then freed (the
+    /// blobs stay in the node's store).
+    fn prefetch(&self, release: &Release, blobs: Vec<BlobSpec>, wait: Duration) {
+        let Ok(p2p) = self.p2p() else { return };
+        let r = self.rt.block_on(async {
+            let peers = p2p.connected().await.unwrap_or_default();
+            let spec = DownloadSpec {
+                label: format!("{} - {} (tags and pictures)", release.artist, release.title),
+                version: Some(version_id(release)),
+                tracks: Vec::new(),
+                blobs,
+                peers: peers.into_iter().map(|p| (p.peer, p.addrs)).collect(),
+            };
+            let did = p2p.download(spec).await.map_err(|e| e.to_string())?;
+            let st = tokio::time::timeout(wait, p2p.wait_download(did)).await;
+            if let Err(e) = p2p.cancel(did).await {
+                tracing::warn!("freeing download {did}: {e}");
+            }
+            match st {
+                Ok(Ok(DownloadState::Complete)) => Ok(()),
+                Ok(Ok(s)) => Err(format!("{s:?}")),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out".to_string()),
+            }
+        });
+        if let Err(e) = r {
+            tracing::info!("fetching the tags or pictures of {} - {}: {e}", release.artist, release.title);
+        }
     }
 
     fn live_progress(&self) -> std::collections::HashMap<i64, Value> {
@@ -584,7 +634,30 @@ impl NetApi for Net {
     }
 
     fn get(&self, req: GetRequest) -> Result<Value> {
-        let plan = jobs::plan(&self.node, &req)?;
+        let (job, release) = jobs::prepare(&self.node, &req)?;
+        // The tags snapshot usually comes with the record (feed sync); without it the names come from the record's
+        // fields, and the download fetches it.
+        let mut tags = jobs::load_tags(&*self.node.store, &release)?;
+        if tags.is_none()
+            && let Some(f) = jobs::tags_file(&release)
+        {
+            self.prefetch(&release, vec![BlobSpec { hash: f.blob, size: f.size }], PREFETCH_TAGS);
+            tags = jobs::load_tags(&*self.node.store, &release)?;
+        }
+        let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
+        if let Some(spec) = &plan.spec {
+            // Refused for space before anything is fetched.
+            std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
+            jobs::check_space(&self.node, &job.out_dir, spec)?;
+        }
+        if !plan.sizeless.is_empty() {
+            // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
+            // found in time are listed as missing by the rebuild.
+            let size = szn_net::limits::SMALL_BLOB_MAX;
+            let specs = plan.sizeless.iter().map(|&hash| BlobSpec { hash, size }).collect();
+            self.prefetch(&release, specs, PREFETCH_PICTURES);
+            plan = jobs::plan(&self.node, job, &release, tags.as_ref())?;
+        }
         let mut job = plan.job;
         let me = self.self_arc()?;
         match plan.spec {

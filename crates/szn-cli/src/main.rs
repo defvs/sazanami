@@ -248,27 +248,49 @@ enum LibraryCmd {
 
 #[derive(Args)]
 struct GetArgs {
-    /// A version, a release record or a track.
-    target: String,
+    /// A version, a release record or a track ID, then more track IDs: with track IDs, only those tracks.
+    #[arg(required = true, value_name = "TARGET")]
+    targets: Vec<String>,
+    /// Only this track, by number: N (disc 1) or DISC.N. Repeatable.
+    #[arg(long = "track", value_name = "N")]
+    track: Vec<String>,
     /// The record to rebuild from [default: the top-ranked one].
     #[arg(long)]
     record: Option<String>,
     /// The output folder [default: the download folder].
     #[arg(long, value_name = "DIR")]
     to: Option<PathBuf>,
-    /// Write a ZIP.
-    #[arg(long, conflicts_with = "folder")]
-    zip: bool,
-    /// Write a folder.
+    /// Write the release as one ZIP, as it was published (it takes no name template or choice of files).
     #[arg(long)]
-    folder: bool,
+    zip: bool,
+    /// Each track's path below the output folder, without the extension, e.g. '%artist% - %album%/%tracknum%.
+    /// %track%' ([...] is left out when a placeholder in it is empty); '' for the original names [default: the
+    /// download_name setting].
+    #[arg(long, value_name = "TEMPLATE")]
+    name: Option<String>,
+    /// Extras to write: log, cue, playlist, cover, scan, booklet, other (comma-separated), all, or auto (all when
+    /// the tracks land in a folder of their own) [default: the download_extras setting].
+    #[arg(long, value_name = "KINDS", conflicts_with = "no_extras")]
+    extras: Option<String>,
+    /// No extras: the tracks only.
+    #[arg(long)]
+    no_extras: bool,
+    /// Leave out the extras whose release path matches, e.g. 'Scans/*' or '*.m3u'. Repeatable.
+    #[arg(long, value_name = "GLOB")]
+    skip: Vec<String>,
+    /// Embed the release's cover in each track that has no cover of its own.
+    #[arg(long, conflicts_with = "no_embed_cover")]
+    embed_cover: bool,
+    /// Do not embed the cover (overrides the download_embed_cover setting).
+    #[arg(long)]
+    no_embed_cover: bool,
     /// Track files or a disc image with a cue.
     #[arg(long, value_enum)]
     layout: Option<Layout>,
     /// Apply the metadata corrections of followed keys to the tags.
     #[arg(long)]
     apply_corrections: bool,
-    /// Replace an existing output.
+    /// Replace files that exist with other bytes.
     #[arg(long)]
     replace: bool,
     /// Wait until the download ends.
@@ -626,15 +648,19 @@ fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
 
 fn get(ctx: &Ctx, a: GetArgs) -> Result<()> {
     let c = ctx.client()?;
-    let zip = if a.zip {
+    let extras = if a.no_extras { Some("none".to_string()) } else { a.extras };
+    let embed_cover = if a.embed_cover {
         Some(true)
-    } else if a.folder {
+    } else if a.no_embed_cover {
         Some(false)
     } else {
         None
     };
+    let mut tracks: Vec<String> = a.targets[1..].to_vec();
+    tracks.extend(a.track);
     let body = json!({
-        "target": a.target, "record": a.record, "to": a.to.as_deref().map(absolute), "zip": zip,
+        "target": a.targets[0], "tracks": tracks, "record": a.record, "to": a.to.as_deref().map(absolute),
+        "zip": a.zip, "name": a.name, "extras": extras, "skip": a.skip, "embed_cover": embed_cover,
         "layout": a.layout.map(|l| match l { Layout::Tracks => "tracks", Layout::Image => "image" }),
         "apply_corrections": a.apply_corrections, "replace": a.replace,
     });
@@ -671,6 +697,10 @@ fn wait_download(ctx: &Ctx, c: &Client, id: &str) -> Result<()> {
             "done" => {
                 ctx.print(&d, |d| {
                     println!("Done: {}", d["output"].as_str().unwrap_or_default());
+                    let count = |k: &str| d[k].as_array().map_or(0, Vec::len);
+                    if count("unchanged") > 0 {
+                        println!("  {} files written, {} already there", count("written"), count("unchanged"));
+                    }
                     for m in d["missing"].as_array().into_iter().flatten() {
                         println!("  missing: {}", m.as_str().unwrap_or_default());
                     }

@@ -23,10 +23,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use szn_model::paths::{check_collisions, check_component, check_path, collision_key, map_name, release_paths};
 use szn_model::{
-    AudioAnalyzer, BlobHash, BlobStore, ContentId, DiscLayout, EmbeddedChecksum, Error, FileRef, FileRole,
-    OutboardStore, PcmFormat, PieceDecoder, PieceSource, Release, Result, TagsFile, TagsSnapshot, Track, TrackHolding,
-    TrackShape, TrackSlice,
+    AudioAnalyzer, BlobHash, BlobStore, Container, ContentId, DiscLayout, EmbeddedChecksum, Error, FileRef, FileRole,
+    OutboardStore, PcmFormat, PcmId, Picture, PieceDecoder, PieceSource, Release, ReleaseFile, Result, TagsFile,
+    TagsSnapshot, Track, TrackHolding, TrackShape, TrackSlice,
 };
+
+use crate::naming::{self, Template};
 
 use crate::analyzer::Analyzer;
 use crate::encode::FlacWriter;
@@ -146,6 +148,57 @@ pub struct Corrections {
     pub tracks: HashMap<szn_model::PcmId, BTreeMap<String, String>>,
 }
 
+/// Which extras (the release's files other than its audio: log, cue, playlist, cover, scans, booklet, other) are
+/// written with the tracks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Extras {
+    /// All of them when the tracks land in a folder of their own (the original layout, or a template whose album
+    /// folder is named from `%album%` or `%catalog%`), none otherwise.
+    #[default]
+    Auto,
+    /// Those of these roles.
+    Roles(Vec<FileRole>),
+}
+
+/// The roles of the extras.
+pub const EXTRA_ROLES: [FileRole; 7] = [
+    FileRole::Log,
+    FileRole::Cue,
+    FileRole::Playlist,
+    FileRole::Cover,
+    FileRole::Scan,
+    FileRole::Booklet,
+    FileRole::Other,
+];
+
+impl Extras {
+    /// Parses `auto` (or nothing), `none`, `all`, or kinds separated by commas: `log`, `cue`, `playlist`, `cover`,
+    /// `scan` (or `scans`), `booklet`, `other`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => return Ok(Self::Auto),
+            "none" => return Ok(Self::Roles(Vec::new())),
+            "all" => return Ok(Self::Roles(EXTRA_ROLES.to_vec())),
+            _ => {}
+        }
+        let mut roles = Vec::new();
+        for kind in text.split(',') {
+            let kind = kind.trim().to_ascii_lowercase();
+            let kind = if kind == "scans" { "scan" } else { kind.as_str() };
+            let role = EXTRA_ROLES.iter().copied().find(|r| r.name() == kind).ok_or_else(|| {
+                format!(
+                    "no extras of the kind {kind:?}: the kinds are log, cue, playlist, cover, scan, booklet and other \
+                     (or all, none, auto)"
+                )
+            })?;
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
+        Ok(Self::Roles(roles))
+    }
+}
+
 /// Rebuild settings.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -155,31 +208,70 @@ pub struct Options {
     pub corrections: Option<Corrections>,
     /// Worker threads (0: one per core).
     pub threads: usize,
-    /// Replace the destination if it exists (a rebuild run again when missing files arrive); otherwise an existing
-    /// destination is an error.
+    /// Overwrite files that exist with other bytes; otherwise such a file is an error. A file that exists with the
+    /// same bytes is left as it is.
     pub replace: bool,
+    /// Write one ZIP: the one the release came in (`container`), or `<folder>.zip` with the top folder `<folder>`.
+    /// It is written whole: the options below must keep their defaults.
+    pub zip: bool,
+    /// The name template; `None`: the original folder and file names.
+    pub name: Option<Template>,
+    /// Only these tracks (disc number, track number); empty: every track.
+    pub tracks: Vec<(u32, u32)>,
+    /// Which extras.
+    pub extras: Extras,
+    /// `--skip` patterns (see [`naming::skip_matches`]), matched on the extras' release paths.
+    pub skip: Vec<String>,
+    /// Embed the release's cover file as a front cover in each audio file that has none.
+    pub embed_cover: bool,
 }
 
 /// Something the rebuild could not write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
-    /// The release path concerned (for a picture, the audio file's).
+    /// The path concerned, as in [`Rebuilt::written`] (for a picture, the audio file's).
     pub path: String,
-    /// What is missing: `audio of track N`, `picture N`, or the file's role.
+    /// What is missing: `audio of track N`, `picture N`, `cover to embed`, or the file's role.
     pub what: String,
 }
 
 /// What a rebuild wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rebuilt {
-    /// The folder or ZIP file written.
+    /// The ZIP written, or the album folder (the output folder itself when the files have no folder in common).
     pub path: PathBuf,
-    /// The release paths written (below the ZIP's top folder, if any), sorted.
+    /// The files written, below the output folder (for a ZIP: its members, below its top folder), sorted.
     pub written: Vec<String>,
+    /// Files that were there with the same bytes and were left as they were, sorted.
+    pub unchanged: Vec<String>,
     /// What is missing.
     pub missing: Vec<Missing>,
     /// What the user should know: files written under another name, generated cues and tags.
     pub notes: Vec<String>,
+}
+
+/// What a rebuild will write, worked out before anything is fetched or written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    /// The album folder below the output folder (empty: the output folder itself), or the ZIP's name.
+    pub folder: String,
+    /// Whether the album folder is the album's own (where the extras go by default).
+    pub own_folder: bool,
+    /// The files, in the record's order.
+    pub files: Vec<PlannedFile>,
+}
+
+/// One file of a [`Planned`] rebuild.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedFile {
+    /// Its path, as in [`Rebuilt::written`].
+    pub path: String,
+    /// The tracks whose audio it holds.
+    pub tracks: Vec<PcmId>,
+    /// The blob it is a copy of, with its size.
+    pub blob: Option<(BlobHash, u64)>,
+    /// The pictures embedded in it, the cover to embed included.
+    pub pictures: Vec<BlobHash>,
 }
 
 /// One audio file to write.
@@ -187,6 +279,8 @@ struct AudioFile<'r> {
     format: PcmFormat,
     tracks: Vec<&'r Track>,
     tags: TagsFile,
+    /// Embed the cover (the file has no front cover).
+    embed: bool,
 }
 
 /// One file to write.
@@ -197,15 +291,33 @@ enum Content<'r> {
     Cue(Vec<u8>),
 }
 
+/// Where a template puts a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// A track file (disc, track number): where the template puts the track.
+    Track(u32, u32),
+    /// In the album folder at its release path.
+    Release,
+    /// In the album folder, by its file name (an image made by `--layout image`, and its cue).
+    Flat,
+}
+
 struct Item<'r> {
     path: String,
     content: Content<'r>,
+    place: Place,
 }
 
 /// What writing one item gave.
 enum Outcome {
     Written(Vec<Missing>),
     Missing(Vec<Missing>),
+}
+
+/// The cover to embed: its PICTURE fields and bytes.
+struct Cover {
+    picture: Picture,
+    data: Vec<u8>,
 }
 
 fn track_shape(t: &Track) -> TrackShape {
@@ -235,7 +347,7 @@ fn flac_path(path: &str) -> String {
 
 /// `<prefix><name><suffix>` as one path component, `name` mapped by the rules of SPEC §10 and shortened so that
 /// the whole fits in 255 bytes.
-fn component(prefix: &str, name: &str, suffix: &str) -> String {
+pub(crate) fn component(prefix: &str, name: &str, suffix: &str) -> String {
     let mut name = map_name(name);
     let room = 255usize.saturating_sub(prefix.len() + suffix.len());
     if name.len() > room {
@@ -354,13 +466,67 @@ fn fallback_folder(release: &Release) -> String {
     }
 }
 
+/// The release as `opts.zip` writes it: with a container for a ZIP (`<folder>.zip` with the top folder `<folder>`
+/// when it had none), without one for files (in the folder `<folder>`, else the ZIP's top folder, else its name).
+fn as_written(r: &Release, zip: bool) -> Release {
+    let mut r = r.clone();
+    if zip {
+        if r.container.is_none() {
+            let name = if r.folder.is_empty() { fallback_folder(&r) } else { r.folder.clone() };
+            r.container = Some(Container { zip: format!("{name}.zip"), root: Some(name) });
+        }
+    } else if let Some(c) = r.container.take()
+        && r.folder.is_empty()
+    {
+        r.folder = c.root.unwrap_or_else(|| c.zip.strip_suffix(".zip").unwrap_or(&c.zip).to_string());
+    }
+    r
+}
+
+/// What [`plan`] gives.
+struct Plan<'r> {
+    /// The files, at their paths below the output folder (for a ZIP: below its top folder).
+    items: Vec<Item<'r>>,
+    /// The album folder below the output folder, or the ZIP's name.
+    folder: String,
+    own: bool,
+    /// For a ZIP: its top folder with a `/`, or nothing.
+    prefix: String,
+    /// The cover to embed.
+    cover: Option<&'r ReleaseFile>,
+}
+
+fn join(dir: &str, path: &str) -> String {
+    if dir.is_empty() { path.to_string() } else { format!("{dir}/{path}") }
+}
+
 /// The files to write, in the record's order.
 fn plan<'r>(
     release: &'r Release,
     tags: Option<&TagsSnapshot>,
     opts: &Options,
     notes: &mut Vec<String>,
-) -> Result<Vec<Item<'r>>> {
+) -> Result<Plan<'r>> {
+    let chosen = opts.name.is_some()
+        || !opts.tracks.is_empty()
+        || opts.extras != Extras::Auto
+        || !opts.skip.is_empty()
+        || opts.embed_cover;
+    if opts.zip && chosen {
+        return Err(invalid(
+            "a ZIP is written whole, as published: it takes no name template, choice of tracks or extras, or cover \
+             to embed",
+        ));
+    }
+    for &(d, n) in &opts.tracks {
+        if !release.discs.iter().any(|x| x.n == d && x.tracks.iter().any(|t| t.n == n)) {
+            return Err(invalid(format!("the record has no track {n} on disc {d}")));
+        }
+    }
+    if !opts.tracks.is_empty() && opts.layout == Layout::Image {
+        return Err(invalid("--layout image writes whole discs, not a choice of tracks"));
+    }
+    let picked = |d: u32, n: u32| opts.tracks.is_empty() || opts.tracks.contains(&(d, n));
     let by_path: HashMap<&str, &TagsFile> =
         tags.map(|t| t.files.iter().filter_map(|f| Some((f.path.as_deref()?, f))).collect()).unwrap_or_default();
     let by_number: HashMap<(u32, u32), &TagsFile> =
@@ -372,6 +538,27 @@ fn plan<'r>(
             n: None,
             ..(*f).clone()
         })
+    };
+    let correct = |tags: &mut TagsFile, track: Option<&Track>| {
+        if let Some(c) = &opts.corrections {
+            if let Some(f) = track.and_then(|t| c.tracks.get(&t.pcm_id)) {
+                apply_fields(&mut tags.comments, f);
+            }
+            apply_fields(&mut tags.comments, &c.album);
+        }
+    };
+    let cover = if opts.embed_cover { release.files.iter().find(|f| f.role == FileRole::Cover) } else { None };
+    if opts.embed_cover && cover.is_none() {
+        notes.push("the release has no cover file to embed".into());
+    }
+    let embed = |t: &TagsFile| cover.is_some() && !t.pictures.iter().any(|p| p.picture_type == 3);
+    let template = opts.name.as_ref();
+    // Every track of the release as the template places it (the album folder is theirs in common).
+    let mut renders: HashMap<(u32, u32), naming::Rendered> = HashMap::new();
+    let mut render = |disc: u32, t: &Track, comments: &[Vec<u8>], image: bool| {
+        if let Some(tpl) = template {
+            renders.insert((disc, t.n), tpl.render(&naming::track_values(release, disc, t, comments, image)));
+        }
     };
     // Collision keys of every path the record names, for the names made here.
     let mut taken: HashSet<String> = release_paths(release).into_iter().map(collision_key).collect();
@@ -420,21 +607,60 @@ fn plan<'r>(
                 Some(p) => p.to_string(),
                 None => format!("{disc_dir}{}", image_name(&taken, &disc_dir).0),
             };
-            let tags = snapshot(path, disc.n, None).unwrap_or_else(|| {
-                notes.push(format!("{written}: no tags in the snapshot; tags made from the record"));
-                record_tags(release, disc.n, None)
-            });
-            out.push(Item { path: written, content: Content::Audio(AudioFile { format, tracks, tags }) });
+            let snap = snapshot(path, disc.n, None);
+            let from_snapshot = snap.is_some();
+            let mut tags = snap.unwrap_or_else(|| record_tags(release, disc.n, None));
+            correct(&mut tags, None);
+            for t in &tracks {
+                render(disc.n, t, &tags.comments, true);
+            }
+            if opts.tracks.is_empty() {
+                if !from_snapshot {
+                    notes.push(format!("{written}: no tags in the snapshot; tags made from the record"));
+                }
+                let embed = embed(&tags);
+                let content = Content::Audio(AudioFile { format, tracks, tags, embed });
+                out.push(Item { path: written, content, place: Place::Release });
+                continue;
+            }
+            // Tracks chosen from an image: each as a file of its own, with the image's tags and its own title and
+            // number.
+            let dir = split_dir(&written).0.to_string();
+            for t in tracks.into_iter().filter(|t| picked(disc.n, t.n)) {
+                let mut own = tags.clone();
+                own.comments.retain(|c| !TRACK_ONLY.iter().any(|k| comment_key(c) == k.as_bytes()));
+                own.cuesheet = None;
+                let mut fields = BTreeMap::from([("TRACKNUMBER".to_string(), t.n.to_string())]);
+                if let Some(title) = &t.title {
+                    fields.insert("TITLE".into(), title.clone());
+                }
+                apply_fields(&mut own.comments, &fields);
+                if let Some(f) = opts.corrections.as_ref().and_then(|c| c.tracks.get(&t.pcm_id)) {
+                    apply_fields(&mut own.comments, f);
+                }
+                let title = t.title.clone().unwrap_or_else(|| format!("Track {:02}", t.n));
+                let p = format!("{dir}{}", component(&format!("{:02}. ", t.n), &title, ".flac"));
+                notes.push(format!("track {} of the image {written} written as a file of its own", t.n));
+                let embed = embed(&own);
+                let content = Content::Audio(AudioFile { format, tracks: vec![t], tags: own, embed });
+                out.push(Item { path: p, content, place: Place::Track(disc.n, t.n) });
+            }
         } else if layout == Some(DiscLayout::Tracks) && opts.layout == Layout::Image {
             let tracks: Vec<&Track> = disc.tracks.iter().collect();
             check_format(&tracks)?;
+            for t in &tracks {
+                let mut tags = snapshot(t.path.as_deref(), disc.n, Some(t.n))
+                    .unwrap_or_else(|| record_tags(release, disc.n, Some(t)));
+                correct(&mut tags, Some(t));
+                render(disc.n, t, &tags.comments, false);
+            }
             let dir = first.path.as_deref().map_or(disc_dir.clone(), |p| split_dir(p).0.to_string());
             let (name, cue_name) = image_name(&taken, &dir);
             let (image, cue) = (format!("{dir}{name}"), format!("{dir}{cue_name}"));
             taken.insert(collision_key(&image));
             taken.insert(collision_key(&cue));
             let numbered = tracks.iter().find(|t| t.n > 0).unwrap_or(&first);
-            let tags = match snapshot(numbered.path.as_deref(), disc.n, Some(numbered.n)) {
+            let mut tags = match snapshot(numbered.path.as_deref(), disc.n, Some(numbered.n)) {
                 Some(mut t) => {
                     t.comments.retain(|c| !TRACK_ONLY.iter().any(|k| comment_key(c) == k.as_bytes()));
                     apply_fields(&mut t.comments, &BTreeMap::from([("ARTIST".to_string(), release.artist.clone())]));
@@ -450,23 +676,23 @@ fn plan<'r>(
                     record_tags(release, disc.n, None)
                 }
             };
+            correct(&mut tags, None);
             notes.push(format!(
                 "disc {} written as the image {image}, with the cue {cue} made from the tracks' lengths",
                 disc.n
             ));
             let cue_bytes = image_cue(release, &name, &tracks, notes);
-            out.push(Item { path: image, content: Content::Audio(AudioFile { format, tracks, tags }) });
-            out.push(Item { path: cue, content: Content::Cue(cue_bytes) });
+            let embed = embed(&tags);
+            out.push(Item {
+                path: image,
+                content: Content::Audio(AudioFile { format, tracks, tags, embed }),
+                place: Place::Flat,
+            });
+            out.push(Item { path: cue, content: Content::Cue(cue_bytes), place: Place::Flat });
         } else {
             for t in &disc.tracks {
                 let written = match &t.path {
-                    Some(p) => {
-                        let fp = flac_path(p);
-                        if fp != *p {
-                            notes.push(format!("{p} is written as FLAC, as {fp}"));
-                        }
-                        fp
-                    }
+                    Some(p) => flac_path(p),
                     None => {
                         let title = t.title.clone().unwrap_or_else(|| format!("Track {:02}", t.n));
                         let p = format!("{disc_dir}{}", component(&format!("{:02}. ", t.n), &title, ".flac"));
@@ -474,37 +700,147 @@ fn plan<'r>(
                         p
                     }
                 };
-                let mut tags = snapshot(t.path.as_deref(), disc.n, Some(t.n)).unwrap_or_else(|| {
+                let snap = snapshot(t.path.as_deref(), disc.n, Some(t.n));
+                let from_snapshot = snap.is_some();
+                let mut tags = snap.unwrap_or_else(|| record_tags(release, disc.n, Some(t)));
+                correct(&mut tags, Some(t));
+                render(disc.n, t, &tags.comments, false);
+                if !picked(disc.n, t.n) {
+                    continue;
+                }
+                if let Some(p) = &t.path
+                    && written != *p
+                {
+                    notes.push(format!("{p} is written as FLAC, as {written}"));
+                }
+                if !from_snapshot {
                     notes.push(format!("{written}: no tags in the snapshot; tags made from the record"));
-                    record_tags(release, disc.n, Some(t))
-                });
-                if let Some(f) = opts.corrections.as_ref().and_then(|c| c.tracks.get(&t.pcm_id)) {
-                    apply_fields(&mut tags.comments, f);
                 }
                 let format = PcmFormat { rate: t.rate, bits: t.bits, channels: t.channels };
-                out.push(Item { path: written, content: Content::Audio(AudioFile { format, tracks: vec![t], tags }) });
+                let embed = embed(&tags);
+                let content = Content::Audio(AudioFile { format, tracks: vec![t], tags, embed });
+                out.push(Item { path: written, content, place: Place::Track(disc.n, t.n) });
             }
         }
     }
-    if let Some(c) = &opts.corrections {
-        for item in &mut out {
-            if let Content::Audio(a) = &mut item.content {
-                apply_fields(&mut a.tags.comments, &c.album);
+
+    // The album folder: the original folder, or the deepest folder the template puts every track in.
+    let (folder, own) = match template {
+        _ if opts.zip => (release.container.as_ref().map(|c| c.zip.clone()).unwrap_or_default(), true),
+        Some(_) => {
+            let mut common: Option<Vec<(String, bool)>> = None;
+            for r in renders.values() {
+                common = Some(match common {
+                    None => r.folders.clone(),
+                    Some(c) => c
+                        .into_iter()
+                        .zip(&r.folders)
+                        .take_while(|(a, b)| a.0 == b.0)
+                        .map(|(a, b)| (a.0, a.1 && b.1))
+                        .collect(),
+                });
             }
+            let common = common.unwrap_or_default();
+            (common.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join("/"), common.iter().any(|c| c.1))
         }
-    }
+        None => {
+            let folder = if release.folder.is_empty() { fallback_folder(release) } else { release.folder.clone() };
+            check_component(&folder).map_err(|e| invalid(format!("folder: {e}")))?;
+            (folder, true)
+        }
+    };
     for f in &release.files {
         if f.role.pathless() {
             continue;
         }
         let Some(p) = &f.path else { return Err(invalid(format!("a {} file without a path", f.role.name()))) };
-        out.push(Item { path: p.clone(), content: Content::Blob(f.blob, f.size, f.role) });
+        let wanted = match &opts.extras {
+            Extras::Auto => own,
+            Extras::Roles(roles) => roles.contains(&f.role),
+        };
+        if wanted && !opts.skip.iter().any(|s| naming::skip_matches(s, p)) {
+            out.push(Item { path: p.clone(), content: Content::Blob(f.blob, f.size, f.role), place: Place::Release });
+        }
+    }
+    let prefix = match &release.container {
+        Some(c) if opts.zip => {
+            check_component(&c.zip).map_err(|e| invalid(format!("container.zip: {e}")))?;
+            match &c.root {
+                Some(r) => {
+                    check_component(r).map_err(|e| invalid(format!("container.root: {e}")))?;
+                    format!("{r}/")
+                }
+                None => String::new(),
+            }
+        }
+        _ => String::new(),
+    };
+    if !opts.zip {
+        for item in &mut out {
+            item.path = match (template, item.place) {
+                (Some(_), Place::Track(d, n)) => {
+                    let r = &renders[&(d, n)];
+                    let stem = if r.stem.is_empty() { format!("Track {n:02}") } else { r.stem.clone() };
+                    let mut parts: Vec<&str> = r.folders.iter().map(|f| f.0.as_str()).collect();
+                    parts.push(&stem);
+                    format!("{}.flac", parts.join("/"))
+                }
+                (Some(_), Place::Flat) => join(&folder, split_dir(&item.path).1),
+                _ => join(&folder, &item.path),
+            };
+        }
     }
     for item in &out {
-        check_path(&item.path).map_err(|e| invalid(format!("{:?}: {e}", item.path)))?;
+        check_path(&item.path).map_err(|e| match template {
+            Some(t) => invalid(format!("the name template {:?} gives {:?}: {e}", t.as_str(), item.path)),
+            None => invalid(format!("{:?}: {e}", item.path)),
+        })?;
     }
-    check_collisions(out.iter().map(|i| i.path.as_str())).map_err(|e| invalid(e.to_string()))?;
-    Ok(out)
+    if let Err(e) = check_collisions(out.iter().map(|i| i.path.as_str())) {
+        let tracks = |p: &str| out.iter().any(|i| i.path == p && matches!(i.place, Place::Track(..)));
+        return Err(match (&e, template) {
+            (szn_model::paths::PathCollision::Equal(a, b), Some(t)) if tracks(a) && tracks(b) => invalid(format!(
+                "the name template {:?} gives two tracks the same path, {a:?}; add %disc% or %tracknum% to it",
+                t.as_str()
+            )),
+            _ => invalid(e.to_string()),
+        });
+    }
+    Ok(Plan { items: out, folder, own, prefix, cover })
+}
+
+/// Works out what [`rebuild`] will write, before anything is fetched or written.
+pub fn plan_files(release: &Release, tags: Option<&TagsSnapshot>, opts: &Options) -> Result<Planned> {
+    let release = as_written(release, opts.zip);
+    let p = plan(&release, tags, opts, &mut Vec::new())?;
+    let files = p
+        .items
+        .iter()
+        .map(|i| match &i.content {
+            Content::Audio(a) => PlannedFile {
+                path: i.path.clone(),
+                tracks: a.tracks.iter().map(|t| t.pcm_id).collect(),
+                blob: None,
+                pictures: a
+                    .tags
+                    .pictures
+                    .iter()
+                    .map(|p| p.blob)
+                    .chain(p.cover.filter(|_| a.embed).map(|c| c.blob))
+                    .collect(),
+            },
+            Content::Blob(hash, size, _) => PlannedFile {
+                path: i.path.clone(),
+                tracks: Vec::new(),
+                blob: Some((*hash, *size)),
+                pictures: Vec::new(),
+            },
+            Content::Cue(_) => {
+                PlannedFile { path: i.path.clone(), tracks: Vec::new(), blob: None, pictures: Vec::new() }
+            }
+        })
+        .collect();
+    Ok(Planned { folder: p.folder, own_folder: p.own, files })
 }
 
 /// Rebuilds `release` into `out_dir` (see the module documentation). `tags` is the release's tags snapshot, if
@@ -518,124 +854,265 @@ pub fn rebuild(
     out_dir: &Path,
     opts: &Options,
 ) -> Result<Rebuilt> {
+    let release = as_written(release, opts.zip);
     let mut notes = Vec::new();
-    let items = plan(release, tags, opts, &mut notes)?;
-    let (dest, prefix) = match &release.container {
-        Some(c) => {
-            check_component(&c.zip).map_err(|e| invalid(format!("container.zip: {e}")))?;
-            if let Some(r) = &c.root {
-                check_component(r).map_err(|e| invalid(format!("container.root: {e}")))?;
-            }
-            (out_dir.join(&c.zip), c.root.as_ref().map(|r| format!("{r}/")).unwrap_or_default())
-        }
-        None => {
-            let folder = if release.folder.is_empty() { fallback_folder(release) } else { release.folder.clone() };
-            check_component(&folder).map_err(|e| invalid(format!("folder: {e}")))?;
-            (out_dir.join(folder), String::new())
-        }
-    };
-    if !opts.replace && dest.symlink_metadata().is_ok() {
-        return Err(invalid(format!("{} already exists", dest.display())));
-    }
-    fs::create_dir_all(out_dir)?;
-    let work = tempfile::Builder::new().prefix(".szn-rebuild-").tempdir_in(out_dir)?;
-    let zip = release.container.is_some();
-    let tree = work.path().join("tree");
-    fs::create_dir(&tree)?;
-    let staged: Vec<PathBuf> = (0..items.len())
-        .map(|i| if zip { work.path().join(format!("file-{i}")) } else { tree.join(&items[i].path) })
-        .collect();
-
-    // Write every file, longest audio first.
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&i| match &items[i].content {
-        Content::Audio(a) => std::cmp::Reverse(a.tracks.iter().map(|t| t.frames).sum::<u64>() + 1),
-        _ => std::cmp::Reverse(0),
-    });
+    let plan = plan(&release, tags, opts, &mut notes)?;
     let threads = match opts.threads {
         0 => std::thread::available_parallelism().map_or(4, |n| n.get()),
         n => n,
     };
-    let results: Vec<Mutex<Option<Result<Outcome>>>> = items.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(items.len()) {
-            s.spawn(|| {
-                while !failed.load(Ordering::Relaxed) {
-                    let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                    let r = write_item(&items[i], audio, blobs, &staged[i]);
-                    if r.is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                    *results[i].lock().unwrap() = Some(r);
-                }
-            });
-        }
-    });
     let mut missing = Vec::new();
-    let mut written = Vec::new();
-    for (i, r) in results.into_iter().enumerate() {
-        match r.into_inner().unwrap() {
-            Some(Ok(Outcome::Written(m))) => {
-                written.push(i);
-                missing.extend(m);
-            }
-            Some(Ok(Outcome::Missing(m))) => missing.extend(m),
-            Some(Err(e)) => return Err(e),
-            None => return Err(enc("a file was not written")),
+    let mut cover = None;
+    let embedded = plan.items.iter().filter(|i| matches!(&i.content, Content::Audio(a) if a.embed)).count();
+    if let Some(f) = plan.cover.filter(|_| embedded > 0) {
+        let mut data = Vec::new();
+        if blobs.size(&f.blob)?.is_some() && copy_blob(blobs, &f.blob, f.size, &mut data)? {
+            let (width, height) = image::ImageReader::new(io::Cursor::new(&data))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .unwrap_or((0, 0));
+            let mime = tags::sniff_mime(&data).to_string();
+            let picture =
+                Picture { picture_type: 3, mime, desc: Vec::new(), width, height, depth: 0, colors: 0, blob: f.blob };
+            cover = Some(Cover { picture, data });
+            notes.push(format!(
+                "the cover {} embedded in {embedded} audio files that had none",
+                f.path.as_deref().unwrap_or("")
+            ));
+        } else {
+            missing.push(Missing { path: f.path.clone().unwrap_or_default(), what: "cover to embed".into() });
         }
     }
+    let ctx = Writer { analyzer, audio, blobs, cover: cover.as_ref(), threads, replace: opts.replace };
+    let mut r = if opts.zip { ctx.zip(&plan, out_dir)? } else { ctx.tree(&plan, out_dir)? };
+    r.missing.splice(0..0, missing);
+    r.notes.splice(0..0, notes);
+    Ok(r)
+}
 
-    // Check the audio as written, then put everything in place.
-    let out_zip = work.path().join("out.zip");
-    let audio_written: Vec<(FileRef, &Item)> = written
-        .iter()
-        .filter(|&&i| matches!(items[i].content, Content::Audio(_)))
-        .map(|&i| {
-            let file = if zip {
-                let raw_name = format!("{prefix}{}", items[i].path).into_bytes();
-                FileRef::ZipMember { zip: out_zip.clone(), raw_name }
-            } else {
-                FileRef::Path(staged[i].clone())
-            };
-            (file, &items[i])
-        })
-        .collect();
-    let built = if zip {
+struct Writer<'a> {
+    analyzer: &'a Analyzer,
+    audio: &'a dyn TrackAudio,
+    blobs: &'a dyn BlobStore,
+    cover: Option<&'a Cover>,
+    threads: usize,
+    replace: bool,
+}
+
+impl Writer<'_> {
+    /// Writes each item that has a staging path, longest audio first: the items written, and what is missing.
+    fn write_all(&self, items: &[Item], staged: &[Option<PathBuf>]) -> Result<(Vec<usize>, Vec<Missing>)> {
+        let mut order: Vec<usize> = (0..items.len()).filter(|&i| staged[i].is_some()).collect();
+        order.sort_by_key(|&i| match &items[i].content {
+            Content::Audio(a) => std::cmp::Reverse(a.tracks.iter().map(|t| t.frames).sum::<u64>() + 1),
+            _ => std::cmp::Reverse(0),
+        });
+        let results: Vec<Mutex<Option<Result<Outcome>>>> = items.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..self.threads.min(order.len()) {
+                s.spawn(|| {
+                    while !failed.load(Ordering::Relaxed) {
+                        let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                        let dest = staged[i].as_deref().expect("staged");
+                        let r = write_item(&items[i], self.audio, self.blobs, self.cover, dest);
+                        if r.is_err() {
+                            failed.store(true, Ordering::Relaxed);
+                        }
+                        *results[i].lock().unwrap() = Some(r);
+                    }
+                });
+            }
+        });
+        let mut missing = Vec::new();
+        let mut written = Vec::new();
+        for i in order {
+            match results[i].lock().unwrap().take() {
+                Some(Ok(Outcome::Written(m))) => {
+                    written.push(i);
+                    missing.extend(m);
+                }
+                Some(Ok(Outcome::Missing(m))) => missing.extend(m),
+                Some(Err(e)) => return Err(e),
+                None => return Err(enc("a file was not written")),
+            }
+        }
+        written.sort();
+        missing.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((written, missing))
+    }
+
+    /// Writes the release as one ZIP, built in a hidden folder beside it and then moved into place.
+    fn zip(&self, plan: &Plan, out_dir: &Path) -> Result<Rebuilt> {
+        let dest = out_dir.join(&plan.folder);
+        if dest.is_dir() {
+            return Err(invalid(format!("{} is a folder", dest.display())));
+        }
+        fs::create_dir_all(out_dir)?;
+        let work = tempfile::Builder::new().prefix(".szn-rebuild-").tempdir_in(out_dir)?;
+        let staged: Vec<Option<PathBuf>> =
+            (0..plan.items.len()).map(|i| Some(work.path().join(format!("file-{i}")))).collect();
+        let (written, missing) = self.write_all(&plan.items, &staged)?;
+        let out_zip = work.path().join("out.zip");
         let entries: Vec<(String, &Path, bool)> = written
             .iter()
             .map(|&i| {
-                let deflate = match &items[i].content {
+                let deflate = match &plan.items[i].content {
                     Content::Audio(_) => false,
                     Content::Cue(_) => true,
                     Content::Blob(_, _, role) => {
                         matches!(role, FileRole::Log | FileRole::Cue | FileRole::Playlist | FileRole::Other)
                     }
                 };
-                (items[i].path.clone(), staged[i].as_path(), deflate)
+                (plan.items[i].path.clone(), staged[i].as_deref().expect("staged"), deflate)
             })
             .collect();
-        write_zip(&out_zip, &prefix, &entries)?;
-        out_zip.clone()
-    } else {
-        tree.clone()
-    };
-    verify(analyzer, &audio_written, threads)?;
-    if dest.symlink_metadata().is_ok() {
-        // opts.replace: the old one goes into the work folder, which is deleted on return.
-        let old = work.path().join("old");
-        fs::rename(&dest, &old)?;
-        if let Err(e) = fs::rename(&built, &dest) {
-            let _ = fs::rename(&old, &dest);
-            return Err(e.into());
+        write_zip(&out_zip, &plan.prefix, &entries)?;
+        let audio: Vec<(FileRef, &Item)> = written
+            .iter()
+            .filter(|&&i| matches!(plan.items[i].content, Content::Audio(_)))
+            .map(|&i| {
+                let raw_name = format!("{}{}", plan.prefix, plan.items[i].path).into_bytes();
+                (FileRef::ZipMember { zip: out_zip.clone(), raw_name }, &plan.items[i])
+            })
+            .collect();
+        verify(self.analyzer, &audio, self.threads)?;
+        let mut written: Vec<String> = written.into_iter().map(|i| plan.items[i].path.clone()).collect();
+        written.sort();
+        let mut unchanged = Vec::new();
+        if dest.symlink_metadata().is_ok() {
+            if same_bytes(&out_zip, &dest)? {
+                unchanged = std::mem::take(&mut written);
+            } else if !self.replace {
+                return Err(invalid(format!("{} exists with other bytes; --replace replaces it", dest.display())));
+            } else {
+                fs::rename(&out_zip, &dest)?;
+            }
+        } else {
+            fs::rename(&out_zip, &dest)?;
         }
-    } else {
-        fs::rename(&built, &dest)?;
+        Ok(Rebuilt { path: dest, written, unchanged, missing, notes: Vec::new() })
     }
-    let mut written: Vec<String> = written.into_iter().map(|i| items[i].path.clone()).collect();
-    written.sort();
-    Ok(Rebuilt { path: dest, written, missing, notes })
+
+    /// Writes the files below `out_dir`, each to a hidden name beside it, then (once every file is written and the
+    /// audio checked) renamed into place. A file there with the same bytes is left as it is; one with other bytes
+    /// is an error unless replacing.
+    fn tree(&self, plan: &Plan, out_dir: &Path) -> Result<Rebuilt> {
+        let items = &plan.items;
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let tag = format!("{:x}", (nonce as u64) ^ u64::from(std::process::id()));
+        let mut made = Vec::new();
+        let mut staged: Vec<Option<PathBuf>> = Vec::with_capacity(items.len());
+        let mut unchanged = Vec::new();
+        let result = (|| -> Result<Rebuilt> {
+            let mut differ = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let dest = out_dir.join(&item.path);
+                match fs::symlink_metadata(&dest) {
+                    Ok(m) if m.is_dir() => return Err(invalid(format!("{} is a folder", dest.display()))),
+                    Ok(_) => {
+                        if let Content::Blob(hash, ..) = &item.content {
+                            if file_hash(&dest)? == hash.0 {
+                                unchanged.push(item.path.clone());
+                                staged.push(None);
+                                continue;
+                            } else if !self.replace {
+                                differ.push(item.path.clone());
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let dir = dest.parent().expect("below out_dir");
+                make_dirs(dir, &mut made)?;
+                staged.push(Some(dir.join(format!(".szn-{tag}-{i}.part"))));
+            }
+            if !differ.is_empty() {
+                return Err(differ_error(&differ));
+            }
+            let (written, missing) = self.write_all(items, &staged)?;
+            let audio: Vec<(FileRef, &Item)> = written
+                .iter()
+                .filter(|&&i| matches!(items[i].content, Content::Audio(_)))
+                .map(|&i| (FileRef::Path(staged[i].clone().expect("staged")), &items[i]))
+                .collect();
+            verify(self.analyzer, &audio, self.threads)?;
+            let mut place = Vec::new();
+            for &i in &written {
+                let (tmp, dest) = (staged[i].as_deref().expect("staged"), out_dir.join(&items[i].path));
+                if dest.symlink_metadata().is_ok() {
+                    if same_bytes(tmp, &dest)? {
+                        fs::remove_file(tmp)?;
+                        unchanged.push(items[i].path.clone());
+                        continue;
+                    }
+                    if !self.replace {
+                        differ.push(items[i].path.clone());
+                    }
+                }
+                place.push(i);
+            }
+            if !differ.is_empty() {
+                return Err(differ_error(&differ));
+            }
+            for &i in &place {
+                fs::rename(staged[i].as_deref().expect("staged"), out_dir.join(&items[i].path))?;
+            }
+            let mut written: Vec<String> = place.iter().map(|&i| items[i].path.clone()).collect();
+            written.sort();
+            unchanged.sort();
+            let path = if plan.folder.is_empty() { out_dir.to_path_buf() } else { out_dir.join(&plan.folder) };
+            Ok(Rebuilt { path, written, unchanged: std::mem::take(&mut unchanged), missing, notes: Vec::new() })
+        })();
+        // Hidden files left (after an error, or of files not placed) and folders made here and left empty go.
+        for p in staged.iter().flatten() {
+            let _ = fs::remove_file(p);
+        }
+        for d in made.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+        result
+    }
+}
+
+fn differ_error(paths: &[String]) -> Error {
+    let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
+    let more = if paths.len() > 5 { format!(" and {} more", paths.len() - 5) } else { String::new() };
+    invalid(format!("these files exist with other bytes: {}{more}; --replace replaces them", shown.join(", ")))
+}
+
+/// Creates `dir` and the folders above it that do not exist, noting each one made (outermost first).
+fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
+    if dir.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        make_dirs(parent, made)?;
+    }
+    match fs::create_dir(dir) {
+        Ok(()) => made.push(dir.to_path_buf()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// The BLAKE3 hash of a file.
+fn file_hash(path: &Path) -> Result<[u8; 32]> {
+    let mut h = blake3::Hasher::new();
+    io::copy(&mut File::open(path)?, &mut h)?;
+    Ok(*h.finalize().as_bytes())
+}
+
+/// Whether two files hold the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    Ok(file_hash(a)? == file_hash(b)?)
 }
 
 fn create(dest: &Path) -> Result<BufWriter<File>> {
@@ -650,9 +1127,15 @@ fn finish(w: BufWriter<File>) -> Result<()> {
     Ok(())
 }
 
-fn write_item(item: &Item, audio: &dyn TrackAudio, blobs: &dyn BlobStore, dest: &Path) -> Result<Outcome> {
+fn write_item(
+    item: &Item,
+    audio: &dyn TrackAudio,
+    blobs: &dyn BlobStore,
+    cover: Option<&Cover>,
+    dest: &Path,
+) -> Result<Outcome> {
     match &item.content {
-        Content::Audio(a) => write_audio(&item.path, a, audio, blobs, dest),
+        Content::Audio(a) => write_audio(&item.path, a, audio, blobs, cover.filter(|_| a.embed), dest),
         Content::Blob(hash, size, role) => {
             let what = || vec![Missing { path: item.path.clone(), what: role.name().to_string() }];
             if blobs.size(hash)?.is_none() {
@@ -710,12 +1193,13 @@ fn from_io(e: io::Error) -> Error {
     }
 }
 
-/// Writes one audio file.
+/// Writes one audio file, with `cover` as its first picture when given.
 fn write_audio(
     path: &str,
     a: &AudioFile,
     audio: &dyn TrackAudio,
     blobs: &dyn BlobStore,
+    cover: Option<&Cover>,
     dest: &Path,
 ) -> Result<Outcome> {
     let mut readers = Vec::with_capacity(a.tracks.len());
@@ -741,6 +1225,10 @@ fn write_audio(
             }
             _ => missing.push(Missing { path: path.to_string(), what: format!("picture {i}") }),
         }
+    }
+    if let Some(c) = cover {
+        kept.insert(0, c.picture.clone());
+        data.insert(0, c.data.clone());
     }
     file_tags.pictures = kept;
     let blocks = tags::to_flac_blocks(&file_tags, &data)?;
@@ -1128,10 +1616,12 @@ mod tests {
         all.extend(tracks.iter().map(|t| t.path.clone().unwrap()));
         all.sort();
 
+        let in_folder = |v: &[String]| v.iter().map(|p| format!("Artist - Album/{p}")).collect::<Vec<_>>();
+
         // A folder.
         let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("folder"), &Options::default()).unwrap();
         assert_eq!(r.path, out.path().join("folder/Artist - Album"));
-        assert_eq!((&r.written, &r.missing, &r.notes), (&all, &vec![], &vec![]));
+        assert_eq!((&r.written, &r.missing, &r.notes), (&in_folder(&all), &vec![], &vec![]));
         assert_eq!(entries(&out.path().join("folder")), ["Artist - Album"]);
         for (p, b) in &blob_bytes {
             assert_eq!(&fs::read(r.path.join(p)).unwrap(), b, "{p}");
@@ -1144,11 +1634,12 @@ mod tests {
             assert_eq!(got.pictures, if t.n == 1 { vec![pic_data.clone()] } else { vec![] });
         }
 
-        // A ZIP with a top folder, and one without.
+        // A ZIP with a top folder, and one without; written again, it is unchanged.
+        let zip = Options { zip: true, ..Options::default() };
         for root in [Some("Top"), None] {
             rel.container = Some(Container { zip: "Album.zip".into(), root: root.map(Into::into) });
             let dir = out.path().join(format!("zip-{}", root.is_some()));
-            let r = node.rebuild(&rel, Some(&snapshot), &dir, &Options::default()).unwrap();
+            let r = node.rebuild(&rel, Some(&snapshot), &dir, &zip).unwrap();
             assert_eq!(r.path, dir.join("Album.zip"));
             assert_eq!(entries(&dir), ["Album.zip"]);
             assert_eq!(r.written, all);
@@ -1174,16 +1665,27 @@ mod tests {
                     assert_eq!(node.pcm_ids(&f, &[t.frames]), [t.pcm_id]);
                 }
             }
+            let again = node.rebuild(&rel, Some(&snapshot), &dir, &zip).unwrap();
+            assert_eq!((again.written.len(), &again.unchanged), (0, &all));
+            assert_eq!(entries(&dir), ["Album.zip"]);
         }
 
-        // The image layout.
+        // A release from a ZIP, as a folder (by default): the record's folder, without the ZIP's top folder.
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("unzipped"), &Options::default()).unwrap();
+        assert_eq!(r.written, in_folder(&all));
+        // A folder release as a ZIP: `<folder>.zip`, with the top folder `<folder>`.
         rel.container = None;
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("zipped"), &zip).unwrap();
+        assert_eq!(r.path, out.path().join("zipped/Artist - Album.zip"));
+        assert!(read_zip(&r.path).iter().any(|m| m.0 == "Artist - Album/Album.log"));
+
+        // The image layout.
         let opts = Options { layout: Layout::Image, ..Options::default() };
         let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("image"), &opts).unwrap();
         let mut expect: Vec<String> = blob_bytes.keys().cloned().collect();
         expect.extend(["Artist - Album.flac".to_string(), "Artist - Album.cue".to_string()]);
         expect.sort();
-        assert_eq!(r.written, expect);
+        assert_eq!(r.written, in_folder(&expect));
         let image = FileRef::Path(r.path.join("Artist - Album.flac"));
         let whole = TrackSlice { start: 0, end: None, cd: true, ar_position: None };
         let facts = node.analyzer.analyze(&image, &[whole]).unwrap();
@@ -1221,11 +1723,26 @@ mod tests {
         let rel = release(vec![cd_disc(1, tracks.clone(), DiscLayout::Tracks)], files, None);
         let out = tempfile::tempdir().unwrap();
         let r = node.rebuild(&rel, None, &out.path().join("tracks"), &Options::default()).unwrap();
-        assert_eq!(r.written, ["00 - HTOA.flac", "01 - One.flac", "02 - Two.flac", "Artist - Album.cue"]);
+        assert_eq!(
+            r.written,
+            [
+                "Artist - Album/00 - HTOA.flac",
+                "Artist - Album/01 - One.flac",
+                "Artist - Album/02 - Two.flac",
+                "Artist - Album/Artist - Album.cue"
+            ]
+        );
         assert_eq!(r.notes.len(), 3, "{:?}", r.notes);
         let opts = Options { layout: Layout::Image, threads: 1, ..Options::default() };
         let r = node.rebuild(&rel, None, &out.path().join("image"), &opts).unwrap();
-        assert_eq!(r.written, ["Artist - Album (image 1).cue", "Artist - Album (image 1).flac", "Artist - Album.cue"]);
+        assert_eq!(
+            r.written,
+            [
+                "Artist - Album/Artist - Album (image 1).cue",
+                "Artist - Album/Artist - Album (image 1).flac",
+                "Artist - Album/Artist - Album.cue"
+            ]
+        );
         let cue = fs::read_to_string(r.path.join("Artist - Album (image 1).cue")).unwrap();
         assert!(cue.contains("FILE \"Artist - Album (image 1).flac\" WAVE\r\n"), "{cue}");
         assert!(
@@ -1287,8 +1804,9 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let r = node.rebuild(&rel, Some(&snapshot), out.path(), &opts).unwrap();
         assert_eq!(r.path, out.path().join("Artist - Album [CAT-1]"));
-        assert_eq!(r.written, ["01. A／B： c？.flac", "02 - two.flac"]);
-        let missing = |path: &str, what: &str| Missing { path: path.into(), what: what.into() };
+        assert_eq!(r.written, ["Artist - Album [CAT-1]/01. A／B： c？.flac", "Artist - Album [CAT-1]/02 - two.flac"]);
+        let missing =
+            |path: &str, what: &str| Missing { path: format!("Artist - Album [CAT-1]/{path}"), what: what.into() };
         assert_eq!(
             r.missing,
             [
@@ -1331,6 +1849,205 @@ mod tests {
         assert!(got.pictures.is_empty());
     }
 
+    /// A two-disc release with extras, for the name templates and choices of files.
+    fn two_discs(node: &Node) -> (Release, TagsSnapshot, Vec<u8>) {
+        let tracks: Vec<(u32, Track)> =
+            [(1, 1, "CD1/01 - One.flac"), (1, 2, "CD1/02 - Two.flac"), (2, 1, "CD2/01.flac")]
+                .iter()
+                .map(|&(d, n, p)| {
+                    (d, node.track(n, CD, &noise(3000 + 100 * n as usize, CD, d * 10 + n), Some(p), true))
+                })
+                .collect();
+        let disc =
+            |d: u32| cd_disc(d, tracks.iter().filter(|t| t.0 == d).map(|t| t.1.clone()).collect(), DiscLayout::Tracks);
+        let mut png = Vec::new();
+        image::RgbImage::new(3, 2).write_to(&mut io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let own_picture = Picture {
+            picture_type: 3,
+            mime: "image/jpeg".into(),
+            desc: Vec::new(),
+            width: 0,
+            height: 0,
+            depth: 0,
+            colors: 0,
+            blob: node.blobs.put(b"the track's own picture").unwrap(),
+        };
+        let files = vec![
+            node.file("CD1/Album.log", FileRole::Log, b"log"),
+            node.file("Album.m3u", FileRole::Playlist, b"m3u"),
+            node.file("Scans/Front.png", FileRole::Cover, &png),
+            node.file("Scans/Back.jpg", FileRole::Scan, b"back"),
+        ];
+        let rel = release(vec![disc(1), disc(2)], files, None);
+        let snapshot = TagsSnapshot {
+            v: 1,
+            files: tracks
+                .iter()
+                .map(|(d, t)| tags_of(t, ((*d, t.n) == (1, 1)).then_some(&own_picture), false))
+                .collect(),
+        };
+        (rel, snapshot, png)
+    }
+
+    /// Name templates: `[...]`, the album folder and the extras that go in it, chosen tracks, and collisions.
+    #[test]
+    fn templates_and_choices() {
+        let node = Node::new();
+        let (rel, snapshot, _) = two_discs(&node);
+        let out = tempfile::tempdir().unwrap();
+        let tpl = |t: &str| Some(Template::parse(t).unwrap());
+        let album = "[%label%/]%albumartist% - %album%/[%disc%-]%tracknum%. %track%";
+
+        // A whole release: no label, so no folder for it; the extras in the album folder.
+        let opts = Options { name: tpl(album), ..Options::default() };
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("a"), &opts).unwrap();
+        assert_eq!(r.path, out.path().join("a/Artist - Album"));
+        let mut expect = vec![
+            "Artist - Album/1-01. Track 1.flac",
+            "Artist - Album/1-02. Track 2.flac",
+            "Artist - Album/2-01. Track 1.flac",
+            "Artist - Album/CD1/Album.log",
+            "Artist - Album/Album.m3u",
+            "Artist - Album/Scans/Front.png",
+            "Artist - Album/Scans/Back.jpg",
+        ];
+        expect.sort();
+        assert_eq!(r.written, expect);
+        let f = FileRef::Path(r.path.join("2-01. Track 1.flac"));
+        assert_eq!(node.pcm_ids(&f, &[rel.discs[1].tracks[0].frames]), [rel.discs[1].tracks[0].pcm_id]);
+        let planned = plan_files(&rel, Some(&snapshot), &opts).unwrap();
+        assert_eq!((planned.folder.as_str(), planned.own_folder, planned.files.len()), ("Artist - Album", true, 7));
+
+        // One track, then another into the same folder: the extras come with the first and are left as they are.
+        let one = Options { name: tpl(album), tracks: vec![(1, 2)], ..Options::default() };
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("b"), &one).unwrap();
+        assert_eq!(r.path, out.path().join("b/Artist - Album"));
+        assert_eq!(r.written.len(), 5);
+        assert!(r.written.contains(&"Artist - Album/1-02. Track 2.flac".to_string()));
+        let two = Options { tracks: vec![(2, 1)], ..one };
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("b"), &two).unwrap();
+        assert_eq!(r.written, ["Artist - Album/2-01. Track 1.flac"]);
+        assert_eq!(r.unchanged.len(), 4);
+        assert_eq!(
+            entries(&out.path().join("b/Artist - Album")),
+            [
+                "1-02. Track 1.flac".replace("Track 1", "Track 2"),
+                "2-01. Track 1.flac".into(),
+                "Album.m3u".into(),
+                "CD1".into(),
+                "Scans".into()
+            ]
+        );
+
+        // A fixed folder is not the album's own: no extras unless asked for.
+        let fixed = Options { name: tpl("some folder/%artist% - %track%"), tracks: vec![(1, 2)], ..Options::default() };
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("c"), &fixed).unwrap();
+        assert_eq!(
+            (r.path.clone(), r.written.clone()),
+            (out.path().join("c/some folder"), vec!["some folder/Someone - Track 2.flac".to_string()])
+        );
+        assert!(!plan_files(&rel, Some(&snapshot), &fixed).unwrap().own_folder);
+        let asked = Options { extras: Extras::Roles(vec![FileRole::Log]), ..fixed };
+        let r = node.rebuild(&rel, Some(&snapshot), &out.path().join("d"), &asked).unwrap();
+        assert_eq!(r.written, ["some folder/CD1/Album.log", "some folder/Someone - Track 2.flac"]);
+
+        // Extras by kind, none, and --skip, in the original layout.
+        let pick = |extras: Extras, skip: &[&str]| {
+            let opts = Options { extras, skip: skip.iter().map(|s| s.to_string()).collect(), ..Options::default() };
+            let p = plan_files(&rel, Some(&snapshot), &opts).unwrap();
+            p.files.into_iter().filter(|f| f.blob.is_some()).map(|f| f.path).collect::<Vec<_>>()
+        };
+        assert_eq!(pick(Extras::Auto, &[]).len(), 4);
+        assert!(pick(Extras::Roles(Vec::new()), &[]).is_empty());
+        assert_eq!(
+            pick(Extras::Roles(vec![FileRole::Log, FileRole::Cover]), &["Scans/*"]),
+            ["Artist - Album/CD1/Album.log"]
+        );
+        assert_eq!(pick(Extras::Auto, &["scans", "*.M3U"]), ["Artist - Album/CD1/Album.log"]);
+
+        // Two tracks at one path, and a path the rules refuse: nothing is written.
+        let long = format!("{0}/{0}/{0}/{0}/{0}/%disc%%tracknum%", "x".repeat(250));
+        for (t, says) in [("%album%/%track%", "add %disc% or %tracknum%"), (long.as_str(), "the name template")] {
+            let opts = Options { name: tpl(t), ..Options::default() };
+            match node.rebuild(&rel, Some(&snapshot), &out.path().join("e"), &opts) {
+                Err(Error::Invalid(e)) => assert!(e.contains(says), "{e}"),
+                r => panic!("{t}: {r:?}"),
+            }
+        }
+        assert!(!out.path().join("e").exists());
+    }
+
+    #[test]
+    fn extras_kinds() {
+        assert_eq!(Extras::parse("auto"), Ok(Extras::Auto));
+        assert_eq!(Extras::parse(""), Ok(Extras::Auto));
+        assert_eq!(Extras::parse("None"), Ok(Extras::Roles(Vec::new())));
+        assert_eq!(Extras::parse("all"), Ok(Extras::Roles(EXTRA_ROLES.to_vec())));
+        assert_eq!(Extras::parse("log, Scans,log"), Ok(Extras::Roles(vec![FileRole::Log, FileRole::Scan])));
+        assert!(Extras::parse("log,tags").unwrap_err().contains("\"tags\""));
+        assert!(Extras::parse("log,").is_err());
+    }
+
+    /// The cover embedded in the tracks without a front cover of their own.
+    #[test]
+    fn embed_cover() {
+        let node = Node::new();
+        let (rel, snapshot, png) = two_discs(&node);
+        let out = tempfile::tempdir().unwrap();
+        let opts = Options { embed_cover: true, extras: Extras::Roles(Vec::new()), ..Options::default() };
+        let cover = rel.files[2].blob;
+        let planned = plan_files(&rel, Some(&snapshot), &opts).unwrap();
+        let pictures: Vec<usize> = planned.files.iter().map(|f| f.pictures.len()).collect();
+        assert_eq!(pictures, [1, 1, 1]);
+        assert_eq!(planned.files[1].pictures, [cover]);
+        assert_ne!(planned.files[0].pictures, [cover]);
+        let r = node.rebuild(&rel, Some(&snapshot), out.path(), &opts).unwrap();
+        assert_eq!(r.written.len(), 3);
+        assert!(r.notes.iter().any(|n| n.contains("embedded in 2 audio files")), "{:?}", r.notes);
+        let got = read_tags(&node.analyzer, &FileRef::Path(r.path.join("CD1/02 - Two.flac"))).unwrap();
+        assert_eq!(got.pictures, [png]);
+        let p = &got.file.pictures[0];
+        assert_eq!((p.picture_type, p.mime.as_str(), p.width, p.height), (3, "image/png", 3, 2));
+        let got = read_tags(&node.analyzer, &FileRef::Path(r.path.join("CD1/01 - One.flac"))).unwrap();
+        assert_eq!(got.pictures, [b"the track's own picture".to_vec()]);
+
+        // The cover's blob missing.
+        let mut lost = rel.clone();
+        lost.files[2].blob = BlobHash([5; 32]);
+        let r = node.rebuild(&lost, Some(&snapshot), &out.path().join("lost"), &opts).unwrap();
+        assert_eq!(r.missing, [Missing { path: "Scans/Front.png".into(), what: "cover to embed".into() }]);
+        let got = read_tags(&node.analyzer, &FileRef::Path(r.path.join("CD1/02 - Two.flac"))).unwrap();
+        assert!(got.pictures.is_empty());
+    }
+
+    /// An image disc: whole in the album folder with a template, or chosen tracks as files of their own.
+    #[test]
+    fn image_disc_tracks() {
+        let node = Node::new();
+        let tracks: Vec<Track> = (1..=3)
+            .map(|n| node.track(n, CD, &noise(588 * (4 + n as usize), CD, n), Some("Image.flac"), true))
+            .collect();
+        let rel = release(vec![cd_disc(1, tracks.clone(), DiscLayout::Image)], Vec::new(), None);
+        let out = tempfile::tempdir().unwrap();
+        let opts = Options { name: Some(Template::parse("%album%/%tracknum% %track%").unwrap()), ..Options::default() };
+        let r = node.rebuild(&rel, None, &out.path().join("a"), &opts).unwrap();
+        assert_eq!(r.written, ["Album/Image.flac"]);
+        let frames: Vec<u64> = tracks.iter().map(|t| t.frames).collect();
+        let ids: Vec<PcmId> = tracks.iter().map(|t| t.pcm_id).collect();
+        assert_eq!(node.pcm_ids(&FileRef::Path(r.path.join("Image.flac")), &frames), ids);
+
+        let opts = Options { tracks: vec![(1, 2)], ..Options::default() };
+        let r = node.rebuild(&rel, None, &out.path().join("b"), &opts).unwrap();
+        assert_eq!(r.written, ["Artist - Album/02. Track 2.flac"]);
+        let f = FileRef::Path(r.path.join("02. Track 2.flac"));
+        assert_eq!(node.pcm_ids(&f, &[tracks[1].frames]), [tracks[1].pcm_id]);
+        let got = read_tags(&node.analyzer, &f).unwrap().file.comments;
+        assert!(got.contains(&b"TITLE=Track 2".to_vec()) && got.contains(&b"TRACKNUMBER=2".to_vec()), "{got:?}");
+        assert!(r.notes.iter().any(|n| n.contains("track 2 of the image")), "{:?}", r.notes);
+        let image = Options { layout: Layout::Image, ..opts };
+        assert!(matches!(node.rebuild(&rel, None, &out.path().join("c"), &image), Err(Error::Invalid(_))));
+    }
+
     /// Refused records and destinations, a replaced destination, and bad audio: nothing is left behind.
     #[test]
     fn refusals() {
@@ -1340,13 +2057,34 @@ mod tests {
         let out = tempfile::tempdir().unwrap();
         let invalid = |r: Result<Rebuilt>| matches!(r, Err(Error::Invalid(_)));
 
-        // An existing destination, refused, then replaced.
+        // An existing folder is written into; an existing file with other bytes is refused, then replaced; one with
+        // the same bytes is left as it is.
         fs::create_dir(out.path().join("Artist - Album")).unwrap();
         fs::write(out.path().join("Artist - Album/old"), b"x").unwrap();
-        assert!(invalid(node.rebuild(&rel, None, out.path(), &Options::default())));
+        fs::write(out.path().join("Artist - Album/01.flac"), b"other").unwrap();
+        let e = node.rebuild(&rel, None, out.path(), &Options::default()).unwrap_err();
+        assert!(e.to_string().contains("Artist - Album/01.flac"), "{e}");
+        assert_eq!(entries(&out.path().join("Artist - Album")), ["01.flac", "old"]);
+        assert_eq!(fs::read(out.path().join("Artist - Album/01.flac")).unwrap(), b"other");
         let r = node.rebuild(&rel, None, out.path(), &Options { replace: true, ..Options::default() }).unwrap();
-        assert_eq!(entries(&r.path), ["01.flac"]);
+        assert_eq!((&r.written, r.unchanged.len()), (&vec!["Artist - Album/01.flac".to_string()], 0));
+        assert_eq!(entries(&r.path), ["01.flac", "old"]);
+        let r = node.rebuild(&rel, None, out.path(), &Options::default()).unwrap();
+        assert_eq!((r.written.len(), &r.unchanged), (0, &vec!["Artist - Album/01.flac".to_string()]));
         assert_eq!(entries(out.path()), ["Artist - Album"]);
+        assert_eq!(entries(&r.path), ["01.flac", "old"]);
+        // A ZIP takes no choice of files or names.
+        for opts in [
+            Options { zip: true, tracks: vec![(1, 1)], ..Options::default() },
+            Options { zip: true, name: Some(Template::parse("%track%").unwrap()), ..Options::default() },
+            Options { zip: true, extras: Extras::Roles(Vec::new()), ..Options::default() },
+        ] {
+            assert!(invalid(node.rebuild(&rel, None, &out.path().join("z"), &opts)));
+        }
+        // Tracks the record does not have.
+        let opts = Options { tracks: vec![(1, 2)], ..Options::default() };
+        assert!(invalid(node.rebuild(&rel, None, &out.path().join("z"), &opts)));
+        assert!(!out.path().join("z").exists());
 
         // Paths the rules refuse.
         for (a, b) in [("../01.flac", "x"), ("a.flac", "A.FLAC"), ("a.flac", "a.flac/b"), ("a:b.flac", "x")] {
@@ -1373,7 +2111,7 @@ mod tests {
             let dir = out.path().join("bad audio");
             let r = rebuild(&node.analyzer, &rel, None, &src, &node.blobs, &dir, &Options::default());
             assert!(matches!(r, Err(Error::Verify(_))), "{r:?}");
-            assert!(entries(&dir).is_empty());
+            assert!(!dir.exists());
         }
 
         // A source missing a piece: the audio is missing, the rest written.
@@ -1384,6 +2122,6 @@ mod tests {
             rebuild(&node.analyzer, &rel, None, &src, &node.blobs, &out.path().join("partial"), &Options::default())
                 .unwrap();
         assert!(r.written.is_empty());
-        assert_eq!(r.missing, [Missing { path: "01.flac".into(), what: "audio of track 1".into() }]);
+        assert_eq!(r.missing, [Missing { path: "Artist - Album/01.flac".into(), what: "audio of track 1".into() }]);
     }
 }

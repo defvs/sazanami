@@ -239,7 +239,8 @@ fn sample_rebuilds() {
 
         // As a ZIP.
         let t1 = Instant::now();
-        let r = rebuild(&analyzer, &release, Some(&snapshot), &src, &blobs, &out, &Options::default()).unwrap();
+        let zip_opts = Options { zip: true, ..Options::default() };
+        let r = rebuild(&analyzer, &release, Some(&snapshot), &src, &blobs, &out, &zip_opts).unwrap();
         let zip_secs = t1.elapsed().as_secs_f64();
         assert!(r.missing.is_empty() && r.notes.is_empty(), "{name}: {:?} {:?}", r.missing, r.notes);
         let size = std::fs::metadata(&r.path).unwrap().len();
@@ -272,9 +273,8 @@ fn sample_rebuilds() {
         );
         std::fs::remove_dir_all(&out).unwrap();
 
-        // As a folder, for the smaller releases.
+        // As a folder (the default, also for a release from a ZIP), for the smaller releases.
         if std::fs::metadata(zip).unwrap().len() < 200 << 20 {
-            release.container = None;
             let t2 = Instant::now();
             let r = rebuild(&analyzer, &release, Some(&snapshot), &src, &blobs, &out, &Options::default()).unwrap();
             assert_eq!(r.path, out.join(&release.folder));
@@ -317,7 +317,7 @@ fn sample_rebuilds() {
             let t3 = Instant::now();
             let r = rebuild(&analyzer, &release, Some(&snapshot), &src, &blobs, &out, &opts).unwrap();
             let image = r.written.iter().find(|p| p.ends_with(".flac")).unwrap();
-            let cue = std::fs::read_to_string(r.path.join(image.replace(".flac", ".cue"))).unwrap();
+            let cue = std::fs::read_to_string(out.join(image.replace(".flac", ".cue"))).unwrap();
             assert_eq!(cue.matches("INDEX 01").count(), tracks.len());
             let n_flac = r.written.iter().filter(|p| p.ends_with(".flac")).count();
             assert_eq!(n_flac, 1, "{:?}", r.written);
@@ -332,7 +332,7 @@ fn sample_rebuilds() {
                     })
                     .collect()
             };
-            let a = analyzer.analyze(&FileRef::Path(r.path.join(image)), &slices).unwrap();
+            let a = analyzer.analyze(&FileRef::Path(out.join(image)), &slices).unwrap();
             let ids: Vec<_> = a.tracks.iter().map(|t| t.pcm_id).collect();
             assert_eq!(ids, release.discs[0].tracks.iter().map(|t| t.pcm_id).collect::<Vec<_>>());
             println!(

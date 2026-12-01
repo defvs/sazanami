@@ -648,10 +648,7 @@ pub fn download_started(v: &Value) {
     let what = if v["state"] == "rebuilding" {
         "everything is here; writing".to_string()
     } else {
-        format!(
-            "fetching {} of {} tracks and {} of {} files",
-            v["tracks_fetched"], v["tracks"], v["files_fetched"], v["files"]
-        )
+        format!("fetching {} of {} tracks and {} files", v["tracks_fetched"], v["tracks"], v["files_fetched"])
     };
     println!("Download {}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
 }

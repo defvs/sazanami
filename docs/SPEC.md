@@ -506,6 +506,9 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
 | `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
+| `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
+| `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
+| `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
 | `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
 | `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
 | `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
@@ -516,10 +519,17 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 
 - The download dir is a library folder (shared by default; a setting).
 - `get <version>` rebuilds from the top-ranked record of that version; `--record <entry>` picks another.
+- `get <target> [<track ID>…] [--track <N>]…` downloads some tracks only. The target is a version, a release entry or
+  a track ID (`track:<pcm_id>`); the track IDs given (the target too, when it is one) and the `--track` numbers (`N`
+  for track N of disc 1, `D.N` for track N of disc D) choose the tracks. Track IDs choose every place the track has
+  in the record. With track IDs only, the record is one that holds them all (a visible one first). A track the
+  record does not have is an error. Only the chosen tracks' pieces are fetched, with their tags (the snapshot) and
+  the pictures embedded in them.
 - Before starting, the daemon checks free space on the output folder's disk. It needs at least 2 × the estimate +
-  1 GiB, plus `download_keep_free`; otherwise the download is refused and nothing is written. The estimate is:
-  - the sum of the tracks' `orig.size` when all are present, else 0.7 × the PCM bytes;
-  - plus the sizes of the record's files.
+  1 GiB, plus `download_keep_free`; otherwise the download is refused and nothing is written. The estimate counts
+  only what is fetched:
+  - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
+  - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
@@ -527,19 +537,74 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 - A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
   `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States:
   `running` (fetching; tracks and files already in the library are not fetched), `rebuilding` (everything is here;
-  writing), then `done` (with the output path, what is missing and notes), `failed` (with the error) or `cancelled`.
-  A restarted daemon picks up `running` jobs where they were and starts `rebuilding` ones again. When the rebuild is
-  done, the output is scanned into the library and the download's pieces are deleted.
-- `get` writes the release as the record has it: a ZIP when it came from one, else a folder. `--zip` writes a ZIP
-  of a folder release (named `<folder>.zip`, with `<folder>` as its top folder), `--folder` a folder of a ZIP
-  release; `--to <dir>` writes elsewhere than the download dir.
+  writing), then `done` (with the output path, the files written, those left as they were, what is missing and
+  notes), `failed` (with the error) or `cancelled`. A restarted daemon picks up `running` jobs where they were and
+  starts `rebuilding` ones again. When the rebuild is done, the folders written to (or the ZIP) are scanned into the
+  library and the download's pieces are deleted.
+- The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
+  fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
+  fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the
+  record: `get` fetches them whole first (at most 1 MiB each, waiting up to a minute); those not found are listed as
+  missing.
+- `get` writes a folder, also of a release published as a ZIP; `--to <dir>` writes elsewhere than the download dir.
+  `--zip` writes the release as one ZIP, as published: `<container.zip>` with its top folder `container.root` (or
+  none), or for a folder release `<folder>.zip` with the top folder `<folder>`. A ZIP is written whole: `--zip` with
+  a name template, a choice of tracks, `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the
+  `download_*` settings do not apply to it.
+- The default layout is the original one: the folder `<folder>` (a ZIP release: the record's `folder`, the ZIP's
+  name without `.zip`) with the release's paths and file names.
+- `--name '<template>'` (default: the `download_name` setting; `--name ''` gives the original layout) lays the tracks
+  out by a **name template**: each track file's path below the output folder, without its extension (`.flac` is
+  added). Examples: `%label%/%artist% - %album%/%tracknum%. %track%`, `some_static_folder/%artist% - %track%`.
+  - Placeholders (any case): `%artist%` (the track's), `%albumartist%`, `%album%`, `%track%` (the title),
+    `%tracknum%` (at least 2 digits), `%disc%`, `%label%`, `%catalog%`, `%date%`, `%year%` (the first four digits of
+    the date). Another `%name%` is an error that lists these.
+  - Values come from the track's tags in the snapshot (corrected only with `--apply-corrections`), else the
+    record's fields: `ARTIST`, else the track's `artist`, else the release's; `ALBUMARTIST` or `ALBUM ARTIST`, else
+    the release's `artist`; `ALBUM`, else `title`; `TITLE`, else the track's `title`; `TRACKNUMBER` (without a
+    `/total`), else the track's `n`; `DISCNUMBER`, else the disc's `n` on releases of several discs, else empty;
+    `LABEL`, `ORGANIZATION` or `PUBLISHER`, else `label`; `CATALOGNUMBER` or `CATALOG`, else `catalog`; `DATE` or
+    `YEAR`, else `date`. The tracks of an image file take `%track%` and `%tracknum%` from the record. A tag of
+    several values gives them joined with `, `. Tag bytes that are not UTF-8 are read as Shift_JIS when they decode
+    as such.
+  - `/` and `\` in the template separate folders. A value never makes a folder: each folder and file name is mapped
+    by the name mapping below (a `/` or `\` in a value becomes `／` or `＼`). Text between single quotes is taken
+    as it is (`''` is a quote), so `'[x]'` writes brackets.
+  - `[...]` is an optional part: it is left out when a placeholder directly inside it is empty, so
+    `[%label%/]%artist% - %album%/…` leaves no folder when there is no label. Outside brackets an empty value is an
+    empty string. Folder names left empty (or only dots and spaces) are dropped; a file name left empty becomes
+    `Track NN`.
+  - Every path is checked by the path rules below, and two files at one path (after case folding) are refused, before
+    anything is fetched; for two tracks the message suggests `%disc%` or `%tracknum%`.
+- The **album folder** is the original folder in the default layout, and otherwise the deepest folder that the
+  template puts every track of the release in (worked out for the whole release, also when only some tracks are
+  downloaded; the output folder itself when there is none). It is the album's **own** folder in the default layout,
+  or when one of its folder names has text from `%album%` or `%catalog%`; a fixed folder such as
+  `some_static_folder/` is not.
+- **Extras** are the release's files other than the audio: log, cue, playlist, cover, scan, booklet and other files.
+  They are written byte for byte at their release paths below the album folder; a cue is not changed when the tracks
+  were renamed. By default (`download_extras` = `auto`) all of them are written when the album folder is the album's
+  own, also for one track, and none otherwise. `--extras <kinds>` (comma-separated: `log`, `cue`, `playlist`,
+  `cover`, `scan`, `booklet`, `other`, or `all`, `auto`) picks kinds, `--no-extras` gives the tracks only, and
+  `--skip <glob>` (repeatable) leaves out the extras whose release path matches: a glob without `/` (`*.m3u`,
+  `Cover.jpg`, `Scans`) is matched against each name in the path, one with `/` (`Scans/*`) against the path and each
+  of its folders; `*` and `?` stay within a name, `**` crosses folders, case is ignored.
+- `--embed-cover` (default: the `download_embed_cover` setting; `--no-embed-cover`) embeds the release's cover (the
+  first file of role `cover`) as a front-cover PICTURE (type 3, MIME type from its bytes, width and height read from
+  the image, first among the pictures) in each audio file that has no front cover of its own; those that have one
+  keep it. The user is told; a cover not found is listed as missing.
+- The destination folder may already exist. A file already there with the same bytes is left as it is; one with
+  other bytes is an error unless `--replace` is given (for an extra, this is checked before it is fetched).
 
 ### Rebuilding the release
 
-- Output goes to `<download dir>/<folder>/` (or `<container.zip>`), with the release's relative paths, file names and
-  every file. Nothing appears there until every file has been written and checked: the work is done in a hidden
-  folder beside it, then renamed into place. An existing folder or ZIP of that name is an error, unless the rebuild
-  is asked to replace it (a rebuild run again when missing files have arrived).
+- Output goes to the output folder in the layout above, or to `<container.zip>` with `--zip`. Nothing appears there
+  until it has been written and checked. For a folder, each file is written to a hidden name in its destination
+  folder (`.szn-<nonce>-<i>.part`); once every file is written and every audio file checked, each is compared with
+  a file already at its path (the same bytes: left as it is; other bytes: an error unless replacing, and then no
+  file is placed) and renamed into place. Folders made for files that were not written are removed. A ZIP is built
+  in a hidden folder beside it and renamed into place; a ZIP already there with the same bytes is left as it is, one
+  with other bytes is an error unless replacing (a rebuild run again when missing files have arrived).
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
@@ -557,6 +622,11 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
   boundary is rounded down, and the user is told), and says so. The image's tags are the snapshot's for the first
   track after track 0, without TITLE, TRACKNUMBER, TRACKTOTAL, TOTALTRACKS and ISRC, with ARTIST set to the album
   artist and no CUESHEET block; track corrections are not applied to it.
+- With a name template, a record image disc is written whole at its record path below the album folder, and
+  `--layout image` writes the image and its cue by their names in the album folder. Tracks chosen from an image
+  disc are each written as a FLAC file of their own, with the image's tags without the track fields above (and no
+  CUESHEET block), TITLE and TRACKNUMBER from the record and the track's corrections; the template places them, or
+  without one `NN. <title>.flac` in the image's folder. `--layout image` with a choice of tracks is refused.
 - When the record has no folder or paths, files go to `<artist> - <title> [<catalog>]/NN. <title>.flac` (no
   ` [<catalog>]` without a catalog, `Disc N/` folders on releases of several discs, `Track NN` for a track without a
   title, the image name above for an image disc), with characters mapped as below.
@@ -640,7 +710,7 @@ Details:
 | `GET /api/log/{entry}` | `?disc=` | `log <entry> [--disc]` |
 | `GET /api/entries/{id}`, `POST /api/entries` | `{wire}` (an entry signed elsewhere) | `entry <id>`; `device add\|revoke` |
 | `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
-| `POST /api/get` | `{target, record, to, zip, layout, apply_corrections, replace}` | `get` |
+| `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
 | `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
 | `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
 | `GET /api/profile`, `POST /api/profile` | `{name, about, avatar}` | `profile [set]` |

@@ -10,7 +10,7 @@ Build first (release), then run under a memory cap from the repository root:
         --bin "$CARGO_TARGET_DIR/release" --data ~/.cache/sazanami/e2e --scratch /workspace/sazanami/scratch/e2e
 
 `--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
-(converted and changed copies of samples, synthetic releases, fixtures) and every download (about 4 GB). Prepared
+(converted and changed copies of samples, synthetic releases, fixtures) and every download (about 7 GB). Prepared
 inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
 that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need).
 
@@ -301,6 +301,48 @@ def vendor_of(blocks):
     return vc[0][4 : 4 + n].decode(errors="replace")
 
 
+def vorbis(blocks):
+    """The comments of the first VORBIS_COMMENT block: [(KEY, value)]."""
+    vc = [b for t, b in blocks if t == 4]
+    if not vc:
+        return []
+    b = vc[0]
+    n = int.from_bytes(b[:4], "little")
+    pos, out = 8 + n, []
+    for _ in range(int.from_bytes(b[4 + n : 8 + n], "little")):
+        ln = int.from_bytes(b[pos : pos + 4], "little")
+        k, _, v = b[pos + 4 : pos + 4 + ln].decode(errors="replace").partition("=")
+        out.append((k.upper(), v))
+        pos += 4 + ln
+    return out
+
+
+def pictures(blocks):
+    """The PICTURE blocks: [(type, mime, data)]."""
+    out = []
+    for t, d in blocks:
+        if t != 6:
+            continue
+        ml = int.from_bytes(d[4:8], "big")
+        dl = int.from_bytes(d[8 + ml : 12 + ml], "big")
+        off = 12 + ml + dl + 16
+        pl = int.from_bytes(d[off : off + 4], "big")
+        out.append((int.from_bytes(d[:4], "big"), d[8 : 8 + ml].decode(), d[off + 4 : off + 4 + pl]))
+    return out
+
+
+def png_bytes(w, h, seed):
+    """A small RGB PNG of noise."""
+    rng = random.Random(seed)
+    raw = b"".join(b"\x00" + rng.randbytes(w * 3) for _ in range(h))
+
+    def chunk(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+    ihdr = w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def pcm_crc(path):
     """CRC32 of the decoded PCM (little-endian, signed), as EAC computes it with null samples."""
     p = subprocess.Popen(
@@ -344,6 +386,81 @@ def tree(path):
         for n in dirs + files:
             out.add(os.path.relpath(os.path.join(root, n), path))
     return out
+
+
+def files_under(path):
+    """Every file under path, relative, with `/`."""
+    return {p.relative_to(path).as_posix() for p in Path(path).rglob("*") if p.is_file()}
+
+
+def empty_dirs(path):
+    return [r for r, d, f in os.walk(path) if not d and not f]
+
+
+def compare_zip(orig_path, new_path):
+    """A rebuilt ZIP against the original: (problems, other files byte-identical, audio files with the original's
+    tags, pictures and MD5, same vendor string, pictures)."""
+    orig, new = zip_files(orig_path), zip_files(new_path)
+    problems = []
+    if Path(new_path).name != Path(orig_path).name:
+        problems.append("ZIP name differs")
+    if zip_top(orig) != zip_top(new):
+        problems.append("top folder differs")
+    if set(orig) != set(new):
+        problems.append(f"members differ: {len(set(orig) - set(new))} missing, {len(set(new) - set(orig))} extra")
+    same, audio, vendor, pics = 0, 0, 0, 0
+    with zipfile.ZipFile(orig_path) as zo, zipfile.ZipFile(new_path) as zn:
+        for name in set(orig) & set(new):
+            a, b = zo.getinfo(name), zn.getinfo(name)
+            if not is_audio(name):
+                if (a.CRC, a.file_size) == (b.CRC, b.file_size):
+                    same += 1
+                else:
+                    problems.append(f"a {Path(name).suffix} file differs")
+                continue
+            ba, bb = flac_blocks(zo.read(name)), flac_blocks(zn.read(name))
+            if tags_of(ba) == tags_of(bb) and streaminfo(ba)["md5"] == streaminfo(bb)["md5"]:
+                audio += 1
+            else:
+                problems.append("an audio file's tags, pictures or MD5 differ")
+            vendor += vendor_of(ba) == vendor_of(bb)
+            pics += len(tags_of(bb)[1])
+    return problems, same, audio, vendor, pics
+
+
+def compare_folder(zpath, out):
+    """A folder download of a ZIP release against the ZIP: the same as compare_zip, the folder named after the ZIP
+    and holding its members without their top folder."""
+    orig = zip_files(zpath)
+    top = zip_top(orig)
+    rel = {(n.split("/", 1)[1] if top else n): n for n in orig}
+    new = files_under(out)
+    problems = []
+    if out.name != Path(zpath).stem:
+        problems.append("folder name differs from the ZIP's")
+    if set(rel) != new:
+        problems.append(f"files differ: {len(set(rel) - new)} missing, {len(new - set(rel))} extra")
+    same, audio, vendor, pics = 0, 0, 0, 0
+    with zipfile.ZipFile(zpath) as zo:
+        for r in set(rel) & new:
+            data = (out / r).read_bytes()
+            a = zo.getinfo(rel[r])
+            if not is_audio(r):
+                if (a.CRC, a.file_size) == (zlib.crc32(data), len(data)):
+                    same += 1
+                else:
+                    problems.append(f"a {Path(r).suffix} file differs")
+                continue
+            ba, bb = flac_blocks(zo.read(rel[r])), flac_blocks(data)
+            if tags_of(ba) == tags_of(bb) and streaminfo(ba)["md5"] == streaminfo(bb)["md5"]:
+                audio += 1
+            else:
+                problems.append("an audio file's tags, pictures or MD5 differ")
+            vendor += vendor_of(ba) == vendor_of(bb)
+            pics += len(tags_of(bb)[1])
+    if empty_dirs(out):
+        problems.append("empty folders left")
+    return problems, same, audio, vendor, pics
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -525,6 +642,15 @@ def prepare_inputs():
             run(["metaflac", "--remove-tag=TRACKNUMBER", f"--set-tag=TRACKNUMBER={n}", t])
             t.rename(i.bestof / f"{n:02d} {t.name[3:]}")
         (base / "synth.done").touch()
+
+    # Check 12: a made-up release with a cover file and no picture in its tracks.
+    i.covered = base / "synthetic-cover" / "Velvet Kite Morning"
+    i.cover_png = i.covered / "Cover.png"
+    if not (base / "cover.done").exists():
+        shutil.rmtree(i.covered.parent, ignore_errors=True)
+        synth_release(i.covered, "Lantern Static Duo", "Velvet Kite Morning", 2, seed=12)
+        i.cover_png.write_bytes(png_bytes(48, 32, seed=12))
+        (base / "cover.done").touch()
 
     # Check 1: conversions of a stored track and a deflated track of CD samples, and of a 24-bit track.
     i.conv = base / "conversions"
@@ -845,6 +971,8 @@ def phase_b(c, i):
     c2.szn("trust", n5.key, "--reason", "new circle")
     c2.szn("trust", c.n1.key, "--reason", "good rips")
     c1.szn("library", "add", i.c1_lib, "--share", timeout=3600)
+    # n1 serves the release with a cover file (check 12) from a library folder.
+    c.n1.szn("library", "add", i.covered.parent, "--share")
     c2.szn("library", "add", i.c2_lib, "--share", timeout=3600)
     with concurrent.futures.ThreadPoolExecutor(4) as ex:
         a = ex.submit(import_release, c1, i.c1_zip)
@@ -857,12 +985,15 @@ def phase_b(c, i):
                        "--set", "title=Second Desk Session 2", "--set", "artist=Desk Two Ensemble")
         bo = ex.submit(import_release, c.n1, i.bestof, "--digital", "--store", "Fictional Store",
                        "--set", "title=Fictional Best Of Collection", "--set", "artist=Various Fictional Artists")
+        cv = ex.submit(import_release, c.n1, i.covered, "--digital", "--store", "Fictional Store",
+                       "--set", "title=Velvet Kite Morning", "--set", "artist=Lantern Static Duo")
         c.c1_d24 = a.result()[1]
         c.c2_shifted = b.result()[1]
         c.r5 = r5.result()[1]
         c.e1, c.e2 = e1.result()[1], e2.result()[1]
         c.bestof = bo.result()[1]
-    need(all([c.c1_d24, c.c2_shifted, c.r5, c.e1, c.e2, c.bestof]), "an import of phase B was blocked")
+        c.covered_review, c.covered = cv.result()
+    need(all([c.c1_d24, c.c2_shifted, c.r5, c.e1, c.e2, c.bestof, c.covered]), "an import of phase B was blocked")
     for n in (n3, n4, n5):
         n.szn("follow", c1.key)
     n3.szn("follow", c2.key)
@@ -899,40 +1030,16 @@ def check_3_4(c, i):
            f"n4 started while n3 was at {d.get('pieces_done')}/{d.get('pieces_total')} pieces and got {from_n3} "
            f"pieces from n3 (sources: n1 {src4.get(n1.peer_id, 0)}, n2 {src4.get(n2.peer_id, 0)}, "
            f"n3 {from_n3}, others {sum(v for k, v in src4.items() if k not in (n1.peer_id, n2.peer_id, n3.peer_id))})")
-    # Check 3: both sources, and the result against the original ZIP.
+    # Check 3: both sources, and the result (a folder by default) against the original ZIP.
     out = Path(d3["output"])
-    problems = []
-    need(out.is_file() and out.suffix == ".zip", f"n3's output is not a ZIP: {out}")
+    need(out.is_dir(), f"n3's output is not a folder: {out}")
     orig = zip_files(i.s["path"])
-    new = zip_files(out)
-    if out.name != i.s["path"].name:
-        problems.append("ZIP name differs")
-    if zip_top(orig) != zip_top(new):
-        problems.append("top folder differs")
-    if set(orig) != set(new):
-        problems.append(f"members differ: {len(set(orig) - set(new))} missing, {len(set(new) - set(orig))} extra")
-    same_files, audio_ok, vendor_ok, pic_n = 0, 0, 0, 0
+    problems, same_files, audio_ok, vendor_ok, pic_n = compare_folder(i.s["path"], out)
     scans = [n for n in orig if "/scans/" in ("/" + n.lower())]
-    with zipfile.ZipFile(i.s["path"]) as zo, zipfile.ZipFile(out) as zn:
-        for name in set(orig) & set(new):
-            a, b = zo.getinfo(name), zn.getinfo(name)
-            if not is_audio(name):
-                if (a.CRC, a.file_size) == (b.CRC, b.file_size):
-                    same_files += 1
-                else:
-                    problems.append(f"a {Path(name).suffix} file differs")
-                continue
-            ba, bb = flac_blocks(zo.read(name)), flac_blocks(zn.read(name))
-            if tags_of(ba) == tags_of(bb) and streaminfo(ba)["md5"] == streaminfo(bb)["md5"]:
-                audio_ok += 1
-            else:
-                problems.append("an audio file's tags, pictures or MD5 differ")
-            vendor_ok += vendor_of(ba) == vendor_of(bb)
-            pic_n += len(tags_of(bb)[1])
     # The log CRCs against the new files (n3's whois on each rebuilt track).
     crc_ok, crc_n = 0, 0
-    for name in sorted(n for n in new if is_audio(n)):
-        w = n3.szn("whois", out, "--member", name, "--no-lookup")
+    for name in sorted(n for n in files_under(out) if is_audio(n)):
+        w = n3.szn("whois", out / name, "--no-lookup")
         for rec in w["tracks"][0]["records"]:
             if rec["entry"] != c.s_entry:
                 continue
@@ -940,16 +1047,24 @@ def check_3_4(c, i):
                 crc_n += 1
                 crc_ok += bool(lg.get("this_file", {}).get("ok"))
     n_audio = len([n for n in orig if is_audio(n)])
+    # --zip: the ZIP as published.
+    z = download(n3, c.s_version, "--zip", "--to", ARGS.scratch / "run" / "n3-zip")
+    zout = Path(z["output"])
+    zproblems, zsame, zaudio, _, _ = compare_zip(i.s["path"], zout)
     both = src3.get(n1.peer_id, 0) > 0 and src3.get(n2.peer_id, 0) > 0
-    ok = both and not problems and audio_ok == n_audio and crc_ok == crc_n == n_audio and d3["state"] == "done"
+    ok = both and not problems and audio_ok == n_audio and crc_ok == crc_n == n_audio and d3["state"] == "done" \
+        and not zproblems and zaudio == n_audio
     result(3, ok,
            f"n3 got {sum(src3.values())} pieces: n1 {src3.get(n1.peer_id, 0)} (original ZIP), n2 "
            f"{src3.get(n2.peer_id, 0)} (WavPack), n4 {src3.get(n4.peer_id, 0)}; {t_total:.0f} s for both downloads; "
-           f"ZIP {'same name' if out.name == i.s['path'].name else 'OTHER NAME'}, top folder "
-           f"{'kept' if zip_top(orig) == zip_top(new) else 'DIFFERENT'}, {len(new)}/{len(orig)} members; "
-           f"{same_files} other files byte-identical ({len(scans)} scans); {audio_ok}/{n_audio} audio files with "
-           f"tags, order, pictures ({pic_n}) and MD5 as the original, vendor string {vendor_ok}/{n_audio}; log CRCs "
-           f"match the new files {crc_ok}/{crc_n}" + (f"; problems: {problems[:4]}" if problems else ""))
+           f"a folder named after the ZIP: {out.name == i.s['path'].stem}, {len(files_under(out))}/{len(orig)} "
+           f"members{' without the top folder' if zip_top(orig) else ''}; {same_files} other files byte-identical "
+           f"({len(scans)} scans); {audio_ok}/{n_audio} audio files with tags, order, pictures ({pic_n}) and MD5 as "
+           f"the original, vendor string {vendor_ok}/{n_audio}; log CRCs match the new files {crc_ok}/{crc_n}; "
+           f"--zip: {zout.name == i.s['path'].name and 'same name' or 'OTHER NAME'}, top folder "
+           f"{'kept' if 'top folder differs' not in zproblems else 'DIFFERENT'}, {len(zip_files(zout))}/{len(orig)} "
+           f"members, {zsame} other files and {zaudio}/{n_audio} audio files as the original"
+           + (f"; problems: {(problems + zproblems)[:4]}" if problems or zproblems else ""))
     c.n3_s_output = out
 
 
@@ -1003,25 +1118,11 @@ def check_5(c, i):
              on_retry=n3.sync)
     page = n3.szn("show", c.s_entry)
     meta = [n for n in page["notes"] if n.get("kind") == "metadata"]
-    plain = download(n3, c.s_version, "--folder", "--to", ARGS.scratch / "run" / "n3-plain")
-    fixed = download(n3, c.s_version, "--folder", "--to", ARGS.scratch / "run" / "n3-corrected",
-                     "--apply-corrections")
+    plain = download(n3, c.s_version, "--to", ARGS.scratch / "run" / "n3-plain")
+    fixed = download(n3, c.s_version, "--to", ARGS.scratch / "run" / "n3-corrected", "--apply-corrections")
 
     def albums(folder):
-        out = set()
-        for f in Path(folder).rglob("*.flac"):
-            vc = tags_of(flac_blocks(f))[0]
-            if vc:
-                b = vc[0]
-                n = int.from_bytes(b[:4], "little")
-                pos = 8 + n
-                for _ in range(int.from_bytes(b[4 + n : 8 + n], "little")):
-                    ln = int.from_bytes(b[pos : pos + 4], "little")
-                    kv = b[pos + 4 : pos + 4 + ln].decode(errors="replace")
-                    pos += 4 + ln
-                    if kv.upper().startswith("ALBUM="):
-                        out.add(kv[6:])
-        return out
+        return {v for f in Path(folder).rglob("*.flac") for k, v in vorbis(flac_blocks(f)) if k == "ALBUM"}
 
     pa, fa = albums(plain["output"]), albums(fixed["output"])
     parts.append(("metadata", bool(meta) and meta[0].get("applied") and new_album not in pa and fa == {new_album},
@@ -1056,7 +1157,8 @@ def check_5(c, i):
 
 
 def check_6(c, i):
-    """Digital: store and original hashes, corroboration, 24 bits, a ZIP rebuild without a top folder."""
+    """Digital: store and original hashes, corroboration, 24 bits, a folder download and a ZIP without a top
+    folder."""
     n3, n1, c1 = c.n3, c.n1, c.c1
     good, problems = 0, []
     for s in i.digs:
@@ -1075,27 +1177,28 @@ def check_6(c, i):
     page = n3.szn("show", d24["entry"])
     v = next(x for x in page["versions"] if x["version"] == d24["version"])
     corroborated = v["trusted_authors"] >= 2 and c.c1_d24["entry"] in v["records"] and d24["entry"] in v["records"]
-    d = download(n3, d24["version"], "--zip", "--to", ARGS.scratch / "run" / "n3-digital")
+    # A folder by default (the ZIP has no top folder), then the ZIP as published.
+    d = download(n3, d24["version"], "--to", ARGS.scratch / "run" / "n3-digital")
     out = Path(d["output"])
-    orig, new = zip_files(i.d24["path"]), zip_files(out)
-    bits, md5 = [], 0
-    with zipfile.ZipFile(i.d24["path"]) as zo, zipfile.ZipFile(out) as zn:
-        for name in [n for n in new if is_audio(n)]:
-            bn = flac_blocks(zn.read(name))
-            bits.append(streaminfo(bn)["bits"])
-            if name in orig:
-                md5 += streaminfo(flac_blocks(zo.read(name)))["md5"] == streaminfo(bn)["md5"]
-    no_top = zip_top(new) is None
+    problems_f, _, audio_f, _, pics_f = compare_folder(i.d24["path"], out)
+    bits = [streaminfo(flac_blocks(f))["bits"] for f in out.rglob("*.flac")]
+    n_audio = len(i.d24["audio"])
+    z = download(n3, d24["version"], "--zip", "--to", ARGS.scratch / "run" / "n3-digital-zip")
+    zout = Path(z["output"])
+    problems_z, _, audio_z, _, _ = compare_zip(i.d24["path"], zout)
+    no_top = zip_top(zip_files(zout)) is None
     src = sources(d)
-    ok = good == len(i.digs) and corroborated and no_top and set(orig) == set(new) and set(bits) == {24} and \
-        md5 == len(bits)
+    ok = good == len(i.digs) and corroborated and not problems_f and audio_f == n_audio and set(bits) == {24} and \
+        pics_f > 0 and no_top and not problems_z and audio_z == n_audio
     result(6, ok,
            f"{good}/{len(i.digs)} digital imports with store, original file hashes and their bit depth"
            f"{'; ' + '; '.join(problems) if problems else ''}; 24-bit release: {v['trusted_authors']} trusted "
-           f"authors ({len(v['records'])} records, c1's included: {corroborated}); n3's ZIP rebuild: no top folder "
-           f"{no_top}, members {'equal' if set(orig) == set(new) else 'DIFFERENT'} ({len(new)}), bits "
-           f"{sorted(set(bits))}, MD5 {md5}/{len(bits)}; pieces from c1 {src.get(c1.peer_id, 0)}, n1 "
-           f"{src.get(n1.peer_id, 0)}")
+           f"authors ({len(v['records'])} records, c1's included: {corroborated}); n3's folder: named after the ZIP "
+           f"{out.name == i.d24['path'].stem}, {len(files_under(out))}/{len(zip_files(i.d24['path']))} files, bits "
+           f"{sorted(set(bits))}, {audio_f}/{n_audio} audio files with the original's tags, {pics_f} embedded "
+           f"pictures and MD5; --zip: no top folder {no_top}, {len(zip_files(zout))} members, {audio_z}/{n_audio} "
+           f"audio files as the original; pieces from c1 {src.get(c1.peer_id, 0)}, n1 {src.get(n1.peer_id, 0)}"
+           + (f"; problems: {(problems_f + problems_z)[:4]}" if problems_f or problems_z else ""))
 
 
 def check_7(c, i):
@@ -1110,7 +1213,7 @@ def check_7(c, i):
     pi = [t["pcm_id"] for d in ri["discs"] for t in d["tracks"]]
     same = tr["version"] == im["version"] and pt == pi
     wait_for("n3 to see the fixture", lambda: has_record(n3, tr["entry"]), 300, on_retry=n3.sync)
-    d = download(n3, tr["version"], "--record", tr["entry"], "--layout", "image", "--folder", "--to",
+    d = download(n3, tr["version"], "--record", tr["entry"], "--layout", "image", "--to",
                  ARGS.scratch / "run" / "n3-image")
     out = Path(d["output"])
     images = sorted(out.rglob("*.flac"))
@@ -1326,6 +1429,161 @@ def check_10(c, i):
     result(10, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
 
 
+EXTRA_ROLES = ("log", "cue", "playlist", "cover", "scan", "booklet", "other")
+
+
+def extras_of(rel):
+    """The release paths of a release's extras, by role."""
+    return {f["path"]: f["role"] for f in rel["files"] if f.get("path") and f["role"] in EXTRA_ROLES}
+
+
+def check_12(c, i):
+    """Download layouts: a name template with an optional part, one track into its album's folder with the extras
+    (and a second one beside it), a fixed folder without them, --extras/--no-extras/--skip, --embed-cover, and
+    templates refused before anything starts."""
+    n3, n4 = c.n3, c.n4
+    run_dir = ARGS.scratch / "run"
+    parts = []
+
+    # A one-disc CD sample with a log, ripped as tracks, with no label in its record or its tags.
+    def label_free(s):
+        rel = c.reviews[str(s["path"])]["release"]
+        if not c.signed.get(str(s["path"])) or rel.get("label") or len(rel["discs"]) != 1 or not s["logs"]:
+            return False
+        if (rel["discs"][0].get("cd") or {}).get("layout", "tracks") != "tracks":
+            return False
+        with zipfile.ZipFile(s["path"]) as z:
+            for m in s["audio"]:
+                with z.open(m) as f:
+                    keys = {k for k, _ in vorbis(flac_blocks(f.read(8 << 20)))}
+                if keys & {"LABEL", "ORGANIZATION", "PUBLISHER"}:
+                    return False
+        return True
+
+    s = next((s for s in [i.s] + i.cds if label_free(s)), None)
+    need(s is not None, "no CD sample without a label")
+    sig, rel = c.signed[str(s["path"])], c.reviews[str(s["path"])]["release"]
+    wait_for("n3 to see the sample", lambda: has_record(n3, sig["entry"]), 300, on_retry=n3.sync)
+    tracks = rel["discs"][0]["tracks"]
+    extras = extras_of(rel)
+
+    # A name template whose label part is left out.
+    out = run_dir / "n3-template"
+    d = download(n3, sig["version"], "--name", "[%label%/]%albumartist% - %album%/%tracknum%. %track%", "--to", out)
+    got = files_under(out)
+    tops = {p.split("/")[0] for p in got}
+    top = next(iter(tops)) if len(tops) == 1 else None
+    audio = sorted(p for p in got if p.endswith(".flac"))
+    names_ok = all(re.fullmatch(r"[^/]+/\d{2,}\. [^/]+\.flac", p) for p in audio)
+    nums = sorted(int(Path(p).name.split(".")[0]) for p in audio)
+    others = {p.split("/", 1)[1] for p in got if not p.endswith(".flac")}
+    ok = top is not None and len(audio) == len(tracks) and names_ok and nums == sorted(t["n"] for t in tracks) and \
+        others == set(extras) and not empty_dirs(out) and Path(d["output"]) == out / top
+    parts.append(("template", ok, f"one album folder {top is not None}, {len(audio)}/{len(tracks)} tracks named "
+                  f"'NN. title' {names_ok} directly in it, {len(others)}/{len(extras)} extras at their release "
+                  f"paths, no label folder and no empty folder {not empty_dirs(out)}"))
+
+    # --extras, --no-extras, --skip (the original layout).
+    folder = rel["folder"]
+    track_paths = {t["path"] for t in tracks}
+    scan_dirs = sorted({p.split("/")[0] for p, r in extras.items() if r == "scan" and "/" in p})
+    skips = [f"{scan_dirs[0]}/*"] if scan_dirs else []
+    skips.append("*.m3u")
+
+    def skipped(p):
+        return (scan_dirs and p.lower().startswith(scan_dirs[0].lower() + "/")) or \
+            any(x.lower().endswith(".m3u") for x in p.split("/"))
+
+    cases = [
+        ("--extras log,cue", ["--extras", "log,cue"], {p for p, r in extras.items() if r in ("log", "cue")}),
+        ("--no-extras", ["--no-extras"], set()),
+        (f"--skip {' --skip '.join(skips)}", [x for g in skips for x in ("--skip", g)],
+         {p for p in extras if not skipped(p)}),
+    ]
+    for k, (what, flags, want) in enumerate(cases):
+        o = run_dir / f"n3-extras-{k}"
+        download(n3, sig["version"], *flags, "--to", o)
+        have = files_under(o)
+        expect = {f"{folder}/{p}" for p in track_paths | want}
+        parts.append((what, have == expect, f"{len(have - expect)} files too many, {len(expect - have)} missing; "
+                      f"{len(want)} of {len(extras)} extras"))
+
+    # One track of a digital release into its album's folder: the extras come with it.
+    d16 = c.signed[str(i.d16["path"])]
+    rel16 = c.reviews[str(i.d16["path"])]["release"]
+    wait_for("n4 to see the 16-bit release", lambda: has_record(n4, d16["entry"]), 300, on_retry=n4.sync)
+    disc = rel16["discs"][0]
+    t1, t2 = disc["tracks"][0], disc["tracks"][min(1, len(disc["tracks"]) - 1)]
+    t3 = disc["tracks"][min(2, len(disc["tracks"]) - 1)]
+    extras16 = extras_of(rel16)
+    sizes16 = {f["path"]: f["size"] for f in rel16["files"] if f.get("path")}
+    tpl = "%albumartist% - %album%/%tracknum%. %track%"
+    out = run_dir / "n4-single"
+    d = download(n4, d16["version"], "--track", f"{disc['n']}.{t1['n']}", "--name", tpl, "--to", out)
+    album = Path(d["output"]).relative_to(out).as_posix()
+    got = files_under(out)
+    audio = [p for p in got if p.endswith(".flac")]
+    root = (rel16.get("container") or {}).get("root")
+    with zipfile.ZipFile(i.d16["path"]) as z:
+        ba = flac_blocks(z.read(f"{root}/{t1['path']}" if root else t1["path"]))
+    bb = flac_blocks(out / audio[0]) if len(audio) == 1 else []
+    same = bool(bb) and tags_of(ba) == tags_of(bb) and streaminfo(ba)["md5"] == streaminfo(bb)["md5"]
+    whole = sum(t["orig"]["size"] for t in disc["tracks"])
+    bound = t1["orig"]["size"] + sum(sizes16[p] for p in extras16) + (2 << 20)
+    ok = d["tracks"] == 1 and d["tracks_fetched"] == 1 and len(audio) == 1 and audio[0].startswith(album + "/") \
+        and same and {p for p in got if p not in audio} == {f"{album}/{p}" for p in extras16} \
+        and d["bytes_total"] <= bound
+    parts.append(("one track", ok, f"{d['tracks_fetched']} track fetched, {len(audio)} written into the album "
+                  f"folder with its tags, {len(pictures(bb))} pictures and MD5 as the original {same}, "
+                  f"{len(got) - len(audio)}/{len(extras16)} extras; estimate {d['bytes_total'] >> 10} KiB "
+                  f"(release {whole >> 10} KiB)"))
+    if t2 is not t1:
+        d = download(n4, f"track:{t2['pcm_id']}", "--name", tpl, "--to", out)
+        ok = len(d["written"]) == 1 and d["written"][0].startswith(album + "/") and \
+            d["written"][0].endswith(".flac") and set(d["unchanged"]) == {f"{album}/{p}" for p in extras16} and \
+            len([p for p in files_under(out) if p.endswith(".flac")]) == 2
+        parts.append(("a second track by its ID", ok, f"{len(d['written'])} file written, {len(d['unchanged'])} "
+                      f"left as they were, {d['files_fetched']} files fetched"))
+
+    # A fixed folder: no extras.
+    out = run_dir / "n4-static"
+    download(n4, d16["version"], "--track", f"{disc['n']}.{t3['n']}", "--name",
+             "some_static_folder/%artist% - %track%", "--to", out)
+    got = files_under(out)
+    ok = len(got) == 1 and re.fullmatch(r"some_static_folder/[^/]+ - [^/]+\.flac", next(iter(got)))
+    parts.append(("fixed folder", bool(ok), f"{len(got)} file written, in some_static_folder {bool(ok)}"))
+
+    # --embed-cover on tracks without a picture.
+    cov = c.covered
+    wait_for("n4 to see the release with a cover", lambda: has_record(n4, cov["entry"]), 300, on_retry=n4.sync)
+    png = i.cover_png.read_bytes()
+    before = [pictures(flac_blocks(f)) for f in sorted(i.covered.glob("*.flac"))]
+    d = download(n4, cov["version"], "--embed-cover", "--to", run_dir / "n4-cover", timeout=600)
+    out = Path(d["output"])
+    after = [pictures(flac_blocks(f)) for f in sorted(out.rglob("*.flac"))]
+    md5 = [streaminfo(flac_blocks(f))["md5"] for f in sorted(out.rglob("*.flac"))]
+    md5_src = [streaminfo(flac_blocks(f))["md5"] for f in sorted(i.covered.glob("*.flac"))]
+    embedded = [p == [(3, "image/png", png)] for p in after]
+    ok = not any(before) and len(after) == len(before) and all(embedded) and md5 == md5_src and \
+        (out / i.cover_png.name).read_bytes() == png
+    parts.append(("--embed-cover", ok, f"{sum(embedded)}/{len(before)} tracks without a picture got the cover "
+                  f"as a front cover; notes {d['notes']}"))
+
+    # Refused before anything starts.
+    count, refused = len(downloads(n4)), []
+    dest = run_dir / "n4-refused"
+    for flags, want in [(["--name", "%album%"], "%disc%"), (["--name", "%nope%"], "%nope%"),
+                        (["--zip", "--name", "x"], "zip")]:
+        p = n4.szn_raw("get", cov["version"], *flags, "--to", dest)
+        msg = p.stderr.decode(errors="replace").strip()
+        refused.append(p.returncode != 0 and want in msg.lower())
+        log(f"n4 get {' '.join(flags)}: exit {p.returncode}: {msg[-200:]}")
+    nothing = len(downloads(n4)) == count and not (dest.exists() and files_under(dest))
+    parts.append(("refusals", all(refused) and nothing, f"{sum(refused)}/{len(refused)} refused with the expected "
+                  f"message; nothing started or written {nothing}"))
+    result(12, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1364,7 +1622,7 @@ def main():
                 guarded(n, f, c, i)
         phase_b(c, i)
         for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
-                     (10, check_10)]:
+                     (10, check_10), (12, check_12)]:
             if wanted(n) or (n == 3 and wanted(4)):
                 guarded(n, f, c, i)
     except Exception as e:

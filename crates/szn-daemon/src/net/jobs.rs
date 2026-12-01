@@ -11,15 +11,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use szn_audio::rebuild::{Layout, Options, PieceAudioSource, TrackAudio};
+use szn_audio::naming::Template;
+use szn_audio::rebuild::{Extras, Layout, Options, PieceAudioSource, TrackAudio};
 use szn_model::{
-    BlobHash, BlobStore, Container, ContentId, EntryId, FileRole, OutboardSlice, OutboardStore, PcmFormat, Release,
-    TagsSnapshot, TrackShape, version_id,
+    BlobHash, BlobStore, ContentId, EntryId, FileRole, OutboardSlice, OutboardStore, PcmFormat, PcmId, Release,
+    ReleaseFile, TagsSnapshot, TrackShape, version_id,
 };
 use szn_net::dstore::DownloadStore;
 use szn_net::{BlobSpec, DownloadError, DownloadSpec, DownloadState, TrackSpec};
+use szn_store::Resolved;
 
 use crate::api::GetRequest;
 use crate::show;
@@ -40,29 +42,51 @@ pub struct Job {
     pub title: String,
     /// Where the release goes.
     pub out_dir: PathBuf,
-    /// `--zip` / `--folder`.
-    pub zip: Option<bool>,
+    /// `--zip`.
+    #[serde(deserialize_with = "null_false")]
+    pub zip: bool,
     /// `--layout image`.
     pub image: bool,
     /// `--apply-corrections`.
     pub apply_corrections: bool,
     /// `--replace`.
     pub replace: bool,
+    /// The name template (`--name` or the `download_name` setting); `None`: the original layout.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The tracks chosen (disc, number); empty: all of them.
+    #[serde(default)]
+    pub chosen: Vec<(u32, u32)>,
+    /// `--extras` / `--no-extras` or the `download_extras` setting: `auto`, `none`, `all` or kinds.
+    #[serde(default = "auto")]
+    pub extras: String,
+    /// `--skip` patterns.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// `--embed-cover` or the `download_embed_cover` setting.
+    #[serde(default)]
+    pub embed_cover: bool,
     /// `running` (fetching), `rebuilding`, `done`, `failed`, `cancelled`.
     pub state: String,
     /// The folder or ZIP written.
     pub output: Option<PathBuf>,
     /// Why it failed.
     pub error: Option<String>,
+    /// The files written, below `out_dir` (for a ZIP: its members).
+    #[serde(default)]
+    pub written: Vec<String>,
+    /// Files that were there with the same bytes and were left as they were.
+    #[serde(default)]
+    pub unchanged: Vec<String>,
     /// What the rebuild could not write.
     pub missing: Vec<String>,
     /// What the user should know about the rebuild.
     pub notes: Vec<String>,
-    /// Tracks of the record, and those fetched.
+    /// Tracks to write, and those fetched.
     pub tracks: usize,
     /// See `tracks`.
     pub tracks_fetched: usize,
-    /// Files of the record, and those fetched.
+    /// Extras to write, and files fetched (extras, the tags snapshot, pictures to embed).
     pub files: usize,
     /// See `files`.
     pub files_fetched: usize,
@@ -78,6 +102,15 @@ pub struct Job {
     pub resumed_pieces: u64,
     /// Per peer: pieces and bytes received (kept when the download ends).
     pub sources: BTreeMap<String, (u64, u64)>,
+}
+
+/// Jobs written when `zip` could be `null`.
+fn null_false<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+
+fn auto() -> String {
+    "auto".into()
 }
 
 /// The jobs, persisted.
@@ -140,6 +173,9 @@ pub struct Plan {
     pub job: Job,
     /// What to fetch; `None` when the node holds everything.
     pub spec: Option<DownloadSpec>,
+    /// Pictures to embed whose size the record does not give (pictures embedded in the tracks that are not among
+    /// the release's files), not held: fetched whole, as blobs of at most 1 MiB, before the download.
+    pub sizeless: Vec<BlobHash>,
 }
 
 fn shape(t: &szn_model::Track) -> TrackShape {
@@ -150,34 +186,56 @@ fn shape(t: &szn_model::Track) -> TrackShape {
     }
 }
 
-/// The release as it will be written: `--zip` and `--folder` change its container.
-pub fn as_written(r: &Release, zip: Option<bool>) -> Release {
-    let mut r = r.clone();
-    match zip {
-        Some(true) if r.container.is_none() => {
-            let name = if r.folder.is_empty() {
-                szn_model::paths::map_name(&format!("{} - {}", r.artist, r.title))
-            } else {
-                r.folder.clone()
-            };
-            r.container = Some(Container { zip: format!("{name}.zip"), root: Some(name) });
-        }
-        Some(false) => {
-            if let Some(c) = r.container.take()
-                && r.folder.is_empty()
-            {
-                r.folder = c.root.unwrap_or_else(|| c.zip.trim_end_matches(".zip").to_string());
-            }
-        }
-        _ => {}
+/// A track number: `N` (disc 1) or `D.N`.
+fn track_number(text: &str) -> Option<(u32, u32)> {
+    let t = text.trim();
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match t.split_once('.') {
+        Some((d, n)) if all_digits(d) && all_digits(n) => Some((d.parse().ok()?, n.parse().ok()?)),
+        None if all_digits(t) => Some((1, t.parse().ok()?)),
+        _ => None,
     }
-    r
 }
 
-/// Works out what `get` fetches: the tracks the library does not hold and the files the node does not hold.
-pub fn plan(node: &Node, req: &GetRequest) -> Result<Plan> {
+/// The record holding every one of `ids`: a visible one if there is one.
+fn record_with_tracks(node: &Node, ids: &[PcmId]) -> Result<EntryId> {
+    let mut common: Option<Vec<EntryId>> = None;
+    for id in ids {
+        let recs = node.store.records_with_track(id)?;
+        common = Some(match common {
+            None => recs,
+            Some(c) => c.into_iter().filter(|r| recs.contains(r)).collect(),
+        });
+    }
+    let recs = common.unwrap_or_default();
+    let visible = recs.iter().find(|r| node.store.is_visible(r).unwrap_or(false));
+    visible.or(recs.first()).copied().ok_or_else(|| match ids.len() {
+        1 => anyhow!("no record holds track {}", ids[0].to_hex()),
+        _ => anyhow!("no record holds all of these tracks"),
+    })
+}
+
+/// Works out the record, the tracks chosen and the options of a `get`: the job, without an ID yet, and its release.
+pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
+    let target = crate::resolve::resolve(node, &req.target)?;
+    let mut ids: Vec<PcmId> = Vec::new();
+    if let Resolved::Track(p) = &target {
+        ids.push(*p);
+    }
+    let mut numbers = Vec::new();
+    for t in &req.tracks {
+        if let Some(n) = track_number(t) {
+            numbers.push(n);
+            continue;
+        }
+        match crate::resolve::resolve(node, t).with_context(|| format!("{t}: not a track number (N or DISC.N)"))? {
+            Resolved::Track(p) => ids.push(p),
+            _ => bail!("{t} is not a track: give track IDs, or track numbers (N or DISC.N)"),
+        }
+    }
     let record = match &req.record {
         Some(r) => show::record_for(node, r)?,
+        None if matches!(target, Resolved::Track(_)) => record_with_tracks(node, &ids)?,
         None => show::record_for(node, &req.target)?,
     };
     if req.record.is_some() {
@@ -196,6 +254,23 @@ pub fn plan(node: &Node, req: &GetRequest) -> Result<Plan> {
         }
     }
     let (_, _, r) = show::release(node, &record)?.ok_or_else(|| anyhow!("record {} is not valid", record.to_hex()))?;
+    let mut chosen = Vec::new();
+    for id in &ids {
+        let at: Vec<(u32, u32)> =
+            r.discs.iter().flat_map(|d| d.tracks.iter().filter(|t| t.pcm_id == *id).map(|t| (d.n, t.n))).collect();
+        if at.is_empty() {
+            bail!("track {} is not on record {}", id.to_hex(), record.to_hex());
+        }
+        chosen.extend(at);
+    }
+    for (d, n) in numbers {
+        if !r.discs.iter().any(|x| x.n == d && x.tracks.iter().any(|t| t.n == n)) {
+            bail!("record {} has no track {n} on disc {d}", record.to_hex());
+        }
+        chosen.push((d, n));
+    }
+    chosen.sort();
+    chosen.dedup();
     let image = match req.layout.as_deref() {
         None | Some("tracks") => false,
         Some("image") => true,
@@ -205,42 +280,46 @@ pub fn plan(node: &Node, req: &GetRequest) -> Result<Plan> {
         Some(p) => std::path::absolute(p).unwrap_or_else(|_| p.clone()),
         None => node.config.download_dir(&node.paths.data),
     };
-    let mut seen = HashSet::new();
-    let mut tracks = Vec::new();
-    let all_tracks: Vec<_> = r.discs.iter().flat_map(|d| &d.tracks).collect();
-    for t in &all_tracks {
-        if seen.insert(t.pcm_id) && !node.store.in_library(&t.pcm_id)? {
-            tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut blobs = Vec::new();
-    for f in &r.files {
-        if seen.insert(f.blob) && node.store.size(&f.blob)?.is_none() {
-            blobs.push(BlobSpec { hash: f.blob, size: f.size });
-        }
-    }
-    let title = format!("{} - {}", r.artist, r.title);
+    // The settings give the defaults of a folder download; a ZIP is written whole, as published.
+    let zip = req.zip.unwrap_or(false);
+    let c = &node.config;
+    let name = match req.name.as_deref() {
+        Some(t) => t,
+        None if zip => "",
+        None => &c.download_name,
+    };
+    let extras = match req.extras.as_deref() {
+        Some(t) => t,
+        None if zip => "auto",
+        None => &c.download_extras,
+    };
     let job = Job {
         id: 0,
         download: None,
         record: record.to_hex(),
         version: version_id(&r).to_hex(),
-        title: title.clone(),
+        title: format!("{} - {}", r.artist, r.title),
         out_dir,
-        zip: req.zip,
+        zip,
         image,
         apply_corrections: req.apply_corrections,
         replace: req.replace,
+        name: (!name.is_empty()).then(|| name.to_string()),
+        chosen,
+        extras: extras.to_string(),
+        skip: req.skip.clone(),
+        embed_cover: req.embed_cover.unwrap_or(!zip && c.download_embed_cover),
         state: "running".into(),
         output: None,
         error: None,
+        written: Vec::new(),
+        unchanged: Vec::new(),
         missing: Vec::new(),
         notes: Vec::new(),
-        tracks: all_tracks.len(),
-        tracks_fetched: tracks.len(),
-        files: r.files.len(),
-        files_fetched: blobs.len(),
+        tracks: 0,
+        tracks_fetched: 0,
+        files: 0,
+        files_fetched: 0,
         bytes_total: 0,
         started_ms: now_ms(),
         finished_ms: None,
@@ -248,14 +327,116 @@ pub fn plan(node: &Node, req: &GetRequest) -> Result<Plan> {
         resumed_pieces: 0,
         sources: BTreeMap::new(),
     };
+    Ok((job, r))
+}
+
+/// The rebuild options of a job.
+pub fn options(node: &Node, job: &Job, record: &EntryId, release: &Release) -> Result<Options> {
+    let corrections = if job.apply_corrections {
+        let t = node.store.trust_sets()?;
+        Some(show::corrections(node, record, release, &t)?.0)
+    } else {
+        None
+    };
+    let name = match &job.name {
+        Some(t) => Some(Template::parse(t).map_err(|e| anyhow!("the name template {t:?}: {e}"))?),
+        None => None,
+    };
+    Ok(Options {
+        layout: if job.image { Layout::Image } else { Layout::AsRecord },
+        corrections,
+        threads: 0,
+        replace: job.replace,
+        zip: job.zip,
+        name,
+        tracks: job.chosen.clone(),
+        extras: Extras::parse(&job.extras).map_err(|e| anyhow!("{e}"))?,
+        skip: job.skip.clone(),
+        embed_cover: job.embed_cover,
+    })
+}
+
+/// The release's tags snapshot file.
+pub fn tags_file(release: &Release) -> Option<&ReleaseFile> {
+    release.files.iter().find(|f| f.role == FileRole::Tags)
+}
+
+/// The release's tags snapshot, if `blobs` holds it.
+pub fn load_tags(blobs: &dyn BlobStore, release: &Release) -> Result<Option<TagsSnapshot>> {
+    let Some(f) = tags_file(release) else { return Ok(None) };
+    match blobs.get(&f.blob)? {
+        Some(b) => Ok(Some(TagsSnapshot::from_cbor(&b).map_err(|e| anyhow!("the tags snapshot: {e}"))?)),
+        None => Ok(None),
+    }
+}
+
+/// Whether the file at `path` is the blob `hash`.
+fn same_file(path: &Path, hash: &BlobHash) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let mut h = blake3::Hasher::new();
+    std::io::copy(&mut f, &mut h).is_ok() && *h.finalize().as_bytes() == hash.0
+}
+
+/// Works out what `get` fetches for a prepared job (see [`prepare`]): the chosen tracks the library does not hold,
+/// and the files the node does not hold (extras not already at the destination with the same bytes, the tags
+/// snapshot, pictures to embed). The paths are checked here, before anything starts.
+pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnapshot>) -> Result<Plan> {
+    let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
+    let opts = options(node, &job, &record, release)?;
+    let planned = szn_audio::rebuild::plan_files(release, tags, &opts)?;
+    let tracks_by_id: BTreeMap<PcmId, &szn_model::Track> =
+        release.discs.iter().flat_map(|d| &d.tracks).map(|t| (t.pcm_id, t)).collect();
+    let sizes: BTreeMap<BlobHash, u64> = release.files.iter().map(|f| (f.blob, f.size)).collect();
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    let mut seen_blobs = HashSet::new();
+    let mut blobs = Vec::new();
+    let mut sizeless = Vec::new();
+    let (mut n_tracks, mut n_files) = (0, 0);
+    let mut need = |hash: BlobHash, size: Option<u64>| -> Result<()> {
+        if seen_blobs.insert(hash) && node.store.size(&hash)?.is_none() {
+            match size {
+                Some(size) => blobs.push(BlobSpec { hash, size }),
+                None => sizeless.push(hash),
+            }
+        }
+        Ok(())
+    };
+    for f in &planned.files {
+        for id in &f.tracks {
+            if seen.insert(*id) {
+                n_tracks += 1;
+                if !node.store.in_library(id)? {
+                    let t = tracks_by_id[id];
+                    tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
+                }
+            }
+        }
+        if let Some((hash, size)) = f.blob {
+            n_files += 1;
+            if job.zip || !same_file(&job.out_dir.join(&f.path), &hash) {
+                need(hash, Some(size))?;
+            }
+        }
+        for p in &f.pictures {
+            need(*p, sizes.get(p).copied())?;
+        }
+    }
+    if let Some(t) = tags_file(release) {
+        need(t.blob, Some(t.size))?;
+    }
+    job.tracks = n_tracks;
+    job.tracks_fetched = tracks.len();
+    job.files = n_files;
+    job.files_fetched = blobs.len();
     let spec = (!tracks.is_empty() || !blobs.is_empty()).then(|| DownloadSpec {
-        label: title,
-        version: Some(version_id(&r)),
+        label: job.title.clone(),
+        version: Some(version_id(release)),
         tracks,
         blobs,
         peers: Vec::new(),
     });
-    Ok(Plan { job, spec })
+    Ok(Plan { job, spec, sizeless })
 }
 
 /// Free bytes where `dir` is, or would be created.
@@ -379,33 +560,15 @@ pub fn rebuild(
 ) -> Result<szn_audio::rebuild::Rebuilt> {
     let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
     let (_, _, release) = show::release(node, &record)?.ok_or_else(|| anyhow!("the record is no longer valid"))?;
-    let written = as_written(&release, job.zip);
     let blobs = RebuildBlobs { store: &*node.store, downloads };
-    let tags = match release.files.iter().find(|f| f.role == FileRole::Tags) {
-        Some(f) => match blobs.get(&f.blob)? {
-            Some(b) => Some(TagsSnapshot::from_cbor(&b).map_err(|e| anyhow!("the tags snapshot: {e}"))?),
-            None => None,
-        },
-        None => None,
-    };
-    let corrections = if job.apply_corrections {
-        let t = node.store.trust_sets()?;
-        Some(show::corrections(node, &record, &release, &t)?.0)
-    } else {
-        None
-    };
+    let tags = load_tags(&blobs, &release)?;
+    let opts = options(node, job, &record, &release)?;
     let decoder = szn_audio::pieces::FlacPieceDecoder;
     let from_library = PieceAudioSource { pieces: library, decoder: &decoder, outboards: None };
     let obs = StoreOutboards(downloads);
     let from_downloads = PieceAudioSource { pieces: downloads, decoder: &decoder, outboards: Some(&obs) };
     let audio = ChainAudio(vec![&from_library, &from_downloads]);
-    let opts = Options {
-        layout: if job.image { Layout::Image } else { Layout::AsRecord },
-        corrections,
-        threads: 0,
-        replace: job.replace,
-    };
-    Ok(szn_audio::rebuild::rebuild(&node.analyzer, &written, tags.as_ref(), &audio, &blobs, &job.out_dir, &opts)?)
+    Ok(szn_audio::rebuild::rebuild(&node.analyzer, &release, tags.as_ref(), &audio, &blobs, &job.out_dir, &opts)?)
 }
 
 /// A job as the API shows it. `live` adds the progress of a running download.
@@ -413,6 +576,9 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
     let mut v = json!({
         "id": j.id, "title": j.title, "record": j.record, "version": j.version, "state": j.state,
         "output": j.output, "out_dir": j.out_dir, "error": j.error, "missing": j.missing, "notes": j.notes,
+        "written": j.written, "unchanged": j.unchanged, "zip": j.zip, "name": j.name,
+        "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
+        "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
         "bytes_total": j.bytes_total, "bytes_done": if j.state == "done" { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
@@ -437,5 +603,30 @@ pub fn state_text(s: &DownloadState) -> &'static str {
         DownloadState::Running => "running",
         DownloadState::Complete => "complete",
         DownloadState::Failed(_) => "failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_numbers() {
+        assert_eq!(track_number("3"), Some((1, 3)));
+        assert_eq!(track_number(" 2.14 "), Some((2, 14)));
+        for bad in ["", "a", "1.", ".2", "1.2.3", "-1", "track:00ff"] {
+            assert_eq!(track_number(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn old_jobs_load() {
+        let old = r#"[{"id":1,"download":null,"record":"r","version":"v","title":"t","out_dir":"/x","zip":null,
+            "image":false,"apply_corrections":false,"replace":false,"state":"done","output":null,"error":null,
+            "missing":[],"notes":[],"tracks":1,"tracks_fetched":0,"files":0,"files_fetched":0,"bytes_total":0,
+            "started_ms":0,"finished_ms":null,"fetched_ms":null,"resumed_pieces":0,"sources":{}}]"#;
+        let jobs: Vec<Job> = serde_json::from_str(old).unwrap();
+        assert!(!jobs[0].zip && jobs[0].name.is_none() && jobs[0].chosen.is_empty());
+        assert_eq!(jobs[0].extras, "auto");
     }
 }

@@ -50,6 +50,13 @@ pub struct Config {
     /// Bytes to leave free on the download folder's disk, on top of what a download needs (SPEC §10: 2 × the
     /// estimate + 1 GiB).
     pub download_keep_free: u64,
+    /// The name template of downloads (SPEC §10, Downloads); empty: the original folder and file names.
+    pub download_name: String,
+    /// Which extras downloads write: `auto` (all when the tracks land in a folder of their own, else none), `none`,
+    /// `all`, or kinds separated by commas.
+    pub download_extras: String,
+    /// Embed the release's cover in downloaded tracks that have none.
+    pub download_embed_cover: bool,
     /// Feed sync with connected peers, every this many seconds.
     pub sync_interval_secs: u64,
     /// Library rescan, every this many minutes (0: never; the watcher still runs).
@@ -90,6 +97,9 @@ impl Default for Config {
             download_dir: None,
             download_dir_shared: true,
             download_keep_free: 0,
+            download_name: String::new(),
+            download_extras: "auto".into(),
+            download_embed_cover: false,
             sync_interval_secs: 300,
             rescan_minutes: 60,
             watch: true,
@@ -107,10 +117,25 @@ impl Config {
     /// Reads the file, or the defaults when it does not exist.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Ok(text) => {
+                let c: Self = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+                c.check().with_context(|| format!("reading {}", path.display()))?;
+                Ok(c)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    /// Checks the settings that have a syntax of their own.
+    pub fn check(&self) -> Result<()> {
+        if !self.download_name.is_empty() {
+            szn_audio::naming::Template::parse(&self.download_name)
+                .map_err(|e| anyhow::anyhow!("download_name: {e}"))?;
+        }
+        szn_audio::rebuild::Extras::parse(&self.download_extras)
+            .map_err(|e| anyhow::anyhow!("download_extras: {e}"))?;
+        Ok(())
     }
 
     /// The download folder for a node whose data dir is `data`.
@@ -157,5 +182,24 @@ mod tests {
         assert!(toml::from_str::<Config>("nope = 1").is_err());
         let round = toml::to_string(&Config::default()).unwrap();
         assert!(toml::from_str::<Config>(&round).is_ok());
+        assert_eq!((c.download_name.as_str(), c.download_extras.as_str(), c.download_embed_cover), ("", "auto", false));
+    }
+
+    #[test]
+    fn download_settings_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "download_name = \"%label%/%album%/%tracknum%. %track%\"\ndownload_extras = \"log,cue\"\n",
+        )
+        .unwrap();
+        let c = Config::load(&path).unwrap();
+        assert_eq!(c.download_extras, "log,cue");
+        for bad in ["download_name = \"%nope%\"", "download_extras = \"tags\""] {
+            std::fs::write(&path, bad).unwrap();
+            let e = format!("{:#}", Config::load(&path).unwrap_err());
+            assert!(e.contains(bad.split(' ').next().unwrap()), "{e}");
+        }
     }
 }

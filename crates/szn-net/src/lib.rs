@@ -6,7 +6,11 @@
 
 #![warn(missing_docs)]
 
+pub mod announce;
+pub mod feed;
 pub mod keys;
 pub mod limits;
 pub mod outboard;
 pub mod pieces;
+pub mod records;
+pub mod wire;

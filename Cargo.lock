@@ -4826,6 +4826,7 @@ dependencies = [
  "bao-tree",
  "blake3",
  "bytes",
+ "ciborium",
  "futures",
  "libp2p",
  "negentropy",

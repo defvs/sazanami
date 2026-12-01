@@ -349,8 +349,10 @@ impl Imports {
     }
 }
 
+/// Applies an edit to a job, all of it or (on an error) none of it.
 fn edit_job(node: &Node, j: &mut Job, e: &Edit) -> Result<()> {
     let d = j.draft.as_mut().ok_or_else(|| anyhow!("the draft is not ready"))?;
+    let mut dropped = j.dropped.clone();
     for p in &e.drop {
         let p = p.trim_end_matches('/').to_owned();
         if d.release.discs.iter().flat_map(|x| &x.tracks).any(|t| t.path.as_deref().is_some_and(|tp| tp == p)) {
@@ -364,14 +366,15 @@ fn edit_job(node: &Node, j: &mut Job, e: &Edit) -> Result<()> {
         {
             bail!("no file {p} in the release");
         }
-        j.dropped.insert(p);
+        dropped.insert(p);
     }
     for p in &e.undrop {
-        j.dropped.remove(p.trim_end_matches('/'));
+        dropped.remove(p.trim_end_matches('/'));
     }
     let mut copy = d.clone();
     apply_set(node, &mut copy, &e.set)?;
     *d = copy;
+    j.dropped = dropped;
     Ok(())
 }
 

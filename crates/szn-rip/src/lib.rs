@@ -10,7 +10,6 @@ pub mod import;
 pub mod log;
 pub mod personal;
 pub mod source;
-pub mod tagsblob;
 pub mod text;
 pub mod toc;
 pub mod zipname;

@@ -34,7 +34,7 @@ use crate::cue::{self, CueSheet};
 use crate::log::{self, RipLog, Ripper, Session};
 use crate::source::{Entry, Source};
 use crate::toc::Toc;
-use crate::{personal, tagsblob, text};
+use crate::{personal, text};
 
 /// Why a release cannot be imported at all. Everything else is a finding in the draft.
 #[derive(Debug, thiserror::Error)]
@@ -329,7 +329,7 @@ impl<'a> Importer<'a> {
             }
             snapshot.files.push(t);
         }
-        let tags_bytes = tagsblob::encode(&snapshot);
+        let tags_bytes = snapshot.to_cbor();
         let tags_hash = BlobHash(*blake3::hash(&tags_bytes).as_bytes());
         files.push(ReleaseFile {
             path: None,

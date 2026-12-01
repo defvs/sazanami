@@ -1,0 +1,563 @@
+//! `/szn/feed/1` (SPEC §9): the responder's sessions and the initiator's sync.
+//!
+//! A session is a sealed Negentropy set of the entries by its authors, built on its first message and kept for 60 s
+//! after its last one, at most 8 per peer. Each message carries the session's authors; a message with other authors
+//! rebuilds the session's set (the initiator reuses its session IDs this way, so that it never holds more than 8
+//! sessions at a responder), and so does a message arriving when the set is over 10 s old.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use libp2p::PeerId;
+use negentropy::{Id, Negentropy, NegentropyStorageVector};
+use szn_model::{BlobStore, EntryId, EntryState, EntryStore, InsertOutcome, PublicKey, SyncItem};
+
+use crate::limits::{
+    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX,
+};
+use crate::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, Refusal, WireEntry, blob_wire_len, entry_wire_len};
+
+/// Entry IDs per `Get` request.
+pub const GET_BATCH: usize = 1_000;
+
+fn authors_digest(authors: &[H32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    for a in authors {
+        h.update(&a.0);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Builds a sealed Negentropy set.
+pub fn storage(items: &[SyncItem]) -> Result<NegentropyStorageVector, negentropy::Error> {
+    let mut s = NegentropyStorageVector::with_capacity(items.len());
+    for i in items {
+        s.insert(i.ts, Id::from_byte_array(i.id.0))?;
+    }
+    s.seal()?;
+    Ok(s)
+}
+
+struct Session {
+    digest: [u8; 32],
+    neg: Option<Negentropy<'static, NegentropyStorageVector>>,
+    built: Instant,
+    last: Instant,
+}
+
+/// The responder rebuilds a session's set when it is older than this. Negentropy's responder keeps no state between
+/// messages besides the set, so a rebuild mid-reconciliation is safe; it keeps a reused session ID from answering
+/// from an old set.
+const SET_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A peer's sessions by session ID.
+type PeerSessions = HashMap<u64, Arc<Mutex<Session>>>;
+
+/// The responder's sessions.
+#[derive(Default)]
+pub struct FeedSessions {
+    table: Mutex<HashMap<PeerId, PeerSessions>>,
+}
+
+impl FeedSessions {
+    /// Number of live sessions of a peer at `now`.
+    pub fn count(&self, peer: &PeerId, now: Instant) -> usize {
+        let t = self.table.lock().unwrap();
+        t.get(peer)
+            .map_or(0, |m| m.values().filter(|s| now.duration_since(s.lock().unwrap().last) < SESSION_TTL).count())
+    }
+
+    /// Answers one `reconcile` message at `now`. Blocks (builds the set from the store).
+    pub fn reconcile(
+        &self,
+        store: &dyn EntryStore,
+        peer: PeerId,
+        session: u64,
+        authors: &[H32],
+        msg: &[u8],
+        now: Instant,
+    ) -> FeedResponse {
+        if authors.len() > AUTHORS_PER_SESSION {
+            return FeedResponse::Refused(Refusal::AuthorsLimit);
+        }
+        if msg.len() as u64 > FRAME_SIZE_LIMIT {
+            return FeedResponse::Refused(Refusal::FrameLimit);
+        }
+        let digest = authors_digest(authors);
+        let slot = {
+            let mut t = self.table.lock().unwrap();
+            let mine = t.entry(peer).or_default();
+            mine.retain(|_, s| s.try_lock().map_or(true, |s| now.duration_since(s.last) < SESSION_TTL));
+            match mine.get(&session) {
+                Some(s) => s.clone(),
+                None => {
+                    if mine.len() >= SESSIONS_PER_PEER {
+                        return FeedResponse::Refused(Refusal::SessionLimit);
+                    }
+                    let s = Arc::new(Mutex::new(Session { digest, neg: None, built: now, last: now }));
+                    mine.insert(session, s.clone());
+                    s
+                }
+            }
+        };
+        let mut s = slot.lock().unwrap();
+        s.last = now;
+        if s.neg.is_none() || s.digest != digest || now.saturating_duration_since(s.built) >= SET_MAX_AGE {
+            let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
+            let items = match store.sync_items(&authors) {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::warn!("feed: sync_items: {e}");
+                    return FeedResponse::Refused(Refusal::Internal);
+                }
+            };
+            match storage(&items).and_then(|st| Negentropy::owned(st, FRAME_SIZE_LIMIT)) {
+                Ok(n) => {
+                    s.neg = Some(n);
+                    s.digest = digest;
+                    s.built = now;
+                }
+                Err(e) => {
+                    tracing::warn!("feed: building the set: {e}");
+                    return FeedResponse::Refused(Refusal::Internal);
+                }
+            }
+        }
+        match s.neg.as_mut().unwrap().reconcile(msg) {
+            Ok(reply) => FeedResponse::Reconcile { session, msg: Bytes(reply) },
+            Err(_) => FeedResponse::Refused(Refusal::BadRequest),
+        }
+    }
+}
+
+/// Fetches the blobs of a bundle, at most 1 MiB each.
+fn blob_bytes(blobs: &dyn BlobStore, hashes: &[szn_model::BlobHash]) -> Vec<Vec<u8>> {
+    hashes
+        .iter()
+        .filter_map(|h| match blobs.size(h) {
+            Ok(Some(n)) if n <= SMALL_BLOB_MAX => blobs.get(h).ok().flatten(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Entries, key entries and blobs that fit in one response of at most `max` bytes.
+pub struct Fitted {
+    /// Entries.
+    pub entries: Vec<WireEntry>,
+    /// Key entries.
+    pub key_entries: Vec<WireEntry>,
+    /// Blobs.
+    pub blobs: Vec<Bytes>,
+}
+
+/// Sizes a bundle to `max` bytes: all key entries and blobs of a prefix of the entries, the prefix halved until it
+/// fits; a single entry that does not fit with its blobs goes without them.
+pub fn fit<F>(mut bundle_of: F, blobs: &dyn BlobStore, n: usize, max: u64) -> szn_model::Result<(Fitted, usize)>
+where
+    F: FnMut(usize) -> szn_model::Result<szn_model::EntryBundle>,
+{
+    let mut take = n;
+    loop {
+        let b = bundle_of(take)?;
+        let bytes = blob_bytes(blobs, &b.blobs);
+        let entries_len: u64 = b.entries.iter().chain(&b.key_entries).map(entry_wire_len).sum();
+        let blobs_len: u64 = bytes.iter().map(|x| blob_wire_len(x.len())).sum();
+        let base = 256;
+        let wrap = |e: Vec<szn_model::SignedEntry>| e.into_iter().map(WireEntry).collect::<Vec<_>>();
+        if base + entries_len + blobs_len <= max {
+            return Ok((
+                Fitted {
+                    entries: wrap(b.entries),
+                    key_entries: wrap(b.key_entries),
+                    blobs: bytes.into_iter().map(Bytes).collect(),
+                },
+                take,
+            ));
+        }
+        if take <= 1 {
+            let mut kept = Vec::new();
+            let mut total = base + entries_len;
+            for x in bytes {
+                if total + blob_wire_len(x.len()) <= max {
+                    total += blob_wire_len(x.len());
+                    kept.push(Bytes(x));
+                }
+            }
+            return Ok((Fitted { entries: wrap(b.entries), key_entries: wrap(b.key_entries), blobs: kept }, take));
+        }
+        take /= 2;
+    }
+}
+
+/// Answers a `get`: the held entries among `ids` that fit in one response.
+pub fn get(store: &dyn EntryStore, blobs: &dyn BlobStore, ids: &[H32]) -> FeedResponse {
+    let ids: Vec<EntryId> = ids.iter().map(|i| EntryId(i.0)).collect();
+    match fit(|n| store.bundle(&ids[..n]), blobs, ids.len(), RESPONSE_MAX) {
+        Ok((f, _)) => FeedResponse::Entries { entries: f.entries, key_entries: f.key_entries, blobs: f.blobs },
+        Err(e) => {
+            tracing::warn!("feed: bundle: {e}");
+            FeedResponse::Refused(Refusal::Internal)
+        }
+    }
+}
+
+/// Why a sync stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    /// The request failed (connection, timeout, decoding).
+    #[error("request failed: {0}")]
+    Request(String),
+    /// The responder is busy.
+    #[error("peer busy")]
+    Busy,
+    /// The responder refused.
+    #[error("peer refused: {0:?}")]
+    Refused(Refusal),
+    /// The responder broke the protocol or sent entries that fail the signature or encoding checks: it is dropped
+    /// for the session.
+    #[error("peer dropped: {0}")]
+    Dropped(String),
+    /// A local store failed.
+    #[error("store: {0}")]
+    Store(String),
+}
+
+/// What a sync did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Negentropy round trips.
+    pub rounds: u32,
+    /// Largest message sent.
+    pub max_sent: usize,
+    /// Largest message received.
+    pub max_received: usize,
+    /// IDs the responder has that this node lacks.
+    pub need: usize,
+    /// IDs this node has that the responder lacks.
+    pub have: usize,
+    /// Of `need`, those the node neither held nor had recorded as invalid when asked.
+    pub wanted: usize,
+    /// Entries inserted as new (stored or pending).
+    pub stored: usize,
+    /// Entries recorded as invalid.
+    pub invalid: usize,
+    /// Wanted entries the responder did not send.
+    pub missing: usize,
+    /// `get` requests sent.
+    pub gets: u32,
+    /// Blobs received.
+    pub blobs: usize,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, SyncError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| SyncError::Store(e.to_string()))
+}
+
+/// Reconciles the entries of `authors` with a peer through `request` (one `/szn/feed/1` request each call) and
+/// fetches the entries this node lacks.
+pub async fn sync<F, Fut>(
+    entries: Arc<dyn EntryStore>,
+    blobs: Arc<dyn BlobStore>,
+    authors: Vec<PublicKey>,
+    session: u64,
+    mut request: F,
+) -> Result<SyncReport, SyncError>
+where
+    F: FnMut(FeedRequest) -> Fut,
+    Fut: Future<Output = Result<FeedResponse, String>>,
+{
+    if authors.len() > AUTHORS_PER_SESSION {
+        return Err(SyncError::Refused(Refusal::AuthorsLimit));
+    }
+    let mut report = SyncReport::default();
+    let store = entries.clone();
+    let list = authors.clone();
+    let items = blocking(move || store.sync_items(&list)).await?.map_err(|e| SyncError::Store(e.to_string()))?;
+    let set = storage(&items).map_err(|e| SyncError::Store(e.to_string()))?;
+    let mut neg = Negentropy::owned(set, FRAME_SIZE_LIMIT).map_err(|e| SyncError::Store(e.to_string()))?;
+    let wire_authors: Vec<H32> = authors.iter().map(|a| Fixed(a.0)).collect();
+    let mut msg = neg.initiate().map_err(|e| SyncError::Store(e.to_string()))?;
+    let (mut have, mut need) = (Vec::new(), Vec::new());
+    loop {
+        report.max_sent = report.max_sent.max(msg.len());
+        let resp = request(FeedRequest::Reconcile { session, authors: wire_authors.clone(), msg: Bytes(msg) })
+            .await
+            .map_err(SyncError::Request)?;
+        report.rounds += 1;
+        let reply = match resp {
+            FeedResponse::Reconcile { session: s, msg } if s == session => msg.0,
+            FeedResponse::Busy => return Err(SyncError::Busy),
+            FeedResponse::Refused(r) => return Err(SyncError::Refused(r)),
+            other => return Err(SyncError::Dropped(format!("unexpected response {other:?}"))),
+        };
+        report.max_received = report.max_received.max(reply.len());
+        if reply.len() as u64 > FRAME_SIZE_LIMIT {
+            return Err(SyncError::Dropped(format!("message of {} bytes over frame_size_limit", reply.len())));
+        }
+        match neg.reconcile_with_ids(&reply, &mut have, &mut need) {
+            Ok(Some(next)) => msg = next,
+            Ok(None) => break,
+            Err(e) => return Err(SyncError::Dropped(format!("bad Negentropy message: {e}"))),
+        }
+    }
+    report.need = need.len();
+    report.have = have.len();
+    let need: Vec<EntryId> = need.iter().map(|i| EntryId(**i)).collect();
+    let store = entries.clone();
+    let wanted: Vec<EntryId> = blocking(move || {
+        need.into_iter().filter(|id| matches!(store.state(id), Ok(EntryState::Unknown))).collect::<Vec<_>>()
+    })
+    .await?;
+    report.wanted = wanted.len();
+    let mut pending: Vec<EntryId> = wanted;
+    while !pending.is_empty() {
+        let batch: Vec<EntryId> = pending.iter().take(GET_BATCH).copied().collect();
+        let resp = request(FeedRequest::Get { ids: batch.iter().map(|i| Fixed(i.0)).collect() })
+            .await
+            .map_err(SyncError::Request)?;
+        report.gets += 1;
+        let (got, key_entries, got_blobs) = match resp {
+            FeedResponse::Entries { entries, key_entries, blobs } => (entries, key_entries, blobs),
+            FeedResponse::Busy => return Err(SyncError::Busy),
+            FeedResponse::Refused(r) => return Err(SyncError::Refused(r)),
+            other => return Err(SyncError::Dropped(format!("unexpected response {other:?}"))),
+        };
+        let asked: HashSet<EntryId> = batch.iter().copied().collect();
+        let store = entries.clone();
+        let blob_store = blobs.clone();
+        let (outcome, received) =
+            blocking(move || insert_bundle(&*store, &*blob_store, &asked, got, key_entries, got_blobs))
+                .await?
+                .map_err(|e| SyncError::Store(e.to_string()))?;
+        report.blobs += outcome.blobs;
+        report.stored += outcome.stored;
+        report.invalid += outcome.invalid;
+        if let Some(why) = outcome.rejected {
+            return Err(SyncError::Dropped(why));
+        }
+        if received.is_empty() {
+            // The responder no longer holds the rest of the batch.
+            report.missing += batch.len();
+            pending.drain(..batch.len());
+            continue;
+        }
+        pending.retain(|id| !received.contains(id));
+    }
+    Ok(report)
+}
+
+/// What inserting one response did.
+#[derive(Default)]
+pub(crate) struct Inserted {
+    pub stored: usize,
+    pub invalid: usize,
+    pub blobs: usize,
+    pub rejected: Option<String>,
+}
+
+/// Inserts the blobs, then the key entries, then the asked-for entries of one response; returns the IDs of the
+/// asked-for entries received. Stops at the first entry that fails the signature or encoding checks.
+pub(crate) fn insert_bundle(
+    store: &dyn EntryStore,
+    blobs: &dyn BlobStore,
+    asked: &HashSet<EntryId>,
+    got: Vec<WireEntry>,
+    key_entries: Vec<WireEntry>,
+    got_blobs: Vec<Bytes>,
+) -> szn_model::Result<(Inserted, HashSet<EntryId>)> {
+    let mut out = Inserted::default();
+    for b in got_blobs {
+        if b.0.len() as u64 <= SMALL_BLOB_MAX {
+            blobs.put(&b.0)?;
+            out.blobs += 1;
+        }
+    }
+    let mut received = HashSet::new();
+    let key_ids: Vec<WireEntry> = key_entries;
+    for (e, is_key) in key_ids.into_iter().map(|e| (e, true)).chain(got.into_iter().map(|e| (e, false))) {
+        let id = EntryId(*blake3::hash(&e.0.entry_bytes).as_bytes());
+        if !is_key {
+            if !asked.contains(&id) {
+                continue;
+            }
+            received.insert(id);
+        }
+        match store.insert(&e.0)? {
+            InsertOutcome::Stored | InsertOutcome::Pending(_) => out.stored += 1,
+            InsertOutcome::Invalid(_) => out.invalid += 1,
+            InsertOutcome::Rejected(r) => {
+                out.rejected = Some(format!("entry {} rejected: {r:?}", hex(&id.0[..8])));
+                return Ok((out, received));
+            }
+            _ => {}
+        }
+    }
+    Ok((out, received))
+}
+
+pub(crate) fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use szn_model::mem::{EntryMeta, MemBlobStore, MemEntryStore};
+    use szn_model::{Signature, SignedEntry};
+
+    /// Stand-in entries: author (32) || ts (8, LE) || salt (4). A signature of all 0xFF fails the checks.
+    pub(crate) fn meta(e: &SignedEntry) -> szn_model::Result<EntryMeta> {
+        if e.entry_bytes.len() != 44 || e.sig.0 == [0xFF; 64] {
+            return Err(szn_model::Error::Encoding("bad".into()));
+        }
+        Ok(EntryMeta {
+            author: PublicKey(e.entry_bytes[..32].try_into().unwrap()),
+            ts: u64::from_le_bytes(e.entry_bytes[32..40].try_into().unwrap()),
+            key_entry: false,
+            device_signed: false,
+            mentions: vec![],
+            small_blobs: vec![],
+        })
+    }
+
+    pub(crate) fn entry(author: u8, n: u32) -> SignedEntry {
+        let mut b = vec![author; 32];
+        b.extend((1_796_126_400_000u64 + n as u64).to_le_bytes());
+        b.extend(n.to_le_bytes());
+        SignedEntry { entry_bytes: b, sig: Signature([1; 64]) }
+    }
+
+    fn store_with(entries: impl IntoIterator<Item = SignedEntry>) -> Arc<MemEntryStore> {
+        let s = Arc::new(MemEntryStore::new(meta));
+        for e in entries {
+            s.insert(&e).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn session_limits() {
+        let store = store_with((0..10).map(|n| entry(1, n)));
+        let sessions = FeedSessions::default();
+        let peer = PeerId::random();
+        let t0 = Instant::now();
+        let authors = vec![Fixed([1; 32])];
+        let mut c = Negentropy::owned(storage(&[]).unwrap(), FRAME_SIZE_LIMIT).unwrap();
+        let init = c.initiate().unwrap();
+        for s in 0..8 {
+            assert!(matches!(
+                sessions.reconcile(&*store, peer, s, &authors, &init, t0),
+                FeedResponse::Reconcile { .. }
+            ));
+        }
+        // A ninth session is refused; another peer is not affected; an existing session still answers.
+        assert_eq!(
+            sessions.reconcile(&*store, peer, 8, &authors, &init, t0),
+            FeedResponse::Refused(Refusal::SessionLimit)
+        );
+        assert!(matches!(
+            sessions.reconcile(&*store, PeerId::random(), 8, &authors, &init, t0),
+            FeedResponse::Reconcile { .. }
+        ));
+        assert!(matches!(sessions.reconcile(&*store, peer, 3, &authors, &init, t0), FeedResponse::Reconcile { .. }));
+        // Sessions end 60 s after their last message.
+        let later = t0 + SESSION_TTL;
+        assert_eq!(sessions.count(&peer, later), 0);
+        assert!(matches!(sessions.reconcile(&*store, peer, 9, &authors, &init, later), FeedResponse::Reconcile { .. }));
+        assert_eq!(sessions.count(&peer, later), 1);
+        // Authors and frame limits.
+        let many: Vec<H32> = (0..1001u32).map(|i| Fixed(*blake3::hash(&i.to_le_bytes()).as_bytes())).collect();
+        assert_eq!(
+            sessions.reconcile(&*store, peer, 9, &many, &init, later),
+            FeedResponse::Refused(Refusal::AuthorsLimit)
+        );
+        assert!(matches!(
+            sessions.reconcile(&*store, peer, 9, &many[..1000], &init, later),
+            FeedResponse::Reconcile { .. }
+        ));
+        let big = vec![0x61; FRAME_SIZE_LIMIT as usize + 1];
+        assert_eq!(
+            sessions.reconcile(&*store, peer, 9, &authors, &big, later),
+            FeedResponse::Refused(Refusal::FrameLimit)
+        );
+        // Garbage is refused, not a crash.
+        assert_eq!(
+            sessions.reconcile(&*store, peer, 9, &authors, &[0x01, 0x02], later),
+            FeedResponse::Refused(Refusal::BadRequest)
+        );
+    }
+
+    fn run_sync(
+        a: &Arc<MemEntryStore>,
+        b: &Arc<MemEntryStore>,
+        authors: Vec<PublicKey>,
+    ) -> Result<SyncReport, SyncError> {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let sessions = Arc::new(FeedSessions::default());
+        let server: Arc<MemEntryStore> = b.clone();
+        let blobs = Arc::new(MemBlobStore::new());
+        let peer = PeerId::random();
+        rt.block_on(sync(a.clone(), blobs.clone(), authors, 42, move |req| {
+            let sessions = sessions.clone();
+            let server = server.clone();
+            let blobs = Arc::new(MemBlobStore::new());
+            async move {
+                Ok(match req {
+                    FeedRequest::Reconcile { session, authors, msg } => {
+                        sessions.reconcile(&*server, peer, session, &authors, &msg.0, Instant::now())
+                    }
+                    FeedRequest::Get { ids } => get(&*server, &*blobs, &ids),
+                })
+            }
+        }))
+    }
+
+    #[test]
+    fn sync_both_ways() {
+        // 12,000 entries over three authors; each side lacks a different part.
+        let all: Vec<SignedEntry> = (0..12_000).map(|n| entry((n % 3) as u8 + 1, n)).collect();
+        let a = store_with(
+            all.iter().filter(|e| u32::from_le_bytes(e.entry_bytes[40..44].try_into().unwrap()) % 5 != 0).cloned(),
+        );
+        let b = store_with(
+            all.iter().filter(|e| u32::from_le_bytes(e.entry_bytes[40..44].try_into().unwrap()) % 7 != 0).cloned(),
+        );
+        let authors: Vec<PublicKey> = (1..=3).map(|i| PublicKey([i; 32])).collect();
+        let r1 = run_sync(&a, &b, authors.clone()).unwrap();
+        let r2 = run_sync(&b, &a, authors.clone()).unwrap();
+        // Both end with everything but the multiples of 35, which neither had.
+        assert_eq!((a.len(), b.len()), (11_657, 11_657));
+        assert!(r1.rounds > 1 && r1.max_sent as u64 <= FRAME_SIZE_LIMIT && r1.max_received as u64 <= FRAME_SIZE_LIMIT);
+        assert_eq!((r1.wanted, r1.stored, r2.stored), (2_057, 2_057, 1_372));
+        // A third sync has nothing to do.
+        let r3 = run_sync(&a, &b, authors).unwrap();
+        assert_eq!((r3.need, r3.have, r3.stored), (0, 0, 0));
+    }
+
+    #[test]
+    fn invalid_and_rejected() {
+        let a = store_with([]);
+        let mut bad = entry(1, 5);
+        bad.sig = Signature([0xFF; 64]);
+        // The responder holds a bad entry (its own store would never accept it, so insert around the check).
+        let b = Arc::new(MemEntryStore::new(|e| {
+            let mut e = e.clone();
+            e.sig = Signature([1; 64]);
+            meta(&e)
+        }));
+        for n in 0..5 {
+            b.insert(&entry(1, n)).unwrap();
+        }
+        b.insert(&bad).unwrap();
+        // An ID recorded as invalid is not fetched.
+        let invalid_id = EntryId(*blake3::hash(&entry(1, 0).entry_bytes).as_bytes());
+        a.mark_invalid(invalid_id);
+        let err = run_sync(&a, &b, vec![PublicKey([1; 32])]).unwrap_err();
+        assert!(matches!(err, SyncError::Dropped(_)), "{err}");
+        assert_eq!(a.state(&invalid_id).unwrap(), EntryState::Invalid);
+        assert!(a.len() <= 4);
+    }
+}

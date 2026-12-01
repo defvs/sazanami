@@ -356,7 +356,8 @@ Order, with the reasons shown:
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
-implementation later uses a new protocol name (`/szn/kad/2`).
+implementation later uses a new protocol name (`/szn/kad/2`). Kademlia streams time out after 30 s, like the
+request protocols other than audio (§9).
 
 Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes with no terminator:
 
@@ -376,9 +377,12 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 **Announcing**:
 - Republish every 22 hours; provider records live 48 hours.
 - Spread republishes evenly over the period.
-- Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). Keys beyond the budget are
-  dropped in this order of priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys
-  (most recently used first), feeds of followed keys, other feeds.
+- A provide whose lookup reached no peer (all timed out or could not be reached) did not happen: the key is provided
+  again at the next announce run, within the budget.
+- Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). As each key is provided again
+  every 22 hours, the budget keeps `22 × announce_per_hour` keys. Keys beyond the budget are dropped in this order of
+  priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys (most recently used first),
+  feeds of followed keys, other feeds.
 
 **Lookups**:
 - Use disjoint query paths and do not stop at the first 20 providers.
@@ -407,7 +411,10 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   - A node fetches only entry IDs it neither holds nor has recorded as invalid. Entries failing the signature or
     encoding checks are never stored, and the peer that sent them is dropped for the session.
   - Each message carries `session: u64` and the authors (at most 1,000 per session). The responder keeps at most 8
-    sessions per peer, each for 60 s after its last message. `frame_size_limit` = 60,000.
+    sessions per peer, each for 60 s after its last message. A message whose authors differ from its session's starts
+    that session over, so an initiator can reuse its session IDs. The responder may answer from a copy of its set up
+    to 10 s old, so an initiator starting a reconciliation takes the session ID it used least recently.
+    `frame_size_limit` = 60,000.
   - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
     blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
@@ -444,14 +451,14 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
 - A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
-  failures.
+  failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
 
 **Limits** (fixed, not settings):
 
 | What | Limit |
 |---|---|
 | request size | 1 MiB |
-| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses at most 4 MiB) |
+| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol |

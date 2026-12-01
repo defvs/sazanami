@@ -225,6 +225,12 @@ impl SecretKey {
         Signature(self.0.sign(message).to_bytes())
     }
 
+    /// Encodes and signs an entry; `None` for an [`crate::entry::EntryBody::Uninterpreted`] body. The caller makes
+    /// sure the entry's `signer` is this key.
+    pub fn sign_entry(&self, entry: &crate::entry::Entry) -> Option<SignedEntry> {
+        entry.encode().map(|b| self.sign_entry_bytes(b))
+    }
+
     /// Signs entry bytes: `[entry_bytes, sig]` with the signature over `"SZE1" || entry_bytes`. The caller makes
     /// sure the entry's `signer` is this key.
     pub fn sign_entry_bytes(&self, entry_bytes: Vec<u8>) -> SignedEntry {

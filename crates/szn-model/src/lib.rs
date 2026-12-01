@@ -21,6 +21,7 @@ pub mod paths;
 pub mod release;
 pub mod search;
 pub mod store;
+pub mod validity;
 
 pub use audio::{
     AccurateRip, AudioAnalyzer, AudioProbe, CdTrackPosition, CdValues, EmbeddedChecksum, FileAnalysis, FileRef,

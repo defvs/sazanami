@@ -304,17 +304,19 @@ fn hex8(s: &str) -> Option<u32> {
 /// `h:mm:ss.ff` (EAC) or `mm:ss:ff` (XLD) in sectors.
 fn msf(v: &str) -> Option<u32> {
     let parts: Vec<&str> = v.trim().split([':', '.']).collect();
-    let nums: Vec<u32> = parts.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
-    match nums[..] {
-        [h, m, s, f] => Some(((h * 60 + m) * 60 + s) * 75 + f),
-        [m, s, f] => Some((m * 60 + s) * 75 + f),
-        _ => None,
-    }
+    let nums: Vec<u64> = parts.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
+    let s = match nums[..] {
+        [h, m, s, f] => ((h.checked_mul(60)? + m).checked_mul(60)? + s).checked_mul(75)?.checked_add(f)?,
+        [m, s, f] => (m.checked_mul(60)? + s).checked_mul(75)?.checked_add(f)?,
+        _ => return None,
+    };
+    u32::try_from(s).ok()
 }
 
 fn track_body(body: &[&str]) -> LogTrack {
     let mut t = LogTrack::default();
     let mut xld_sig: [Option<u32>; 3] = [None; 3]; // unversioned, v1, v2
+    let mut xld_result = false;
     for l in body {
         let tl = l.trim();
         if starts_ci(tl, "Filename") {
@@ -344,6 +346,7 @@ fn track_body(body: &[&str]) -> LogTrack {
         } else if let Some(v) = field_in(tl, "AccurateRip signature") {
             xld_sig[0] = hex8(v);
         } else if let Some(r) = tl.strip_prefix("->") {
+            xld_result = true;
             t.ar.extend(xld_ar(r, xld_sig));
         } else if let Some(r) = eac_ar(tl) {
             t.ar.push(r);
@@ -370,6 +373,14 @@ fn track_body(body: &[&str]) -> LogTrack {
             && v.parse::<u32>().is_ok_and(|n| n > 0)
         {
             t.errors.push(tl.to_owned());
+        }
+    }
+    if !xld_result {
+        // Signatures without a result line: AccurateRip was not queried.
+        for (v, s) in [(None, xld_sig[0]), (Some(1), xld_sig[1]), (Some(2), xld_sig[2])] {
+            if s.is_some() {
+                t.ar.push(ArResult { version: v, crc: s, status: ArStatus::Unchecked });
+            }
         }
     }
     t

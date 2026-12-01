@@ -34,16 +34,39 @@ pub fn decode(bytes: &[u8]) -> Decoded {
     with(det.guess(None, Utf8Detection::Deny), bytes, false)
 }
 
-/// Decodes as Shift_JIS (CP932) when the bytes are valid Shift_JIS and not valid UTF-8; else as [`decode`]. For cue
-/// sheets and playlists made by Japanese software, where a short file gives the detector little to go on.
+/// Decodes as Shift_JIS (CP932) when the bytes are valid Shift_JIS with at least one double-byte character and not
+/// valid UTF-8; else as [`decode`]. For cue sheets and playlists made by Japanese software, where a short file gives
+/// the detector little to go on. Lone bytes 0xA1 to 0xDF (half-width katakana in Shift_JIS) are more often Latin-1
+/// punctuation from a western code page (`·` for `・`), so they alone do not choose Shift_JIS.
 pub fn decode_prefer_sjis(bytes: &[u8]) -> Decoded {
-    if Encoding::for_bom(bytes).is_none() && utf16_without_bom(bytes).is_none() && std::str::from_utf8(bytes).is_err() {
+    if Encoding::for_bom(bytes).is_none()
+        && utf16_without_bom(bytes).is_none()
+        && std::str::from_utf8(bytes).is_err()
+        && sjis_double_byte(bytes)
+    {
         let (text, had_errors) = SHIFT_JIS.decode_without_bom_handling(bytes);
         if !had_errors {
             return Decoded { text: text.into_owned(), encoding: SHIFT_JIS.name(), bom: false, lossy: false };
         }
     }
     decode(bytes)
+}
+
+/// Whether the bytes hold a Shift_JIS double-byte sequence (a lead byte 0x81–0x9F or 0xE0–0xFC and a trail byte).
+fn sjis_double_byte(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b) {
+            if bytes.get(i + 1).is_some_and(|&t| (0x40..=0xFC).contains(&t) && t != 0x7F) {
+                return true;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn with(enc: &'static Encoding, bytes: &[u8], bom: bool) -> Decoded {
@@ -121,6 +144,8 @@ mod tests {
         assert_eq!(d.encoding, "Shift_JIS");
         assert!(d.text.contains("テストサークル"));
         assert_eq!(decode_prefer_sjis(b"plain").encoding, "UTF-8");
+        let d = decode_prefer_sjis(b"FILE \"08 - .......\xb7..... (feat. X).wav\" WAVE\r\nTITLE \"\xb5\"\r\n");
+        assert_ne!(d.encoding, "Shift_JIS");
     }
 
     #[test]

@@ -2,5 +2,8 @@
 //! (SPEC §3), AccurateRip lookups, folder and ZIP classification, and the importer: a folder or ZIP becomes a
 //! [`szn_model::ReleaseDraft`] (SPEC §12).
 
+pub mod bind;
+pub mod cue;
 pub mod log;
 pub mod text;
+pub mod toc;

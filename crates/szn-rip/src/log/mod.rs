@@ -209,6 +209,8 @@ pub enum ArStatus {
     },
     /// The track is not in the database.
     NotPresent,
+    /// The ripper computed the CRC but did not check it against the database.
+    Unchecked,
     /// The database has the track with other CRCs.
     Mismatch {
         /// The CRC the database returned, when given.

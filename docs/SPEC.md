@@ -518,8 +518,8 @@ For anything taken from a record (record validity, §5):
 - UTF-8 in NFC, `/` separators, relative;
 - components non-empty, not `.` or `..`;
 - no control characters (U+0000–U+001F, U+007F) and none of `\ : * ? " < > |`;
-- no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, COM¹–COM³, LPT1–LPT9, LPT¹–LPT³, any case, with or without
-  an extension), and none ending in `.` or a space;
+- no component that is a Windows reserved name (CON, PRN, AUX, NUL, COM1–COM9, COM¹–COM³, LPT1–LPT9, LPT¹–LPT³,
+  any case, with or without an extension), and none ending in `.` or a space;
 - at most 255 bytes per component and 1024 bytes per path;
 - no two paths of one record equal after NFC and Unicode default (full) case folding, and none a folder of another
   (`a` with `a/b`); the tracks of one image disc share their image's path (§5).

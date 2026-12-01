@@ -429,12 +429,12 @@ mod tests {
 
     #[test]
     fn matching() {
-        let c = ["01 - 夜の市場.flac", "02 - 青ノ空と青ノ海.flac", "03 - Free.flac"];
+        let c = ["01 - 夜明けの街.flac", "02 - 紙風船と青い月.flac", "03 - Drift.flac"];
         assert_eq!(match_file("01 - ......wav", &c), Some(0));
         assert_eq!(match_file("02 - ???????.wav", &c), Some(1));
-        assert_eq!(match_file("03 - Free.wav", &c), Some(2));
-        assert_eq!(match_file("08 - .......·..... (x).wav", &["08 - シャターライト・レヴェリー (x).flac"]), Some(0));
-        assert_eq!(match_file("03 - free.WAV", &c), Some(2));
+        assert_eq!(match_file("03 - Drift.wav", &c), Some(2));
+        assert_eq!(match_file("08 - .......·..... (x).wav", &["08 - ハーバーライト・メモリーズ (x).flac"]), Some(0));
+        assert_eq!(match_file("03 - drift.WAV", &c), Some(2));
         assert_eq!(match_file("04 - x.wav", &c), None);
         assert_eq!(match_file("0? - ?????.wav", &["01 - abcde.flac", "02 - fghij.flac"]), None);
     }

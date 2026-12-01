@@ -36,16 +36,28 @@ fn samples_dir() -> Option<PathBuf> {
     }
 }
 
-/// The member of a ZIP whose name ends with `suffix`.
-fn find(zip: &Path, suffix: &str) -> FileRef {
-    let mut z = zip::ZipArchive::new(std::fs::File::open(zip).unwrap()).unwrap();
-    for i in 0..z.len() {
-        let f = z.by_index_raw(i).unwrap();
-        if f.name_raw().ends_with(suffix.as_bytes()) {
-            return FileRef::ZipMember { zip: zip.to_path_buf(), raw_name: f.name_raw().to_vec() };
+/// The `.flac` members of the ZIPs in `dir`, in name order, each with whether it is compressed.
+fn flac_members(dir: &Path) -> Vec<(FileRef, bool)> {
+    let mut zips: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+        .collect();
+    zips.sort();
+    let mut out = Vec::new();
+    for zip in zips {
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
+        for i in 0..z.len() {
+            let f = z.by_index_raw(i).unwrap();
+            if f.name_raw().to_ascii_lowercase().ends_with(b".flac") {
+                let compressed = f.compression() != zip::CompressionMethod::Stored;
+                out.push((FileRef::ZipMember { zip: zip.clone(), raw_name: f.name_raw().to_vec() }, compressed));
+            }
         }
     }
-    panic!("no {suffix} in {}", zip.display());
+    out
 }
 
 fn read_all(file: &FileRef) -> Vec<u8> {
@@ -187,14 +199,22 @@ fn refusals(name: &str, shape: &TrackShape, k: u32, good: &PieceAudio, index: &F
 #[test]
 fn sample_pieces() {
     let Some(dir) = samples_dir() else { return };
-    let kugel = dir.join("cd/[2026.10.25] [212.kelvin] [CLDX-0007] Frostline.zip");
-    let kodama = dir.join("digital/SomeLabel - SOME ALBUM TITLE.zip");
-    if !kugel.is_file() || !kodama.is_file() {
-        eprintln!("skipped: the sample ZIPs this test uses are missing");
+    // Picked by property, not by name: the first stored and the first compressed 16-bit CD track, and the first
+    // 24-bit digital track (stored if there is one).
+    let analyzer = Analyzer::new(AudioConfig::default());
+    let bits = |f: &FileRef| analyzer.probe(f).ok().and_then(|p| p.format.ok()).map(|f| f.bits);
+    let cd = flac_members(&dir.join("cd"));
+    let digital = flac_members(&dir.join("digital"));
+    let stored16 = cd.iter().find(|(f, c)| !c && bits(f) == Some(16));
+    let deflated16 = cd.iter().find(|(f, c)| *c && bits(f) == Some(16));
+    let hires = digital.iter().filter(|(f, _)| bits(f) == Some(24));
+    let track24 = hires.clone().find(|(_, c)| !c).or_else(|| hires.clone().next());
+    let (Some(stored16), Some(deflated16), Some(track24)) = (stored16, deflated16, track24) else {
+        eprintln!("skipped: the samples need a stored and a compressed 16-bit CD FLAC and a 24-bit digital FLAC");
         return;
-    }
+    };
     let cache = tempfile::tempdir().unwrap();
-    check_track("16-bit", find(&kugel, "03 - Universal Loop.flac"), 16, cache.path());
-    check_track("24-bit", find(&kodama, "35 Basalt.flac"), 24, cache.path());
-    check_track("deflated", find(&kugel, "01 - Intro.flac"), 16, cache.path());
+    check_track("16-bit", stored16.0.clone(), 16, cache.path());
+    check_track("24-bit", track24.0.clone(), 24, cache.path());
+    check_track("deflated", deflated16.0.clone(), 16, cache.path());
 }

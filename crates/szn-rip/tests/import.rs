@@ -164,7 +164,12 @@ fn cd_track_rip() {
     }
     let tag_file = r.files.iter().find(|f| f.role == FileRole::Tags).unwrap();
     let tag_blob = d.blobs.iter().find(|b| b.hash == tag_file.blob).unwrap();
-    assert!(matches!(&tag_blob.source, szn_model::draft::BlobSource::Made(b) if *b == szn_rip::tagsblob::encode(tags)));
+    let szn_model::draft::BlobSource::Made(b) = &tag_blob.source else { panic!("{:?}", tag_blob.source) };
+    assert_eq!(*b, tags.to_cbor());
+    // The importer's snapshot round-trips through szn-model's decoder unchanged.
+    let decoded = szn_model::release::TagsSnapshot::from_cbor(b).unwrap();
+    assert_eq!(&decoded, tags);
+    assert_eq!(decoded.to_cbor(), *b);
 }
 
 #[test]

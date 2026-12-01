@@ -1,0 +1,768 @@
+//! The network layer of the daemon: `szn-net` started with the node's stores, behind [`crate::api::NetApi`].
+//!
+//! - Stores: entries through the feed quotas ([`quota`]), blobs from the store and shared library folders, pieces
+//!   and outboards of shared library tracks (`szn-audio`), announces from the store.
+//! - Feed sync: every `sync_interval_secs`, and soon after a publish, a follow or a new connection, with the
+//!   connected peers and the providers of the replicated authors' feeds.
+//! - Orphan lookups for `szn whois` (SPEC §8).
+//! - Downloads and rebuilds ([`jobs`]).
+
+pub mod jobs;
+pub mod quota;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use libp2p::{Multiaddr, PeerId};
+use serde_json::{Value, json};
+use szn_audio::obcache::OutboardCache;
+use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
+use szn_audio::track::TrackLocator;
+use szn_audio::trackcache::TrackCache;
+use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, Release, TocId, version_id};
+use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+
+use crate::api::{GetRequest, NetApi};
+use crate::library::StoreLocator;
+use crate::run::NetStarter;
+use crate::state::{Node, now_ms};
+use jobs::Jobs;
+
+/// Feed providers asked per author in a sync round, and authors looked up per round.
+const FEED_PROVIDERS: usize = 3;
+const FEED_LOOKUPS: usize = 16;
+/// Mirrors asked in an orphan lookup (SPEC §8).
+const MIRRORS: usize = 5;
+/// `Find` pages read from one peer.
+const FIND_PAGES: usize = 10;
+/// How long a provider lookup may take.
+const PROVIDER_WAIT: Duration = Duration::from_secs(10);
+/// How long `get` waits for a tags snapshot it does not hold.
+const PREFETCH_TAGS: Duration = Duration::from_secs(120);
+/// How long `get` waits for embedded pictures whose size the record does not give.
+const PREFETCH_PICTURES: Duration = Duration::from_secs(60);
+
+/// The network starter `szn daemon` uses.
+pub fn starter() -> Option<NetStarter> {
+    Some(Box::new(|node: &Arc<Node>| {
+        let net: Arc<dyn NetApi> = Net::start(node.clone())?;
+        Ok(net)
+    }))
+}
+
+/// The running network.
+pub struct Net {
+    node: Arc<Node>,
+    p2p: RwLock<Option<Arc<szn_net::Node>>>,
+    rt: Handle,
+    quota: Arc<quota::QuotaEntries>,
+    rebuild_pieces: Arc<LibraryPieces>,
+    jobs: Jobs,
+    wake: Notify,
+    stop: watch::Sender<bool>,
+    sync_lock: tokio::sync::Mutex<()>,
+    last_sync: Mutex<Option<Value>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    me: std::sync::OnceLock<std::sync::Weak<Net>>,
+}
+
+fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
+    list.iter().map(|a| a.parse::<Multiaddr>().with_context(|| format!("{what}: {a}"))).collect()
+}
+
+/// `szn-net`'s settings from the node's.
+fn node_config(node: &Node) -> Result<NodeConfig> {
+    let c = &node.config;
+    let mut cfg = NodeConfig::new(node.paths.net());
+    if !c.p2p_listen.is_empty() {
+        cfg.listen = multiaddrs(&c.p2p_listen, "p2p_listen")?;
+    }
+    cfg.bootstrap = multiaddrs(&c.bootstrap, "bootstrap")?;
+    cfg.mdns = c.mdns;
+    cfg.upnp = c.upnp;
+    cfg.relay_server = c.relay_server;
+    cfg.data_relay = c.data_relay;
+    cfg.assume_reachable = c.assume_reachable;
+    cfg.record_budget = c.record_budget;
+    cfg.announce_per_hour = c.announce_per_hour;
+    cfg.announce_tick = Duration::from_secs(c.announce_tick_secs.max(1));
+    cfg.upload_slots = c.upload_slots as usize;
+    cfg.upload_rate = (c.upload_rate > 0).then_some(c.upload_rate);
+    cfg.download_dir = Some(c.download_dir(&node.paths.data));
+    cfg.resume = true;
+    Ok(cfg)
+}
+
+fn peer_text(p: &PeerId) -> String {
+    p.to_string()
+}
+
+impl Net {
+    /// Starts `szn-net`, the sync loop and the waiters of unfinished downloads. Runs on a blocking thread of the
+    /// daemon's runtime.
+    pub fn start(node: Arc<Node>) -> Result<Arc<Self>> {
+        let rt = Handle::current();
+        let cfg = node_config(&node)?;
+        std::fs::create_dir_all(node.paths.net())?;
+        let cache = node.paths.cache();
+        let tracks = Arc::new(TrackCache::open(&cache.join("tracks"), node.config.track_cache_bytes)?);
+        let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
+        let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
+        let blobs: Arc<dyn BlobStore> = node.blobs.clone();
+        let outboards = Arc::new(
+            OutboardCache::open(&cache.join("outboards"), node.config.outboard_cache_bytes, node.analyzer.clone())?
+                .with_tracks(shared.clone(), Some(tracks.clone()))
+                .with_blobs(blobs.clone()),
+        );
+        let serve = Arc::new(
+            LibraryPieces::new(node.analyzer.clone(), shared, tracks.clone()).with_outboards(outboards.clone()),
+        );
+        let rebuild_pieces = Arc::new(LibraryPieces::new(node.analyzer.clone(), every, tracks));
+        let quota = Arc::new(quota::QuotaEntries::new(node.store.clone()));
+        quota.refresh()?;
+        let stores = Stores {
+            entries: quota.clone(),
+            blobs,
+            outboards,
+            library: serve,
+            decoder: Arc::new(FlacPieceDecoder),
+            announces: node.store.clone(),
+        };
+        let p2p = rt.block_on(szn_net::Node::start(cfg, stores)).map_err(|e| anyhow!("starting the network: {e}"))?;
+        tracing::info!("peer ID {}", p2p.peer_id());
+        let jobs = Jobs::open(node.paths.data.join("downloads.json"))?;
+        let (stop, _) = watch::channel(false);
+        let net = Arc::new(Self {
+            node,
+            p2p: RwLock::new(Some(Arc::new(p2p))),
+            rt,
+            quota,
+            rebuild_pieces,
+            jobs,
+            wake: Notify::new(),
+            stop,
+            sync_lock: tokio::sync::Mutex::new(()),
+            last_sync: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+            me: std::sync::OnceLock::new(),
+        });
+        let _ = net.me.set(Arc::downgrade(&net));
+        let n = net.clone();
+        let rx = net.stop.subscribe();
+        net.spawn(async move { n.sync_loop(rx).await });
+        for j in net.jobs.all() {
+            match j.state.as_str() {
+                "running" if j.download.is_some() => net.clone().spawn_waiter(j.id),
+                "rebuilding" => net.clone().spawn_rebuild(j.id),
+                _ => {}
+            }
+        }
+        Ok(net)
+    }
+
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let h = self.rt.spawn(f);
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(h);
+    }
+
+    fn p2p(&self) -> Result<Arc<szn_net::Node>> {
+        self.p2p.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("the network has stopped"))
+    }
+
+    // ---- Feed sync ----
+
+    async fn sync_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let interval = Duration::from_secs(self.node.config.sync_interval_secs.max(5));
+        let mut wait = Duration::from_secs(2);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.wake.notified() => {
+                    // Let a burst of changes settle.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                _ = stop.changed() => return,
+            }
+            wait = interval;
+            if let Err(e) = self.sync_round().await {
+                tracing::warn!("feed sync: {e:#}");
+            }
+        }
+    }
+
+    /// One sync round: the replicated authors under their quotas, with every connected peer and the providers of
+    /// their feeds.
+    async fn sync_round(&self) -> Result<Value> {
+        let _g = self.sync_lock.lock().await;
+        let p2p = self.p2p()?;
+        let quota = self.quota.clone();
+        let authors = tokio::task::spawn_blocking(move || quota.refresh()).await??;
+        let me = p2p.peer_id();
+        let mut peers: Vec<PeerId> = p2p.connected().await?.into_iter().map(|p| p.peer).collect();
+        let mut lookups = tokio::task::JoinSet::new();
+        for a in authors.iter().take(FEED_LOOKUPS) {
+            let p2p = p2p.clone();
+            let key = DhtKey::feed(a);
+            lookups.spawn(async move { p2p.find_providers(key, PROVIDER_WAIT).await });
+        }
+        while let Some(r) = lookups.join_next().await {
+            for p in r.unwrap_or_default().into_iter().filter(|p| *p != me).take(FEED_PROVIDERS) {
+                if !peers.contains(&p) {
+                    peers.push(p);
+                }
+            }
+        }
+        let mut syncs = tokio::task::JoinSet::new();
+        if !authors.is_empty() {
+            for peer in peers.iter().copied() {
+                let p2p = p2p.clone();
+                let authors = authors.clone();
+                syncs.spawn(async move {
+                    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
+                    for chunk in authors.chunks(szn_net::limits::AUTHORS_PER_SESSION) {
+                        match p2p.sync_feed(peer, chunk.to_vec()).await {
+                            Ok(r) => {
+                                for (k, n) in
+                                    [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)]
+                                {
+                                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
+                                }
+                            }
+                            Err(e) => {
+                                out["error"] = json!(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                    out
+                });
+            }
+        }
+        let mut results = Vec::new();
+        while let Some(r) = syncs.join_next().await {
+            if let Ok(v) = r {
+                results.push(v);
+            }
+        }
+        results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
+        let stored: u64 = results.iter().filter_map(|r| r["stored"].as_u64()).sum();
+        if stored > 0 {
+            p2p.announce_now();
+            tracing::info!("feed sync: {stored} new entries from {} peers", results.len());
+        }
+        let full: Vec<Value> = self
+            .quota
+            .full()
+            .iter()
+            .map(|u| json!({ "author": crate::views::root_text(&u.author), "entries": u.entries }))
+            .collect();
+        let v = json!({
+            "at_ms": now_ms(), "authors": authors.len(), "peers": results, "stored": stored, "over_quota": full,
+        });
+        *self.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
+        Ok(v)
+    }
+
+    // ---- Lookups ----
+
+    /// Reads up to [`FIND_PAGES`] pages of `Find` from a peer and stores what comes (unknown authors' records go to
+    /// the store's cache). Runs on a blocking thread (inside `Handle::block_on`).
+    async fn find_from(&self, p2p: &szn_net::Node, peer: PeerId, keys: FindKeys, first: &[PublicKey]) -> Value {
+        let mut entries = 0usize;
+        let mut stored = 0usize;
+        let mut cursor = None;
+        for _ in 0..FIND_PAGES {
+            let found = match p2p.find(peer, keys.clone(), first.to_vec(), cursor.take()).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored, "error": e.to_string() });
+                }
+            };
+            entries += found.bundle.entries.len();
+            let next = found.cursor.clone();
+            match self.store_found(found) {
+                Ok(n) => stored += n,
+                Err(e) => tracing::warn!("storing records found: {e:#}"),
+            }
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored })
+    }
+
+    /// Stores the blobs, then the entries of a `Find` page; returns the entries new to the store.
+    fn store_found(&self, found: szn_net::Found) -> Result<usize> {
+        for b in &found.blobs {
+            if b.len() as u64 <= szn_net::limits::SMALL_BLOB_MAX {
+                self.node.store.put(b)?;
+            }
+        }
+        let mut all = found.bundle.key_entries;
+        all.extend(found.bundle.entries);
+        let out = self.node.store.insert_all(&all)?;
+        Ok(out.iter().filter(|o| matches!(o, InsertOutcome::Stored | InsertOutcome::Pending(_))).count())
+    }
+
+    fn unknown_tracks(&self, pcm_ids: &[PcmId]) -> usize {
+        pcm_ids.iter().filter(|p| self.node.store.records_with_track(p).map(|r| r.is_empty()).unwrap_or(true)).count()
+    }
+
+    fn known_tocs(&self, pcm_ids: &[PcmId]) -> Vec<TocId> {
+        let mut out = Vec::new();
+        for p in pcm_ids {
+            for id in self.node.store.records_with_track(p).unwrap_or_default() {
+                if let Ok(Some((_, _, r))) = crate::show::release(&self.node, &id) {
+                    for d in &r.discs {
+                        if let Some(t) = d.cd.as_ref().and_then(|c| c.toc_id())
+                            && !out.contains(&t)
+                        {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// SPEC §8 orphan lookups: local database, then connected peers, then up to 5 mirrors, then the providers of
+    /// the TOCs known.
+    async fn lookup_async(&self, pcm_ids: Vec<PcmId>) -> Result<Value> {
+        let p2p = self.p2p()?;
+        // Runs on the caller's blocking thread (NetApi::lookup), so the store can be read here.
+        let before = self.unknown_tracks(&pcm_ids);
+        let first = self.node.store.trust_sets()?.followed;
+        let mut steps = Vec::new();
+        if before == 0 {
+            return Ok(json!({ "tracks": pcm_ids.len(), "unknown_before": 0, "unknown_after": 0, "steps": steps }));
+        }
+        let me = p2p.peer_id();
+        let mut asked: HashSet<PeerId> = HashSet::new();
+        for chunk in pcm_ids.chunks(1000) {
+            for p in p2p.connected().await?.into_iter().map(|p| p.peer) {
+                asked.insert(p);
+                let mut v = self.find_from(&p2p, p, FindKeys::Tracks(chunk.to_vec()), &first).await;
+                v["via"] = json!("peer");
+                steps.push(v);
+            }
+        }
+        if self.unknown_tracks(&pcm_ids) > 0 {
+            let mirrors = p2p.find_providers(DhtKey::mirror(), PROVIDER_WAIT).await;
+            let mirrors: Vec<PeerId> =
+                mirrors.into_iter().filter(|p| *p != me && !asked.contains(p)).take(MIRRORS).collect();
+            for p in mirrors {
+                asked.insert(p);
+                for chunk in pcm_ids.chunks(1000) {
+                    let mut v = self.find_from(&p2p, p, FindKeys::Tracks(chunk.to_vec()), &first).await;
+                    v["via"] = json!("mirror");
+                    steps.push(v);
+                }
+            }
+        }
+        for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
+            let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
+            for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
+                let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
+                v["via"] = json!("toc");
+                steps.push(v);
+            }
+        }
+        let after = self.unknown_tracks(&pcm_ids);
+        Ok(json!({ "tracks": pcm_ids.len(), "unknown_before": before, "unknown_after": after, "steps": steps }))
+    }
+
+    // ---- Downloads ----
+
+    fn spawn_waiter(self: Arc<Self>, id: u64) {
+        let me = self.clone();
+        self.spawn(async move {
+            let Some(job) = me.jobs.get(id) else { return };
+            let Some(did) = job.download else { return };
+            let Ok(p2p) = me.p2p() else { return };
+            if let Some(s) = p2p.download_stats(did) {
+                let resumed = s.resumed_pieces;
+                let _ = me.jobs.update(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
+            }
+            let st = p2p.wait_download(did).await;
+            me.keep_stats(&p2p, id, did);
+            match st {
+                Ok(DownloadState::Complete) => {
+                    let _ = me.jobs.update(id, |j| {
+                        j.state = "rebuilding".into();
+                        j.fetched_ms = Some(now_ms());
+                    });
+                    me.clone().spawn_rebuild(id);
+                }
+                Ok(other) => {
+                    let why = match other {
+                        DownloadState::Failed(e) => e,
+                        s => jobs::state_text(&s).to_string(),
+                    };
+                    let _ = me.jobs.update(id, |j| {
+                        if j.state == "running" {
+                            j.state = "failed".into();
+                            j.error = Some(why);
+                            j.finished_ms = Some(now_ms());
+                        }
+                    });
+                }
+                Err(e) => {
+                    let _ = me.jobs.update(id, |j| {
+                        if j.state == "running" {
+                            j.state = "failed".into();
+                            j.error = Some(e.to_string());
+                            j.finished_ms = Some(now_ms());
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// Keeps a download's counters in its job (they go when the download store forgets it).
+    fn keep_stats(&self, p2p: &szn_net::Node, id: u64, did: i64) {
+        if let Some(s) = p2p.download_stats(did) {
+            let _ = self.jobs.update(id, |j| {
+                j.resumed_pieces = j.resumed_pieces.max(s.resumed_pieces);
+                for (peer, ps) in &s.peers {
+                    let e = j.sources.entry(peer_text(peer)).or_insert((0, 0));
+                    e.0 = e.0.max(ps.pieces);
+                    e.1 = e.1.max(ps.bytes);
+                }
+            });
+        }
+    }
+
+    fn spawn_rebuild(self: Arc<Self>, id: u64) {
+        let me = self.clone();
+        self.spawn(async move {
+            let m = me.clone();
+            let r = tokio::task::spawn_blocking(move || m.rebuild_now(id)).await;
+            let err = match r {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(e) => Some(e.to_string()),
+            };
+            if let Some(e) = err {
+                tracing::warn!("download {id}: {e}");
+                let _ = me.jobs.update(id, |j| {
+                    j.state = "failed".into();
+                    j.error = Some(e);
+                    j.finished_ms = Some(now_ms());
+                });
+            }
+        });
+    }
+
+    /// Rebuilds a fetched release, indexes it, and frees the download store.
+    fn rebuild_now(&self, id: u64) -> Result<()> {
+        let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
+        let p2p = self.p2p()?;
+        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store())?;
+        // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
+        let scan: Vec<PathBuf> = if job.zip {
+            vec![rebuilt.path.clone()]
+        } else {
+            let mut dirs = HashSet::new();
+            rebuilt
+                .written
+                .iter()
+                .chain(&rebuilt.unchanged)
+                .map(|p| job.out_dir.join(p))
+                .filter(|p| dirs.insert(p.parent().map(Path::to_path_buf)))
+                .collect()
+        };
+        if let Err(e) = self.node.library.scan_paths(&scan) {
+            tracing::warn!("indexing {}: {e:#}", rebuilt.path.display());
+        }
+        if let Some(did) = job.download {
+            self.keep_stats(&p2p, id, did);
+            if let Err(e) = self.rt.block_on(p2p.cancel(did)) {
+                tracing::warn!("freeing download {did}: {e}");
+            }
+        }
+        self.jobs.update(id, |j| {
+            j.state = "done".into();
+            j.output = Some(rebuilt.path.clone());
+            j.written = rebuilt.written.clone();
+            j.unchanged = rebuilt.unchanged.clone();
+            j.missing = rebuilt.missing.iter().map(|m| format!("{}: {}", m.path, m.what)).collect();
+            j.notes = rebuilt.notes.clone();
+            j.finished_ms = Some(now_ms());
+        })?;
+        p2p.announce_now();
+        tracing::info!("download {id} written to {}", rebuilt.path.display());
+        Ok(())
+    }
+
+    /// Fetches a few blobs before a download is planned, waiting at most `wait`; the download is then freed (the
+    /// blobs stay in the node's store).
+    fn prefetch(&self, release: &Release, blobs: Vec<BlobSpec>, wait: Duration) {
+        let Ok(p2p) = self.p2p() else { return };
+        let r = self.rt.block_on(async {
+            let peers = p2p.connected().await.unwrap_or_default();
+            let spec = DownloadSpec {
+                label: format!("{} - {} (tags and pictures)", release.artist, release.title),
+                version: Some(version_id(release)),
+                tracks: Vec::new(),
+                blobs,
+                peers: peers.into_iter().map(|p| (p.peer, p.addrs)).collect(),
+            };
+            let did = p2p.download(spec).await.map_err(|e| e.to_string())?;
+            let st = tokio::time::timeout(wait, p2p.wait_download(did)).await;
+            if let Err(e) = p2p.cancel(did).await {
+                tracing::warn!("freeing download {did}: {e}");
+            }
+            match st {
+                Ok(Ok(DownloadState::Complete)) => Ok(()),
+                Ok(Ok(s)) => Err(format!("{s:?}")),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out".to_string()),
+            }
+        });
+        if let Err(e) = r {
+            tracing::info!("fetching the tags or pictures of {} - {}: {e}", release.artist, release.title);
+        }
+    }
+
+    fn live_progress(&self) -> std::collections::HashMap<i64, Value> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(p2p) = self.p2p() else { return out };
+        let infos = self.rt.block_on(p2p.downloads()).unwrap_or_default();
+        for i in infos {
+            let mut v = json!({
+                "bytes_done": i.bytes_done, "bytes_total": i.bytes_total,
+                "pieces_done": i.pieces_done, "pieces_total": i.pieces_total,
+            });
+            if let Some(s) = p2p.download_stats(i.id) {
+                v["peers"] = json!(s.peers.values().filter(|p| p.pieces > 0).count());
+                v["peak_peers"] = json!(s.peak_peers);
+                v["resumed_pieces"] = json!(s.resumed_pieces);
+                v["sources"] = s
+                    .peers
+                    .iter()
+                    .map(|(p, ps)| json!({ "peer": peer_text(p), "pieces": ps.pieces, "bytes": ps.bytes }))
+                    .collect();
+            }
+            out.insert(i.id, v);
+        }
+        out
+    }
+}
+
+impl NetApi for Net {
+    fn status(&self) -> Value {
+        let Ok(p2p) = self.p2p() else { return json!({ "running": false }) };
+        let me = p2p.peer_id();
+        let (listen, connected, routing) = self.rt.block_on(async {
+            (
+                p2p.listen_addrs().await.unwrap_or_default(),
+                p2p.connected().await.unwrap_or_default(),
+                p2p.routing_peers().await.unwrap_or(0),
+            )
+        });
+        let listen: Vec<String> = listen.iter().map(|a| format!("{a}/p2p/{me}")).collect();
+        let ann = p2p.announce_status().map(|a| {
+            json!({
+                "kept": a.plan.kept.len(), "dropped": a.plan.dropped.len(), "provided": a.provided.len(),
+                "in_flight": a.in_flight,
+            })
+        });
+        let s = p2p.serve_stats();
+        let load = |x: &std::sync::atomic::AtomicU64| x.load(std::sync::atomic::Ordering::Relaxed);
+        let running = self.jobs.all().iter().filter(|j| j.state == "running" || j.state == "rebuilding").count();
+        json!({
+            "running": true,
+            "peer_id": me.to_string(),
+            "listen": listen,
+            "connected": connected.len(),
+            "relayed_only": connected.iter().filter(|p| p.relayed_only).count(),
+            "routing_peers": routing,
+            "announce": ann,
+            "serving": {
+                "pieces_served": load(&s.pieces_served), "busy_slots": load(&s.busy_slots),
+                "busy_inbound": load(&s.busy_inbound), "inbound_failures": load(&s.inbound_failures),
+                "refused_requests": s.refused_requests.load(std::sync::atomic::Ordering::Relaxed),
+            },
+            "last_sync": self.last_sync.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            "downloads_running": running,
+        })
+    }
+
+    fn peers(&self) -> Value {
+        let Ok(p2p) = self.p2p() else { return json!({ "peers": [] }) };
+        let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
+        let list: Vec<Value> = peers
+            .iter()
+            .map(|p| {
+                json!({
+                    "peer": p.peer.to_string(),
+                    "addrs": p.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    "relayed_only": p.relayed_only,
+                })
+            })
+            .collect();
+        json!({ "peers": list })
+    }
+
+    fn connect(&self, addr: &str) -> Result<Value> {
+        let a: Multiaddr = addr.parse().with_context(|| format!("not a multiaddr: {addr}"))?;
+        let p2p = self.p2p()?;
+        let peer = self.rt.block_on(p2p.connect(a)).map_err(|e| anyhow!("{addr}: {e}"))?;
+        self.wake.notify_one();
+        Ok(json!({ "peer": peer.to_string() }))
+    }
+
+    fn sync(&self) -> Result<Value> {
+        self.rt.block_on(self.sync_round())
+    }
+
+    fn lookup(&self, pcm_ids: &[PcmId]) -> Value {
+        match self.rt.block_on(self.lookup_async(pcm_ids.to_vec())) {
+            Ok(v) => v,
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        }
+    }
+
+    fn get(&self, req: GetRequest) -> Result<Value> {
+        let (job, release) = jobs::prepare(&self.node, &req)?;
+        // The tags snapshot usually comes with the record (feed sync); without it the names come from the record's
+        // fields, and the download fetches it.
+        let mut tags = jobs::load_tags(&*self.node.store, &release)?;
+        if tags.is_none()
+            && let Some(f) = jobs::tags_file(&release)
+        {
+            self.prefetch(&release, vec![BlobSpec { hash: f.blob, size: f.size }], PREFETCH_TAGS);
+            tags = jobs::load_tags(&*self.node.store, &release)?;
+        }
+        let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
+        if let Some(spec) = &plan.spec {
+            // Refused for space before anything is fetched.
+            std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
+            jobs::check_space(&self.node, &job.out_dir, spec)?;
+        }
+        if !plan.sizeless.is_empty() {
+            // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
+            // found in time are listed as missing by the rebuild.
+            let size = szn_net::limits::SMALL_BLOB_MAX;
+            let specs = plan.sizeless.iter().map(|&hash| BlobSpec { hash, size }).collect();
+            self.prefetch(&release, specs, PREFETCH_PICTURES);
+            plan = jobs::plan(&self.node, job, &release, tags.as_ref())?;
+        }
+        let mut job = plan.job;
+        let me = self.self_arc()?;
+        match plan.spec {
+            None => {
+                job.state = "rebuilding".into();
+                let job = self.jobs.add(job)?;
+                me.spawn_rebuild(job.id);
+                Ok(jobs::job_json(&job, None))
+            }
+            Some(mut spec) => {
+                std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
+                jobs::check_space(&self.node, &job.out_dir, &spec)?;
+                let p2p = self.p2p()?;
+                let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
+                spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
+                job.bytes_total = spec.estimate();
+                let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
+                job.download = Some(did);
+                let job = self.jobs.add(job)?;
+                me.spawn_waiter(job.id);
+                Ok(jobs::job_json(&job, None))
+            }
+        }
+    }
+
+    fn downloads(&self) -> Value {
+        let live = self.live_progress();
+        let mut list: Vec<Value> = self
+            .jobs
+            .all()
+            .iter()
+            .rev()
+            .map(|j| jobs::job_json(j, j.download.filter(|_| j.state == "running").and_then(|d| live.get(&d))))
+            .collect();
+        // Downloads `szn-net` has that no job knows (a lost downloads.json).
+        let known: HashSet<i64> = self.jobs.all().iter().filter_map(|j| j.download).collect();
+        for (id, v) in live {
+            if !known.contains(&id) {
+                let mut v = v.clone();
+                v["download"] = json!(id);
+                v["state"] = json!("orphaned");
+                list.push(v);
+            }
+        }
+        json!({ "downloads": list })
+    }
+
+    fn cancel(&self, id: &str) -> Result<Value> {
+        let id: u64 = id.parse().map_err(|_| anyhow!("{id}: not a download ID"))?;
+        let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
+        match job.state.as_str() {
+            "running" => {}
+            "rebuilding" => bail!("download {id} is being written to its folder; wait for it to finish"),
+            s => bail!("download {id} is {s}"),
+        }
+        self.jobs.update(id, |j| {
+            j.state = "cancelled".into();
+            j.finished_ms = Some(now_ms());
+        })?;
+        if let Some(did) = job.download {
+            let p2p = self.p2p()?;
+            self.keep_stats(&p2p, id, did);
+            self.rt.block_on(p2p.cancel(did)).map_err(|e| anyhow!("{e}"))?;
+        }
+        Ok(json!({ "cancelled": id }))
+    }
+
+    fn mirror_changed(&self, _on: bool) {
+        if let Ok(p) = self.p2p() {
+            p.announce_now();
+        }
+    }
+
+    fn changed(&self) {
+        if let Ok(p) = self.p2p() {
+            p.announce_now();
+        }
+        self.wake.notify_one();
+    }
+
+    fn shutdown(&self) {
+        let _ = self.stop.send(true);
+        for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            t.abort();
+        }
+        let Some(mut p2p) = self.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        // Tasks just aborted may still hold the node for a moment.
+        for _ in 0..50 {
+            match Arc::try_unwrap(p2p) {
+                Ok(n) => {
+                    self.rt.block_on(n.shutdown());
+                    return;
+                }
+                Err(back) => {
+                    p2p = back;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        tracing::warn!("the network did not stop cleanly");
+    }
+}
+
+impl Net {
+    fn self_arc(&self) -> Result<Arc<Self>> {
+        self.me.get().and_then(|w| w.upgrade()).ok_or_else(|| anyhow!("the network has stopped"))
+    }
+}

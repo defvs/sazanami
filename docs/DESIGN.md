@@ -100,8 +100,11 @@ the files are as downloaded), and corroboration by trusted buyers.
   the log and cue. The release's original folder name is kept too, and for ZIPs the ZIP's name and whether it had a
   top folder (the scene's CD rip ZIPs do; Bandcamp ZIPs do not).
 - A download rebuilds the release as it was published: same folder name and layout, same file names, same tags in
-  the same order with the same vendor string, same embedded pictures, same scans. Optionally as a ZIP of the same
-  shape, the way the scene shares releases.
+  the same order with the same vendor string, same embedded pictures, same scans. It is written as a folder, also
+  when the release was published as a ZIP; optionally as that ZIP, the way the scene shares releases. A name
+  template lays the tracks out otherwise (`%label%/%artist% - %album%/%tracknum%. %track%`, with foobar2000-style
+  `[...]` parts left out when empty), single tracks can be downloaded into the same layout, and the log, cue, scans
+  and other files go into the album's folder when it has one of its own.
 - Corrections from followed curators (`metadata` notes) are not applied by default. A setting applies them on top of
   the original tags. The release page always shows them.
 - The importer also makes a small **thumbnail** (about 15 KB) from the cover for search results and lists.

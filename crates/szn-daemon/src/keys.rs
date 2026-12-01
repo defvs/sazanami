@@ -1,0 +1,144 @@
+//! Key files (SPEC §5, §10): the device key in the data dir, and the root key in a separate file the user moves
+//! offline, optionally encrypted with a passphrase (age v1, scrypt recipient). Both are mode 0600.
+//!
+//! The plain form of both is two lines: a header naming the key's role, then the 32-byte ed25519 seed in hex.
+
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use szn_model::SecretKey;
+
+const DEVICE_HEADER: &str = "sazanami device key v1";
+const ROOT_HEADER: &str = "sazanami root key v1";
+const AGE_MAGIC: &[u8] = b"age-encryption.org/v1";
+
+fn encode(header: &str, key: &SecretKey) -> String {
+    format!("{header}\n{}\n", hex::encode(key.seed()))
+}
+
+fn decode(header: &str, text: &[u8]) -> Result<SecretKey> {
+    let text = std::str::from_utf8(text).map_err(|_| anyhow!("not a key file"))?;
+    let mut lines = text.lines();
+    if lines.next() != Some(header) {
+        bail!("not a {header} file");
+    }
+    let seed = lines.next().ok_or_else(|| anyhow!("key file cut short"))?;
+    let seed: [u8; 32] = hex::decode(seed.trim())
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| anyhow!("the key file's seed is not 32 bytes of hex"))?;
+    Ok(SecretKey::from_seed(&seed))
+}
+
+/// Writes a new file readable only by the user; refuses to overwrite one.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+/// Reads a key file, refusing one other users can read.
+fn read_private(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!("{} can be read by other users; run chmod 600 on it", path.display());
+    }
+    std::fs::read(path).with_context(|| format!("reading {}", path.display()))
+}
+
+/// Reads a private text file (the API token).
+pub fn read_private_string(path: &Path) -> Result<String> {
+    String::from_utf8(read_private(path)?).map_err(|_| anyhow::anyhow!("{} is not text", path.display()))
+}
+
+/// Saves the device key.
+pub fn save_device(path: &Path, key: &SecretKey) -> Result<()> {
+    write_private(path, encode(DEVICE_HEADER, key).as_bytes())
+}
+
+/// Loads the device key.
+pub fn load_device(path: &Path) -> Result<SecretKey> {
+    decode(DEVICE_HEADER, &read_private(path)?)
+}
+
+/// Saves the root key, encrypted when a passphrase is given.
+pub fn save_root(path: &Path, key: &SecretKey, passphrase: Option<&str>) -> Result<()> {
+    let plain = encode(ROOT_HEADER, key);
+    let bytes = match passphrase {
+        None => plain.into_bytes(),
+        Some(p) => {
+            let enc = age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(p.to_owned()));
+            let mut out = Vec::new();
+            let mut w = enc.wrap_output(&mut out)?;
+            w.write_all(plain.as_bytes())?;
+            w.finish()?;
+            out
+        }
+    };
+    write_private(path, &bytes)
+}
+
+/// Whether a root key file is passphrase-encrypted.
+pub fn root_is_encrypted(path: &Path) -> Result<bool> {
+    Ok(read_private(path)?.starts_with(AGE_MAGIC))
+}
+
+/// Loads the root key; `passphrase` is asked for only when the file is encrypted.
+pub fn load_root(path: &Path, passphrase: impl FnOnce() -> Result<String>) -> Result<SecretKey> {
+    let bytes = read_private(path)?;
+    if !bytes.starts_with(AGE_MAGIC) {
+        return decode(ROOT_HEADER, &bytes);
+    }
+    let pass = age::secrecy::SecretString::from(passphrase()?);
+    let d = age::Decryptor::new(&bytes[..]).map_err(|e| anyhow!("reading the root key file: {e}"))?;
+    if !d.is_scrypt() {
+        bail!("the root key file is encrypted to a recipient, not a passphrase");
+    }
+    let id = age::scrypt::Identity::new(pass);
+    let mut r = d
+        .decrypt(std::iter::once(&id as &dyn age::Identity))
+        .map_err(|_| anyhow!("wrong passphrase for the root key file"))?;
+    let mut plain = Vec::new();
+    r.read_to_end(&mut plain)?;
+    decode(ROOT_HEADER, &plain)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let k = SecretKey::generate().unwrap();
+        let p = d.path().join("device.key");
+        save_device(&p, &k).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_device(&p).unwrap().public(), k.public());
+        assert!(save_device(&p, &k).is_err(), "never overwrites");
+
+        let r = d.path().join("root.key");
+        save_root(&r, &k, None).unwrap();
+        assert!(!root_is_encrypted(&r).unwrap());
+        assert_eq!(load_root(&r, || unreachable!()).unwrap().public(), k.public());
+
+        let e = d.path().join("root-enc.key");
+        save_root(&e, &k, Some("correct horse")).unwrap();
+        assert!(root_is_encrypted(&e).unwrap());
+        assert!(!String::from_utf8_lossy(&std::fs::read(&e).unwrap()).contains(&hex::encode(k.seed())));
+        assert_eq!(load_root(&e, || Ok("correct horse".into())).unwrap().public(), k.public());
+        assert!(load_root(&e, || Ok("wrong".into())).is_err());
+        assert!(load_device(&r).is_err(), "a root key is not a device key");
+
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_device(&p).is_err());
+    }
+}

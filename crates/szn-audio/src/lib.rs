@@ -23,6 +23,7 @@ pub mod encode;
 pub mod flacindex;
 pub mod flacmeta;
 pub mod headers;
+pub mod naming;
 pub mod obcache;
 pub mod outboard;
 pub mod pcm;

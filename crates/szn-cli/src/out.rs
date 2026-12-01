@@ -1,0 +1,694 @@
+//! Text output of the `szn` commands (the `--json` output is the API's answer as is).
+
+use std::io::IsTerminal;
+
+use serde_json::Value;
+
+fn s(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+/// The first 12 characters of a hex ID.
+pub fn short(v: &Value) -> String {
+    s(v).chars().take(12).collect()
+}
+
+fn color() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
+/// Marks text: reverse video on a terminal, `[[…]]` elsewhere.
+fn mark(text: &str, severity: &str) -> String {
+    if color() {
+        let c = match severity {
+            "blocking" => "1;7;31",
+            "warning" => "1;7;33",
+            _ => "1;7",
+        };
+        format!("\x1b[{c}m{text}\x1b[0m")
+    } else {
+        format!("[[{text}]]")
+    }
+}
+
+fn bold(text: &str) -> String {
+    if color() { format!("\x1b[1m{text}\x1b[0m") } else { text.to_owned() }
+}
+
+/// Bytes as KiB/MiB/GiB.
+pub fn bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut x = n as f64;
+    let mut i = 0;
+    while x >= 1024.0 && i < U.len() - 1 {
+        x /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{n} B") } else { format!("{x:.1} {}", U[i]) }
+}
+
+/// A Unix ms time as UTC.
+pub fn time(v: &Value) -> String {
+    let Some(ms) = v.as_u64() else { return String::new() };
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}Z", rem / 3600, rem % 3600 / 60)
+}
+
+fn duration(frames: &Value, rate: &Value) -> String {
+    match (frames.as_u64(), rate.as_u64()) {
+        (Some(f), Some(r)) if r > 0 => {
+            let t = f / r;
+            format!("{}:{:02}", t / 60, t % 60)
+        }
+        _ => String::new(),
+    }
+}
+
+/// An author: name or fingerprint, with the class.
+fn author(a: &Value) -> String {
+    let who = a["name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&a["fp"]).to_owned());
+    match a["class"].as_str() {
+        Some(c) if c != "unknown" => format!("{who} ({c})"),
+        _ => format!("{who} (unknown signer)"),
+    }
+}
+
+/// `szn status`.
+pub fn status(v: &Value) {
+    let name = v["name"].as_str().map(|n| format!("  \"{n}\"")).unwrap_or_default();
+    println!("Identity  {}  ({}){name}", s(&v["identity"]), s(&v["fp"]));
+    println!("Device    {}", s(&v["device"]));
+    println!("API       http://{}   version {}", s(&v["api"]), s(&v["version"]));
+    println!("Data      {}", s(&v["data_dir"]));
+    println!("Downloads {}", s(&v["download_dir"]));
+    println!("Library   {} folder(s)", v["library_folders"]);
+    println!(
+        "Entries   {} of yours; cache {} entries, {}",
+        v["own_entries"],
+        v["cache_entries"],
+        bytes(v["cache_bytes"].as_u64().unwrap_or(0))
+    );
+    println!("Blobs     {} stored, {}", v["stored_blobs"], bytes(v["stored_blob_bytes"].as_u64().unwrap_or(0)));
+    println!("Mirror    {}", if v["mirror"] == true { "on" } else { "off" });
+    for q in v["over_quota"].as_array().into_iter().flatten() {
+        println!(
+            "Over quota: {} ({} entries, {})",
+            s(&q["key"]),
+            q["entries"],
+            bytes(q["blob_bytes"].as_u64().unwrap_or(0))
+        );
+    }
+    let n = &v["net"];
+    if n.is_null() {
+        println!("Network   not running");
+    } else {
+        println!("Peer      {}", s(&n["peer_id"]));
+        for a in n["listen"].as_array().into_iter().flatten() {
+            println!("Listening {}", s(a));
+        }
+        let relayed = n["relayed_only"].as_u64().unwrap_or(0);
+        println!(
+            "Peers     {} connected{}, {} in the DHT routing table",
+            n["connected"],
+            if relayed > 0 { format!(" ({relayed} through a relay only)") } else { String::new() },
+            n["routing_peers"]
+        );
+        let a = &n["announce"];
+        if a.is_object() {
+            println!(
+                "Announce  {} keys provided, {} planned, {} over the budget, {} in flight",
+                a["provided"], a["kept"], a["dropped"], a["in_flight"]
+            );
+        }
+        let sv = &n["serving"];
+        println!("Serving   {} pieces served, {} refused requests", sv["pieces_served"], sv["refused_requests"]);
+        let ls = &n["last_sync"];
+        if ls.is_object() {
+            println!(
+                "Sync      {}: {} authors with {} peers, {} new entries",
+                time(&ls["at_ms"]),
+                ls["authors"],
+                ls["peers"].as_array().map_or(0, |p| p.len()),
+                ls["stored"]
+            );
+        }
+        if n["downloads_running"].as_u64().unwrap_or(0) > 0 {
+            println!("Downloads {} running", n["downloads_running"]);
+        }
+    }
+}
+
+/// `szn peers`.
+pub fn peers(v: &Value) {
+    if let Some(p) = v["peer"].as_str() {
+        println!("Connected to {p}");
+        return;
+    }
+    let list = v["peers"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No peers connected.");
+    }
+    for p in list {
+        println!(
+            "{}  {}{}",
+            s(&p["peer"]),
+            p["addrs"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+            if p["relayed_only"] == true { "  (relayed)" } else { "" }
+        );
+    }
+}
+
+/// `szn sync`.
+pub fn sync(v: &Value) {
+    if v["authors"] == 0 {
+        println!("No feeds to sync: follow someone first (szn follow <key>).");
+        return;
+    }
+    for p in v["peers"].as_array().into_iter().flatten() {
+        let err = p["error"].as_str().map(|e| format!("  ! {e}")).unwrap_or_default();
+        println!("{}  {} new entries{err}", s(&p["peer"]), p["stored"]);
+    }
+    if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
+        println!("No peers to sync with.");
+    }
+    for q in v["over_quota"].as_array().into_iter().flatten() {
+        println!("Over quota, not synced: {} ({} entries)", s(&q["author"]), q["entries"]);
+    }
+}
+
+/// `szn library list|status|scan`.
+pub fn library(v: &Value) {
+    let list = v["folders"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No library folders; add one with szn library add <folder> --share");
+    }
+    for f in list {
+        println!("{:>3}  {}  ({})", f["id"], s(&f["path"]), if f["shared"] == true { "shared" } else { "not shared" });
+        println!(
+            "     {} files, {} audio, {} tracks ({} distinct), {}{}",
+            f["files"],
+            f["audio_files"],
+            f["tracks"],
+            f["pcm_ids"],
+            bytes(f["bytes"].as_u64().unwrap_or(0)),
+            f["last_scan_ms"].as_u64().map(|_| format!(", scanned {}", time(&f["last_scan_ms"]))).unwrap_or_default()
+        );
+        if let Some(sc) = f["scanning"].as_object() {
+            println!("     scanning: {} of {} files", sc["done"], sc["seen"]);
+        }
+        let errors = f["errors"].as_array().map(Vec::len).unwrap_or(0);
+        if errors > 0 {
+            println!("     {errors} problem(s) in the last scan (--json lists them)");
+        }
+    }
+}
+
+/// `szn import --candidates`.
+pub fn candidates(v: &Value) {
+    let list = v["candidates"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No release folders or ZIPs found in the library folders.");
+    }
+    for c in list {
+        println!(
+            "{} {:<8} {:>3} tracks  {}",
+            if c["imported"] == true { "✓" } else { " " },
+            s(&c["kind"]),
+            c["tracks"],
+            s(&c["path"])
+        );
+    }
+}
+
+/// The import review: every file, tracks, findings with the text they point at.
+pub fn review(v: &Value, full: bool) {
+    let r = &v["release"];
+    println!("{} {}  {}  ({})", bold("Import"), v["id"], s(&v["path"]), s(&v["state"]));
+    if r.is_null() {
+        return;
+    }
+    let mut head = format!("{}  \"{}\" — {}", s(&r["kind"]), s(&r["title"]), s(&r["artist"]));
+    for k in ["catalog", "date", "event", "label"] {
+        if let Some(x) = r[k].as_str() {
+            head.push_str(&format!("  {k}: {x}"));
+        }
+    }
+    println!("{head}");
+    let container = match (r["container"]["zip"].as_str(), r["container"]["root"].as_str()) {
+        (Some(zip), Some(root)) => format!("  in ZIP \"{zip}\" with top folder \"{root}\""),
+        (Some(zip), None) => format!("  in ZIP \"{zip}\" without a top folder"),
+        _ => String::new(),
+    };
+    println!("folder \"{}\"{container}", s(&r["folder"]));
+    if let Some(d) = r["digital"].as_object() {
+        println!(
+            "store {}  {}",
+            d.get("store").and_then(Value::as_str).unwrap_or("?"),
+            d.get("url").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+    if let Some(sup) = r["supersedes"].as_str() {
+        println!("supersedes {sup}");
+    }
+    let files = v["files"].as_array().cloned().unwrap_or_default();
+    println!();
+    println!("{} ({})", bold("Files"), files.len());
+    for f in &files {
+        let dropped = if f["dropped"] == true { "  (dropped)" } else { "" };
+        let disc = f["disc"].as_u64().map(|d| format!(" disc {d}")).unwrap_or_default();
+        let path = f["path"].as_str().unwrap_or("(snapshot of the audio files' tags)");
+        println!("  {:<9} {:>10}  {path}{disc}{dropped}", s(&f["role"]), bytes(f["size"].as_u64().unwrap_or(0)));
+    }
+    let tracks = v["tracks"].as_array().cloned().unwrap_or_default();
+    println!();
+    println!("{} ({})", bold("Tracks"), tracks.len());
+    for t in &tracks {
+        let crc = t["crc32"].as_str().map(|c| format!("  CRC {c}")).unwrap_or_default();
+        println!(
+            "  {}.{:02}  {:>6}  {}/{}/{}  {}  {}{crc}",
+            t["disc"],
+            t["n"].as_u64().unwrap_or(0),
+            duration(&t["frames"], &t["rate"]),
+            t["rate"],
+            t["bits"],
+            t["channels"],
+            short(&t["pcm_id"]),
+            s(&t["file"]),
+        );
+    }
+    let findings = v["findings"].as_array().cloned().unwrap_or_default();
+    println!();
+    println!("{} ({})", bold("Findings"), findings.len());
+    let texts = &v["texts"];
+    for f in &findings {
+        let sev = s(&f["severity"]);
+        let tag = match sev {
+            "blocking" => "BLOCKING",
+            "warning" => "warning",
+            "highlight" => "check",
+            _ => "info",
+        };
+        let place = match (f["file"].as_str(), f["span"]["line"].as_u64()) {
+            (Some(file), Some(l)) => format!("  {file}:{l}"),
+            (Some(file), None) => format!("  {file}"),
+            _ => String::new(),
+        };
+        println!("  {:<8} {}{place}", tag, s(&f["message"]));
+        if let (Some(file), true) = (f["file"].as_str(), f["span"].is_object()) {
+            let span = &f["span"];
+            let line = span["line"].as_u64().unwrap_or(0) as usize;
+            if let Some(text) =
+                texts[file].as_array().and_then(|l| l.get(line.saturating_sub(1))).and_then(Value::as_str)
+            {
+                let (a, b) = (span_at(span, "start"), span_at(span, "end"));
+                println!("           {line:>4} | {}", highlight(text, &[(a, b, sev.to_owned())]));
+            }
+        }
+    }
+    if full {
+        if let Some(map) = texts.as_object() {
+            for (file, lines) in map {
+                println!();
+                println!("{}", bold(&format!("── {file}")));
+                for (i, l) in lines.as_array().into_iter().flatten().enumerate() {
+                    let marks: Vec<(usize, usize, String)> = findings
+                        .iter()
+                        .filter(|f| {
+                            f["file"].as_str() == Some(file) && f["span"]["line"].as_u64() == Some(i as u64 + 1)
+                        })
+                        .map(|f| {
+                            (span_at(&f["span"], "start"), span_at(&f["span"], "end"), s(&f["severity"]).to_owned())
+                        })
+                        .collect();
+                    println!("{:>5} | {}", i + 1, highlight(s(l), &marks));
+                }
+            }
+        }
+        if let Some(files) = v["tags"]["files"].as_array() {
+            println!();
+            println!("{}", bold("── Tags"));
+            for f in files {
+                println!("  {}  (vendor \"{}\")", s(&f["path"]), s(&f["vendor"]));
+                for c in f["comments"].as_array().into_iter().flatten() {
+                    println!("      {}", s(c));
+                }
+                for p in f["pictures"].as_array().into_iter().flatten() {
+                    println!("      [picture type {} {} {}x{}]", p["type"], s(&p["mime"]), p["width"], p["height"]);
+                }
+            }
+        }
+    }
+}
+
+fn span_at(span: &Value, k: &str) -> usize {
+    span[k].as_u64().unwrap_or(0) as usize
+}
+
+/// A line with byte ranges marked.
+fn highlight(line: &str, marks: &[(usize, usize, String)]) -> String {
+    let mut marks: Vec<&(usize, usize, String)> = marks
+        .iter()
+        .filter(|(a, b, _)| a < b && *b <= line.len() && line.is_char_boundary(*a) && line.is_char_boundary(*b))
+        .collect();
+    marks.sort_by_key(|m| m.0);
+    let mut out = String::new();
+    let mut at = 0;
+    for (a, b, sev) in marks {
+        if *a < at {
+            continue;
+        }
+        out.push_str(&line[at..*a]);
+        out.push_str(&mark(&line[*a..*b], sev));
+        at = *b;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// `szn search`.
+pub fn search(v: &Value) {
+    let list = v.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("Nothing found.");
+    }
+    for h in list {
+        println!("{}  {} — {}   {}", short(&h["entry"]), s(&h["title"]), s(&h["artist"]), author(&h["author"]));
+    }
+}
+
+fn record_line(r: &Value) -> String {
+    let sh = &r["shown"];
+    let mut flags = Vec::new();
+    if r["retracted"] == true {
+        flags.push("retracted".to_owned());
+    }
+    if let Some(b) = r["superseded_by"].as_str() {
+        flags.push(format!("superseded by {}", &b[..12.min(b.len())]));
+    }
+    if r["visible"] == false && flags.is_empty() {
+        flags.push("hidden".to_owned());
+    }
+    let flags = if flags.is_empty() { String::new() } else { format!("  [{}]", flags.join(", ")) };
+    format!(
+        "{}  {} \"{}\" — {}  {}  {}{flags}",
+        short(&r["entry"]),
+        s(&r["kind"]),
+        s(&sh["title"]),
+        s(&sh["artist"]),
+        author(&r["author"]),
+        time(&r["ts"]),
+    )
+}
+
+/// `szn show`.
+pub fn show(v: &Value) {
+    if let Some(e) = v.get("entry").filter(|e| e.is_object()) {
+        println!("{}", serde_json::to_string_pretty(e).unwrap_or_default());
+        return;
+    }
+    let records = &v["records"];
+    let top = &records[s(&v["record"])];
+    let sh = &top["shown"];
+    println!("{} — {}", bold(s(&sh["title"])), s(&sh["artist"]));
+    if let Some(c) = sh["catalog"].as_str() {
+        println!("catalog {c}");
+    }
+    if let Some(corr) = top["corrections"]["album"].as_object().filter(|c| !c.is_empty()) {
+        let list: Vec<String> = corr.iter().map(|(k, x)| format!("{k}={}", s(x))).collect();
+        println!("corrected by followed keys: {}", list.join(", "));
+    }
+    println!();
+    println!("{}", bold("Versions"));
+    for ver in v["versions"].as_array().into_iter().flatten() {
+        let reasons: Vec<&str> = ver["reasons"].as_array().into_iter().flatten().map(|r| s(&r["text"])).collect();
+        println!("  #{} {}  {}", ver["rank"], short(&ver["version"]), reasons.join("; "));
+        for e in ver["records"].as_array().into_iter().flatten() {
+            if let Some(r) = records.get(s(e)) {
+                println!("      {}", record_line(r));
+            }
+        }
+    }
+    let members = v["group"]["members"].as_array().map(Vec::len).unwrap_or(0);
+    if members > 1 {
+        println!();
+        println!("{} ({members} records, joined by:)", bold("Group"));
+        for e in v["group"]["edges"].as_array().into_iter().flatten() {
+            println!("  {} – {}  {}", short(&e["a"]), short(&e["b"]), e["reason"]);
+        }
+    }
+    let notes = v["notes"].as_array().cloned().unwrap_or_default();
+    if !notes.is_empty() {
+        println!();
+        println!("{}", bold("Notes"));
+        for n in notes {
+            let applied = if n["applied"] == true { "" } else { "  (not applied)" };
+            let fields = n["fields"]
+                .as_object()
+                .map(|f| f.iter().map(|(k, x)| format!("{k}={}", s(x))).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default();
+            println!(
+                "  {} {}  {}  {}{}{applied}",
+                short(&n["id"]),
+                s(&n["kind"]),
+                author(&n["author"]),
+                n["text"].as_str().unwrap_or(""),
+                if fields.is_empty() { String::new() } else { format!(" [{fields}]") }
+            );
+        }
+    }
+    let also = v["also_on"].as_array().cloned().unwrap_or_default();
+    if !also.is_empty() {
+        println!();
+        println!("{}", bold("Also on"));
+        for t in also {
+            for r in t["records"].as_array().into_iter().flatten() {
+                println!(
+                    "  {}.{:02} {}  →  {} \"{}\" — {}",
+                    t["disc"],
+                    t["n"].as_u64().unwrap_or(0),
+                    s(&t["title"]),
+                    short(&r["entry"]),
+                    s(&r["title"]),
+                    s(&r["artist"])
+                );
+            }
+        }
+    }
+}
+
+fn binding_lines(b: &Value, indent: &str) {
+    if b.is_null() {
+        return;
+    }
+    let checks = b["checks"].as_array().cloned().unwrap_or_default();
+    let ok = checks.iter().filter(|c| c["ok"] == true).count();
+    println!(
+        "{indent}{} of {} logged values match{}",
+        ok,
+        checks.len(),
+        if b["ok"] == true { "" } else { "  ← MISMATCH" }
+    );
+    for c in checks.iter().filter(|c| c["ok"] != true) {
+        println!("{indent}  track {}: {} log {} audio {}", c["track"], s(&c["value"]), s(&c["log"]), s(&c["audio"]));
+    }
+    if let Some(m) = b["missing"].as_array().filter(|m| !m.is_empty()) {
+        println!("{indent}tracks not in the log: {}", m.iter().map(Value::to_string).collect::<Vec<_>>().join(", "));
+    }
+}
+
+/// `szn whois`.
+pub fn whois(v: &Value) {
+    for t in v["tracks"].as_array().into_iter().flatten() {
+        println!(
+            "{}  pcm {}  {}/{}/{}  {}{}",
+            bold("Track"),
+            s(&t["pcm_id"]),
+            t["rate"],
+            t["bits"],
+            t["channels"],
+            duration(&t["frames"], &t["rate"]),
+            if t["start"].as_u64().unwrap_or(0) > 0 { format!("  from frame {}", t["start"]) } else { String::new() }
+        );
+        let recs = t["records"].as_array().cloned().unwrap_or_default();
+        if recs.is_empty() {
+            println!("  no records known");
+        }
+        for r in recs {
+            println!(
+                "  {}  \"{}\" — {}  disc {} track {} \"{}\"  {}{}",
+                short(&r["entry"]),
+                s(&r["title"]),
+                s(&r["artist"]),
+                r["disc"],
+                r["n"],
+                s(&r["track_title"]),
+                author(&r["author"]),
+                if r["visible"] == false { "  [hidden]" } else { "" }
+            );
+            match r["crc32_matches_record"].as_bool() {
+                Some(true) => println!("      this file's CRC32 matches the record"),
+                Some(false) => println!("      this file's CRC32 does NOT match the record"),
+                None => {}
+            }
+            for l in r["logs"].as_array().into_iter().flatten() {
+                let score = l["score"].as_i64().map(|x| format!("score {x}")).unwrap_or_default();
+                println!(
+                    "      log {} ({} {}) {score}{}",
+                    s(&l["path"]),
+                    s(&l["ripper"]),
+                    s(&l["version"]),
+                    l["problem"].as_str().map(|p| format!("  ! {p}")).unwrap_or_default()
+                );
+                binding_lines(&l["binding"], "        record: ");
+                if !l["this_file"].is_null() {
+                    binding_lines(&l["this_file"], "        this file: ");
+                }
+            }
+        }
+    }
+    if let Some(l) = v["lookups"].as_object() {
+        for (k, x) in l {
+            println!("lookup {k}: {x}");
+        }
+    }
+}
+
+/// `szn log`.
+pub fn log(v: &Value) {
+    println!("{} — {}", bold(s(&v["title"])), s(&v["artist"]));
+    for l in v["logs"].as_array().into_iter().flatten() {
+        println!();
+        println!(
+            "{} disc {}  {} {}  score {}",
+            bold(s(&l["path"])),
+            l["disc"],
+            s(&l["ripper"]),
+            s(&l["version"]),
+            l["score"].as_i64().map(|x| x.to_string()).unwrap_or_else(|| "-".into())
+        );
+        if let Some(p) = l["problem"].as_str() {
+            println!("! {p}");
+        }
+        for d in l["deductions"].as_array().into_iter().flatten() {
+            println!("  - {}", s(d));
+        }
+        binding_lines(&l["binding"], "  ");
+        if let Some(ar) = l["accuraterip"].as_array() {
+            let ok = ar.iter().filter(|t| t["accurate"] == true).count();
+            println!("  AccurateRip: {ok} of {} tracks accurate", ar.len());
+        }
+        println!();
+        if let Some(t) = l["text"].as_str() {
+            println!("{t}");
+        }
+    }
+}
+
+/// `szn following`.
+pub fn following(v: &Value) {
+    println!("{}", bold("Following (priority order)"));
+    for (i, f) in v["following"].as_array().into_iter().flatten().enumerate() {
+        println!(
+            "  {}. {}  {}  {} entries, {}{}",
+            i + 1,
+            author(f),
+            s(&f["key"]),
+            f["entries"],
+            bytes(f["blob_bytes"].as_u64().unwrap_or(0)),
+            if f["over_quota"] == true { "  OVER QUOTA" } else { "" }
+        );
+    }
+    let trusted = v["trusted"].as_array().cloned().unwrap_or_default();
+    if !trusted.is_empty() {
+        println!("{}", bold("Trusted through them"));
+        for t in trusted {
+            let by: Vec<String> =
+                t["by"].as_array().into_iter().flatten().map(|b| s(b).chars().take(16).collect()).collect();
+            println!("  {}  {}  by {}", author(&t), s(&t["key"]), by.join(", "));
+        }
+    }
+    let blocked = v["blocked"].as_array().cloned().unwrap_or_default();
+    if !blocked.is_empty() {
+        println!("{}", bold("Blocked"));
+        for b in blocked {
+            println!("  {}  {}", author(&b), s(&b["key"]));
+        }
+    }
+}
+
+/// `szn device list`.
+pub fn devices(v: &Value) {
+    println!("Identity {}", s(&v["identity"]));
+    for d in v["devices"].as_array().into_iter().flatten() {
+        println!(
+            "  {}  {}  added {}{}{}",
+            s(&d["key"]),
+            s(&d["fp"]),
+            time(&d["added"]),
+            d["label"].as_str().map(|l| format!("  \"{l}\"")).unwrap_or_default(),
+            if d["revoked"] == true { "  REVOKED" } else { "" }
+        );
+    }
+}
+
+/// `szn get` started.
+pub fn download_started(v: &Value) {
+    let what = if v["state"] == "rebuilding" {
+        "everything is here; writing".to_string()
+    } else {
+        format!("fetching {} of {} tracks and {} files", v["tracks_fetched"], v["tracks"], v["files_fetched"])
+    };
+    println!("Download {}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
+}
+
+/// One download's progress line.
+pub fn download_line(d: &Value) -> String {
+    let total = d["bytes_total"].as_u64().unwrap_or(0);
+    let done = d["bytes_done"].as_u64().unwrap_or(0);
+    let pct = (done * 100).checked_div(total).unwrap_or(if d["state"] == "done" { 100 } else { 0 });
+    format!(
+        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}",
+        d["id"].to_string(),
+        s(&d["state"]),
+        pct,
+        bytes(done),
+        bytes(total),
+        d["peers"].as_u64().unwrap_or(0),
+        s(&d["title"])
+    )
+}
+
+/// `szn downloads`.
+pub fn downloads(v: &Value) {
+    let list = v["downloads"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No downloads.");
+    }
+    for d in list {
+        println!("{}", download_line(&d));
+        if let Some(o) = d["output"].as_str() {
+            println!("     → {o}");
+        }
+        if let Some(e) = d["error"].as_str() {
+            println!("     ! {e}");
+        }
+        for m in d["missing"].as_array().into_iter().flatten() {
+            println!("     missing: {}", s(m));
+        }
+        for n in d["notes"].as_array().into_iter().flatten() {
+            println!("     note: {}", s(n));
+        }
+    }
+}

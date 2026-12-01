@@ -1,1 +1,22 @@
 //! The Sazanami node daemon and its local HTTP API (Phase B).
+//!
+//! [`state::Node`] holds a node's data dir (store, keys, library); [`api`] serves the local HTTP API (SPEC §10) that
+//! the `szn` command and the web UI use; [`run`] starts and stops the daemon.
+
+pub mod actions;
+pub mod api;
+pub mod checks;
+pub mod client;
+pub mod config;
+pub mod fsck;
+pub mod imports;
+pub mod keys;
+pub mod librarian;
+pub mod library;
+pub mod net;
+pub mod resolve;
+pub mod run;
+pub mod show;
+pub mod state;
+pub mod views;
+pub mod whois;

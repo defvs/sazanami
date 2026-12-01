@@ -14,6 +14,7 @@ szn-audio = { workspace = true }
 szn-rip = { workspace = true }
 szn-store = { workspace = true }
 szn-net = { workspace = true }
+libp2p = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 serde = { workspace = true }
@@ -23,6 +24,15 @@ dirs = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+age = { workspace = true }
+hex = { workspace = true }
+getrandom = { workspace = true }
+ureq = { workspace = true }
+zip = { workspace = true }
+blake3 = { workspace = true }
+notify = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+szn-model = { workspace = true, features = ["test-util"] }
+szn-fixtures = { path = "../../tools/fixtures" }

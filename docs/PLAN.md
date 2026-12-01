@@ -128,7 +128,9 @@ szn whois <file>                   records for a file (or a file inside a ZIP), 
 szn search <text>
 szn show <id>                      group, versions, records, ranking reasons, "also on"
 szn log <entry> [--disc n]         print a log with its check results
-szn get <version|entry> [--record <entry>] [--to <dir>] [--zip] [--layout tracks|image] [--apply-corrections]
+szn get <version|entry|track> [<track>…] [--track N|D.N]… [--record <entry>] [--to <dir>] [--name <template>]
+        [--extras <kinds> | --no-extras] [--skip <glob>]… [--embed-cover] [--zip] [--layout tracks|image]
+        [--apply-corrections] [--replace]
 szn downloads [cancel <id>]        list downloads with progress, or cancel one
 szn follow <link|key> | unfollow | following [--order <keys…>]
 szn profile set --name --about --avatar
@@ -343,6 +345,8 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
+`tools/e2e/e2e.py` runs acceptance checks 1–11 below with local daemons driven through `szn` (its header gives the
+command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
 
@@ -393,8 +397,8 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
    a track shows the original record from node 1 (an unknown signer) with its log and check results, found through a
    mirror node; node 1 being offline still works when node 2 follows a key that holds node 1's feed.
 3. **Swarm**: node 3 downloads a release from node 1 (the original ZIP) and node 2 (WavPack copy) at once; the result
-   verifies, the log CRCs match the new files, and the folder (or ZIP, with or without a top folder as the original)
-   has the original folder name, file names, `Scans/`, log, cue, playlist, tags in the original order with the
+   verifies, the log CRCs match the new files, and the folder (and with `--zip` the ZIP, with or without a top folder
+   as the original) has the original folder name, file names, `Scans/`, log, cue, playlist, tags in the original order with the
    original vendor string, and the embedded cover.
 4. **Partial seeding**: node 4 starts downloading while node 3 is still downloading, finds node 3 through the DHT or
    peer exchange, and gets pieces from it.
@@ -403,7 +407,7 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
    tags only with `--apply-corrections`; supersede and retract hide old records; with two curators disagreeing, the
    priority order decides. A best-of sharing a track with a sample album stays a separate album, with "also on".
 6. **Digital**: each Bandcamp sample imports with store and original hashes; a second import of the same ZIP from
-   another trusted key shows as corroboration; the 24-bit samples keep 24 bits; a ZIP rebuild has no top folder.
+   another trusted key shows as corroboration; the 24-bit samples keep 24 bits; a `--zip` rebuild has no top folder.
 7. **Image rips**: an image + cue fixture matches the same release ripped as tracks, and `--layout image` rebuilds an
    image whose log range CRC matches.
 8. **Devices**: one identity on two nodes publishes from both; revoking one device drops its later entries and keeps
@@ -413,6 +417,11 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 10. **Downloads**: a daemon killed mid-download resumes without fetching verified pieces again; a cancelled download
     leaves no files behind; a download larger than the free space is refused before it starts.
 11. **Import review**: importing a sample shows every file, and highlights the ripper's path in the EAC log.
+12. **Download layouts**: a templated album download with `[...]` around a missing label leaves no empty folder; a
+    single track downloads into its album folder with the extras, and a second one into the same folder leaves them
+    as they are; a fixed folder gets no extras; `--extras`, `--no-extras` and `--skip` pick the extras;
+    `--embed-cover` puts the cover in a track without one; a template giving two tracks one path is refused before
+    anything is fetched.
 
 ## Open questions for the owner (not blocking Phase A)
 

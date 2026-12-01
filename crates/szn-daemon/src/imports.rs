@@ -1,0 +1,495 @@
+//! Import with review (SPEC §12): a folder or ZIP becomes a draft (szn-rip's importer, run in the background), the
+//! user reviews every file, the log and the tags snapshot with what looks personal highlighted, drops files or
+//! edits record fields, then signs. The audio and the log bytes are never changed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use szn_model::validity::check_release;
+use szn_model::{
+    AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, ReleaseDraft, ReleaseIds,
+    ReleaseKind, Severity, version_id,
+};
+
+use crate::state::Node;
+use crate::views;
+
+/// Blobs up to this size always go into the store (they travel with feeds, SPEC §9); larger ones are served from
+/// the library when the release lies in a library folder.
+pub const SMALL_BLOB: u64 = 1 << 20;
+
+/// Options of `szn import`.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRequest {
+    /// The release folder or ZIP.
+    pub path: PathBuf,
+    /// Field edits applied when the draft is ready (as [`Edit::set`]).
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+    /// Files dropped when the draft is ready.
+    #[serde(default)]
+    pub drop: Vec<String>,
+}
+
+/// Changes to a draft before signing.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Edit {
+    /// Release paths to drop (a folder drops everything below it).
+    #[serde(default)]
+    pub drop: Vec<String>,
+    /// Dropped paths to take back.
+    #[serde(default)]
+    pub undrop: Vec<String>,
+    /// Record fields to set; an empty value removes an optional field. Names: `title`, `artist`, `title_latin`,
+    /// `artist_latin`, `catalog`, `event`, `label`, `date`, `comment`, `ripper`, `folder`, `kind`, `store`, `url`,
+    /// `as_downloaded`, `mb_release`, `mb_release_group`, `vgmdb`, `supersedes` (an entry ID).
+    #[serde(default)]
+    pub set: BTreeMap<String, String>,
+}
+
+enum State {
+    Running,
+    Ready,
+    Failed(String),
+    Signed(EntryId),
+}
+
+struct Job {
+    path: PathBuf,
+    state: State,
+    draft: Option<ReleaseDraft>,
+    dropped: BTreeSet<String>,
+    texts: BTreeMap<String, Vec<String>>,
+    pending: Option<Edit>,
+    started: u64,
+}
+
+/// The node's import jobs.
+#[derive(Default)]
+pub struct Imports {
+    next: AtomicU64,
+    jobs: Mutex<HashMap<u64, Job>>,
+}
+
+fn file_text(f: &FileRef) -> String {
+    match f {
+        FileRef::Path(p) => p.display().to_string(),
+        FileRef::ZipMember { zip, raw_name } => {
+            format!("{}:{}", zip.display(), szn_audio::source::show_raw(raw_name))
+        }
+    }
+}
+
+/// The bytes of a draft blob.
+pub fn blob_bytes(analyzer: &dyn AudioAnalyzer, src: &BlobSource) -> Result<Vec<u8>> {
+    Ok(match src {
+        BlobSource::Made(v) => v.clone(),
+        BlobSource::File(f) => szn_audio::source::read_with(f, |r| {
+            let mut v = Vec::new();
+            r.read_to_end(&mut v)?;
+            Ok(v)
+        })?,
+        BlobSource::Embedded { file, index } => analyzer.embedded_picture(file, *index)?,
+    })
+}
+
+/// The decoded lines of the release's logs, cues and playlists, as the importer scanned them.
+fn texts(analyzer: &dyn AudioAnalyzer, d: &ReleaseDraft) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for f in &d.release.files {
+        let (Some(path), true) = (&f.path, matches!(f.role, FileRole::Log | FileRole::Cue | FileRole::Playlist)) else {
+            continue;
+        };
+        let Some(b) = d.blobs.iter().find(|b| b.hash == f.blob) else { continue };
+        let Ok(bytes) = blob_bytes(analyzer, &b.source) else { continue };
+        let text = if f.role == FileRole::Log {
+            szn_rip::log::parse(&bytes).decoded.text
+        } else {
+            szn_rip::text::decode_prefer_sjis(&bytes).text
+        };
+        out.insert(path.clone(), szn_rip::text::lines(&text).into_iter().map(|(_, l)| l.to_owned()).collect());
+    }
+    out
+}
+
+fn dropped_by(dropped: &BTreeSet<String>, path: &str) -> bool {
+    dropped.iter().any(|d| path == d || path.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
+}
+
+fn opt(v: &str) -> Option<String> {
+    (!v.is_empty()).then(|| v.to_owned())
+}
+
+/// Applies field edits to a draft's release.
+fn apply_set(node: &Node, d: &mut ReleaseDraft, set: &BTreeMap<String, String>) -> Result<()> {
+    let r = &mut d.release;
+    for (k, v) in set {
+        match k.as_str() {
+            "title" | "artist" if v.is_empty() => bail!("{k} cannot be empty"),
+            "title" => r.title = v.clone(),
+            "artist" => r.artist = v.clone(),
+            "title_latin" => r.title_latin = opt(v),
+            "artist_latin" => r.artist_latin = opt(v),
+            "catalog" => r.catalog = opt(v),
+            "event" => r.event = opt(v),
+            "label" => r.label = opt(v),
+            "date" => r.date = opt(v),
+            "comment" => r.comment = opt(v),
+            "ripper" => r.claimed_ripper = opt(v),
+            "folder" => {
+                szn_model::check_component(v).map_err(|e| anyhow!("folder: {e:?}"))?;
+                r.folder = v.clone();
+            }
+            "kind" => {
+                let kind = match v.as_str() {
+                    "digital" => ReleaseKind::Digital,
+                    "vinyl" => ReleaseKind::Vinyl,
+                    "cassette" => ReleaseKind::Cassette,
+                    "other" => ReleaseKind::Other,
+                    "cd" => ReleaseKind::Cd,
+                    _ => bail!("unknown kind {v}"),
+                };
+                if (kind == ReleaseKind::Cd) != r.discs.iter().all(|d| d.cd.is_some()) {
+                    bail!("kind cd needs a TOC on every disc, and only a cd release has one");
+                }
+                r.kind = kind;
+                if kind != ReleaseKind::Digital {
+                    r.digital = None;
+                } else if r.digital.is_none() {
+                    r.digital = Some(Digital { store: String::new(), url: None, as_downloaded: false });
+                }
+            }
+            "store" | "url" | "as_downloaded" => {
+                if r.discs.iter().any(|d| d.cd.is_some()) {
+                    bail!("a release with a CD TOC cannot be digital");
+                }
+                r.kind = ReleaseKind::Digital;
+                let dg = r.digital.get_or_insert(Digital { store: String::new(), url: None, as_downloaded: false });
+                match k.as_str() {
+                    "store" => dg.store = v.clone(),
+                    "url" => dg.url = opt(v),
+                    _ => {
+                        dg.as_downloaded = match v.as_str() {
+                            "true" | "yes" | "1" => true,
+                            "false" | "no" | "0" | "" => false,
+                            _ => bail!("as_downloaded is true or false"),
+                        }
+                    }
+                }
+            }
+            "mb_release" | "mb_release_group" | "vgmdb" => {
+                let ids = r.ids.get_or_insert_with(ReleaseIds::default);
+                let slot = match k.as_str() {
+                    "mb_release" => &mut ids.mb_release,
+                    "mb_release_group" => &mut ids.mb_release_group,
+                    _ => &mut ids.vgmdb,
+                };
+                *slot = opt(v);
+                if ids.mb_release.is_none() && ids.mb_release_group.is_none() && ids.vgmdb.is_none() {
+                    r.ids = None;
+                }
+            }
+            "supersedes" => {
+                r.supersedes = if v.is_empty() {
+                    None
+                } else {
+                    let id = crate::resolve::own_release(node, v)?;
+                    Some(id)
+                }
+            }
+            _ => bail!("unknown field {k}"),
+        }
+    }
+    Ok(())
+}
+
+/// What [`apply_set`] can refuse without the draft, checked before an import starts so that a bad `set` is refused
+/// at once and does not fail the import later.
+fn check_set(node: &Node, set: &BTreeMap<String, String>) -> Result<()> {
+    for (k, v) in set {
+        match k.as_str() {
+            "title" | "artist" if v.is_empty() => bail!("{k} cannot be empty"),
+            "title" | "artist" | "title_latin" | "artist_latin" | "catalog" | "event" | "label" | "date"
+            | "comment" | "ripper" | "store" | "url" | "mb_release" | "mb_release_group" | "vgmdb" => {}
+            "folder" => szn_model::check_component(v).map_err(|e| anyhow!("folder: {e:?}"))?,
+            "kind" if !["digital", "vinyl", "cassette", "other", "cd"].contains(&v.as_str()) => {
+                bail!("unknown kind {v}")
+            }
+            "kind" => {}
+            "as_downloaded" if !["true", "yes", "1", "false", "no", "0", ""].contains(&v.as_str()) => {
+                bail!("as_downloaded is true or false")
+            }
+            "as_downloaded" => {}
+            "supersedes" if !v.is_empty() => crate::resolve::own_release(node, v).map(drop)?,
+            "supersedes" => {}
+            _ => bail!("unknown field {k}"),
+        }
+    }
+    Ok(())
+}
+
+impl Imports {
+    /// Starts importing a folder or ZIP; the draft is ready when [`Imports::view`] says so.
+    pub fn start(node: &Arc<Node>, req: ImportRequest) -> Result<u64> {
+        let path = req.path.canonicalize().with_context(|| format!("{}", req.path.display()))?;
+        check_set(node, &req.set)?;
+        let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;
+        let pending = Edit { drop: req.drop, undrop: Vec::new(), set: req.set };
+        node.imports.lock().insert(
+            id,
+            Job {
+                path: path.clone(),
+                state: State::Running,
+                draft: None,
+                dropped: BTreeSet::new(),
+                texts: BTreeMap::new(),
+                pending: Some(pending),
+                started: crate::state::now_ms(),
+            },
+        );
+        let node = node.clone();
+        std::thread::Builder::new().name(format!("import-{id}")).spawn(move || {
+            let res = szn_rip::import::import(&path, &node.analyzer);
+            let texts = res.as_ref().map(|d| texts(&node.analyzer, d)).unwrap_or_default();
+            let mut jobs = node.imports.lock();
+            let Some(job) = jobs.get_mut(&id) else { return };
+            match res {
+                Ok(d) => {
+                    job.draft = Some(d);
+                    job.texts = texts;
+                    job.state = State::Ready;
+                    if let Some(e) = job.pending.take()
+                        && let Err(err) = edit_job(&node, job, &e)
+                    {
+                        job.state = State::Failed(format!("{err:#}"));
+                    }
+                }
+                Err(e) => job.state = State::Failed(e.to_string()),
+            }
+        })?;
+        Ok(id)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Job>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every import job, newest first, without drafts.
+    pub fn list(&self) -> Value {
+        let jobs = self.lock();
+        let mut ids: Vec<&u64> = jobs.keys().collect();
+        ids.sort_by(|a, b| b.cmp(a));
+        json!(
+            ids.into_iter()
+                .map(|id| {
+                    let j = &jobs[id];
+                    json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started })
+                })
+                .collect::<Vec<_>>()
+        )
+    }
+
+    /// A job with its draft for review.
+    pub fn view(&self, id: u64) -> Result<Value> {
+        let jobs = self.lock();
+        let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        Ok(view(id, j))
+    }
+
+    /// Edits a draft and returns the new view.
+    pub fn edit(&self, node: &Node, id: u64, e: &Edit) -> Result<Value> {
+        let mut jobs = self.lock();
+        let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        edit_job(node, j, e)?;
+        Ok(view(id, j))
+    }
+
+    /// Forgets a job.
+    pub fn discard(&self, id: u64) -> Result<()> {
+        self.lock().remove(&id).map(|_| ()).ok_or_else(|| anyhow!("no import {id}"))
+    }
+
+    /// Signs a ready draft: stores its blobs, signs the release with the device key, sets its ranking facts.
+    pub fn sign(node: &Arc<Node>, id: u64) -> Result<Value> {
+        let (path, draft, dropped) = {
+            let jobs = node.imports.lock();
+            let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+            match &j.state {
+                State::Ready => {}
+                State::Running => bail!("the import is still running"),
+                State::Failed(e) => bail!("the import failed: {e}"),
+                State::Signed(e) => bail!("already signed as {}", e.to_hex()),
+            }
+            (j.path.clone(), j.draft.clone().expect("ready"), j.dropped.clone())
+        };
+        if draft.blocked() {
+            let why: Vec<&str> = draft
+                .findings
+                .iter()
+                .filter(|f| f.severity == Severity::Blocking)
+                .map(|f| f.message.as_str())
+                .collect();
+            bail!("the release cannot be signed: {}", why.join("; "));
+        }
+        let mut release = draft.release.clone();
+        release.files.retain(|f| f.path.as_deref().is_none_or(|p| !dropped_by(&dropped, p)));
+        check_release(&release).map_err(|e| anyhow!("the record is not valid: {e}"))?;
+        let in_library = node.store.roots()?.iter().any(|r| path.starts_with(&r.path));
+        let mut wanted: Vec<_> = release.files.iter().map(|f| f.blob).collect();
+        if let Some(t) = &draft.tags {
+            wanted.extend(t.files.iter().flat_map(|f| f.pictures.iter().map(|p| p.blob)));
+        }
+        wanted.sort();
+        wanted.dedup();
+        for hash in wanted {
+            let b = draft.blobs.iter().find(|b| b.hash == hash).ok_or_else(|| anyhow!("blob {hash} has no source"))?;
+            let library_serves = in_library && b.size > SMALL_BLOB && matches!(b.source, BlobSource::File(_));
+            if library_serves || node.store.size(&hash)?.is_some() {
+                continue;
+            }
+            let bytes = blob_bytes(&node.analyzer, &b.source)?;
+            let got = node.store.put(&bytes)?;
+            if got != hash {
+                bail!("a file changed since the import (blob {hash}); import it again");
+            }
+        }
+        let version = version_id(&release);
+        let entry = node.publish(EntryBody::Release(Box::new(release.clone())))?;
+        let facts = crate::checks::record_facts(&*node.blobs, &release, node.config.accuraterip.then_some(&node.ar));
+        node.store.set_record_facts(&entry, facts)?;
+        if in_library {
+            node.library.scan_paths(std::slice::from_ref(&path))?;
+        }
+        if let Some(j) = node.imports.lock().get_mut(&id) {
+            j.state = State::Signed(entry);
+        }
+        Ok(json!({ "entry": entry.to_hex(), "version": version.to_hex(), "log_score": facts.log_score,
+                   "accurate_rip": facts.accurate_rip }))
+    }
+}
+
+/// Applies an edit to a job, all of it or (on an error) none of it.
+fn edit_job(node: &Node, j: &mut Job, e: &Edit) -> Result<()> {
+    let d = j.draft.as_mut().ok_or_else(|| anyhow!("the draft is not ready"))?;
+    let mut dropped = j.dropped.clone();
+    for p in &e.drop {
+        let p = p.trim_end_matches('/').to_owned();
+        if d.release.discs.iter().flat_map(|x| &x.tracks).any(|t| t.path.as_deref().is_some_and(|tp| tp == p)) {
+            bail!("{p} is audio of the release; audio cannot be dropped");
+        }
+        if !d
+            .release
+            .files
+            .iter()
+            .any(|f| f.path.as_deref().is_some_and(|fp| dropped_by(&BTreeSet::from([p.clone()]), fp)))
+        {
+            bail!("no file {p} in the release");
+        }
+        dropped.insert(p);
+    }
+    for p in &e.undrop {
+        dropped.remove(p.trim_end_matches('/'));
+    }
+    let mut copy = d.clone();
+    apply_set(node, &mut copy, &e.set)?;
+    *d = copy;
+    j.dropped = dropped;
+    Ok(())
+}
+
+fn state_name(s: &State) -> &'static str {
+    match s {
+        State::Running => "running",
+        State::Ready => "ready",
+        State::Failed(_) => "failed",
+        State::Signed(_) => "signed",
+    }
+}
+
+fn view(id: u64, j: &Job) -> Value {
+    let mut v = json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started });
+    match &j.state {
+        State::Failed(e) => v["error"] = json!(e),
+        State::Signed(e) => v["entry"] = json!(e.to_hex()),
+        _ => {}
+    }
+    let Some(d) = &j.draft else { return v };
+    let mut release = views::release_json(&d.release);
+    if let Some(files) = release["files"].as_array_mut() {
+        for f in files {
+            let dropped = f["path"].as_str().is_some_and(|p| dropped_by(&j.dropped, p));
+            f["dropped"] = json!(dropped);
+        }
+    }
+    // Every file of the release, audio included, in path order (the tags snapshot, which has no path, last).
+    let mut files: Vec<Value> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for disc in &d.release.discs {
+        for t in &disc.tracks {
+            if let Some(p) = &t.path
+                && seen.insert(p.clone())
+            {
+                files
+                    .push(json!({ "path": p, "role": "audio", "disc": disc.n, "size": t.orig.as_ref().map(|o| o.size),
+                                   "dropped": false }));
+            }
+        }
+    }
+    files.extend(release["files"].as_array().cloned().unwrap_or_default());
+    files.sort_by(|a, b| match (a["path"].as_str(), b["path"].as_str()) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (x, y) => x.is_none().cmp(&y.is_none()),
+    });
+    v["files"] = json!(files);
+    v["release"] = release;
+    v["tracks"] = json!(
+        d.tracks
+            .iter()
+            .map(|t| json!({
+                "disc": t.disc, "n": t.n,
+                "file": track_path(&d.release, t.disc, t.n).unwrap_or_else(|| file_text(&t.file)),
+                "source": file_text(&t.file),
+                "slice": t.frames.map(|(a, b)| json!([a, b])),
+                "pcm_id": t.facts.pcm_id.to_hex(),
+                "rate": t.facts.format.rate, "bits": t.facts.format.bits, "channels": t.facts.format.channels,
+                "frames": t.facts.frames, "md5": hex::encode(t.facts.md5),
+                "crc32": t.facts.cd.map(|c| format!("{:08X}", c.crc32)),
+            }))
+            .collect::<Vec<_>>()
+    );
+    v["findings"] = json!(
+        d.findings
+            .iter()
+            .map(|f| json!({
+                "severity": match f.severity { Severity::Info => "info", Severity::Highlight => "highlight",
+                                               Severity::Warning => "warning", Severity::Blocking => "blocking" },
+                "kind": format!("{:?}", f.kind),
+                "file": f.file,
+                "span": f.span.map(|s| json!({"line": s.line, "start": s.start, "end": s.end})),
+                "message": f.message,
+            }))
+            .collect::<Vec<_>>()
+    );
+    v["texts"] = json!(j.texts);
+    v["tags"] = d.tags.as_ref().map(views::tags_json).unwrap_or(Value::Null);
+    v["blocked"] = json!(d.blocked());
+    v["dropped"] = json!(j.dropped);
+    v
+}
+
+/// A track's path in the release.
+fn track_path(r: &szn_model::Release, disc: u32, n: u32) -> Option<String> {
+    r.discs.iter().find(|d| d.n == disc)?.tracks.iter().find(|t| t.n == n)?.path.clone()
+}
+
+/// Whether `path` lies in one of the node's library folders.
+pub fn in_library(node: &Node, path: &Path) -> Result<bool> {
+    Ok(node.store.roots()?.iter().any(|r| path.starts_with(&r.path)))
+}

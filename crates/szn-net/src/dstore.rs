@@ -38,7 +38,8 @@ pub struct TrackSpec {
 pub struct BlobSpec {
     /// The blob.
     pub hash: BlobHash,
-    /// Its size, from the record.
+    /// Its size, from the record; [`SMALL_BLOB_MAX`](crate::limits::SMALL_BLOB_MAX) for a blob of at most that
+    /// size whose exact size is not known (fetched whole).
     pub size: u64,
 }
 

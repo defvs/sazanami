@@ -14,7 +14,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use szn_model::{EntryId, PublicKey, Result, TocId, VersionId};
+use szn_model::{EntryId, PcmId, PublicKey, Result, TocId, VersionId};
 
 use crate::entries::u;
 use crate::trust::{AuthorClass, TrustSets, not_retracted, sets};
@@ -552,6 +552,30 @@ impl Store {
             .db()?;
         let rows = st.query_map([id.0], |r| r.get::<_, Vec<u8>>(0)).db()?;
         rows.map(|r| Ok(EntryId(b32(&r.db()?)?))).collect()
+    }
+
+    /// The visible releases (valid, not retracted, not superseded) of an author, by entry ID, each with the distinct
+    /// tracks of its version (track 0 left out), by `pcm_id`.
+    pub fn records_by(&self, author: &PublicKey) -> Result<Vec<(EntryId, Vec<PcmId>)>> {
+        let g = self.fresh()?;
+        let mut st = g.conn.prepare("SELECT entry, id FROM visible_records WHERE author = ?1 ORDER BY id").db()?;
+        let rows = st
+            .query_map([author.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .db()?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .db()?;
+        let mut tracks =
+            g.conn.prepare_cached("SELECT pcm_id FROM record_tracks WHERE entry = ?1 ORDER BY pcm_id").db()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (entry, id) in rows {
+            let t = tracks
+                .query_map([entry], |r| r.get::<_, Vec<u8>>(0))
+                .db()?
+                .map(|p| Ok(PcmId(b32(&p.db()?)?)))
+                .collect::<Result<Vec<_>>>()?;
+            out.push((EntryId(b32(&id)?), t));
+        }
+        Ok(out)
     }
 
     /// Whether a release is shown: valid, not retracted, not superseded.

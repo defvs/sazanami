@@ -54,6 +54,7 @@ flacenc = { version = "=0.5.1", default-features = false }
 lofty = "=0.25.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+notify = "=8.2.0"
 
 # Storage
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
@@ -81,10 +82,15 @@ serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 toml = "=1.2.3"
 dirs = "=7.0.0"
-clap = { version = "=4.6.10", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive", "env"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 
 # Tests
 tempfile = "=3.27.0"
 proptest = "=1.12.0"
+
+# Dependencies (ed25519, BLAKE3, symphonia, flacenc, zstd) are slow unoptimised; tests of the workspace's own crates
+# stay quick to build.
+[profile.dev.package."*"]
+opt-level = 2

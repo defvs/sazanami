@@ -76,7 +76,8 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   data tracks: a last track that starts exactly 11400 sectors after the previous track's end is a data track; others
   are known only from a cue sheet (`TRACK nn MODE1/2352` and the like).
 - **Track 0 (HTOA)**: the audio between LBA 0 and track 1's index 01, when track 1 is an audio track and its index 01
-  is above 0. Track 0 is not in the TOC.
+  is above 0. Track 0 is not in the TOC. In a track rip it is a file of its own (§12), in an image rip the image's
+  first slice.
 - **crc32**: CRC-32 (IEEE 802.3, as zlib `crc32`) over the track's sample bytes (`S` without its header). Equals EAC
   "Copy CRC" when the log says "Null samples used in CRC calculations: Yes" (verified: 77/77 sample tracks), and XLD
   "CRC32 hash".
@@ -470,30 +471,140 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device key, blobs,
   outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
-  local nodes.
+  local nodes; with it, the config is `config.toml` in that folder (or `--config <file>`).
 - The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
   NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
 - `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
   §5), and authorises a first device key with no label. Key files are mode 0600.
 
+### Data folder and settings
+
+| File | What |
+|---|---|
+| `store.sqlite` | entries, blobs, library index, follows, trust, notes, the unknown-author cache |
+| `device.key`, `api.token` | this computer's device key and the API token (mode 0600) |
+| `daemon.lock` | locked by the running daemon: one daemon per data folder |
+| `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
+| `downloads.json` | download jobs (below) |
+| `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
+| `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
+| `tmp/` | work files |
+
+Settings (`config.toml`, every key optional; an unknown key is an error):
+
+| Key | Default | What |
+|---|---|---|
+| `api_listen` | `127.0.0.1:7740` | the API's address (`--listen` overrides it) |
+| `api_host_names` | none | extra names accepted in the Host header |
+| `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
+| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>` |
+| `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
+| `data_relay` | off | relay data with higher circuit limits |
+| `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
+| `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
+| `record_budget` | 1 GB | DHT record store disk budget |
+| `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`) |
+| `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
+| `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
+| `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
+| `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
+| `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
+| `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
+| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
+| `accuraterip` | on | ask the AccurateRip database when checking logs |
+| `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
+
 ### Downloads
 
 - The download dir is a library folder (shared by default; a setting).
 - `get <version>` rebuilds from the top-ranked record of that version; `--record <entry>` picks another.
-- Before starting, the daemon checks free space. It needs at least 2 × the estimate + 1 GiB. The estimate is:
-  - the sum of the tracks' `orig.size` when all are present, else 0.7 × the PCM bytes;
-  - plus the sizes of the record's files.
+- `get <target> [<track ID>…] [--track <N>]…` downloads some tracks only. The target is a version, a release entry or
+  a track ID (`track:<pcm_id>`); the track IDs given (the target too, when it is one) and the `--track` numbers (`N`
+  for track N of disc 1, `D.N` for track N of disc D) choose the tracks. Track IDs choose every place the track has
+  in the record. With track IDs only, the record is one that holds them all (a visible one first). A track the
+  record does not have is an error. Only the chosen tracks' pieces are fetched, with their tags (the snapshot) and
+  the pictures embedded in them.
+- Before starting, the daemon checks free space on the output folder's disk. It needs at least 2 × the estimate +
+  1 GiB, plus `download_keep_free`; otherwise the download is refused and nothing is written. The estimate counts
+  only what is fetched:
+  - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
+  - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
   partial files.
+- A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
+  `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States:
+  `running` (fetching; tracks and files already in the library are not fetched), `rebuilding` (everything is here;
+  writing), then `done` (with the output path, the files written, those left as they were, what is missing and
+  notes), `failed` (with the error) or `cancelled`. A restarted daemon picks up `running` jobs where they were and
+  starts `rebuilding` ones again. When the rebuild is done, the folders written to (or the ZIP) are scanned into the
+  library and the download's pieces are deleted.
+- The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
+  fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
+  fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the
+  record: `get` fetches them whole first (at most 1 MiB each, waiting up to a minute); those not found are listed as
+  missing.
+- `get` writes a folder, also of a release published as a ZIP; `--to <dir>` writes elsewhere than the download dir.
+  `--zip` writes the release as one ZIP, as published: `<container.zip>` with its top folder `container.root` (or
+  none), or for a folder release `<folder>.zip` with the top folder `<folder>`. A ZIP is written whole: `--zip` with
+  a name template, a choice of tracks, `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the
+  `download_*` settings do not apply to it.
+- The default layout is the original one: the folder `<folder>` (a ZIP release: the record's `folder`, the ZIP's
+  name without `.zip`) with the release's paths and file names.
+- `--name '<template>'` (default: the `download_name` setting; `--name ''` gives the original layout) lays the tracks
+  out by a **name template**: each track file's path below the output folder, without its extension (`.flac` is
+  added). Examples: `%label%/%artist% - %album%/%tracknum%. %track%`, `some_static_folder/%artist% - %track%`.
+  - Placeholders (any case): `%artist%` (the track's), `%albumartist%`, `%album%`, `%track%` (the title),
+    `%tracknum%` (at least 2 digits), `%disc%`, `%label%`, `%catalog%`, `%date%`, `%year%` (the first four digits of
+    the date). Another `%name%` is an error that lists these.
+  - Values come from the track's tags in the snapshot (corrected only with `--apply-corrections`), else the
+    record's fields: `ARTIST`, else the track's `artist`, else the release's; `ALBUMARTIST` or `ALBUM ARTIST`, else
+    the release's `artist`; `ALBUM`, else `title`; `TITLE`, else the track's `title`; `TRACKNUMBER` (without a
+    `/total`), else the track's `n`; `DISCNUMBER`, else the disc's `n` on releases of several discs, else empty;
+    `LABEL`, `ORGANIZATION` or `PUBLISHER`, else `label`; `CATALOGNUMBER` or `CATALOG`, else `catalog`; `DATE` or
+    `YEAR`, else `date`. The tracks of an image file take `%track%` and `%tracknum%` from the record. A tag of
+    several values gives them joined with `, `. Tag bytes that are not UTF-8 are read as Shift_JIS when they decode
+    as such.
+  - `/` and `\` in the template separate folders. A value never makes a folder: each folder and file name is mapped
+    by the name mapping below (a `/` or `\` in a value becomes `／` or `＼`). Text between single quotes is taken
+    as it is (`''` is a quote), so `'[x]'` writes brackets.
+  - `[...]` is an optional part: it is left out when a placeholder directly inside it is empty, so
+    `[%label%/]%artist% - %album%/…` leaves no folder when there is no label. Outside brackets an empty value is an
+    empty string. Folder names left empty (or only dots and spaces) are dropped; a file name left empty becomes
+    `Track NN`.
+  - Every path is checked by the path rules below, and two files at one path (after case folding) are refused, before
+    anything is fetched; for two tracks the message suggests `%disc%` or `%tracknum%`.
+- The **album folder** is the original folder in the default layout, and otherwise the deepest folder that the
+  template puts every track of the release in (worked out for the whole release, also when only some tracks are
+  downloaded; the output folder itself when there is none). It is the album's **own** folder in the default layout,
+  or when one of its folder names has text from `%album%` or `%catalog%`; a fixed folder such as
+  `some_static_folder/` is not.
+- **Extras** are the release's files other than the audio: log, cue, playlist, cover, scan, booklet and other files.
+  They are written byte for byte at their release paths below the album folder; a cue is not changed when the tracks
+  were renamed. By default (`download_extras` = `auto`) all of them are written when the album folder is the album's
+  own, also for one track, and none otherwise. `--extras <kinds>` (comma-separated: `log`, `cue`, `playlist`,
+  `cover`, `scan`, `booklet`, `other`, or `all`, `auto`) picks kinds, `--no-extras` gives the tracks only, and
+  `--skip <glob>` (repeatable) leaves out the extras whose release path matches: a glob without `/` (`*.m3u`,
+  `Cover.jpg`, `Scans`) is matched against each name in the path, one with `/` (`Scans/*`) against the path and each
+  of its folders; `*` and `?` stay within a name, `**` crosses folders, case is ignored.
+- `--embed-cover` (default: the `download_embed_cover` setting; `--no-embed-cover`) embeds the release's cover (the
+  first file of role `cover`) as a front-cover PICTURE (type 3, MIME type from its bytes, width and height read from
+  the image, first among the pictures) in each audio file that has no front cover of its own; those that have one
+  keep it. The user is told; a cover not found is listed as missing.
+- The destination folder may already exist. A file already there with the same bytes is left as it is; one with
+  other bytes is an error unless `--replace` is given (for an extra, this is checked before it is fetched).
 
 ### Rebuilding the release
 
-- Output goes to `<download dir>/<folder>/` (or `<container.zip>`), with the release's relative paths, file names and
-  every file. Nothing appears there until every file has been written and checked: the work is done in a hidden
-  folder beside it, then renamed into place. An existing folder or ZIP of that name is an error, unless the rebuild
-  is asked to replace it (a rebuild run again when missing files have arrived).
+- Output goes to the output folder in the layout above, or to `<container.zip>` with `--zip`. Nothing appears there
+  until it has been written and checked. For a folder, each file is written to a hidden name in its destination
+  folder (`.szn-<nonce>-<i>.part`); once every file is written and every audio file checked, each is compared with
+  a file already at its path (the same bytes: left as it is; other bytes: an error unless replacing, and then no
+  file is placed) and renamed into place. Folders made for files that were not written are removed. A ZIP is built
+  in a hidden folder beside it and renamed into place; a ZIP already there with the same bytes is left as it is, one
+  with other bytes is an error unless replacing (a rebuild run again when missing files have arrived).
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
@@ -511,6 +622,11 @@ Upload slots (default 8 peers) and the upload rate are settings.
   boundary is rounded down, and the user is told), and says so. The image's tags are the snapshot's for the first
   track after track 0, without TITLE, TRACKNUMBER, TRACKTOTAL, TOTALTRACKS and ISRC, with ARTIST set to the album
   artist and no CUESHEET block; track corrections are not applied to it.
+- With a name template, a record image disc is written whole at its record path below the album folder, and
+  `--layout image` writes the image and its cue by their names in the album folder. Tracks chosen from an image
+  disc are each written as a FLAC file of their own, with the image's tags without the track fields above (and no
+  CUESHEET block), TITLE and TRACKNUMBER from the record and the track's corrections; the template places them, or
+  without one `NN. <title>.flac` in the image's folder. `--layout image` with a choice of tracks is refused.
 - When the record has no folder or paths, files go to `<artist> - <title> [<catalog>]/NN. <title>.flac` (no
   ` [<catalog>]` without a catalog, `Disc N/` folders on releases of several discs, `Track NN` for a track without a
   title, the image name above for an image disc), with characters mapped as below.
@@ -559,7 +675,56 @@ name.
 - `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
   session cookie.
 - Requests that change state must have a JSON content type.
-- The Host header must be `127.0.0.1:<port>`, `localhost:<port>` or a configured name. No CORS headers.
+- The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
+  headers.
+
+Details:
+- The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.
+- `POST /api/ui/login` returns `{url}`, a link with a code that works once, within 5 minutes. `GET /login?t=<code>`
+  sets the cookie `szn_session` (`HttpOnly; SameSite=Strict; Path=/`) and redirects to `/`; a used or expired code
+  gets 403. Sessions last until the daemon stops.
+- Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
+  `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
+  an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
+  `{"error": "<message>"}`. Every other answer is JSON too (the login page and `/` excepted).
+- IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
+  keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
+  refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
+- `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
+  (`rescan_minutes`) or `library scan`. An import refuses a `set` it cannot apply before it starts.
+
+| Endpoint | Body or query | `szn` |
+|---|---|---|
+| `GET /api/status` | | `status` |
+| `POST /api/shutdown` | `{}` | `stop` |
+| `POST /api/ui/login` | `{}` | `ui` |
+| `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
+| `POST /api/sync` | `{}` | `sync` |
+| `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
+| `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
+| `GET /api/import/candidates` | | `import --candidates` |
+| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}` | `import --review\|--sign\|--discard <id>` |
+| `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
+| `GET /api/search` | `?q=&limit=` | `search <text>` |
+| `GET /api/show/{id}` | | `show <id>` |
+| `GET /api/log/{entry}` | `?disc=` | `log <entry> [--disc]` |
+| `GET /api/entries/{id}`, `POST /api/entries` | `{wire}` (an entry signed elsewhere) | `entry <id>`; `device add\|revoke` |
+| `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
+| `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
+| `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
+| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
+| `GET /api/profile`, `POST /api/profile` | `{name, about, avatar}` | `profile [set]` |
+| `GET /api/link` | | `link` |
+| `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text}` | `trust`, `untrust`, `block`, `unblock` |
+| `POST /api/note` | `{target, kind, text, fields, other}` | `note` |
+| `POST /api/retract` | `{entry}` | `retract` |
+| `POST /api/mirror` | `{on}` | `mirror on\|off` |
+| `GET /api/devices`, `GET /api/devices/{key}/entries` | | `device list`, `device entries` |
+
+`szn init` and the root-key parts of `szn device add|revoke` run in the CLI, without the daemon (the root key never
+reaches it). `szn import` reviews before signing (§12): it prints every file with its role and the findings, and
+signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. Every
+command takes `--json` to print the daemon's answers as they are.
 
 ## 11. Search normalisation
 
@@ -596,6 +761,12 @@ be decoded again.
   signing.
 - For releases other than `cd`, tracks are numbered 1..N in file order when track numbers are missing or repeated. The
   original numbers stay in the tags snapshot.
+- In a CD track rip of a disc with a track 0 (by the log's TOC), the file of track 0 is: in the cue, the first `FILE`,
+  holding only track 1's `INDEX 00` at `00:00:00` (track 1's `INDEX 01` starts the next `FILE`); without a usable
+  cue, the first file in name order when it is the only one the log's file names or the `TRACKNUMBER` tags leave
+  without a number, or, numbering by file order, when there is one file more than the TOC has audio tracks. Its CRCs
+  are bound to the log when the log gives any; it has no AccurateRip values (§3). A `FILE` holding only a later
+  track's `INDEX 00` (a pre-gap ripped as a file of its own) is not a track and blocks signing.
 - **Import review**, before signing:
   - shows every file of the release with its role;
   - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL

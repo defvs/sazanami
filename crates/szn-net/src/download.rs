@@ -862,7 +862,7 @@ impl Sched {
                         if *blake3::hash(&data.0).as_bytes() != id {
                             return Err(Verdict::Bad("blob does not match its hash".into()));
                         }
-                        if data.0.len() as u64 != size {
+                        if data.0.len() as u64 != size && size != SMALL_BLOB_MAX {
                             tracing::warn!("blob {} has {} bytes, the record says {size}", hex8(&id), data.0.len());
                         }
                         ctx.stores.blobs.put(&data.0).map_err(|e| Verdict::Store(e.to_string()))?;

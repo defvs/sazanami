@@ -99,6 +99,17 @@ pub struct ImageSlice {
     pub end: Option<u64>,
 }
 
+/// A file of a track cue that holds only a pre-gap (see [`CueSheet::gap_files`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GapFile {
+    /// The track whose `INDEX 00` it holds.
+    pub n: u32,
+    /// The file (index into [`CueSheet::files`]).
+    pub file: usize,
+    /// Whether the gap starts the disc: the `INDEX 00` is at the start of the first file with an index.
+    pub disc_start: bool,
+}
+
 const FRAMES_PER_SECTOR: u64 = 588;
 
 impl CueSheet {
@@ -245,6 +256,26 @@ impl CueSheet {
     /// For a cue with one file per track, the file of each audio track: the file of its `INDEX 01`.
     pub fn track_files(&self) -> Vec<(u32, usize)> {
         self.tracks.iter().filter(|t| t.audio()).filter_map(|t| Some((t.n, t.start()?.file))).collect()
+    }
+
+    /// For a cue with one file per track, the files that hold only a pre-gap: an audio track's `INDEX 00`, with its
+    /// `INDEX 01` in a later file, in a file that holds no track's `INDEX 01`. The hidden track one audio of a track
+    /// rip is such a file at the disc's start (track 1's `INDEX 00` at the start of the first file).
+    pub fn gap_files(&self) -> Vec<GapFile> {
+        let starts: Vec<usize> = self.track_files().into_iter().map(|(_, f)| f).collect();
+        let first = self.tracks.iter().flat_map(|t| &t.indexes).map(|i| i.file).min();
+        self.tracks
+            .iter()
+            .filter(|t| t.audio())
+            .filter_map(|t| {
+                let (gap, start) = (t.index0()?, t.start()?);
+                (start.number == 1 && start.file > gap.file && !starts.contains(&gap.file)).then_some(GapFile {
+                    n: t.n,
+                    file: gap.file,
+                    disc_start: Some(gap.file) == first && gap.sectors == 0,
+                })
+            })
+            .collect()
     }
 
     /// Parses a FLAC CUESHEET metadata block (its body, or the block with its 4-byte header), turning sample offsets
@@ -425,6 +456,35 @@ mod tests {
         assert_eq!(file_line("\"01 - a b.wav\" WAVE"), Some(("01 - a b.wav".into(), "WAVE".into())));
         assert_eq!(file_line("track01.flac WAVE"), Some(("track01.flac".into(), "WAVE".into())));
         assert_eq!(file_line("\"x\""), None);
+    }
+
+    #[test]
+    fn gap_files() {
+        // The HTOA in its own file at the disc's start, and track 3's pre-gap in a file of its own.
+        let c = CueSheet::parse(
+            b"FILE \"00.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\nFILE \"01.wav\" WAVE\n    INDEX 01 00:00:00\n\
+              TRACK 02 AUDIO\n    INDEX 00 00:01:00\nFILE \"02.wav\" WAVE\n    INDEX 01 00:00:00\n\
+              FILE \"03 gap.wav\" WAVE\n  TRACK 03 AUDIO\n    INDEX 00 00:00:00\nFILE \"03.wav\" WAVE\n    INDEX 01 00:00:00\n",
+        );
+        assert_eq!(c.track_files(), [(1, 1), (2, 2), (3, 4)]);
+        assert_eq!(
+            c.gap_files(),
+            [GapFile { n: 1, file: 0, disc_start: true }, GapFile { n: 3, file: 3, disc_start: false }]
+        );
+        // Not at the disc's start either: an INDEX 00 past the start of the first file.
+        let c = CueSheet::parse(
+            b"FILE \"00.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 00 00:00:10\nFILE \"01.wav\" WAVE\n    INDEX 01 00:00:00\n",
+        );
+        assert_eq!(c.gap_files(), [GapFile { n: 1, file: 0, disc_start: false }]);
+        // A pre-gap in the track's own file (gaps prepended) and an image are no gap files.
+        let c =
+            CueSheet::parse(b"FILE \"01.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:02:00\n");
+        assert!(c.gap_files().is_empty());
+        let c = CueSheet::parse(
+            b"FILE \"a.wav\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 00:01:00\n    \
+              INDEX 01 00:02:00\n",
+        );
+        assert!(c.gap_files().is_empty());
     }
 
     #[test]

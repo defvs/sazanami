@@ -297,3 +297,33 @@ pub fn head(file: &FileRef, n: usize) -> Result<Vec<u8>> {
         Ok(buf)
     })
 }
+
+/// Opens `file` for random access only if that needs no unpacking (a plain file or a stored ZIP member): the reader
+/// and the length. `None` for a deflated member.
+pub fn open_seekable(file: &FileRef) -> Result<Option<(Box<dyn ReadSeek>, u64)>> {
+    match file {
+        FileRef::Path(p) => {
+            let f = File::open(p)?;
+            let len = f.metadata()?.len();
+            Ok(Some((Box::new(f), len)))
+        }
+        FileRef::ZipMember { zip, raw_name } => {
+            let (_, m) = find_member(zip, raw_name)?;
+            if !m.stored {
+                return Ok(None);
+            }
+            Ok(Some((Box::new(RangeReader::new(File::open(zip)?, m.data_start, m.size)), m.size)))
+        }
+    }
+}
+
+/// What tells a file's versions apart for in-memory caches: the length and modification time of the file on disk
+/// (the ZIP for a member).
+pub fn stamp(file: &FileRef) -> Result<(u64, Option<std::time::SystemTime>)> {
+    let path = match file {
+        FileRef::Path(p) => p,
+        FileRef::ZipMember { zip, .. } => zip,
+    };
+    let m = std::fs::metadata(path)?;
+    Ok((m.len(), m.modified().ok()))
+}

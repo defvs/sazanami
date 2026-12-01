@@ -193,33 +193,33 @@ pub fn entry_store(s: &dyn EntryStore, blobs: &dyn BlobStore) {
 
     // A bundle carries the author's key entries and the small blobs.
     let bundle = s.bundle(&[id_of(&ra), EntryId([0; 32])]).unwrap();
-    assert_eq!(bundle.entries, [ra.clone()]);
-    assert_eq!(bundle.key_entries, [da.clone()]);
+    assert_eq!(bundle.entries, std::slice::from_ref(&ra));
+    assert_eq!(bundle.key_entries, std::slice::from_ref(&da));
     assert_eq!(sorted(&bundle.blobs), sorted(&[log, thumb]));
     let both = s.bundle(&[id_of(&ra), id_of(&rb)]).unwrap();
     assert_eq!(sorted(&both.entries.iter().map(entry_key).collect::<Vec<_>>()), sorted(&[id_of(&ra), id_of(&rb)]));
     assert_eq!(sorted(&both.key_entries.iter().map(entry_key).collect::<Vec<_>>()), sorted(&[id_of(&da), id_of(&db)]));
     // Key entries asked for by ID come as entries; root-signed entries need no key entries.
     let keys_only = s.bundle(&[id_of(&da)]).unwrap();
-    assert_eq!(keys_only.entries, [da.clone()]);
+    assert_eq!(keys_only.entries, std::slice::from_ref(&da));
     assert!(keys_only.key_entries.is_empty());
 
     // Find: by track, by TOC, `authors_first` first, paged with the cursor.
     let q = FindQuery { keys: FindKeys::Tracks(vec![x]), authors_first: vec![], cursor: None, limit: 10 };
     let p = s.find(&q).unwrap();
-    assert_eq!(p.bundle.entries, [ra.clone()]);
-    assert_eq!(p.bundle.key_entries, [da.clone()]);
+    assert_eq!(p.bundle.entries, std::slice::from_ref(&ra));
+    assert_eq!(p.bundle.key_entries, std::slice::from_ref(&da));
     assert_eq!(p.cursor, None);
     let q = FindQuery { keys: FindKeys::Tocs(vec![toc_id]), authors_first: vec![b.key()], cursor: None, limit: 1 };
     let p1 = s.find(&q).unwrap();
-    assert_eq!(p1.bundle.entries, [rb.clone()]);
-    assert_eq!(p1.bundle.key_entries, [db.clone()]);
+    assert_eq!(p1.bundle.entries, std::slice::from_ref(&rb));
+    assert_eq!(p1.bundle.key_entries, std::slice::from_ref(&db));
     assert!(p1.cursor.is_some());
     let p2 = s.find(&FindQuery { cursor: p1.cursor.clone(), ..q.clone() }).unwrap();
-    assert_eq!(p2.bundle.entries, [ra.clone()]);
+    assert_eq!(p2.bundle.entries, std::slice::from_ref(&ra));
     assert_eq!(p2.cursor, None);
     let q = FindQuery { authors_first: vec![a.key()], ..q };
-    assert_eq!(s.find(&q).unwrap().bundle.entries, [ra.clone()]);
+    assert_eq!(s.find(&q).unwrap().bundle.entries, std::slice::from_ref(&ra));
     let none = FindQuery { keys: FindKeys::Tocs(vec![TocId([9; 32])]), authors_first: vec![], cursor: None, limit: 10 };
     assert!(s.find(&none).unwrap().bundle.entries.is_empty());
 }

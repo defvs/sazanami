@@ -4784,9 +4784,12 @@ dependencies = [
 name = "szn-daemon"
 version = "0.1.0"
 dependencies = [
+ "age",
  "anyhow",
  "axum",
  "dirs",
+ "getrandom 0.4.3",
+ "hex",
  "serde",
  "serde_json",
  "szn-audio",

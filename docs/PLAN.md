@@ -62,8 +62,10 @@ Later:
 - `digital/`: 4 Bandcamp ZIPs, FLAC 16/44 and true 24/44 (libFLAC 1.4.2), store tags (`COMMENT=Visit
   https://….bandcamp.com`), embedded cover, `cover.png`, one with extra artwork PNGs. No top folder in the ZIPs.
 
-Verified on the samples (SPEC §2–§3): CRC32 = EAC Copy CRC on all 77 tracks; AccurateRip v2 on all 34 tracks with AR
-results; `S` without header = FLAC's MD5 input for 16-bit and 24-bit.
+Verified on the samples (SPEC §2–§3), and again in A0 with the independent Python reference
+(`tools/vectors/check_samples.py`): CRC32 = EAC Copy CRC on all 77 tracks; AccurateRip v2 on all 34 tracks with AR
+results (no log carries a v1 value); `S` without header = FLAC's MD5 input on 105 16-bit tracks (77 CD, 28 digital)
+and 46 24-bit tracks.
 
 Not covered by the samples, so tests use synthetic or public fixtures: XLD logs, Japanese EAC logs, image + cue rips,
 HTOA, mixed-mode and enhanced CDs, TAK/APE/WavPack, Shift-JIS cues, CP932 ZIP names, hi-res above 48 kHz, rejected
@@ -72,8 +74,11 @@ formats (20-bit FLAC, WavPack hybrid).
 **Public log fixtures**: the OPS Logchecker repository (github.com/OPSnet/Logchecker, `tests/logs/`) has EAC logs in
 several languages including Japanese, XLD and whipper logs, with expected parse results. The repository is released
 under the Unlicense (public domain dedication). The logs are rip logs by third parties and may contain their folder
-paths. A0 copies the ones needed, unchanged, to `tests/fixtures/logs/ops/` with a `NOTICE` naming the source
-repository, the commit and the licence.
+paths. A0 copied the EAC and XLD logs, unchanged, to `tests/fixtures/logs/ops/` (layout and expected results in its
+`NOTICE`): 31 EAC and 8 XLD logs with Logchecker's expected result for each (`details/`), logs in Czech, Italian,
+Japanese, Korean, Polish and Chinese with their English translations (`eac/utf8/`), and logs for the checksum check
+with the expected state (`checksum_expected.json`). The Japanese logs have no deductions, so log scoring in Japanese
+is tested on synthetic logs.
 
 ## Repository layout
 
@@ -90,12 +95,18 @@ crates/szn-net        libp2p swarm, record store, bootstrap, DHT keys, peer prot
                       partial seeding, resume
 crates/szn-daemon     daemon, local HTTP API, later the web UI
 crates/szn-cli        the `szn` binary
+crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); its tests cross-check every vector
+                      against third-party crates
+crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
-tools/vectors         reference script for the golden vectors (Python)
+tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
-tests/fixtures        small synthetic audio, public logs
+tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)
 docs/                 DESIGN.md, SPEC.md, PLAN.md
 ```
+
+Every third-party dependency is pinned to an exact version in the root `Cargo.toml` (`[workspace.dependencies]`) and
+`Cargo.lock` is committed. Crates take them with `workspace = true`.
 
 ## CLI (target)
 
@@ -130,21 +141,50 @@ szn status | peers
 
 Before the parallel agents, one agent builds what they share:
 - The Cargo workspace with every crate, compiling, with `cargo fmt`/`clippy`/`test` passing.
-- Shared types and traits in `szn-model`, which the other crates implement or call:
-  - the ID types and the error type;
-  - `FileRef` (a file path, or a ZIP member with its raw name bytes);
-  - `TrackAudioFacts {pcm_id, rate, bits, channels, frames, md5, crc32, crc32_skip_zero, ar1, ar2}`, with the AR
-    values computed for a given first/last-audio-track position;
-  - `PieceSource` (serve piece k of a track as `first_frame` + FLAC stream);
-  - `EntryStore`, `BlobStore`, `OutboardStore`;
-  - `ReleaseDraft` (what the importer hands to signing: record fields, files with roles, tags snapshot, review
-    findings).
+- Shared types and traits in `szn-model` (types, trait signatures and doc comments; no encoding or logic), which the
+  other crates implement or call:
+  - `id`: `PcmId`, `VersionId`, `TocId`, `EntryId`, `BlobHash`, `ContentId` (pcm_id or blob hash), with hex and
+    `HexPrefix` (8+ characters) parsing; `PublicKey`, `KeyRole` (HRP), `Signature`;
+  - `error`: `Error`, `Result`;
+  - `audio`: `FileRef` (a file path, or a ZIP member with its raw name bytes); `TrackAudioFacts {pcm_id, format:
+    PcmFormat {rate, bits, channels}, frames, md5, cd: Option<CdValues {crc32, crc32_skip_zero, ar:
+    Option<AccurateRip {position, ar1, ar2}>}>}`, the AR values computed for the given first/last-audio-track
+    position; `TrackShape`, `PieceAudio {first_frame, flac}`, `PieceBitmap`, `TrackHolding`; the traits
+    `PieceSource` (which pieces a node holds, and piece k as `first_frame` + FLAC stream) and `PieceDecoder` (a
+    received `PieceAudio` to bytes `[b0, b1)` of `S`, with the §9 checks);
+  - `store`: the traits `EntryStore` (state, get, insert with its outcome, Negentropy items, bundles with the device
+    and revoke entries, `Find` pages), `BlobStore`, `OutboardStore`, `AnnounceSource` (the provider keys to announce,
+    with their §8 priority class);
+  - `entry` and `release`: every SPEC §5 record type (`SignedEntry`, `Entry`, `EntryBody`, `Release`, `Note`, …);
+  - `draft`: `ReleaseDraft` (what the importer hands to signing: record fields, tracks with their files and audio
+    facts, blobs with their source, tags snapshot, review findings).
+
+  All traits are blocking (`Send + Sync`); async code calls them through `spawn_blocking`. In-memory implementations
+  of every trait (`szn_model::mem`, feature `test-util`) let each Phase A crate test against the others' traits
+  before they exist.
 - The golden vectors of SPEC Appendix A in `tests/vectors/`, generated by an independent Python script in
-  `tools/vectors/` (hashlib/blake3, zlib, a hand-written CBOR encoder, PyNaCl or `cryptography` for ed25519, a
-  reference bech32m) and cross-checked against the Rust crates named in DESIGN (bao-tree for outboards). Any
-  disagreement is resolved in SPEC before Phase A.
+  `tools/vectors/` and cross-checked against the Rust crates named in DESIGN (`cargo test -p szn-vectors`).
 - The public log fixtures (see above).
-- Done criteria for each Phase A package, written into this file on top of the common ones below.
+- Done criteria for each Phase A package (below).
+
+Notes from A0 for Phase A:
+- Toolchain: the system Rust (`/usr/bin`, 1.100). `cargo fmt` and `cargo clippy` find rustup proxies in
+  `~/.cargo/bin` first, which ask for a nightly that is not installed; run `/usr/bin/cargo-fmt --all` and
+  `/usr/bin/cargo-clippy clippy --workspace --all-targets -- -D warnings` instead. `cargo fuzz` (0.13.2, in
+  `~/.cargo/bin`) works on the system compiler with `RUSTC_BOOTSTRAP=1 cargo fuzz run <target>` (checked with
+  AddressSanitizer). Fuzz targets live in `crates/<crate>/fuzz/`, excluded from the workspace; corpora and artifacts
+  are not committed.
+- Checked in A0: libp2p 0.57.1 has every behaviour §8 and §9 need, and a Kademlia `RecordStore` of our own plugs in
+  (`crates/szn-net/tests/libp2p_stack.rs`: two nodes over QUIC, request-response with CBOR, provider stored through
+  the custom store). The `NetworkBehaviour` derive with AutoNAT v2 and ping needs `#[allow(unreachable_code)]`.
+  `negentropy` 0.5.3 implements protocol V1 (0x61) with a frame size limit (`crates/szn-net/tests/negentropy_fit.rs`).
+  rusqlite 0.43 (bundled) has FTS5 with the trigram tokenizer (`crates/szn-store/tests/sqlite_fts.rs`).
+- ciborium's `Value` forgets definite/indefinite lengths and integer widths and reads `undefined` as null, so the
+  strict check decodes to a `Value`, walks it (allowed types, text keys, duplicates, depth), and compares the
+  re-encoding with the received bytes. The `bech32` crate alone does not check the HRP, the length or the padding
+  bits; the key decoder does. `crates/szn-vectors/tests/crosscheck.rs` has working versions of both.
+- The Cargo lint `unused_dependencies` is allowed in the root `Cargo.toml` while crates hold dependencies they do not
+  use yet; remove the allowance after Phase A.
 
 Common done criteria for every Phase A package:
 - the golden vectors that concern the crate pass;
@@ -195,6 +235,98 @@ tests read the golden vectors.
   - the download scheduler with partial seeding, per-peer limits, upload limits, persistent piece state, resume,
     disk-space check and cancel;
   - a local multi-node test harness (N nodes on localhost).
+
+#### Done criteria per package
+
+On top of the common ones. "Vectors" means every case of the file passes through the package's own code (not the
+cross-check's). Tests that use the owner's samples read them in place and skip with a message when the folder is
+missing. Trait implementations: A1 implements `PieceSource`, `PieceDecoder` and `OutboardStore`; A3 implements
+`EntryStore`, `BlobStore` and `AnnounceSource`. Until the others' crates are merged, tests use `szn_model::mem`.
+
+**A1 audio**
+- Vectors: `pcm.json` (header, `S`, `pcm_id` and MD5 of every case; both `flac_inputs` decoded by A1's FLAC path to
+  the listed samples and `s_blake3`), `cd.json` (crc32, crc32_skip_zero, ar1, ar2 of every track, and the image
+  values, from bodies regenerated with `szn_vectors::lcg_samples`), `pieces.json` (every piece's bounds),
+  `outboard.json` (A1's outboard bytes and root for every size).
+- Samples: every track of the 11 sample ZIPs gives the same `pcm_id` read from the ZIP and unpacked; the STREAMINFO
+  MD5 check passes on all 151 tracks; crc32 = Copy CRC on 77/77 and ar2 = log value on 34/34 (positions from the log
+  TOC); `TrackAudioFacts` of every sample track has the right format (16 or 24 bits).
+- Conversions made in scratch from a sample track (`flac -0`/`-8`, retag with metaflac, WAV, AIFF, ALAC, WavPack and
+  back) keep the `pcm_id`; a 20-bit FLAC, a WavPack hybrid, a float WAV, a 3-channel file and a WAV with nonzero bits
+  below the valid bits are refused with a reason.
+- Pieces: for every piece of two sample tracks (one 16-bit, one 24-bit), the `PieceSource` output, put through
+  `PieceDecoder`, gives exactly bytes `[b0, b1)` of `S` and passes the outboard; pass-through pieces (original FLAC
+  frames) and re-encoded ones both do; a piece with a flipped sample, a wrong STREAMINFO, too many frames or a
+  `first_frame` outside the §9 limits is refused.
+- Tags snapshot: read from the sample FLACs, comments come back as raw bytes in file order, vendor and pictures
+  verbatim (the CD samples' 0×0 pictures stay 0×0); re-embedding it into a re-encoded file and reading again gives the
+  same snapshot.
+- Rebuild writer: a draft-like record of each sample release rebuilt from pieces and blobs gives the same folder or
+  ZIP shape (top folder or none), file names, `Scans/`, log, cue and playlist bytes, and every audio file decodes to
+  its `pcm_id`; the image layout of the `cd.json` 3-track disc has the vector's image crc32.
+- Fuzz targets: the FLAC piece decoder, the FLAC metadata (tags) reader, the ZIP reader.
+
+**A2 rip**
+- Vectors: `cd.json` (binding: synthetic EAC and XLD logs carrying the vector's CRCs and AR values bind to its
+  `CdValues`, with the null-samples setting choosing crc32 or crc32_skip_zero; one changed value fails), `toc.json`
+  (a synthetic log with each TOC gives the same TOC entries, lead-out and first/last audio track).
+- OPS fixtures: all 31 EAC and 8 XLD logs in `originals/` parse; ripper, version, language and "combined" match
+  `details/` for every log; the score and deduction list are compared with `details/` and every difference is listed
+  in the test with its reason (Sazanami's scoring may differ from Logchecker's, but not silently). Each translated
+  log in `eac/utf8/` parses to the same TOC, per-track CRCs, AR results and settings as its English version. Whether a
+  log carries a checksum line matches `checksum_expected.json` (present = `checksum_ok` or `checksum_invalid`).
+- Japanese EAC logs with deductions: synthetic, made from the Japanese fixtures as templates; each deduction found.
+- Owner's logs (read in place): the 7 EAC logs parse with 77 Copy CRCs, 34 AR v2 results, null samples used, gaps
+  appended to the previous track; their TOCs give one `toc_id` per disc.
+- Cues: separate and embedded, INDEX 00/01, HTOA, data tracks, Shift-JIS, UTF-8 with and without BOM, UTF-16; the
+  owner's lossy-ANSI cues naming `.wav` files map to the FLAC tracks.
+- Importer: each of the 11 sample ZIPs gives a `ReleaseDraft` with the right kind, `folder` (ZIP name),
+  `container` (one top folder for the CD ZIPs, none for Bandcamp), a role for every file, the scene name parsed (date,
+  catalog, Latin title), tracks numbered, the ripper's path in each EAC log and the Bandcamp URL comment found as
+  review findings. A synthetic ZIP with CP932 names (no UTF-8 flag) decodes them and keeps the raw bytes; members with
+  an absolute or `..` name are refused. Synthetic image + cue rips (A1's generator) slice into the same `pcm_id`s as
+  the track rip of the same disc. Name mapping calls A3's function (until merged, a test stub checked against
+  `paths.json`).
+- Fuzz targets: the EAC and XLD log parsers, the cue parser, ZIP name decoding.
+
+**A3 model and store**
+- Vectors: `entries.json` (each entry built from the typed `Entry` encodes to `entry_bytes`, signs to `sig` and
+  `wire`, and decodes back to the same `Entry`; the tags snapshot and keep-list blobs encode byte-exact),
+  `cbor_reject.json` (all 21 refused by the strict check, the 3 `accept` cases pass; through `EntryStore::insert`
+  the rejects give `Rejected(Encoding)`), `keys.json` (key text and fingerprints; the 12 invalid strings refused with
+  the reason), `version.json` and `toc.json` (`version_id` and `toc_id` functions in `szn-model`), `paths.json` (the
+  path check with the vector's reasons, the mapping, collisions), `normalise.json`.
+- Validity: each rule of SPEC §5 (Validity 1–8, the release conditions, supersedes, retract, clocks and registers,
+  keep lists and keep-list blobs arriving late) has a passing and a failing case; a property test that random entries
+  survive encode → decode → encode unchanged.
+- Store: the SQLite `EntryStore`, `BlobStore` and `AnnounceSource` pass the same tests as `szn_model::mem` (a shared
+  test function per trait); databases only in `tempfile`; FTS: Japanese titles found by 2-character (`LIKE`) and
+  longer (`MATCH`) queries in hiragana or katakana, full- or half-width, and by Latin titles.
+- Trust and ranking: §6 sets (priority order, one level, block beats trust, own follows beat blocks), quotas, §7
+  group edges and ranking order with reasons, each on hand-made entries signed with the `entries.json` test keys.
+- Fuzz targets: the entry decoder (strict CBOR to `Entry`), the tags snapshot and keep-list decoders, the key text
+  decoder.
+
+**A4 net**
+- Vectors: `dht.json` (the four keys), `pieces.json` (the scheduler's piece bounds and the receiver's cut),
+  `outboard.json` (outboards fetched in slices are checked against the root and `size`), `entries.json` (the wire
+  arrays go through `/szn/feed/1` and `/szn/recs/1` unchanged).
+- Harness: N nodes on localhost (data dirs in `tempfile` or `/home/dev/.cache/sazanami/<name>/`), each test with
+  QUIC and with TCP, IPv4 and IPv6:
+  - feed sync of 10,000+ entries converges both ways within `frame_size_limit`; session limits enforced;
+  - `Find` over more than 200 matching entries pages with the cursor, `authors_first` first;
+  - `Have` with bitmaps and at most 30 other peers;
+  - a release downloads from two peers at once; a peer sending a bad piece or outboard is dropped and the download
+    finishes from the other; a third node fetches pieces from the second while it is still downloading;
+  - a node killed mid-download resumes without fetching verified pieces again; cancel deletes pieces and partial
+    files; a download larger than the free space is refused before it starts;
+  - limits: a request over 1 MiB is refused, the 9th inbound request at once gets busy, a timeout is not counted as
+    a failure;
+  - DHT: provider records go through the SQLite record store with the 20-per-key replacement rule, per-peer and
+    per-IP caps and budget eviction; the announce budget drops keys in the §8 order; a node reachable only through a
+    relay on another harness node is reached.
+- AutoNAT v2, DCUtR and UPnP are enabled and compile; their real tests are Phase C.
+- Fuzz targets: every request and response decoder of §9, and the `PieceAudio` receiver.
 
 ### Phase B: integration (one or two agents)
 
@@ -253,3 +385,10 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 
 - Publicly reachable node for Phase C: a small VPS, or a port forward to the VM.
 - Licence for the repository.
+- From A0 (SPEC §1, §10, §11; the vectors leave these cases out):
+  - Should a key in all upper case be accepted, as BIP-350 allows? Decoders now refuse any upper case.
+  - What should a name become when mapping leaves nothing (`...`, only control characters)?
+  - Should a record be invalid when one path is also a folder of another (`a` and `a/b`), or when a track's `path`
+    equals a file's `path`?
+  - Should `COM¹`–`COM³` and `LPT¹`–`LPT³` count as reserved names (Windows treats them so)?
+  - Search normalisation: U+FF0D becomes `-` before the long-vowel step; should `-` fold to `ー` too?

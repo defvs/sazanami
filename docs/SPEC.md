@@ -464,23 +464,68 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device key, blobs,
   outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
-  local nodes.
+  local nodes; with it, the config is `config.toml` in that folder (or `--config <file>`).
 - The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
   NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
 - `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
   §5), and authorises a first device key with no label. Key files are mode 0600.
 
+### Data folder and settings
+
+| File | What |
+|---|---|
+| `store.sqlite` | entries, blobs, library index, follows, trust, notes, the unknown-author cache |
+| `device.key`, `api.token` | this computer's device key and the API token (mode 0600) |
+| `daemon.lock` | locked by the running daemon: one daemon per data folder |
+| `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
+| `downloads.json` | download jobs (below) |
+| `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
+| `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
+| `tmp/` | work files |
+
+Settings (`config.toml`, every key optional; an unknown key is an error):
+
+| Key | Default | What |
+|---|---|---|
+| `api_listen` | `127.0.0.1:7740` | the API's address (`--listen` overrides it) |
+| `api_host_names` | none | extra names accepted in the Host header |
+| `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
+| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>` |
+| `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
+| `data_relay` | off | relay data with higher circuit limits |
+| `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
+| `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
+| `record_budget` | 1 GB | DHT record store disk budget |
+| `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`) |
+| `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
+| `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
+| `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
+| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
+| `accuraterip` | on | ask the AccurateRip database when checking logs |
+| `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
+
 ### Downloads
 
 - The download dir is a library folder (shared by default; a setting).
 - `get <version>` rebuilds from the top-ranked record of that version; `--record <entry>` picks another.
-- Before starting, the daemon checks free space. It needs at least 2 × the estimate + 1 GiB. The estimate is:
+- Before starting, the daemon checks free space on the output folder's disk. It needs at least 2 × the estimate +
+  1 GiB, plus `download_keep_free`; otherwise the download is refused and nothing is written. The estimate is:
   - the sum of the tracks' `orig.size` when all are present, else 0.7 × the PCM bytes;
   - plus the sizes of the record's files.
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
   partial files.
+- A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
+  `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States:
+  `running` (fetching; tracks and files already in the library are not fetched), `rebuilding` (everything is here;
+  writing), then `done` (with the output path, what is missing and notes), `failed` (with the error) or `cancelled`.
+  A restarted daemon picks up `running` jobs where they were and starts `rebuilding` ones again. When the rebuild is
+  done, the output is scanned into the library and the download's pieces are deleted.
+- `get` writes the release as the record has it: a ZIP when it came from one, else a folder. `--zip` writes a ZIP
+  of a folder release (named `<folder>.zip`, with `<folder>` as its top folder), `--folder` a folder of a ZIP
+  release; `--to <dir>` writes elsewhere than the download dir.
 
 ### Rebuilding the release
 
@@ -553,7 +598,52 @@ name.
 - `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
   session cookie.
 - Requests that change state must have a JSON content type.
-- The Host header must be `127.0.0.1:<port>`, `localhost:<port>` or a configured name. No CORS headers.
+- The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
+  headers.
+
+Details:
+- The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.
+- `POST /api/ui/login` returns `{url}`, a link with a code that works once, within 5 minutes. `GET /login?t=<code>`
+  sets the cookie `szn_session` (`HttpOnly; SameSite=Strict; Path=/`) and redirects to `/`; a used or expired code
+  gets 403. Sessions last until the daemon stops.
+- Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
+  `Content-Type: application/json`, 503 for network operations while the network is not running, 400 with
+  `{"error": "<message>"}` for a request that fails. Every other answer is JSON (the login page and `/` excepted).
+- IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
+  keys or follow links.
+
+| Endpoint | Body or query | `szn` |
+|---|---|---|
+| `GET /api/status` | | `status` |
+| `POST /api/shutdown` | `{}` | `stop` |
+| `POST /api/ui/login` | `{}` | `ui` |
+| `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
+| `POST /api/sync` | `{}` | `sync` |
+| `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
+| `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
+| `GET /api/import/candidates` | | `import --candidates` |
+| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}` | `import --review\|--sign\|--discard <id>` |
+| `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
+| `GET /api/search` | `?q=&limit=` | `search <text>` |
+| `GET /api/show/{id}` | | `show <id>` |
+| `GET /api/log/{entry}` | `?disc=` | `log <entry> [--disc]` |
+| `GET /api/entries/{id}`, `POST /api/entries` | `{wire}` (an entry signed elsewhere) | `entry <id>`; `device add\|revoke` |
+| `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
+| `POST /api/get` | `{target, record, to, zip, layout, apply_corrections, replace}` | `get` |
+| `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
+| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
+| `GET /api/profile`, `POST /api/profile` | `{name, about, avatar}` | `profile [set]` |
+| `GET /api/link` | | `link` |
+| `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text}` | `trust`, `untrust`, `block`, `unblock` |
+| `POST /api/note` | `{target, kind, text, fields, other}` | `note` |
+| `POST /api/retract` | `{entry}` | `retract` |
+| `POST /api/mirror` | `{on}` | `mirror on\|off` |
+| `GET /api/devices`, `GET /api/devices/{key}/entries` | | `device list`, `device entries` |
+
+`szn init` and the root-key parts of `szn device add|revoke` run in the CLI, without the daemon (the root key never
+reaches it). `szn import` reviews before signing (§12): it prints every file with its role and the findings, and
+signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. Every
+command takes `--json` to print the daemon's answers as they are.
 
 ## 11. Search normalisation
 

@@ -1,0 +1,1399 @@
+#!/usr/bin/env python3
+"""End-to-end checks of Sazanami (docs/PLAN.md, "Acceptance checks"): several local nodes on 127.0.0.1, each with its
+own data folder, driven only through the `szn` command, on the owner's samples (read in place, never changed) and on
+the synthetic rips of `szn-fixtures`.
+
+Build first (release), then run under a memory cap from the repository root:
+
+    cargo build --release -p szn-cli -p szn-fixtures
+    heavy run --mem 24G --label sazanami:e2e -- python3 -I tools/e2e/e2e.py \\
+        --bin "$CARGO_TARGET_DIR/release" --data ~/.cache/sazanami/e2e --scratch /workspace/sazanami/scratch/e2e
+
+`--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
+(converted and changed copies of samples, synthetic releases, fixtures) and every download (about 4 GB). Prepared
+inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
+that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need).
+
+Samples are picked by their properties (CD or digital, size, bit depth), never by name. Releases made up for the
+checks have made-up names.
+
+Nodes: `boot` (the bootstrap peer); `n1` (holds and imports every sample); `n1b` (a second device of n1's identity);
+`m` (a mirror that trusts n1); `n2` (a WavPack copy of a sample in its library, and a renamed, retagged copy outside
+it); `c1` and `c2` (curators); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
+for check 10).
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import unicodedata
+import zipfile
+import zlib
+from pathlib import Path
+
+ARGS = None
+RESULTS = []  # (check, ok, text)
+NODES = {}
+T0 = time.time()
+
+# Upload rate of n1 and n2, bytes per second: slow enough that a download of the smallest CD sample lasts long
+# enough for a second node to join it (check 4) and to kill a node in the middle (check 10).
+SLOW_UPLOAD = 2_000_000
+
+
+def log(msg):
+    print(f"[{time.time() - T0:7.1f}s] {msg}", flush=True)
+
+
+class Fail(Exception):
+    pass
+
+
+def need(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+def result(check, ok, text):
+    RESULTS.append((check, ok, text))
+    log(f"check {check}: {'PASS' if ok else 'FAIL'}: {text}")
+
+
+def wanted(check):
+    return ARGS.checks is None or check in ARGS.checks
+
+
+def run(cmd, timeout=600, check=True, **kw):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout, **kw)
+    if check and p.returncode != 0:
+        raise Fail(f"{' '.join(map(str, cmd))[:300]}: exit {p.returncode}: {p.stderr.decode(errors='replace')[-800:]}")
+    return p
+
+
+def wait_for(what, cond, timeout, every=2.0, on_retry=None):
+    """Calls cond() until it returns something true; on_retry() runs between tries (a sync, say)."""
+    end = time.time() + timeout
+    last = None
+    while True:
+        try:
+            v = cond()
+            if v:
+                return v
+        except Fail as e:
+            last = e
+        if time.time() > end:
+            raise Fail(f"timed out after {timeout} s waiting for {what}" + (f" (last error: {last})" if last else ""))
+        if on_retry:
+            try:
+                on_retry()
+            except Fail as e:
+                last = e
+        time.sleep(every)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Nodes
+
+
+class Node:
+    def __init__(self, name):
+        self.name = name
+        self.dir = ARGS.data / name
+        self.dl = ARGS.scratch / "run" / "dl" / name
+        self.proc = None
+        self.peer_id = None
+        self.key = None
+        self.device = None
+        self.extra = {}
+        NODES[name] = self
+
+    def config(self, **extra):
+        self.extra.update(extra)
+        c = {
+            "api_listen": "127.0.0.1:0",
+            "p2p_listen": ["/ip4/127.0.0.1/tcp/0"],
+            "bootstrap": [ARGS.boot_addr] if getattr(ARGS, "boot_addr", None) else [],
+            "mdns": False,
+            "upnp": False,
+            "relay_server": False,
+            "assume_reachable": True,
+            "accuraterip": False,
+            "download_dir": str(self.dl),
+            "sync_interval_secs": 15,
+            "announce_tick_secs": 2,
+            "rescan_minutes": 0,
+            "watch": False,
+            "track_cache_bytes": 1 << 30,
+            "outboard_cache_bytes": 256 << 20,
+        }
+        c.update(self.extra)
+        lines = []
+        for k, v in c.items():
+            lines.append(f"{k} = {json.dumps(v)}")
+        (self.dir / "config.toml").write_text("\n".join(lines) + "\n")
+
+    def init(self, root_key=None, label=None):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dl.mkdir(parents=True, exist_ok=True)
+        args = ["init"]
+        if root_key:
+            args += ["--root-key", root_key]
+        else:
+            args += ["--root-key-out", self.dir / "root.key"]
+        if label:
+            args += ["--label", label]
+        v = self.szn(*args)
+        self.key = v["identity"]
+        self.device = v["device"]
+        return v
+
+    @property
+    def root_key(self):
+        return self.dir / "root.key"
+
+    def launch(self):
+        api = self.dir / "api.json"
+        if api.exists():
+            api.unlink()
+        logf = open(self.dir / "daemon.log", "ab")
+        env = dict(os.environ, SZN_LOG=os.environ.get("SZN_LOG", "info"))
+        self.proc = subprocess.Popen(
+            [ARGS.szn, "--data-dir", self.dir, "daemon"], stdout=logf, stderr=subprocess.STDOUT, env=env
+        )
+        logf.close()
+
+    def wait_ready(self, timeout=300):
+        api = self.dir / "api.json"
+
+        def ready():
+            if self.proc.poll() is not None:
+                raise Fail(f"{self.name}: the daemon exited with {self.proc.returncode} (see {self.dir}/daemon.log)")
+            if not api.exists():
+                return False
+            st = self.szn("status", timeout=60)
+            net = st.get("net") or {}
+            if not net.get("running") or not net.get("listen"):
+                return False
+            return st
+
+        st = wait_for(f"{self.name} to start", ready, timeout, every=1.0)
+        self.peer_id = st["net"]["peer_id"]
+        self.key = st["identity"]
+        return st
+
+    def start(self):
+        self.launch()
+        return self.wait_ready()
+
+    def stop(self, timeout=120):
+        if not self.proc or self.proc.poll() is not None:
+            return
+        try:
+            self.szn("stop", json_out=False, timeout=30)
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            log(f"{self.name} did not stop in {timeout} s; killing PID {self.proc.pid}")
+            self.proc.kill()
+            self.proc.wait(30)
+
+    def kill9(self):
+        os.kill(self.proc.pid, signal.SIGKILL)
+        self.proc.wait(30)
+
+    def p2p_addr(self):
+        st = self.szn("status")
+        return st["net"]["listen"][0]
+
+    def szn_raw(self, *args, json_out=True, timeout=1800):
+        cmd = [ARGS.szn, "--data-dir", self.dir] + (["--json"] if json_out else []) + list(args)
+        return run(cmd, timeout=timeout, check=False)
+
+    def szn(self, *args, json_out=True, timeout=1800, ok_codes=(0,)):
+        p = self.szn_raw(*args, json_out=json_out, timeout=timeout)
+        if p.returncode not in ok_codes:
+            raise Fail(
+                f"{self.name}: szn {' '.join(map(str, args))[:200]}: exit {p.returncode}: "
+                f"{p.stderr.decode(errors='replace').strip()[-600:]}"
+            )
+        if not json_out:
+            return p.stdout.decode(errors="replace")
+        out = p.stdout.decode()
+        return json.loads(out) if out.strip() else None
+
+    def sync(self):
+        return self.szn("sync", timeout=300)
+
+
+def start_all(nodes):
+    for n in nodes:
+        n.launch()
+    for n in nodes:
+        n.wait_ready()
+        log(f"{n.name} up: peer {n.peer_id[-8:]}, key {n.key[:16]}…")
+
+
+def stop_all():
+    for n in NODES.values():
+        try:
+            n.stop(timeout=60)
+        except Exception as e:
+            log(f"stopping {n.name}: {e}")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Files
+
+
+def flac_blocks(path_or_bytes):
+    """The metadata blocks of a FLAC file: [(type, bytes)]."""
+    if isinstance(path_or_bytes, (bytes, bytearray)):
+        import io
+
+        f = io.BytesIO(path_or_bytes)
+    else:
+        f = open(path_or_bytes, "rb")
+    with f:
+        head = f.read(10)
+        if head[:3] == b"ID3":
+            size = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
+            f.seek(10 + size)
+        else:
+            f.seek(0)
+        need(f.read(4) == b"fLaC", f"{path_or_bytes if not isinstance(path_or_bytes, bytes) else 'data'}: not FLAC")
+        blocks = []
+        while True:
+            h = f.read(4)
+            t, ln = h[0] & 0x7F, int.from_bytes(h[1:4], "big")
+            blocks.append((t, f.read(ln)))
+            if h[0] & 0x80:
+                return blocks
+
+
+def streaminfo(blocks):
+    si = blocks[0][1]
+    bits = (((si[12] & 1) << 4) | (si[13] >> 4)) + 1
+    return {"bits": bits, "md5": si[18:34].hex()}
+
+
+def tags_of(blocks):
+    """VORBIS_COMMENT and PICTURE blocks as they are."""
+    return [b for t, b in blocks if t == 4], [b for t, b in blocks if t == 6]
+
+
+def vendor_of(blocks):
+    vc = [b for t, b in blocks if t == 4]
+    if not vc:
+        return None
+    n = int.from_bytes(vc[0][:4], "little")
+    return vc[0][4 : 4 + n].decode(errors="replace")
+
+
+def pcm_crc(path):
+    """CRC32 of the decoded PCM (little-endian, signed), as EAC computes it with null samples."""
+    p = subprocess.Popen(
+        ["flac", "-d", "-c", "-s", "--force-raw-format", "--endian=little", "--sign=signed", str(path)],
+        stdout=subprocess.PIPE,
+    )
+    crc = 0
+    while True:
+        b = p.stdout.read(1 << 20)
+        if not b:
+            break
+        crc = zlib.crc32(b, crc)
+    need(p.wait() == 0, f"flac could not decode {path}")
+    return crc
+
+
+def zip_files(path):
+    """Non-folder member names of a ZIP, decoded as zipfile does."""
+    with zipfile.ZipFile(path) as z:
+        return [i.filename for i in z.infolist() if not i.is_dir()]
+
+
+def zip_top(names):
+    tops = {n.split("/")[0] for n in names}
+    return tops.pop() if len(tops) == 1 and all("/" in n for n in names) else None
+
+
+def is_audio(name):
+    return name.lower().endswith((".flac", ".wav", ".wv"))
+
+
+def free_bytes(path):
+    s = os.statvfs(path)
+    return s.f_bavail * s.f_frsize
+
+
+def tree(path):
+    """Every file and folder under path, relative."""
+    out = set()
+    for root, dirs, files in os.walk(path):
+        for n in dirs + files:
+            out.add(os.path.relpath(os.path.join(root, n), path))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Inputs
+
+
+class Inputs:
+    pass
+
+
+def sample_info(zpath):
+    with zipfile.ZipFile(zpath) as z:
+        infos = [i for i in z.infolist() if not i.is_dir()]
+        audio = [i for i in infos if is_audio(i.filename)]
+        bits = set()
+        for i in audio[:1]:
+            with z.open(i) as f:
+                head = f.read(42)
+            if head[:4] == b"fLaC":
+                bits.add((((head[8 + 12] & 1) << 4) | (head[8 + 13] >> 4)) + 1)
+        return {
+            "path": zpath,
+            "size": zpath.stat().st_size,
+            "logs": [i.filename for i in infos if i.filename.lower().endswith(".log")],
+            "audio": [i.filename for i in audio],
+            "stored": [i.filename for i in audio if i.compress_type == zipfile.ZIP_STORED],
+            "deflated": [i.filename for i in audio if i.compress_type == zipfile.ZIP_DEFLATED],
+            "bits": bits,
+            "names": [i.filename for i in infos],
+        }
+
+
+def synth_release(folder, artist, title, tracks, seed, seconds=4):
+    """A made-up digital release: FLAC tracks of noise with tags."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    for n in range(1, tracks + 1):
+        raw = rng.randbytes(44100 * 4 * seconds)
+        out = folder / f"{n:02d} - Part {n}.flac"
+        cmd = [
+            "flac", "-s", "-f", "--force-raw-format", "--endian=little", "--sign=signed", "--channels=2",
+            "--bps=16", "--sample-rate=44100", f"-TARTIST={artist}", f"-TALBUM={title}", f"-TALBUMARTIST={artist}",
+            f"-TTITLE=Part {n}", f"-TTRACKNUMBER={n}", "-o", out, "-",
+        ]
+        subprocess.run([str(c) for c in cmd], input=raw, check=True, capture_output=True)
+
+
+def extract(zpath, member, out):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zpath) as z, z.open(member) as src, open(out, "wb") as dst:
+        shutil.copyfileobj(src, dst, 1 << 20)
+
+
+def prepare_inputs():
+    i = Inputs()
+    base = ARGS.scratch / "inputs"
+    if ARGS.fresh and base.exists():
+        shutil.rmtree(base)
+    base.mkdir(parents=True, exist_ok=True)
+    cds = sorted((sample_info(p) for p in (ARGS.samples / "cd").glob("*.zip")), key=lambda s: s["size"])
+    digs = sorted((sample_info(p) for p in (ARGS.samples / "digital").glob("*.zip")), key=lambda s: s["size"])
+    need(len(cds) >= 2 and digs, "the samples are missing")
+    i.cds, i.digs = cds, digs
+    i.s = next(s for s in cds if s["logs"])  # the smallest CD sample with a log
+    i.s2 = next(s for s in cds if s["logs"] and s is not i.s)
+    i.d24 = next(s for s in digs if 24 in s["bits"])
+    i.d16 = next(s for s in digs if 16 in s["bits"])
+    i.dbig = next(s for s in reversed(digs) if s is not i.d24 and s is not i.d16)
+    log(
+        f"samples: {len(cds)} CD, {len(digs)} digital; S {i.s['size'] >> 20} MiB ({len(i.s['audio'])} tracks), "
+        f"S2 {i.s2['size'] >> 20} MiB, 24-bit {i.d24['size'] >> 20} MiB, 16-bit {i.d16['size'] >> 20} MiB"
+    )
+    s_top = zip_top(i.s["names"])
+
+    # The fixtures.
+    i.fixtures = base / "fixtures"
+    if not (i.fixtures / ".done").exists():
+        shutil.rmtree(i.fixtures, ignore_errors=True)
+        presets = ["tracks-flac8-eac", "image-flac0-eac", "flac-20-bit", "wavpack-hybrid"]
+        run([ARGS.bin / "szn-fixtures", i.fixtures] + presets)
+        (i.fixtures / ".done").touch()
+    i.fix_lib = base / "fixtures-lib"
+    if not (i.fix_lib / ".done").exists():
+        shutil.rmtree(i.fix_lib, ignore_errors=True)
+        for name in ["tracks-flac8-eac", "image-flac0-eac"]:
+            shutil.copytree(i.fixtures / name, i.fix_lib / name)
+        (i.fix_lib / ".done").touch()
+
+    # n2: a WavPack copy of S (in its library), and a renamed, retagged copy of S's tracks without log, cue or scans
+    # (outside its library).
+    i.n2_lib = base / "n2-lib"
+    i.orphan = base / "n2-orphan" / "Some Renamed Folder"
+    if not (base / "n2.done").exists():
+        for d in [i.n2_lib, i.orphan.parent]:
+            shutil.rmtree(d, ignore_errors=True)
+        wv = i.n2_lib / "WavPack Copy"
+        wv.mkdir(parents=True)
+        i.orphan.mkdir(parents=True)
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            for k, m in enumerate(sorted(i.s["audio"]), 1):
+                f = Path(tmp) / "t.flac"
+                extract(i.s["path"], m, f)
+                o = i.orphan / f"renamed {k:02d}.flac"
+                shutil.copy(f, o)
+                run(["metaflac", "--remove-all-tags", f"--set-tag=TITLE=Renamed {k}", "--set-tag=ARTIST=Someone", o])
+                run(["metaflac", "--remove", "--block-type=PADDING", "--dont-use-padding", o])
+                run(["metaflac", "--add-padding=12345", o])
+                w = Path(tmp) / "t.wav"
+                run(["flac", "-d", "-s", "-f", "-o", w, f])
+                run(["wavpack", "-q", "-y", w, "-o", wv / f"{k:02d}.wv"])
+        (base / "n2.done").touch()
+
+    # c2: another version of S's release: the same files with the audio moved by 30 samples (so the log no longer
+    # binds), the same TOC.
+    i.c2_lib = base / "c2-lib"
+    i.shifted = i.c2_lib / "Shifted Copy"
+    if not (base / "c2.done").exists():
+        shutil.rmtree(i.c2_lib, ignore_errors=True)
+        i.shifted.mkdir(parents=True)
+        with zipfile.ZipFile(i.s["path"]) as z:
+            for name in i.s["names"]:
+                rel = name.split("/", 1)[1] if s_top else name
+                if not is_audio(name):
+                    out = i.shifted / rel
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    with z.open(name) as src, open(out, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            raws, rels = [], []
+            for m in sorted(i.s["audio"]):
+                f = Path(tmp) / "t.flac"
+                extract(i.s["path"], m, f)
+                r = run(["flac", "-d", "-c", "-s", "--force-raw-format", "--endian=little", "--sign=signed", f])
+                raws.append(r.stdout)
+                rels.append(m.split("/", 1)[1] if s_top else m)
+            shift = 30 * 4
+            disc = b"".join(raws)
+            disc = disc[shift:] + bytes(shift)
+            pos = 0
+            for raw, rel in zip(raws, rels):
+                part = disc[pos : pos + len(raw)]
+                pos += len(raw)
+                out = i.shifted / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    "flac", "-s", "-f", "--force-raw-format", "--endian=little", "--sign=signed", "--channels=2",
+                    "--bps=16", "--sample-rate=44100", "-o", out, "-",
+                ]
+                subprocess.run([str(c) for c in cmd], input=part, check=True, capture_output=True)
+        (base / "c2.done").touch()
+
+    # c1: a copy of the 24-bit digital sample (its second import, from another key).
+    i.c1_lib = base / "c1-lib"
+    if not (base / "c1.done").exists():
+        shutil.rmtree(i.c1_lib, ignore_errors=True)
+        i.c1_lib.mkdir(parents=True)
+        shutil.copy(i.d24["path"], i.c1_lib / i.d24["path"].name)
+        (base / "c1.done").touch()
+    i.c1_zip = i.c1_lib / i.d24["path"].name
+
+    # Made-up releases: n5's (which c1 blocks), n1b's three, and a best-of holding S's first track.
+    i.synth = base / "synthetic"
+    i.r5 = i.synth / "Paper Lantern Harbor"
+    i.e = [i.synth / f"Second Desk Session {k}" for k in (1, 2, 3)]
+    i.bestof = i.synth / "Fictional Best Of Collection"
+    if not (base / "synth.done").exists():
+        shutil.rmtree(i.synth, ignore_errors=True)
+        synth_release(i.r5, "Quiet Origami Circle", "Paper Lantern Harbor", 2, seed=5)
+        for k, d in enumerate(i.e, 1):
+            synth_release(d, "Desk Two Ensemble", f"Second Desk Session {k}", 1, seed=100 + k)
+        synth_release(i.bestof, "Various Fictional Artists", "Fictional Best Of Collection", 2, seed=9)
+        first = sorted(i.s["audio"])[0]
+        f = i.bestof / "00 - Opening.flac"
+        extract(i.s["path"], first, f)
+        run(["metaflac", "--remove-all-tags", "--set-tag=TITLE=Opening", "--set-tag=TRACKNUMBER=0", f])
+        # Renumber: the sample's track first.
+        tracks = sorted(i.bestof.glob("*.flac"))
+        for n, t in enumerate(tracks, 1):
+            run(["metaflac", "--remove-tag=TRACKNUMBER", f"--set-tag=TRACKNUMBER={n}", t])
+            t.rename(i.bestof / f"{n:02d} {t.name[3:]}")
+        (base / "synth.done").touch()
+
+    # Check 1: conversions of a stored track and a deflated track of CD samples, and of a 24-bit track.
+    i.conv = base / "conversions"
+    i.conv_src = []
+    stored = next((s, m) for s in cds for m in sorted(s["stored"]))
+    deflated = next((s, m) for s in cds for m in sorted(s["deflated"]))
+    deep = (i.d24, sorted(i.d24["audio"])[0])
+    for k, (s, m) in enumerate([stored, deflated, deep]):
+        i.conv_src.append((k, s, m))
+    if not (i.conv / ".done").exists():
+        shutil.rmtree(i.conv, ignore_errors=True)
+        for k, s, m in i.conv_src:
+            d = i.conv / f"t{k}"
+            d.mkdir(parents=True)
+            orig = d / "extracted.flac"
+            extract(s["path"], m, orig)
+            moved = d / "moved" / "elsewhere" / "a renamed file.flac"
+            moved.parent.mkdir(parents=True)
+            shutil.copy(orig, moved)
+            retag = d / "retagged-metaflac.flac"
+            shutil.copy(orig, retag)
+            run(["metaflac", "--remove-all-tags", "--set-tag=TITLE=Other Title", "--set-tag=ARTIST=Other", retag])
+            gui = d / "rewritten-padding.flac"
+            shutil.copy(orig, gui)
+            run(["metaflac", "--remove", "--block-type=PADDING", "--dont-use-padding", gui])
+            run(["metaflac", "--set-tag=COMMENT=rewritten", "--add-padding=65536", gui])
+            wav = d / "converted.wav"
+            run(["flac", "-d", "-s", "-f", "-o", wav, orig])
+            run(["flac", "-0", "-s", "-f", "-o", d / "reencoded-0.flac", wav])
+            run(["flac", "-8", "-s", "-f", "-o", d / "reencoded-8.flac", wav])
+            run(["wavpack", "-q", "-y", wav, "-o", d / "converted.wv"])
+            run(["flac", "-d", "-s", "-f", "--force-aiff-format", "-o", d / "converted.aiff", orig])
+            run(["ffmpeg", "-v", "error", "-y", "-i", wav, "-c:a", "alac", d / "converted.m4a"])
+            run(["wvunpack", "-q", "-y", d / "converted.wv", "-o", d / "back-from-wv.wav"])
+            run(["flac", "-s", "-f", "-o", d / "back-from-wavpack.flac", d / "back-from-wv.wav"])
+            (d / "back-from-wv.wav").unlink()
+            run(["flac", "-s", "-f", "-o", d / "back-from-aiff.flac", d / "converted.aiff"])
+            run(["ffmpeg", "-v", "error", "-y", "-i", d / "converted.m4a", "-c:a", "flac", d / "back-from-alac.flac"])
+        (i.conv / ".done").touch()
+    log("inputs ready")
+    return i
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Imports
+
+
+def import_release(node, path, *flags, sign=True, timeout=3600):
+    """`szn import` with review; signs unless blocked. Returns (review, signed or None)."""
+    p = node.szn_raw("import", path, *flags, timeout=timeout)
+    if p.returncode not in (0, 3):
+        raise Fail(f"{node.name}: import {path}: exit {p.returncode}: {p.stderr.decode(errors='replace')[-600:]}")
+    review = json.loads(p.stdout.decode())
+    if review.get("blocked") or not sign:
+        return review, None
+    signed = node.szn("import", "--sign", str(review["id"]))
+    return review, signed
+
+
+def record_of(node, entry):
+    v = node.szn("show", entry)
+    return v["records"][entry], v
+
+
+def has_record(node, entry):
+    try:
+        node.szn("show", entry)
+        return True
+    except Fail:
+        return False
+
+
+def search(node, q):
+    return node.szn("search", q, "--limit", "200")
+
+
+def found(node, q, entry=None, version=None):
+    hits = search(node, q)
+    return any((entry and h["entry"] == entry) or (version and h["version"] == version) for h in hits)
+
+
+def download(node, target, *flags, wait=True, timeout=3600):
+    if wait:
+        return node.szn("get", target, *flags, "--wait", timeout=timeout)
+    return node.szn("get", target, *flags)
+
+
+def downloads(node):
+    return node.szn("downloads")["downloads"]
+
+
+def job(node, jid):
+    for d in downloads(node):
+        if d["id"] == jid:
+            return d
+    raise Fail(f"{node.name}: no download {jid}")
+
+
+def wait_job(node, jid, timeout=3600):
+    def done():
+        d = job(node, jid)
+        if d["state"] in ("failed", "cancelled"):
+            raise Fail(f"{node.name}: download {jid} {d['state']}: {d.get('error')}")
+        return d if d["state"] == "done" else None
+
+    return wait_for(f"{node.name} download {jid}", done, timeout, every=1.0)
+
+
+def sources(d):
+    return {s["peer"]: s["pieces"] for s in d.get("sources") or [] if s["pieces"] > 0}
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The run
+
+
+class Ctx:
+    pass
+
+
+def phase_a(c, i):
+    """boot, n1, m, n2: n1 imports everything; m mirrors n1; n2 scans its copies."""
+    boot = Node("boot")
+    boot.init()
+    boot.config()
+    boot.start()
+    ARGS.boot_addr = boot.p2p_addr()
+    log(f"bootstrap address {ARGS.boot_addr}")
+    n1, m, n2 = Node("n1"), Node("m"), Node("n2")
+    for n in (n1, m, n2):
+        n.init()
+    n1.config(upload_rate=SLOW_UPLOAD)
+    n2.config(upload_rate=SLOW_UPLOAD)
+    m.config()
+    start_all([n1, m, n2])
+    m.szn("follow", n1.key)
+    m.szn("trust", n1.key, "--reason", "mirror test")
+    m.szn("mirror", "on")
+
+    # Library folders (n1: every sample and the fixtures; n2: the WavPack copy).
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        jobs = [
+            ex.submit(n1.szn, "library", "add", ARGS.samples, "--share", timeout=7200),
+            ex.submit(n1.szn, "library", "add", i.fix_lib, "--share"),
+            ex.submit(n2.szn, "library", "add", i.n2_lib, "--share", timeout=3600),
+        ]
+        for j in jobs:
+            j.result()
+    st = n1.szn("library", "status")
+    log(f"n1 library: {json.dumps(st)[:400]}")
+
+    # n1 imports every sample (S first), the fixtures, and the refused fixtures.
+    c.reviews, c.signed = {}, {}
+
+    def imp(path, *flags):
+        r, s = import_release(n1, path, *flags)
+        c.reviews[str(path)] = r
+        c.signed[str(path)] = s
+        log(f"n1 imported {Path(path).suffix or 'folder'} ({len(r.get('files', []))} files): "
+            f"{'blocked' if s is None else s['entry'][:12]}")
+        return r, s
+
+    imp(i.s["path"])
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        futs = [ex.submit(imp, s["path"]) for s in i.cds if s is not i.s]
+        futs += [ex.submit(imp, s["path"]) for s in i.digs]
+        futs += [ex.submit(imp, i.fix_lib / "tracks-flac8-eac"), ex.submit(imp, i.fix_lib / "image-flac0-eac")]
+        futs += [ex.submit(imp, i.fixtures / "flac-20-bit"), ex.submit(imp, i.fixtures / "wavpack-hybrid")]
+        for f in futs:
+            f.result()
+    c.s_entry = c.signed[str(i.s["path"])]["entry"]
+    c.s_version = c.signed[str(i.s["path"])]["version"]
+    c.n1, c.m, c.n2, c.boot = n1, m, n2, boot
+
+
+def check_11(c, i):
+    """Import review: every file shown, the ripper's path highlighted in EAC logs."""
+    every, paths, logs_seen = 0, 0, 0
+    problems = []
+    for s in i.cds + i.digs:
+        r = c.reviews[str(s["path"])]
+        names = s["names"]
+        top = zip_top(names)
+        want = {n.split("/", 1)[1] if top else n for n in names}
+        have = {f["path"] for f in r["files"] if f.get("path")}
+        if want == have:
+            every += 1
+        else:
+            problems.append(f"{len(want - have)} members not shown, {len(have - want)} extra")
+        for lg in [f["path"] for f in r["files"] if f.get("role") == "log"]:
+            logs_seen += 1
+            hits = [x for x in r["findings"] if x["kind"] == "PersonalPath" and x.get("file") == lg and x.get("span")]
+            if hits and any(x["severity"] == "highlight" for x in hits):
+                paths += 1
+            else:
+                problems.append("a log without a highlighted path")
+    n = len(i.cds) + len(i.digs)
+    ok = every == n and paths == logs_seen and logs_seen >= len(i.cds)
+    result(11, ok, f"{every}/{n} imports list every member of their ZIP; {paths}/{logs_seen} logs have the ripper's "
+           f"path highlighted" + (f"; problems: {problems[:3]}" if problems else ""))
+
+
+def check_1(c, i):
+    """Same audio: conversions keep their pcm_id; log CRCs match; 20-bit and hybrid refused."""
+    n1 = c.n1
+    total, ok_n, crc_ok, crc_n, bad = 0, 0, 0, 0, []
+    for k, s, m in i.conv_src:
+        r = c.reviews[str(s["path"])]
+        entry = c.signed[str(s["path"])]["entry"]
+        top = zip_top(s["names"])
+        rel = m.split("/", 1)[1] if top else m
+        want = next(t["pcm_id"] for t in r["tracks"] if t["file"] == rel)
+        d = i.conv / f"t{k}"
+        files = [("in its ZIP", ["whois", s["path"], "--member", m])]
+        for f in sorted(p for p in d.rglob("*") if p.is_file()):
+            files.append((str(f.relative_to(d)), ["whois", f]))
+        for what, args in files:
+            total += 1
+            v = n1.szn(*args, "--no-lookup")
+            t = v["tracks"]
+            if len(t) == 1 and t[0]["pcm_id"] == want and any(x["entry"] == entry for x in t[0]["records"]):
+                ok_n += 1
+            else:
+                bad.append(f"t{k} {what}")
+            for rec in (t[0]["records"] if t else []):
+                for lg in rec.get("logs", []):
+                    if "this_file" in lg:
+                        crc_n += 1
+                        crc_ok += bool(lg["this_file"]["ok"] and lg["this_file"]["checks"])
+    # Every track of every CD sample: the log binds to the record's values.
+    tracks_checked, logs_ok, cd_logs = 0, 0, 0
+    for s in i.cds:
+        entry = c.signed[str(s["path"])]["entry"]
+        v = n1.szn("log", entry)
+        for lg in v["logs"]:
+            cd_logs += 1
+            b = lg.get("binding") or {}
+            tracks_checked += len({x["track"] for x in b.get("checks", [])})
+            logs_ok += bool(b.get("ok"))
+    refused = [
+        c.reviews[str(i.fixtures / n)].get("blocked") is True and c.signed[str(i.fixtures / n)] is None
+        for n in ("flac-20-bit", "wavpack-hybrid")
+    ]
+    ok = ok_n == total and crc_ok == crc_n and logs_ok == cd_logs == len(i.cds) and all(refused)
+    result(1, ok, f"{ok_n}/{total} files (3 tracks: as in the ZIP, extracted, moved, retagged, padding rewritten, "
+           f"FLAC -0/-8, WavPack, WAV, AIFF, ALAC and back) keep their pcm_id and show the record; log CRC matches "
+           f"the file's audio {crc_ok}/{crc_n}; CD logs bound {logs_ok}/{cd_logs} ({tracks_checked} tracks); "
+           f"20-bit FLAC and WavPack hybrid refused: {sum(refused)}/2" + (f"; failed: {bad[:5]}" if bad else ""))
+
+
+def check_2(c, i):
+    """Orphan: n2 finds n1's record through the mirror with n1 offline, then through a followed key."""
+    n1, m, n2 = c.n1, c.m, c.n2
+    wait_for("m to hold n1's record of S", lambda: has_record(m, c.s_entry), 300, on_retry=m.sync)
+    wait_for("m to hold every n1 record", lambda: all(has_record(m, s["entry"]) for s in c.signed.values() if s),
+             300, on_retry=m.sync)
+    log("n1 stops (offline for check 2)")
+    n1.stop()
+    try:
+        orphan_lookups(c, i)
+    finally:
+        log("n1 starts again")
+        n1.start()
+
+
+def orphan_lookups(c, i):
+    m, n2 = c.m, c.n2
+    track = sorted(i.orphan.glob("*.flac"))[0]
+    v = wait_for(
+        "n2's whois to find the record",
+        lambda: (lambda v: v if any(r["entry"] == c.s_entry for r in v["tracks"][0]["records"]) else None)(
+            n2.szn("whois", track)),
+        180, every=5,
+    )
+    rec = next(r for r in v["tracks"][0]["records"] if r["entry"] == c.s_entry)
+    steps = (v.get("lookups") or {}).get("steps", [])
+    via = [(s.get("via"), s.get("peer") == m.peer_id, s.get("stored")) for s in steps if s.get("stored")]
+    logs = rec.get("logs", [])
+    unknown = rec["author"].get("class") == "unknown"
+    log_ok = bool(logs) and all(lg.get("this_file", {}).get("ok") for lg in logs) and all(
+        lg.get("score") is not None for lg in logs)
+    part1 = unknown and log_ok and any(from_m for _, from_m, _ in via)
+    # Part 2: n2 follows m (which trusts n1); n1 is still offline.
+    n2.szn("follow", m.key)
+    other = next(s["entry"] for k, s in c.signed.items() if s and s["entry"] != c.s_entry)
+
+    def trusted_now():
+        w = n2.szn("whois", track, "--no-lookup")
+        r = next((r for r in w["tracks"][0]["records"] if r["entry"] == c.s_entry), None)
+        return r and r["author"].get("class") == "trusted" and has_record(n2, other) and r
+
+    r2 = wait_for("n2 to sync n1's feed from m", trusted_now, 300, on_retry=n2.sync)
+    held = sum(1 for s in c.signed.values() if s and has_record(n2, s["entry"]))
+    part2 = bool(r2) and all(lg.get("this_file", {}).get("ok") for lg in r2.get("logs", []))
+    result(2, part1 and part2,
+           f"whois on a renamed, retagged copy (no log, cue or scans) finds n1's record as an unknown signer with "
+           f"{len(logs)} log(s), score {[lg.get('score') for lg in logs]}, log CRC of this file "
+           f"{'matching' if log_ok else 'NOT matching'}, through {via} (m is the mirror); n1 offline and n2 "
+           f"following m: n1 is trusted and n2 holds {held}/{sum(1 for s in c.signed.values() if s)} of n1's records")
+
+
+def phase_b(c, i):
+    """c1, c2, n3, n4, n5, n1b."""
+    c1, c2, n3, n4, n5 = Node("c1"), Node("c2"), Node("n3"), Node("n4"), Node("n5")
+    n1b = Node("n1b")
+    for n in (c1, c2, n3, n4, n5):
+        n.init()
+        n.config()
+    n1b.init(root_key=c.n1.root_key, label="second computer")
+    n1b.config()
+    start_all([c1, c2, n3, n4, n5, n1b])
+    # n2 trusts n1 through m (check 2 does this too), so it announces and serves S's version.
+    c.n2.szn("follow", c.m.key)
+    c.c1, c.c2, c.n3, c.n4, c.n5, c.n1b = c1, c2, n3, n4, n5, n1b
+    c1.szn("profile", "set", "--name", "Curator One")
+    c2.szn("profile", "set", "--name", "Curator Two")
+    c1.szn("trust", c.n1.key, "--reason", "good rips")
+    c2.szn("trust", n5.key, "--reason", "new circle")
+    c1.szn("library", "add", i.c1_lib, "--share", timeout=3600)
+    c2.szn("library", "add", i.c2_lib, "--share", timeout=3600)
+    with concurrent.futures.ThreadPoolExecutor(4) as ex:
+        a = ex.submit(import_release, c1, i.c1_zip)
+        b = ex.submit(import_release, c2, i.shifted)
+        r5 = ex.submit(import_release, n5, i.r5, "--digital", "--store", "Fictional Store",
+                       "--set", "title=Paper Lantern Harbor", "--set", "artist=Quiet Origami Circle")
+        e1 = ex.submit(import_release, n1b, i.e[0], "--digital", "--store", "Fictional Store",
+                       "--set", "title=Second Desk Session 1", "--set", "artist=Desk Two Ensemble")
+        e2 = ex.submit(import_release, n1b, i.e[1], "--digital", "--store", "Fictional Store",
+                       "--set", "title=Second Desk Session 2", "--set", "artist=Desk Two Ensemble")
+        bo = ex.submit(import_release, c.n1, i.bestof, "--digital", "--store", "Fictional Store",
+                       "--set", "title=Fictional Best Of Collection", "--set", "artist=Various Fictional Artists")
+        c.c1_d24 = a.result()[1]
+        c.c2_shifted = b.result()[1]
+        c.r5 = r5.result()[1]
+        c.e1, c.e2 = e1.result()[1], e2.result()[1]
+        c.bestof = bo.result()[1]
+    need(all([c.c1_d24, c.c2_shifted, c.r5, c.e1, c.e2, c.bestof]), "an import of phase B was blocked")
+    for n in (n3, n4, n5):
+        n.szn("follow", c1.key)
+    n3.szn("follow", c2.key)
+    log("phase B nodes set up")
+
+
+def check_3_4(c, i):
+    """Swarm (n3 from n1's ZIP and n2's WavPack copy) and partial seeding (n4 joins while n3 downloads)."""
+    n1, n2, n3, n4 = c.n1, c.n2, c.n3, c.n4
+    for n in (n3, n4):
+        wait_for(f"{n.name} to see S", lambda n=n: has_record(n, c.s_entry), 300, on_retry=n.sync)
+    # n2 announces S's version once it trusts n1 (it follows m, which trusts n1).
+    t0 = time.time()
+    j3 = download(n3, c.s_version, wait=False)
+    jid3 = j3["id"]
+
+    def progressed():
+        d = job(n3, jid3)
+        if d["state"] != "running":
+            return d
+        return d if d.get("pieces_total") and d.get("pieces_done", 0) >= 0.2 * d["pieces_total"] else None
+
+    d = wait_for("n3 to reach 20 %", progressed, 1800, every=0.5)
+    log(f"n3 at {d.get('pieces_done')}/{d.get('pieces_total')} pieces after {time.time() - t0:.0f} s; n4 starts")
+    joined_running = d["state"] == "running"
+    j4 = download(n4, c.s_version, wait=False)
+    d3 = wait_job(n3, jid3)
+    d4 = wait_job(n4, j4["id"])
+    t_total = time.time() - t0
+    src3, src4 = sources(d3), sources(d4)
+    # Check 4.
+    from_n3 = src4.get(n3.peer_id, 0)
+    result(4, joined_running and from_n3 > 0,
+           f"n4 started while n3 was at {d.get('pieces_done')}/{d.get('pieces_total')} pieces and got {from_n3} "
+           f"pieces from n3 (sources: n1 {src4.get(n1.peer_id, 0)}, n2 {src4.get(n2.peer_id, 0)}, "
+           f"n3 {from_n3}, others {sum(v for k, v in src4.items() if k not in (n1.peer_id, n2.peer_id, n3.peer_id))})")
+    # Check 3: both sources, and the result against the original ZIP.
+    out = Path(d3["output"])
+    problems = []
+    need(out.is_file() and out.suffix == ".zip", f"n3's output is not a ZIP: {out}")
+    orig = zip_files(i.s["path"])
+    new = zip_files(out)
+    if out.name != i.s["path"].name:
+        problems.append("ZIP name differs")
+    if zip_top(orig) != zip_top(new):
+        problems.append("top folder differs")
+    if set(orig) != set(new):
+        problems.append(f"members differ: {len(set(orig) - set(new))} missing, {len(set(new) - set(orig))} extra")
+    same_files, audio_ok, vendor_ok, pic_n = 0, 0, 0, 0
+    scans = [n for n in orig if "/scans/" in ("/" + n.lower())]
+    with zipfile.ZipFile(i.s["path"]) as zo, zipfile.ZipFile(out) as zn:
+        for name in set(orig) & set(new):
+            a, b = zo.getinfo(name), zn.getinfo(name)
+            if not is_audio(name):
+                if (a.CRC, a.file_size) == (b.CRC, b.file_size):
+                    same_files += 1
+                else:
+                    problems.append(f"a {Path(name).suffix} file differs")
+                continue
+            ba, bb = flac_blocks(zo.read(name)), flac_blocks(zn.read(name))
+            if tags_of(ba) == tags_of(bb) and streaminfo(ba)["md5"] == streaminfo(bb)["md5"]:
+                audio_ok += 1
+            else:
+                problems.append("an audio file's tags, pictures or MD5 differ")
+            vendor_ok += vendor_of(ba) == vendor_of(bb)
+            pic_n += len(tags_of(bb)[1])
+    # The log CRCs against the new files (n3's whois on each rebuilt track).
+    crc_ok, crc_n = 0, 0
+    for name in sorted(n for n in new if is_audio(n)):
+        w = n3.szn("whois", out, "--member", name, "--no-lookup")
+        for rec in w["tracks"][0]["records"]:
+            if rec["entry"] != c.s_entry:
+                continue
+            for lg in rec.get("logs", []):
+                crc_n += 1
+                crc_ok += bool(lg.get("this_file", {}).get("ok"))
+    n_audio = len([n for n in orig if is_audio(n)])
+    both = src3.get(n1.peer_id, 0) > 0 and src3.get(n2.peer_id, 0) > 0
+    ok = both and not problems and audio_ok == n_audio and crc_ok == crc_n == n_audio and d3["state"] == "done"
+    result(3, ok,
+           f"n3 got {sum(src3.values())} pieces: n1 {src3.get(n1.peer_id, 0)} (original ZIP), n2 "
+           f"{src3.get(n2.peer_id, 0)} (WavPack), n4 {src3.get(n4.peer_id, 0)}; {t_total:.0f} s for both downloads; "
+           f"ZIP {'same name' if out.name == i.s['path'].name else 'OTHER NAME'}, top folder "
+           f"{'kept' if zip_top(orig) == zip_top(new) else 'DIFFERENT'}, {len(new)}/{len(orig)} members; "
+           f"{same_files} other files byte-identical ({len(scans)} scans); {audio_ok}/{n_audio} audio files with "
+           f"tags, order, pictures ({pic_n}) and MD5 as the original, vendor string {vendor_ok}/{n_audio}; log CRCs "
+           f"match the new files {crc_ok}/{crc_n}" + (f"; problems: {problems[:4]}" if problems else ""))
+    c.n3_s_output = out
+
+
+def versions_of(node, target):
+    v = node.szn("show", target)
+    return [x["version"] for x in v["versions"]], v
+
+
+def check_5(c, i):
+    """Curators: trust and block, notes reordering versions, metadata corrections, supersede and retract, priority,
+    "also on"."""
+    n1, c1, c2, n3, n5 = c.n1, c.c1, c.c2, c.n3, c.n5
+    parts = []
+    # Trust and block: c2 trusts n5; n3 sees n5's release; c1 blocks n5; n3 no longer does.
+    r5 = c.r5["entry"]
+    wait_for("n3 to find n5's release", lambda: found(n3, "Paper Lantern", entry=r5), 300, on_retry=n3.sync)
+    c1.szn("block", c.n5.key, "--reason", "test")
+    wait_for("n3 to hide n5's release", lambda: not found(n3, "Paper Lantern", entry=r5), 300, on_retry=n3.sync)
+    s_title = c.reviews[str(i.s["path"])]["release"]["title"]
+    s_found = found(n3, s_title, entry=c.s_entry)
+    parts.append(("block", s_found, f"n5's release found while only c2 trusted n5, hidden once c1 blocked n5; "
+                  f"n1's S found: {s_found}"))
+    # Versions: n1's S (log bound) and c2's shifted copy (same TOC, log not bound) in one group.
+    b_version = c.c2_shifted["version"]
+    wait_for("n3 to group S with c2's copy", lambda: b_version in versions_of(n3, c.s_entry)[0], 300,
+             on_retry=n3.sync)
+    before, _ = versions_of(n3, c.s_entry)
+    bad = c1.szn("note", c.s_version, "bad-rip", "--text", "test")
+    wait_for("n3 to apply c1's bad_rip", lambda: versions_of(n3, c.s_entry)[0][-1] == c.s_version, 300,
+             on_retry=n3.sync)
+    after, page = versions_of(n3, c.s_entry)
+    flagged = next(x for x in page["versions"] if x["version"] == c.s_version)["flagged"]
+    parts.append(("bad_rip", before[0] == c.s_version and after[-1] == c.s_version and flagged,
+                  f"order {[v[:8] for v in before]} -> {[v[:8] for v in after]} after c1's bad_rip (flagged)"))
+    # Two curators disagree: c2 prefers S's version; c1 (first) wins, then c2 once it is put first.
+    c2.szn("note", c.s_version, "preferred", "--text", "test")
+    wait_for("n3 to hold c2's note", lambda: any(
+        n.get("kind") == "preferred" for n in n3.szn("show", c.s_entry)["notes"]), 300, on_retry=n3.sync)
+    first = versions_of(n3, c.s_entry)[0]
+    n3.szn("following", "--order", c2.key, c1.key, json_out=False)
+    second = versions_of(n3, c.s_entry)[0]
+    n3.szn("following", "--order", c1.key, c2.key, json_out=False)
+    parts.append(("priority", first[-1] == c.s_version and second[0] == c.s_version,
+                  f"c1 (bad_rip) first: S's version ranks {first.index(c.s_version) + 1}/{len(first)}; c2 "
+                  f"(preferred) first: {second.index(c.s_version) + 1}/{len(second)}"))
+    # Metadata note: shown on the page, applied to tags only with --apply-corrections.
+    new_album = "Corrected Fictional Album Title"
+    c1.szn("note", c.s_version, "metadata", "--field", f"ALBUM={new_album}")
+    wait_for("n3 to show the correction", lambda: record_of(n3, c.s_entry)[0]["shown"]["title"] == new_album, 300,
+             on_retry=n3.sync)
+    page = n3.szn("show", c.s_entry)
+    meta = [n for n in page["notes"] if n.get("kind") == "metadata"]
+    plain = download(n3, c.s_version, "--folder", "--to", ARGS.scratch / "run" / "n3-plain")
+    fixed = download(n3, c.s_version, "--folder", "--to", ARGS.scratch / "run" / "n3-corrected",
+                     "--apply-corrections")
+
+    def albums(folder):
+        out = set()
+        for f in Path(folder).rglob("*.flac"):
+            vc = tags_of(flac_blocks(f))[0]
+            if vc:
+                b = vc[0]
+                n = int.from_bytes(b[:4], "little")
+                pos = 8 + n
+                for _ in range(int.from_bytes(b[4 + n : 8 + n], "little")):
+                    ln = int.from_bytes(b[pos : pos + 4], "little")
+                    kv = b[pos + 4 : pos + 4 + ln].decode(errors="replace")
+                    pos += 4 + ln
+                    if kv.upper().startswith("ALBUM="):
+                        out.add(kv[6:])
+        return out
+
+    pa, fa = albums(plain["output"]), albums(fixed["output"])
+    parts.append(("metadata", bool(meta) and meta[0].get("applied") and new_album not in pa and fa == {new_album},
+                  f"note shown ({len(meta)}), page title {page['records'][c.s_entry]['shown']['title'] == new_album}; "
+                  f"ALBUM without --apply-corrections changed: {new_album in pa}; with: {fa == {new_album}}"))
+    # "Also on": the best-of holding S's first track stays its own album.
+    bo = c.bestof["entry"]
+    wait_for("n3 to hold the best-of", lambda: has_record(n3, bo), 300, on_retry=n3.sync)
+    page = n3.szn("show", c.s_entry)
+    also = [r["entry"] for a in page["also_on"] for r in a["records"]]
+    bo_page = n3.szn("show", bo)
+    separate = c.s_entry not in bo_page["records"] and bo not in page["records"]
+    parts.append(("also on", bo in also and separate,
+                  f"best-of listed under 'also on' of S: {bo in also}; separate groups: {separate}"))
+    # Supersede and retract (n1).
+    d16 = c.signed[str(i.d16["path"])]["entry"]
+    _, sup = import_release(n1, i.d16["path"], "--supersedes", d16, "--set", "comment=re-imported for a test")
+    wait_for("n3 to see the supersede", lambda: record_of(n3, d16)[0]["superseded_by"] == [sup["entry"]], 300,
+             on_retry=n3.sync)
+    old = record_of(n3, d16)[0]
+    c.signed[str(i.d16["path"])] = sup
+    d16_title = c.reviews[str(i.d16["path"])]["release"]["title"]
+    hits = [h["entry"] for h in search(n3, d16_title)]
+    n1.szn("retract", bo)
+    wait_for("n3 to see the retract", lambda: record_of(n3, bo)[0]["retracted"], 300, on_retry=n3.sync)
+    gone = not found(n3, "Fictional Best Of", entry=bo)
+    parts.append(("supersede/retract", not old["visible"] and sup["entry"] in hits and d16 not in hits and gone,
+                  f"superseded record hidden: {not old['visible']}, search shows the new one only: "
+                  f"{sup['entry'] in hits and d16 not in hits}; retracted best-of gone from search: {gone}"))
+    ok = all(p[1] for p in parts)
+    result(5, ok, "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
+
+
+def check_6(c, i):
+    """Digital: store and original hashes, corroboration, 24 bits, a ZIP rebuild without a top folder."""
+    n3, n1, c1 = c.n3, c.n1, c.c1
+    good, problems = 0, []
+    for s in i.digs:
+        r = c.reviews[str(s["path"])]["release"]
+        tr = [t for d in r["discs"] for t in d["tracks"]]
+        bits_ok = all(t["bits"] == 24 for t in tr) if 24 in s["bits"] else all(t["bits"] == 16 for t in tr)
+        hashes = all(t.get("orig", {}).get("blake3") and t["orig"].get("size") for t in tr)
+        dig = r.get("digital") or {}
+        cont = r.get("container") or {}
+        if r["kind"] == "digital" and dig.get("store") and hashes and bits_ok and not cont.get("root"):
+            good += 1
+        else:
+            problems.append(f"kind {r['kind']}, store {dig.get('store')}, hashes {hashes}, bits {bits_ok}")
+    d24 = c.signed[str(i.d24["path"])]
+    wait_for("n3 to see c1's import", lambda: has_record(n3, c.c1_d24["entry"]), 300, on_retry=n3.sync)
+    page = n3.szn("show", d24["entry"])
+    v = next(x for x in page["versions"] if x["version"] == d24["version"])
+    corroborated = v["trusted_authors"] >= 2 and c.c1_d24["entry"] in v["records"] and d24["entry"] in v["records"]
+    d = download(n3, d24["version"], "--zip", "--to", ARGS.scratch / "run" / "n3-digital")
+    out = Path(d["output"])
+    orig, new = zip_files(i.d24["path"]), zip_files(out)
+    bits, md5 = [], 0
+    with zipfile.ZipFile(i.d24["path"]) as zo, zipfile.ZipFile(out) as zn:
+        for name in [n for n in new if is_audio(n)]:
+            bn = flac_blocks(zn.read(name))
+            bits.append(streaminfo(bn)["bits"])
+            if name in orig:
+                md5 += streaminfo(flac_blocks(zo.read(name)))["md5"] == streaminfo(bn)["md5"]
+    no_top = zip_top(new) is None
+    src = sources(d)
+    ok = good == len(i.digs) and corroborated and no_top and set(orig) == set(new) and set(bits) == {24} and \
+        md5 == len(bits)
+    result(6, ok,
+           f"{good}/{len(i.digs)} digital imports with store, original file hashes and their bit depth"
+           f"{'; ' + '; '.join(problems) if problems else ''}; 24-bit release: {v['trusted_authors']} trusted "
+           f"authors ({len(v['records'])} records, c1's included: {corroborated}); n3's ZIP rebuild: no top folder "
+           f"{no_top}, members {'equal' if set(orig) == set(new) else 'DIFFERENT'} ({len(new)}), bits "
+           f"{sorted(set(bits))}, MD5 {md5}/{len(bits)}; pieces from c1 {src.get(c1.peer_id, 0)}, n1 "
+           f"{src.get(n1.peer_id, 0)}")
+
+
+def check_7(c, i):
+    """Image rips: the image fixture matches the tracks fixture; --layout image rebuilds an image whose log CRC
+    matches."""
+    n3 = c.n3
+    tr = c.signed[str(i.fix_lib / "tracks-flac8-eac")]
+    im = c.signed[str(i.fix_lib / "image-flac0-eac")]
+    rt = c.reviews[str(i.fix_lib / "tracks-flac8-eac")]["release"]
+    ri = c.reviews[str(i.fix_lib / "image-flac0-eac")]["release"]
+    pt = [t["pcm_id"] for d in rt["discs"] for t in d["tracks"]]
+    pi = [t["pcm_id"] for d in ri["discs"] for t in d["tracks"]]
+    same = tr["version"] == im["version"] and pt == pi
+    wait_for("n3 to see the fixture", lambda: has_record(n3, tr["entry"]), 300, on_retry=n3.sync)
+    d = download(n3, tr["version"], "--record", tr["entry"], "--layout", "image", "--folder", "--to",
+                 ARGS.scratch / "run" / "n3-image")
+    out = Path(d["output"])
+    images = sorted(out.rglob("*.flac"))
+    cues = sorted(out.rglob("*.cue"))
+    need(len(images) == 1, f"{len(images)} FLAC files in the image rebuild")
+    crc = pcm_crc(images[0])
+    fixture_crc = pcm_crc(next((i.fix_lib / "image-flac0-eac").rglob("*.flac")))
+    logtext = next((i.fix_lib / "image-flac0-eac").rglob("*.log")).read_bytes()
+    try:
+        text = logtext.decode("utf-16") if logtext[:2] in (b"\xff\xfe", b"\xfe\xff") else logtext.decode()
+    except UnicodeDecodeError:
+        text = logtext.decode("latin-1")
+    log_crcs = re.findall(r"Copy CRC\s*:?\s*([0-9A-Fa-f]{8})", text)
+    match = f"{crc:08X}" in [x.upper() for x in log_crcs]
+    result(7, same and match and len(cues) == 1 and crc == fixture_crc,
+           f"image fixture and tracks fixture: same version {tr['version'] == im['version']}, same {len(pi)} "
+           f"pcm_ids {pt == pi}; n3's --layout image rebuild of the tracks record: {len(images)} image + {len(cues)} "
+           f"cue, CRC32 {crc:08X} (fixture image {fixture_crc:08X}), the image log's copy CRC {log_crcs} -> {'match' if match else 'NO MATCH'}")
+
+
+def check_8(c, i):
+    """Devices: n1 and n1b publish under one identity; revoking n1b keeps the listed entries only."""
+    n1, n1b, n3 = c.n1, c.n1b, c.n3
+    same_identity = n1b.key == n1.key
+    e1, e2 = c.e1["entry"], c.e2["entry"]
+    for e in (e1, e2):
+        wait_for("n3 to see n1b's records", lambda e=e: has_record(n3, e), 300, on_retry=n3.sync)
+    authors = {record_of(n3, e)[0]["author"]["key"] for e in (e1, e2, c.s_entry)}
+    both = authors == {n1.key}
+    r3, _ = import_release(n1b, i.e[2], "--digital", "--store", "Fictional Store",
+                           "--set", "title=Second Desk Session 3", "--set", "artist=Desk Two Ensemble", sign=False)
+    n1.szn("device", "revoke", n1b.device, "--root-key", n1.root_key, "--keep", e1)
+    after = []
+    try:
+        e3 = n1b.szn("import", "--sign", str(r3["id"]))["entry"]
+        after.append("signed a release")
+    except Fail as e:
+        e3 = None
+        after.append(f"refused to sign a release ({str(e)[-80:]})")
+    try:
+        n1b.szn("retract", e1)
+        after.append("signed a retract of the kept entry")
+    except Fail as e:
+        after.append(f"refused to retract ({str(e)[-80:]})")
+
+    def settled():
+        return has_record(n3, e1) and not has_record(n3, e2)
+
+    wait_for("n3 to drop n1b's unkept entries", settled, 300, on_retry=n3.sync)
+    # Give the retract and e3 time to arrive if they are relayed at all.
+    for _ in range(3):
+        n3.sync()
+    e1_rec = record_of(n3, e1)[0]
+    e1_ok = e1_rec["visible"] and not e1_rec["retracted"]
+    e2_gone = not has_record(n3, e2) and not found(n3, "Second Desk Session 2", entry=e2)
+    e3_gone = e3 is None or (not found(n3, "Second Desk Session 3", entry=e3) and not has_record(n3, e3))
+    still_n1 = has_record(n3, c.s_entry)
+    ok = same_identity and both and e1_ok and e2_gone and e3_gone and still_n1
+    result(8, ok,
+           f"n1b joined n1's identity: {same_identity}; n3 sees records signed on both computers under one author: "
+           f"{both}; after revoking n1b keeping one entry: kept entry visible {e1_rec['visible']}, not retracted by "
+           f"the revoked device's retract {not e1_rec['retracted']}; unkept entry gone {e2_gone}; entry signed "
+           f"after the revoke not shown {e3_gone}; n1's own records still there {still_n1}; after the revoke n1b "
+           f"{' and '.join(after)}")
+
+
+KATA = (0x30A1, 0x30F6)
+
+
+def kata_to_hira(s):
+    return "".join(chr(ord(ch) - 0x60) if KATA[0] <= ord(ch) <= KATA[1] else ch for ch in s)
+
+
+def hira_to_kata(s):
+    return "".join(chr(ord(ch) + 0x60) if 0x3041 <= ord(ch) <= 0x3096 else ch for ch in s)
+
+
+def half_width(s):
+    """Full-width ASCII and katakana to their half-width forms."""
+    table = {}
+    for cp in range(0xFF61, 0xFFA0):
+        table[unicodedata.normalize("NFKC", chr(cp))] = chr(cp)
+    out = []
+    for ch in s:
+        if 0xFF01 <= ord(ch) <= 0xFF5E:
+            out.append(chr(ord(ch) - 0xFEE0))
+        elif ch in table:
+            out.append(table[ch])
+        else:
+            base = unicodedata.normalize("NFD", ch)
+            if len(base) == 2 and base[0] in table and base[1] in ("゙", "゚"):
+                out.append(table[base[0]] + ("ﾞ" if base[1] == "゙" else "ﾟ"))
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def full_width(s):
+    return "".join(chr(ord(ch) + 0xFEE0) if 0x21 <= ord(ch) <= 0x7E else ch for ch in s)
+
+
+def is_cjk(ch):
+    o = ord(ch)
+    return 0x3040 <= o <= 0x30FF or 0x3400 <= o <= 0x9FFF or 0xFF66 <= o <= 0xFF9F
+
+
+def check_9(c, i):
+    """Search: titles by 2-character and longer queries, hiragana or katakana, full or half width, Latin title."""
+    n3 = c.n3
+    asked, hit, kinds, misses = 0, 0, {}, []
+    jp_kinds = {"2 chars", "longer", "katakana as hiragana", "half-width katakana", "hiragana as katakana"}
+    for s in i.cds + i.digs:
+        sig = c.signed[str(s["path"])]
+        if not sig:
+            continue
+        entry = sig["entry"]
+        rel = c.reviews[str(s["path"])]["release"]
+        wait_for("n3 to hold n1's records", lambda: has_record(n3, entry), 300, on_retry=n3.sync)
+        qs = []
+        for field in ("title", "artist"):
+            text = rel.get(field) or ""
+            runs = re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]+", text)
+            for r in runs[:1]:
+                if len(r) >= 2:
+                    qs.append(("2 chars", r[:2]))
+                if len(r) >= 4:
+                    qs.append(("longer", r[: min(len(r), 6)]))
+            kana = re.findall(r"[\u30a1-\u30f6\u30fc]{2,}", text)
+            if kana:
+                qs.append(("katakana as hiragana", kata_to_hira(kana[0])))
+                qs.append(("half-width katakana", half_width(kana[0])))
+            hira = re.findall(r"[\u3041-\u3096]{2,}", text)
+            if hira:
+                qs.append(("hiragana as katakana", hira_to_kata(hira[0])))
+            latin = re.findall(r"[A-Za-z0-9]{3,}", text)
+            if latin:
+                qs.append(("full-width Latin", full_width(latin[0])))
+            fw = re.findall(r"[\uff10-\uff5a]{2,}", text)
+            if fw:
+                qs.append(("half-width Latin", half_width(fw[0])))
+        if rel.get("title_latin"):
+            qs.append(("Latin title", rel["title_latin"]))
+        for kind, q in qs:
+            asked += 1
+            k = kinds.setdefault(kind, [0, 0])
+            k[1] += 1
+            if found(n3, q, entry=entry):
+                hit += 1
+                k[0] += 1
+            else:
+                misses.append(kind)
+    jp = sum(v[1] for k, v in kinds.items() if k in jp_kinds)
+    result(9, hit == asked and jp > 0,
+           f"{hit}/{asked} queries found their record: " +
+           ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in sorted(kinds.items())) +
+           (f"; missed: {misses[:6]}" if misses else ""))
+
+
+def check_10(c, i):
+    """Downloads: resume after kill -9 without fetching verified pieces again; cancel leaves nothing; not enough
+    space refuses before starting."""
+    n5, n1 = c.n5, c.n1
+    s2 = c.signed[str(i.s2["path"])]
+    wait_for("n5 to see S2", lambda: has_record(n5, s2["entry"]), 300, on_retry=n5.sync)
+    parts = []
+    j = download(n5, s2["version"], wait=False)
+    jid = j["id"]
+    d = wait_for("n5 to reach 25 %", lambda: (lambda d: d if d.get("pieces_total") and d.get("pieces_done", 0) >=
+                                              0.25 * d["pieces_total"] else None)(job(n5, jid)), 1800, every=0.3)
+    before, total = d["pieces_done"], d["pieces_total"]
+    n5.kill9()
+    log(f"n5 killed at {before}/{d['pieces_total']} pieces")
+    n5.start()
+    d = wait_job(n5, jid)
+    resumed = d.get("resumed_pieces", 0)
+    fetched_after = sum((s["pieces"] for s in d.get("sources") or []), 0)
+    out_ok = Path(d["output"]).exists()
+    parts.append(("resume", resumed >= before and out_ok and resumed + fetched_after <= total,
+                  f"killed at {before} pieces; after restart {resumed} pieces resumed, {fetched_after} fetched "
+                  f"(of {total}); output written {out_ok}"))
+    # Cancel: a big release only n1 has (slow), cancelled after some pieces.
+    big = c.signed[str(i.dbig["path"])]
+    wait_for("n5 to see the big release", lambda: has_record(n5, big["entry"]), 300, on_retry=n5.sync)
+    dl_before = tree(n5.dl)
+    store = n5.dir / "net" / "downloads"
+    j = download(n5, big["version"], wait=False)
+    jid = j["id"]
+    wait_for("n5 to fetch some pieces", lambda: job(n5, jid).get("pieces_done", 0) >= 5, 1800, every=0.5)
+    mid = len(tree(store)) if store.exists() else 0
+    n5.szn("downloads", "cancel", str(jid))
+    st = wait_for("the cancel", lambda: (lambda d: d if d["state"] == "cancelled" else None)(job(n5, jid)), 120)
+    left_store = sorted(tree(store)) if store.exists() else []
+    left_store = [p for p in left_store if not p.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm"))]
+    new_files = sorted(tree(n5.dl) - dl_before)
+    parts.append(("cancel", st["state"] == "cancelled" and not left_store and not new_files,
+                  f"{mid} piece files before the cancel, {len(left_store)} after; new files in the download "
+                  f"folder: {len(new_files)}"))
+    # Not enough space: keep everything but a little free; a release must not start.
+    n5.stop()
+    free = free_bytes(n5.dl)
+    n5.config(download_keep_free=max(free - (64 << 20), 0))
+    n5.start()
+    count = len(downloads(n5))
+    dl_before = tree(n5.dl)
+    p = n5.szn_raw("get", c.signed[str(i.d24["path"])]["version"])
+    msg = p.stderr.decode(errors="replace").strip()
+    refused = p.returncode != 0 and "space" in msg.lower()
+    unchanged = len(downloads(n5)) == count and tree(n5.dl) == dl_before
+    parts.append(("space", refused and unchanged, f"refused: {msg[-160:]!r}; nothing started or written: {unchanged}"))
+    result(10, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--bin", type=Path, default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "release",
+                    help="folder with the szn and szn-fixtures binaries")
+    ap.add_argument("--samples", type=Path, default=Path("/workspace/sazanami/samples"))
+    ap.add_argument("--data", type=Path, default=Path.home() / ".cache/sazanami/e2e", help="node data folders")
+    ap.add_argument("--scratch", type=Path, default=Path("/workspace/sazanami/scratch/e2e"),
+                    help="prepared inputs and downloads")
+    ap.add_argument("--checks", type=lambda s: {int(x) for x in s.split(",")}, default=None)
+    ap.add_argument("--keep", action="store_true", help="keep node data and downloads")
+    ap.add_argument("--fresh", action="store_true", help="prepare the inputs again")
+    ARGS = ap.parse_args()
+    ARGS.szn = ARGS.bin / "szn"
+    need(ARGS.szn.exists(), f"{ARGS.szn} not found; build with cargo build --release -p szn-cli -p szn-fixtures")
+    for p in (ARGS.data, ARGS.scratch / "run"):
+        if p.exists():
+            shutil.rmtree(p)
+    ARGS.data.mkdir(parents=True)
+    (ARGS.scratch / "run").mkdir(parents=True)
+
+    def on_signal(sig, _):
+        log(f"signal {sig}: stopping the nodes")
+        stop_all()
+        sys.exit(130)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    c = Ctx()
+    crashed = None
+    try:
+        i = prepare_inputs()
+        phase_a(c, i)
+        for n, f in [(11, check_11), (1, check_1), (2, check_2)]:
+            if wanted(n):
+                guarded(n, f, c, i)
+        phase_b(c, i)
+        for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
+                     (10, check_10)]:
+            if wanted(n) or (n == 3 and wanted(4)):
+                guarded(n, f, c, i)
+    except Exception as e:
+        crashed = e
+        log(f"the run stopped: {e}")
+        traceback.print_exc()
+    finally:
+        stop_all()
+    print()
+    print("Summary")
+    for n in sorted({r[0] for r in RESULTS}):
+        for check, ok, text in RESULTS:
+            if check == n:
+                print(f"  check {check:2}: {'PASS' if ok else 'FAIL'}  {text}")
+    failed = [r for r in RESULTS if not r[1]]
+    print(f"{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed in {time.time() - T0:.0f} s"
+          + (f"; the run stopped early: {crashed}" if crashed else ""))
+    if not failed and not crashed and not ARGS.keep:
+        shutil.rmtree(ARGS.data, ignore_errors=True)
+        shutil.rmtree(ARGS.scratch / "run", ignore_errors=True)
+    else:
+        print(f"Node data kept in {ARGS.data} (daemon.log in each), downloads in {ARGS.scratch / 'run'}")
+    return 1 if failed or crashed else 0
+
+
+def guarded(n, f, c, i):
+    t = time.time()
+    try:
+        f(c, i)
+    except Exception as e:
+        traceback.print_exc()
+        result(n, False, f"stopped with an error: {e}")
+    log(f"check {n} took {time.time() - t:.0f} s")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

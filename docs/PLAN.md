@@ -46,6 +46,8 @@ Later:
 - gap-split aliases, offset-tolerant CD/digital matching;
 - byte-exact rebuilds and torrent cross-seeding;
 - CTDB, MusicBrainz and VGMdb lookups, Bloom filter exchange;
+- album groups also joined by MusicBrainz release group (`ids.mb_release_group`): a CD rip and a digital purchase
+  of one album are separate releases, and only the release group links them (SPEC §7 rule 3 uses `mb_release` only);
 - our own Kademlia implementation (`/szn/kad/2`), batched providing;
 - seek checkpoints for deflated ZIP members;
 - Windows and macOS builds;

@@ -133,6 +133,16 @@ impl Store {
         }
     }
 
+    /// The size of a stored blob (library files not included).
+    pub fn stored_blob_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        stored_size(&self.lock().conn, hash)
+    }
+
+    /// Bytes `[offset, offset + len)` of a stored blob, shorter at its end (library files not included).
+    pub fn read_stored_blob(&self, hash: &BlobHash, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
+        read_stored(&self.lock().conn, hash, offset, offset.saturating_add(len))
+    }
+
     /// Stored blob bytes and count (library files not included).
     pub fn stored_blobs(&self) -> Result<(u64, u64)> {
         let g = self.lock();

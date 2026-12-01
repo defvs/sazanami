@@ -118,6 +118,17 @@ fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
 
 const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
 
+/// Track counts of a library folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TrackStats {
+    /// Files holding at least one track.
+    pub files: u64,
+    /// Track locations.
+    pub tracks: u64,
+    /// Distinct `pcm_id`s.
+    pub pcm_ids: u64,
+}
+
 /// Plain library files with this BLAKE3, as absolute paths with their indexed size.
 pub(crate) fn blob_files(conn: &Connection, hash: &szn_model::BlobHash) -> Result<Vec<(PathBuf, u64)>> {
     let mut st = conn
@@ -341,6 +352,45 @@ impl Store {
             })
             .db()?;
         rows.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// The files (plain files and ZIP members) whose BLAKE3 is `hash`, with their folder and ID. `shared_only` leaves
+    /// out folders that are not shared (for serving peers).
+    pub fn files_by_blake3(
+        &self,
+        hash: &szn_model::BlobHash,
+        shared_only: bool,
+    ) -> Result<Vec<(LibraryRoot, i64, LibraryFile)>> {
+        let g = self.lock();
+        let mut st = g
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {}, r.path, r.shared FROM library_files f JOIN library_roots r ON r.id = f.root
+                 WHERE f.blake3 = ?1 AND (r.shared OR NOT ?2) ORDER BY f.id",
+                FILE_COLUMNS.split(", ").map(|c| format!("f.{c}")).collect::<Vec<_>>().join(", ")
+            ))
+            .db()?;
+        let rows = st
+            .query_map(params![hash.0, shared_only], |r| {
+                let (id, file) = file_from_row(r)?;
+                let root = LibraryRoot { id: file.root, path: bytes_path(&r.get::<_, Vec<u8>>(10)?), shared: r.get(11)? };
+                Ok((root, id, file))
+            })
+            .db()?;
+        rows.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// Track counts of a folder: files holding tracks, track locations, distinct `pcm_id`s.
+    pub fn track_stats(&self, root: i64) -> Result<TrackStats> {
+        let g = self.lock();
+        g.conn
+            .query_row(
+                "SELECT count(DISTINCT t.file), count(*), count(DISTINCT t.pcm_id)
+                 FROM track_locations t JOIN library_files f ON f.id = t.file WHERE f.root = ?1",
+                [root],
+                |r| Ok(TrackStats { files: u(r.get(0)?), tracks: u(r.get(1)?), pcm_ids: u(r.get(2)?) }),
+            )
+            .db()
     }
 
     /// Whether any library folder (shared or not) holds the track.

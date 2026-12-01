@@ -4848,6 +4848,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "proptest",
+ "serde_json",
  "szn-audio",
  "szn-model",
  "szn-vectors",

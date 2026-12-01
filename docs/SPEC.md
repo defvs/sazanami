@@ -61,12 +61,20 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   listed (enhanced and mixed-mode CDs).
 - `toc_id = BLAKE3("SZT1" || u8 track_count || for each track: u8 n, u32 LE lba, u8 audio || u32 LE leadout)`.
 - Derived IDs (for lookups only): MusicBrainz DiscID, AccurateRip disc IDs (id1, id2, CDDB ID), CTDB TOC string.
-  **(verify)** against MusicBrainz and AccurateRip reference code, with data tracks first and last.
+  AccurateRip's id1 is the sum of the audio tracks' LBAs plus the lead-out; id2 the sum of `max(lba, 1) × k` over the
+  audio tracks (k = 1, 2, …) plus `max(leadout, 1) × (audio tracks + 1)`; the CDDB ID is CUETools'
+  `CalculateCDDBId`, over every track, data tracks included. The lead-out is the disc's (after a final data track).
+  Verified: equal to the DiscID XLD prints in 6/6 OPS fixture logs (one with track 1 at LBA 35), and the dBAR files
+  of 3 sample discs on accuraterip.com carry the same id1, id2 and CDDB ID (all-audio discs). MusicBrainz DiscID
+  and CTDB TOC string, and all IDs on discs with data tracks first or last, **(verify)**.
 - **First and last audio track**: the lowest- and highest-numbered audio tracks of the TOC. On a mixed-mode CD (track
   1 is data) the first audio track is track 2.
 - **Track boundaries**: track n spans from its index 01 to the index 01 of the next TOC entry (gaps appended to the
   previous track). The last audio track ends at the lead-out, or, when a data track follows, at that track's LBA
-  minus 11400 **(verify)**.
+  minus 11400 (verified: EAC's TOC table ends it exactly 11400 sectors before the data track in both enhanced-CD
+  logs of the OPS fixtures, and CUETools' log parser uses the same gap, 152 × 75). A log's TOC table does not mark
+  data tracks: a last track that starts exactly 11400 sectors after the previous track's end is a data track; others
+  are known only from a cue sheet (`TRACK nn MODE1/2352` and the like).
 - **Track 0 (HTOA)**: the audio between LBA 0 and track 1's index 01, when track 1 is an audio track and its index 01
   is above 0. Track 0 is not in the TOC.
 - **crc32**: CRC-32 (IEEE 802.3, as zlib `crc32`) over the track's sample bytes (`S` without its header). Equals EAC
@@ -514,7 +522,12 @@ At import, and for fallback names, each name (one component) is mapped to meet t
 7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again;
 8. a name that is empty after these steps (`...`, or only control characters) becomes `_`.
 
-A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
+A ZIP member name that is absolute (a leading `/` or `\`, or a drive letter such as `C:`) or contains a `..`
+component is refused, and the importer says so; in member names `\` separates components like `/`. Names without the
+UTF-8 flag (bit 11) are decoded with one encoding for the whole archive: ASCII when they all are, else UTF-8 when
+they all are valid UTF-8, else Shift_JIS (CP932) when it decodes them all and they hold a double-byte character,
+else the detected GBK, Big5, EUC-KR or EUC-JP when it decodes them all, else CP437. The member is read by its raw
+name.
 
 ### Local API
 

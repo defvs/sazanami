@@ -1,0 +1,385 @@
+//! The library index: library folders, the files in them (ZIP members with their raw name bytes, SPEC §11), and
+//! where each track's audio is (file, first frame, end frame).
+//!
+//! The audio crate scans the folders and fills the index; the store keeps it and answers "where is this `pcm_id`".
+//! A file is found again by (root, relative path, member name); its size, mtime and, for a ZIP member, the central
+//! directory CRC-32 tell whether it changed. A changed file loses its tracks until they are set again. Files are
+//! also found by the hash of their raw audio bytes, so that a tag edit needs no decode.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use szn_model::{FileRef, PcmFormat, PcmId, Result};
+
+use crate::entries::{i, u};
+use crate::{Db, Store};
+
+#[cfg(unix)]
+fn path_bytes(p: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    p.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn bytes_path(b: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(b))
+}
+
+#[cfg(not(unix))]
+fn path_bytes(p: &Path) -> Vec<u8> {
+    p.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(not(unix))]
+fn bytes_path(b: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(b).into_owned())
+}
+
+/// A library folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryRoot {
+    /// Its ID in the index.
+    pub id: i64,
+    /// The folder.
+    pub path: PathBuf,
+    /// Whether its audio and files are served to peers.
+    pub shared: bool,
+}
+
+/// One file of a library folder: a plain file, or a member of a ZIP file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryFile {
+    /// The library folder's ID.
+    pub root: i64,
+    /// The file's path relative to the folder (the ZIP's, for a member).
+    pub path: PathBuf,
+    /// For a ZIP member: its name exactly as stored in the central directory.
+    pub member: Option<Vec<u8>>,
+    /// The member name as decoded (UTF-8 flag, or detected encoding such as CP932).
+    pub name: Option<String>,
+    /// Size in bytes (uncompressed, for a member).
+    pub size: u64,
+    /// Modification time, Unix ms (of the ZIP, for a member).
+    pub mtime_ms: u64,
+    /// For a member: the central directory CRC-32.
+    pub crc32: Option<u32>,
+    /// BLAKE3 of the bytes, when known (the file is then served as that blob).
+    pub blake3: Option<[u8; 32]>,
+    /// The hash of the raw audio bytes (without tags), when known.
+    pub audio_hash: Option<[u8; 32]>,
+}
+
+/// Where one track's audio is in a library file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TrackLocation {
+    /// The track's first frame in the file (0 for a track file).
+    pub start: u64,
+    /// The frame after its last; `None` for the end of the file.
+    pub stop: Option<u64>,
+    /// The track.
+    pub pcm_id: PcmId,
+    /// Its format.
+    pub format: PcmFormat,
+    /// Its number of frames.
+    pub frames: u64,
+}
+
+fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
+    let opt32 = |v: Option<Vec<u8>>| v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    Ok((
+        r.get(0)?,
+        LibraryFile {
+            root: r.get(1)?,
+            path: bytes_path(&r.get::<_, Vec<u8>>(2)?),
+            member: r.get(3)?,
+            name: r.get(4)?,
+            size: u(r.get(5)?),
+            mtime_ms: u(r.get(6)?),
+            crc32: r.get::<_, Option<i64>>(7)?.map(|c| c as u32),
+            blake3: opt32(r.get(8)?),
+            audio_hash: opt32(r.get(9)?),
+        },
+    ))
+}
+
+const FILE_COLUMNS: &str = "id, root, path, member, name, size, mtime, crc32, blake3, audio_hash";
+
+fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
+    let pcm: Vec<u8> = r.get(2)?;
+    Ok(TrackLocation {
+        start: u(r.get(0)?),
+        stop: r.get::<_, Option<i64>>(1)?.map(u),
+        pcm_id: PcmId(pcm.as_slice().try_into().unwrap_or([0; 32])),
+        format: PcmFormat { rate: r.get(3)?, bits: r.get(4)?, channels: r.get(5)? },
+        frames: u(r.get(6)?),
+    })
+}
+
+const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
+
+/// Plain library files with this BLAKE3, as absolute paths with their indexed size.
+pub(crate) fn blob_files(conn: &Connection, hash: &szn_model::BlobHash) -> Result<Vec<(PathBuf, u64)>> {
+    let mut st = conn
+        .prepare_cached(
+            "SELECT r.path, f.path, f.size FROM library_files f JOIN library_roots r ON r.id = f.root
+             WHERE f.blake3 = ?1 AND f.member IS NULL",
+        )
+        .db()?;
+    let rows =
+        st.query_map([hash.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))).db()?;
+    rows.map(|row| {
+        let (root, rel, size) = row.db()?;
+        Ok((bytes_path(&root).join(bytes_path(&rel)), u(size)))
+    })
+    .collect()
+}
+
+impl Store {
+    /// Adds a library folder (or changes whether it is shared) and returns its ID.
+    pub fn add_root(&self, path: &Path, shared: bool) -> Result<i64> {
+        let g = self.lock();
+        g.conn
+            .execute(
+                "INSERT INTO library_roots (path, shared) VALUES (?1, ?2)
+                 ON CONFLICT (path) DO UPDATE SET shared = ?2",
+                params![path_bytes(path), shared],
+            )
+            .db()?;
+        g.conn.query_row("SELECT id FROM library_roots WHERE path = ?1", [path_bytes(path)], |r| r.get(0)).db()
+    }
+
+    /// The library folders.
+    pub fn roots(&self) -> Result<Vec<LibraryRoot>> {
+        let g = self.lock();
+        let mut st = g.conn.prepare("SELECT id, path, shared FROM library_roots ORDER BY id").db()?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(LibraryRoot { id: r.get(0)?, path: bytes_path(&r.get::<_, Vec<u8>>(1)?), shared: r.get(2)? })
+            })
+            .db()?;
+        rows.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// Removes a library folder with its files and tracks.
+    pub fn remove_root(&self, id: i64) -> Result<()> {
+        self.lock().conn.execute("DELETE FROM library_roots WHERE id = ?1", [id]).db().map(|_| ())
+    }
+
+    /// Adds or updates a file, marking it seen at `seen_ms`, and returns its ID. When its size, mtime or CRC-32
+    /// changed, its tracks are dropped (set them again with [`Store::set_tracks`]).
+    pub fn put_file(&self, file: &LibraryFile, seen_ms: u64) -> Result<i64> {
+        let g = self.lock();
+        let tx = g.conn.unchecked_transaction().db()?;
+        let path = path_bytes(&file.path);
+        let key = file.member.clone().unwrap_or_default();
+        let old: Option<(i64, i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT id, size, mtime, crc32 FROM library_files WHERE root = ?1 AND path = ?2 AND member_key = ?3",
+                params![file.root, path, key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .db()?;
+        let crc = file.crc32.map(i64::from);
+        let id = match old {
+            Some((id, size, mtime, old_crc)) => {
+                if (size, mtime, old_crc) != (i(file.size), i(file.mtime_ms), crc) {
+                    tx.execute("DELETE FROM track_locations WHERE file = ?1", [id]).db()?;
+                }
+                tx.execute(
+                    "UPDATE library_files SET name = ?2, size = ?3, mtime = ?4, crc32 = ?5, blake3 = ?6, audio_hash = ?7,
+                         seen = ?8
+                     WHERE id = ?1",
+                    params![id, file.name, i(file.size), i(file.mtime_ms), crc, file.blake3, file.audio_hash, i(seen_ms)],
+                )
+                .db()?;
+                id
+            }
+            None => {
+                tx.execute(
+                    "INSERT INTO library_files
+                         (root, path, member, member_key, name, size, mtime, crc32, blake3, audio_hash, seen)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        file.root,
+                        path,
+                        file.member,
+                        key,
+                        file.name,
+                        i(file.size),
+                        i(file.mtime_ms),
+                        crc,
+                        file.blake3,
+                        file.audio_hash,
+                        i(seen_ms)
+                    ],
+                )
+                .db()?;
+                tx.last_insert_rowid()
+            }
+        };
+        tx.commit().db()?;
+        Ok(id)
+    }
+
+    /// A file by its place: folder, relative path, and member name for a ZIP member.
+    pub fn file(&self, root: i64, path: &Path, member: Option<&[u8]>) -> Result<Option<(i64, LibraryFile)>> {
+        let g = self.lock();
+        g.conn
+            .query_row(
+                &format!("SELECT {FILE_COLUMNS} FROM library_files WHERE root = ?1 AND path = ?2 AND member_key = ?3"),
+                params![root, path_bytes(path), member.unwrap_or_default()],
+                file_from_row,
+            )
+            .optional()
+            .db()
+    }
+
+    /// The files of a folder, by path and member name.
+    pub fn files(&self, root: i64) -> Result<Vec<(i64, LibraryFile)>> {
+        let g = self.lock();
+        let mut st = g
+            .conn
+            .prepare(&format!("SELECT {FILE_COLUMNS} FROM library_files WHERE root = ?1 ORDER BY path, member_key"))
+            .db()?;
+        st.query_map([root], file_from_row).db()?.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// Removes a file and its tracks.
+    pub fn remove_file(&self, id: i64) -> Result<()> {
+        self.lock().conn.execute("DELETE FROM library_files WHERE id = ?1", [id]).db().map(|_| ())
+    }
+
+    /// Removes the files of a folder not seen since `seen_ms` (after a full scan), and returns how many.
+    pub fn remove_unseen(&self, root: i64, seen_ms: u64) -> Result<usize> {
+        let g = self.lock();
+        g.conn.execute("DELETE FROM library_files WHERE root = ?1 AND seen < ?2", params![root, i(seen_ms)]).db()
+    }
+
+    /// Replaces the tracks of a file.
+    pub fn set_tracks(&self, file: i64, tracks: &[TrackLocation]) -> Result<()> {
+        let g = self.lock();
+        let tx = g.conn.unchecked_transaction().db()?;
+        tx.execute("DELETE FROM track_locations WHERE file = ?1", [file]).db()?;
+        {
+            let mut st = tx
+                .prepare(&format!(
+                    "INSERT INTO track_locations (file, {TRACK_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                ))
+                .db()?;
+            for t in tracks {
+                st.execute(params![
+                    file,
+                    i(t.start),
+                    t.stop.map(i),
+                    t.pcm_id.0,
+                    t.format.rate,
+                    t.format.bits,
+                    t.format.channels,
+                    i(t.frames)
+                ])
+                .db()?;
+            }
+        }
+        tx.commit().db()
+    }
+
+    /// The tracks of a file, by first frame.
+    pub fn tracks(&self, file: i64) -> Result<Vec<TrackLocation>> {
+        let g = self.lock();
+        let mut st = g
+            .conn
+            .prepare(&format!("SELECT {TRACK_COLUMNS} FROM track_locations WHERE file = ?1 ORDER BY start"))
+            .db()?;
+        st.query_map([file], track_from_row).db()?.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// The tracks of another file with the same raw audio bytes, if one has them (a tag edit or a copy needs no
+    /// decode).
+    pub fn tracks_by_audio_hash(&self, audio_hash: &[u8; 32]) -> Result<Option<Vec<TrackLocation>>> {
+        let file: Option<i64> = {
+            let g = self.lock();
+            g.conn
+                .query_row(
+                    "SELECT f.id FROM library_files f WHERE f.audio_hash = ?1
+                       AND EXISTS (SELECT 1 FROM track_locations t WHERE t.file = f.id) LIMIT 1",
+                    [audio_hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .db()?
+        };
+        file.map(|f| self.tracks(f)).transpose()
+    }
+
+    /// Where a track is in the library: each file holding it, with the track's place in it. `shared_only` leaves out
+    /// folders that are not shared (for serving peers).
+    pub fn locations(&self, pcm_id: &PcmId, shared_only: bool) -> Result<Vec<(FileRef, TrackLocation)>> {
+        let g = self.lock();
+        let mut st = g
+            .conn
+            .prepare_cached(&format!(
+                "SELECT {}, r.path, f.path, f.member FROM track_locations t
+                 JOIN library_files f ON f.id = t.file JOIN library_roots r ON r.id = f.root
+                 WHERE t.pcm_id = ?1 AND (r.shared OR NOT ?2) ORDER BY f.id, t.start",
+                TRACK_COLUMNS.split(", ").map(|c| format!("t.{c}")).collect::<Vec<_>>().join(", ")
+            ))
+            .db()?;
+        let rows = st
+            .query_map(params![pcm_id.0, shared_only], |r| {
+                let t = track_from_row(r)?;
+                let root = bytes_path(&r.get::<_, Vec<u8>>(7)?);
+                let rel = bytes_path(&r.get::<_, Vec<u8>>(8)?);
+                let member: Option<Vec<u8>> = r.get(9)?;
+                let path = root.join(rel);
+                let file = match member {
+                    Some(raw_name) => FileRef::ZipMember { zip: path, raw_name },
+                    None => FileRef::Path(path),
+                };
+                Ok((file, t))
+            })
+            .db()?;
+        rows.collect::<rusqlite::Result<_>>().db()
+    }
+
+    /// Whether any library folder (shared or not) holds the track.
+    pub fn in_library(&self, pcm_id: &PcmId) -> Result<bool> {
+        let g = self.lock();
+        let n: Option<i64> = g
+            .conn
+            .query_row("SELECT 1 FROM track_locations WHERE pcm_id = ?1 LIMIT 1", [pcm_id.0], |r| r.get(0))
+            .optional()
+            .db()?;
+        Ok(n.is_some())
+    }
+
+    /// Records that the download store holds verified pieces of a track (for `szn/v1/version` announces), or no
+    /// longer does.
+    pub fn set_download_track(&self, pcm_id: &PcmId, held: bool) -> Result<()> {
+        let now = self.now();
+        let g = self.lock();
+        if held {
+            g.conn
+                .execute("INSERT OR IGNORE INTO held_tracks (pcm_id, since) VALUES (?1, ?2)", params![pcm_id.0, i(now)])
+                .db()?;
+        } else {
+            g.conn.execute("DELETE FROM held_tracks WHERE pcm_id = ?1", [pcm_id.0]).db()?;
+        }
+        Ok(())
+    }
+
+    /// Records that the user or a peer used a version now (the announce budget keeps recently used versions first).
+    pub fn touch_version(&self, version: &szn_model::VersionId) -> Result<()> {
+        let now = self.now();
+        let g = self.lock();
+        g.conn
+            .execute(
+                "INSERT INTO version_use (version, last_used) VALUES (?1, ?2)
+                 ON CONFLICT (version) DO UPDATE SET last_used = max(last_used, ?2)",
+                params![version.0, i(now)],
+            )
+            .db()?;
+        Ok(())
+    }
+}

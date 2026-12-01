@@ -99,7 +99,8 @@ pub fn whois(node: &Node, file: &FileRef, lookup: &dyn Fn(&[szn_model::PcmId]) -
             }));
         }
         out.push(json!({
-            "pcm_id": t.pcm_id.to_hex(), "start": t.start, "frames": t.frames,
+            "pcm_id": t.pcm_id.to_hex(), "n": t.n, "start": t.start, "frames": t.frames,
+            "via": format!("{:?}", t.via).to_lowercase(),
             "rate": t.format.rate, "bits": t.format.bits, "channels": t.format.channels,
             "in_library": node.store.in_library(&t.pcm_id)?,
             "records": recs,

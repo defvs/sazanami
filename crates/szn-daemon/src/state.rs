@@ -216,7 +216,7 @@ impl Node {
                 debounce: std::time::Duration::from_secs(2),
             },
         );
-        let blobs = Arc::new(LibraryBlobs { store: store.clone() });
+        let blobs = Arc::new(LibraryBlobs::new(store.clone()));
         Ok(Arc::new(Self {
             paths,
             config,

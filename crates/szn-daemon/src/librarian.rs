@@ -6,25 +6,46 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::library::{Candidate, RootStatus, ScanReport};
+use crate::library::{Candidate, CandidateKind, RootStatus, ScanError, ScanReport};
 use crate::state::Node;
+
+fn error_json(e: &ScanError) -> Value {
+    json!({ "path": e.path, "member": e.member, "message": e.message })
+}
 
 fn root_json(r: &RootStatus) -> Value {
     json!({
-        "id": r.id, "path": r.path, "shared": r.shared, "files": r.files, "audio_files": r.audio_files,
-        "tracks": r.tracks, "pcm_ids": r.pcm_ids, "bytes": r.bytes, "last_scan_ms": r.last_scan_ms,
-        "scanning": r.scanning.map(|(done, seen)| json!({ "done": done, "seen": seen })),
-        "errors": r.errors,
+        "id": r.id, "path": r.path, "shared": r.shared, "files": r.files, "zips": r.zips,
+        "audio_files": r.audio_files, "tracks": r.tracks, "pcm_ids": r.pcm_ids, "bytes": r.bytes,
+        "last_scan_ms": r.last_scan_ms, "last_report": r.last_report.as_ref().map(report_json),
+        "scanning": r.scanning.map(|p| json!({ "done": p.done, "seen": p.seen })),
+        "errors": r.errors.iter().map(error_json).collect::<Vec<_>>(), "watch_error": r.watch_error,
     })
 }
 
 /// A scan report as JSON.
 pub fn report_json(r: &ScanReport) -> Value {
-    json!({ "errors": r.errors })
+    json!({
+        "roots": r.roots, "full": r.full, "started_ms": r.started_ms, "duration_ms": r.duration.as_millis() as u64,
+        "seen": r.seen, "unchanged": r.unchanged, "indexed": r.indexed, "removed": r.removed,
+        "zips_read": r.zips_read, "files_read": r.files_read, "decoded": r.decoded, "reused": r.reused,
+        "hashed": r.hashed, "tracks": r.tracks, "errors": r.errors.iter().map(error_json).collect::<Vec<_>>(),
+        "cancelled": r.cancelled,
+    })
 }
 
 fn candidate_json(c: &Candidate) -> Value {
-    json!({ "path": c.path, "kind": c.kind, "tracks": c.tracks, "imported": c.imported })
+    let kind = match c.kind {
+        CandidateKind::Rip => "rip",
+        CandidateKind::Store => "store",
+        CandidateKind::Plain => "plain",
+    };
+    json!({
+        "root": c.root, "path": c.path, "zip": c.zip, "kind": kind, "store": c.store,
+        "audio_files": c.audio_files, "tracks": c.tracks, "logs": c.logs, "cues": c.cues,
+        "pcm_ids": c.pcm_ids.iter().map(|p| p.to_hex()).collect::<Vec<_>>(), "imported": c.imported,
+        "records": c.records.iter().map(|e| e.to_hex()).collect::<Vec<_>>(),
+    })
 }
 
 /// `szn library list|status`.

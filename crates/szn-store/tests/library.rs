@@ -158,3 +158,68 @@ fn library_files_as_blobs() {
     assert_eq!(s.size(&h).unwrap(), None);
     assert_eq!(BlobStore::get(&*s, &h).unwrap(), None);
 }
+
+/// What the daemon's library reads: files by BLAKE3 (members included, private folders left out on request),
+/// stored blobs without library files, and track counts per folder.
+#[test]
+fn library_queries() {
+    let s = TestStore::new();
+    let shared = s.add_root(Path::new("/shared"), true).unwrap();
+    let private = s.add_root(Path::new("/private"), false).unwrap();
+    let mut log = file(shared, "Rip.zip", Some(b"Rip/rip.log"));
+    log.blake3 = Some([5; 32]);
+    let log_id = s.put_file(&log, 1).unwrap();
+    let mut copy = file(private, "Rip/rip.log", None);
+    copy.blake3 = Some([5; 32]);
+    let copy_id = s.put_file(&copy, 1).unwrap();
+    let h = BlobHash([5; 32]);
+    let all = s.files_by_blake3(&h, false).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], (LibraryRoot { id: shared, path: "/shared".into(), shared: true }, log_id, log));
+    assert_eq!(all[1].1, copy_id);
+    assert_eq!(s.files_by_blake3(&h, true).unwrap().len(), 1, "the private folder is left out");
+    assert!(s.files_by_blake3(&BlobHash([6; 32]), false).unwrap().is_empty());
+
+    // Stored blobs only: a library file with the hash is not one.
+    assert_eq!(s.stored_blob_size(&h).unwrap(), None);
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    let stored = s.put(&data).unwrap();
+    assert_eq!(s.stored_blob_size(&stored).unwrap(), Some(data.len() as u64));
+    assert_eq!(s.read_stored_blob(&stored, 1_048_570, 20).unwrap().unwrap(), &data[1_048_570..1_048_590]);
+    assert_eq!(s.read_stored_blob(&stored, 2_999_990, 100).unwrap().unwrap(), &data[2_999_990..]);
+    assert_eq!(s.read_stored_blob(&h, 0, 10).unwrap(), None);
+
+    // Track counts: an image of two tracks and a copy of one of them.
+    let img = s.put_file(&file(shared, "Rip/image.flac", None), 1).unwrap();
+    let one = s.put_file(&file(shared, "Rip/one.flac", None), 1).unwrap();
+    s.set_tracks(img, &[track(1, 0, Some(1000)), track(2, 1000, None)]).unwrap();
+    s.set_tracks(one, &[track(1, 0, None)]).unwrap();
+    s.set_tracks(copy_id, &[track(3, 0, None)]).unwrap();
+    assert_eq!(s.track_stats(shared).unwrap(), szn_store::TrackStats { files: 2, tracks: 3, pcm_ids: 2 });
+    assert_eq!(s.track_stats(private).unwrap(), szn_store::TrackStats { files: 1, tracks: 1, pcm_ids: 1 });
+}
+
+/// The user's visible records with their version's tracks (for import candidates).
+#[test]
+fn records_by_author() {
+    let s = TestStore::new();
+    let me = ident(71);
+    let other = ident(72);
+    s.add(&me.device_entry(szn_model::conformance::T0));
+    s.add(&other.device_entry(szn_model::conformance::T0));
+    let r1 = szn_model::conformance::test_release("One", &pcm(&[1, 2]), Some(&[0, 500]), &[]);
+    let id1 = s.add(&me.sign(szn_model::conformance::T0 + 1, release(r1)));
+    let r2 = szn_model::conformance::test_release("Two", &pcm(&[3]), None, &[]);
+    let id2 = s.add(&me.sign(szn_model::conformance::T0 + 2, release(r2)));
+    let r3 = szn_model::conformance::test_release("Three", &pcm(&[4]), None, &[]);
+    s.add(&other.sign(szn_model::conformance::T0 + 3, release(r3)));
+    let mut mine = s.records_by(&me.key()).unwrap();
+    mine.sort();
+    let mut want = vec![(id1, pcm(&[1, 2])), (id2, pcm(&[3]))];
+    want.sort();
+    assert_eq!(mine, want);
+    // A retracted record is no longer listed.
+    s.add(&me.sign(szn_model::conformance::T0 + 4, EntryBody::Retract(Retract { entry: id2 })));
+    assert_eq!(s.records_by(&me.key()).unwrap(), [(id1, pcm(&[1, 2]))]);
+    assert!(s.records_by(&ident(73).key()).unwrap().is_empty());
+}

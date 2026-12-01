@@ -27,6 +27,11 @@ age = { workspace = true }
 hex = { workspace = true }
 getrandom = { workspace = true }
 ureq = { workspace = true }
+zip = { workspace = true }
+blake3 = { workspace = true }
+notify = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+szn-model = { workspace = true, features = ["test-util"] }
+szn-fixtures = { path = "../../tools/fixtures" }

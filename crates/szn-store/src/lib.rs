@@ -33,7 +33,7 @@ use szn_model::{Error, PublicKey, Result};
 pub use cache::Pruned;
 pub use entries::{EntryInfo, FIND_LIMIT, Status};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
-pub use library::{LibraryFile, LibraryRoot, TrackLocation};
+pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
 pub use search::SearchHit;
 pub use trust::{AuthorClass, Quota, QuotaUse, TrustSets};
 pub use views::{NoteRef, Resolved};

@@ -383,3 +383,59 @@ fn deflated_members_are_read_decompressed() {
     assert_eq!(d.release.discs[0].tracks.len(), 3);
     assert!(!d.blocked(), "{:?}", d.findings);
 }
+
+/// A 16-bit stereo 44.1 kHz WAV file.
+fn wav(pcm: &[u8]) -> Vec<u8> {
+    let mut b = b"RIFF".to_vec();
+    b.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 2] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&44_100u32.to_le_bytes());
+    b.extend_from_slice(&(44_100u32 * 4).to_le_bytes());
+    for v in [4u16, 16] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    b.extend_from_slice(pcm);
+    b
+}
+
+/// With szn-audio's analyzer: a track rip and an image rip of the same disc, as WAV folders, give the same pcm_ids,
+/// and both logs bind (the test's CRC and AccurateRip formulas agree with the analyzer's).
+#[test]
+fn image_and_track_rips_with_the_real_analyzer() {
+    let dir = tempfile::tempdir().unwrap();
+    let analyzer = szn_audio::Analyzer::new(szn_audio::AudioConfig {
+        temp_dir: dir.path().to_path_buf(),
+        ..szn_audio::AudioConfig::default()
+    });
+    let tracks_dir = dir.path().join(TOP);
+    std::fs::create_dir(&tracks_dir).unwrap();
+    write(&tracks_dir, "Test.log", &eac_log(&toc_rows(0), &log_tracks(None), true, None));
+    write(&tracks_dir, "Test.cue", &track_cue());
+    for n in 0..3 {
+        write(&tracks_dir, &format!("{:02} - Track.wav", n + 1), &wav(&pcm(n)));
+    }
+    let t = import(&tracks_dir, &analyzer).unwrap();
+    let image_dir = dir.path().join("Image");
+    std::fs::create_dir(&image_dir).unwrap();
+    let image: Vec<u8> = (0..3).flat_map(pcm).collect();
+    write(&image_dir, "Range.log", &eac_log(&toc_rows(0), &log_tracks(None), true, Some(crc32(&image))));
+    write(&image_dir, "Range.cue", &image_cue(0));
+    write(&image_dir, "Range.wav", &wav(&image));
+    let i = import(&image_dir, &analyzer).unwrap();
+    for d in [&t, &i] {
+        assert_eq!(d.release.kind, ReleaseKind::Cd);
+        assert!(has(d, FindingKind::LogMismatch, Severity::Info, "The log matches the audio"), "{:?}", d.findings);
+        assert!(!d.blocked(), "{:?}", d.findings);
+    }
+    assert_eq!(i.release.discs[0].cd.as_ref().unwrap().layout, DiscLayout::Image);
+    let ids =
+        |d: &ReleaseDraft| d.release.discs[0].tracks.iter().map(|t| (t.n, t.pcm_id, t.frames)).collect::<Vec<_>>();
+    assert_eq!(ids(&t), ids(&i));
+    assert_eq!(ids(&t).len(), 3);
+}

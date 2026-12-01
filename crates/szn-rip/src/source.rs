@@ -159,7 +159,9 @@ impl Source {
                 let Some((_, za)) = self.zip.as_mut().filter(|(p, _)| p == zip) else {
                     return Err(io::Error::other("member of another ZIP"));
                 };
-                let mut m = za.by_name_raw(raw_name).map_err(io::Error::other)?;
+                // `by_name_raw` would give the compressed bytes: look the raw name up, then read decompressed.
+                let i = za.index_for_name_raw(raw_name).ok_or_else(|| io::Error::other("no such ZIP member"))?;
+                let mut m = za.by_index(i).map_err(io::Error::other)?;
                 f(&mut m)
             }
         }

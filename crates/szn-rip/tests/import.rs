@@ -353,3 +353,33 @@ fn image_without_a_cue_is_not_a_cd() {
     assert_eq!(d.release.kind, ReleaseKind::Other);
     assert_eq!(d.release.discs[0].tracks.len(), 1);
 }
+
+#[test]
+fn deflated_members_are_read_decompressed() {
+    use std::io::Write;
+    let log = eac_log(&toc_rows(0), &log_tracks(None), true, None);
+    let cue = track_cue();
+    let mut members: Vec<(String, Vec<u8>)> = vec![
+        ("Rip/Test.log".into(), log.clone()),
+        ("Rip/Test.cue".into(), cue),
+        ("Rip/Cover.jpg".into(), vec![7; 500]),
+    ];
+    for n in 0..3 {
+        members.push((format!("Rip/{:02} - Track.flac", n + 1), track_file(n)));
+    }
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in &members {
+        w.start_file(name.as_str(), o).unwrap();
+        w.write_all(data).unwrap();
+    }
+    let bytes = w.finish().unwrap().into_inner();
+    let dir = tempfile::tempdir().unwrap();
+    let d = import(&write(dir.path(), "deflated.zip", &bytes), &Fake).unwrap();
+    assert_eq!(d.release.kind, ReleaseKind::Cd);
+    assert!(has(&d, FindingKind::LogMismatch, Severity::Info, "The log matches the audio (6 values checked)"));
+    let log_file = d.release.files.iter().find(|f| f.role == FileRole::Log).unwrap();
+    assert_eq!((log_file.blob.0, log_file.size), (*blake3::hash(&log).as_bytes(), log.len() as u64));
+    assert_eq!(d.release.discs[0].tracks.len(), 3);
+    assert!(!d.blocked(), "{:?}", d.findings);
+}

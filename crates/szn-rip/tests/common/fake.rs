@@ -21,7 +21,8 @@ fn bytes_of(file: &FileRef) -> Result<Vec<u8>> {
         FileRef::Path(p) => Ok(std::fs::read(p)?),
         FileRef::ZipMember { zip, raw_name } => {
             let mut a = zip::ZipArchive::new(std::fs::File::open(zip)?).map_err(|e| Error::Invalid(e.to_string()))?;
-            let mut m = a.by_name_raw(raw_name).map_err(|e| Error::Invalid(e.to_string()))?;
+            let i = a.index_for_name_raw(raw_name).ok_or_else(|| Error::Invalid("no such member".into()))?;
+            let mut m = a.by_index(i).map_err(|e| Error::Invalid(e.to_string()))?;
             let mut b = Vec::new();
             m.read_to_end(&mut b)?;
             Ok(b)

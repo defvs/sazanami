@@ -7,14 +7,19 @@
 #![warn(missing_docs)]
 
 pub mod audio;
+pub mod cbor;
+pub mod codec;
 pub mod draft;
 pub mod entry;
 pub mod error;
+pub mod hashes;
 pub mod id;
+pub mod keys;
 #[cfg(any(test, feature = "test-util"))]
 pub mod mem;
 pub mod paths;
 pub mod release;
+pub mod search;
 pub mod store;
 
 pub use audio::{
@@ -22,13 +27,16 @@ pub use audio::{
     PcmFormat, PieceAudio, PieceBitmap, PieceDecoder, PieceSource, TrackAudioFacts, TrackHolding, TrackShape,
     TrackSlice,
 };
+pub use codec::{DecodeError, Envelope, decode_entry, decode_envelope, entry_id};
 pub use draft::{BlobSource, DraftBlob, DraftTrack, FindingKind, ReleaseDraft, ReviewFinding, Severity, TextSpan};
 pub use entry::{
     Block, Device, Entry, EntryBody, EntryType, KeyTarget, Note, NoteKind, NoteTarget, Profile, Retract, Revoke,
     SignedEntry, Trust,
 };
 pub use error::{Error, Result};
+pub use hashes::{toc_id, version_id, version_id_of};
 pub use id::{BlobHash, ContentId, EntryId, HexPrefix, KeyRole, PcmId, PublicKey, Signature, TocId, VersionId};
+pub use keys::{KeyTextError, SecretKey, fingerprint, follow_link, key_from_text, key_to_text, parse_follow, verify};
 pub use paths::{PathCollision, PathRule, check_collisions, check_component, check_path, map_name};
 pub use release::{
     CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,

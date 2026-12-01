@@ -1,5 +1,5 @@
 {
- "description": "Key text (SPEC §1): bech32m of the 32-byte ed25519 public key, HRP szn (identity) or szd (device). The fingerprint is the 16 data characters after `szn1` (`szd1` for devices). `invalid` strings must be rejected by a decoder expecting `expected_hrp`.",
+ "description": "Key text (SPEC §1): bech32m of the 32-byte ed25519 public key, HRP szn (identity) or szd (device). The fingerprint is the 16 data characters after `szn1` (`szd1` for devices). `accepted` strings (all upper case, as BIP-350 allows) decode to `public`; `invalid` strings must be rejected by a decoder expecting `expected_hrp`.",
  "spec": "§1",
  "generator": "tools/vectors/gen.py",
  "valid": [
@@ -31,6 +31,20 @@
    "device_fingerprint": "l3gumrnzrzs68rdy"
   }
  ],
+ "accepted": [
+  {
+   "name": "identity key in upper case",
+   "text": "SZN16ADFSQVZKY9T042TLMFUJEQ88G8WZUHNM2NZXFD0QGDX3AC82YDQ3NFKKR",
+   "expected_hrp": "szn",
+   "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+  },
+  {
+   "name": "device key in upper case",
+   "text": "SZD184QP0SLGGWY44Y4HP2N56XM7HJWFSTX09MZFDRXQE42LZ2H5VCXQYQSREV",
+   "expected_hrp": "szd",
+   "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+  }
+ ],
  "invalid": [
   {
    "name": "bad checksum",
@@ -42,7 +56,7 @@
    "name": "mixed case",
    "text": "szn16adfsqVzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
    "expected_hrp": "szn",
-   "reason": "not lowercase"
+   "reason": "mixed case"
   },
   {
    "name": "wrong hrp",

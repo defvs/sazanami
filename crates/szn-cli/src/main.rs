@@ -216,7 +216,7 @@ enum DeviceCmd {
 
 #[derive(Subcommand)]
 enum LibraryCmd {
-    /// Add a folder.
+    /// Add a folder, or change whether a library folder is shared.
     Add {
         /// The folder.
         dir: PathBuf,
@@ -611,14 +611,7 @@ fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
             }
             let v =
                 c.post("/api/library/add", &json!({ "path": absolute(&dir), "shared": share, "scan": !no_scan }))?;
-            ctx.print(&v, |v| {
-                println!(
-                    "Added {} ({}){}",
-                    v["path"].as_str().unwrap_or_default(),
-                    if v["shared"] == true { "shared" } else { "not shared" },
-                    if v["scanning"] == true { "; scanning in the background (szn library status)" } else { "" }
-                )
-            });
+            ctx.print(&v, out::library_added);
         }
         LibraryCmd::List | LibraryCmd::Status => {
             let v = c.get("/api/library")?;

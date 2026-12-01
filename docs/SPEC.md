@@ -691,7 +691,14 @@ Details:
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
-  (`rescan_minutes`) or `library scan`. An import refuses a `set` it cannot apply before it starts.
+  (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
+  scan). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  a `set` it cannot apply before it starts.
+- An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
+  holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
+  not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder
+  (`others` 0), or the folder holding the ZIP, and `others` the files and folders directly in it besides the release
+  (names starting with `.` left out).
 
 | Endpoint | Body or query | `szn` |
 |---|---|---|
@@ -723,8 +730,12 @@ Details:
 
 `szn init` and the root-key parts of `szn device add|revoke` run in the CLI, without the daemon (the root key never
 reaches it). `szn import` reviews before signing (§12): it prints every file with its role and the findings, and
-signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. Every
-command takes `--json` to print the daemon's answers as they are.
+signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. When the
+import's `sharing` is not `null`, signing first shares `folder` with `--share` (`library add` with `shared`, which
+adds and scans a folder that is not a library folder), signs without it with `--no-share`, asks `[y/N]` naming
+`folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
+default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
+takes `--json` to print the daemon's answers as they are.
 
 ## 11. Search normalisation
 

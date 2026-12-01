@@ -12,7 +12,8 @@ Build first (release), then run under a memory cap from the repository root:
 `--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
 (converted and changed copies of samples, synthetic releases, fixtures) and every download (about 7 GB). Prepared
 inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
-that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need).
+that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); check 17 needs no
+samples.
 
 Samples are picked by their properties (CD or digital, size, bit depth), never by name. Releases made up for the
 checks have made-up names.
@@ -20,7 +21,7 @@ checks have made-up names.
 Nodes: `boot` (the bootstrap peer); `n1` (holds and imports every sample); `n1b` (a second device of n1's identity);
 `m` (a mirror that trusts n1); `n2` (a WavPack copy of a sample in its library, and a renamed, retagged copy outside
 it); `c1` and `c2` (curators: both trust n1, c2 also n5); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
-for check 10).
+for check 10); `imp` (check 17: imports from folders that are not shared).
 """
 
 import argparse
@@ -29,6 +30,7 @@ import json
 import os
 import random
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -45,6 +47,9 @@ ARGS = None
 RESULTS = []  # (check, ok, text)
 NODES = {}
 T0 = time.time()
+
+# Checks with their own node and inputs: `--checks` naming only these skips the samples and the other nodes.
+ALONE = {17}
 
 # Upload rate of n1 and n2, bytes per second: slow enough that a download of the smallest CD sample lasts long
 # enough for a second node to join it (check 4) and to kill a node in the middle (check 10).
@@ -1584,6 +1589,150 @@ def check_12(c, i):
     result(12, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
 
 
+def on_terminal(cmd, answers, timeout=900):
+    """Runs cmd with stdin, stdout and stderr on a new terminal (a pty) and answers its questions: for each (text,
+    answer) in turn, waits for text in what was printed since the last answer, then types answer. Returns (exit code,
+    everything printed, with what was typed as the terminal echoes it)."""
+    master, slave = os.openpty()
+    env = dict(os.environ, NO_COLOR="1")
+    p = subprocess.Popen([str(x) for x in cmd], stdin=slave, stdout=slave, stderr=slave, env=env,
+                         start_new_session=True)
+    os.close(slave)
+    out, since, todo = b"", 0, list(answers)
+    end = time.time() + timeout
+    try:
+        while True:
+            if todo and todo[0][0].encode() in out[since:]:
+                since = len(out)
+                os.write(master, todo.pop(0)[1].encode())
+            ready, _, _ = select.select([master], [], [], 0.2)
+            if ready:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:  # EIO: the command closed the terminal
+                    data = b""
+                if not data:
+                    break
+                out += data
+            elif p.poll() is not None:
+                break
+            if time.time() > end:
+                raise Fail(f"{' '.join(map(str, cmd))[:200]}: no end after {timeout} s; printed: "
+                           f"{out.decode(errors='replace')[-600:]}")
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait(60)
+        os.close(master)
+    if todo:
+        raise Fail(f"{' '.join(map(str, cmd))[:200]}: never printed {todo[0][0]!r}; printed: "
+                   f"{out.decode(errors='replace')[-600:]}")
+    return p.returncode, out.decode(errors="replace").replace("\r\n", "\n")
+
+
+def check_17(c, i):
+    """Import from a folder that is not shared: without a terminal, a warning and the folder stays unshared;
+    --share shares it; at a terminal, `y` shares it, and `n` or Enter do not; --no-share does not ask. Self-contained:
+    its own node and synthetic rips (szn-fixtures), so `--checks 17` runs alone."""
+    base = ARGS.scratch / "run" / "c17"
+    shutil.rmtree(base, ignore_errors=True)
+    gen = base / "gen"
+    run([ARGS.bin / "szn-fixtures", gen, "tracks-internal-flac"])
+    rip_src, zip_src = gen / "tracks-internal-flac", gen / "tracks-internal-flac.zip"
+    n = Node("imp")
+    n.init()
+    n.config()
+    n.start()
+    parts, shown = [], {}
+
+    def rip(where, name):
+        d = base / where / name
+        shutil.copytree(rip_src, d)
+        return Path(os.path.realpath(d))
+
+    def zip_in(where, name, others):
+        d = base / where
+        d.mkdir(parents=True, exist_ok=True)
+        z = d / f"{name}.zip"
+        shutil.copyfile(zip_src, z)
+        for k in range(others):
+            (d / f"other {k}.txt").write_text("made-up notes\n")
+        return Path(os.path.realpath(z))
+
+    def library_folder(where, share):
+        d = base / where
+        d.mkdir(parents=True, exist_ok=True)
+        n.szn("library", "add", d, "--share" if share else "--no-share", "--no-scan")
+        return Path(os.path.realpath(d))
+
+    def sharing_of(folder):
+        for f in n.szn("library", "list")["folders"]:
+            if f["path"] == str(folder):
+                return "shared" if f["shared"] else "not shared"
+        return "not a library folder"
+
+    def signed(text):
+        return "Signed: record " in text
+
+    # Without a terminal: a warning naming the folder and the flag; the folder stays unshared.
+    a = rip("outside", "No Terminal")
+    p = n.szn_raw("import", a, "--yes", json_out=False)
+    err, out = p.stderr.decode(errors="replace"), p.stdout.decode(errors="replace")
+    warn = [line for line in err.splitlines() if line.startswith("warning: ")]
+    shown["no terminal (stderr)"] = "\n".join(warn)
+    ok = (p.returncode == 0 and signed(out) and len(warn) == 1 and str(a) in warn[0] and "--share" in warn[0]
+          and sharing_of(a) == "not a library folder" and "[y/N]" not in out)
+    parts.append(("no terminal", ok, f"exit {p.returncode}, warning {warn}, {sharing_of(a)}"))
+
+    # --share without a terminal: the ZIP's folder becomes a shared library folder, indexed by the sign.
+    b = zip_in("shared-by-flag", "By Flag", 2)
+    p = n.szn_raw("import", b, "--yes", "--share", json_out=False)
+    err, out = p.stderr.decode(errors="replace"), p.stdout.decode(errors="replace")
+    st = next((f for f in n.szn("library", "status")["folders"] if f["path"] == str(b.parent)), {})
+    ok = (p.returncode == 0 and signed(out) and "warning" not in err and sharing_of(b.parent) == "shared"
+          and (st.get("tracks") or 0) > 0)
+    parts.append(("--share", ok, f"exit {p.returncode}, {sharing_of(b.parent)}, {st.get('tracks')} tracks indexed"))
+
+    # At a terminal, in a library folder that is not shared: y shares it.
+    lib_y = library_folder("lib-yes", False)
+    cy = rip("lib-yes", "Answer Yes")
+    q = f"Share the library folder {lib_y}? [y/N] "
+    code, text = on_terminal([ARGS.szn, "--data-dir", n.dir, "import", cy, "--yes"], [(q, "y\n")])
+    shown["terminal, library folder not shared, y"] = text
+    ok = code == 0 and signed(text) and sharing_of(lib_y) == "shared" and f"{lib_y} is now shared" in text
+    parts.append(("terminal y", ok, f"exit {code}, {sharing_of(lib_y)}"))
+
+    # At a terminal, a ZIP outside every library folder, in a folder with other files: n does not share it.
+    dn = zip_in("downloads", "Answer No", 3)
+    q = f"Share {dn.parent} as a new library folder, with the 3 other files and folders in it? [y/N] "
+    code, text = on_terminal([ARGS.szn, "--data-dir", n.dir, "import", dn, "--yes"], [(q, "n\n")])
+    shown["terminal, ZIP outside every library folder, n"] = text
+    ok = code == 0 and signed(text) and sharing_of(dn.parent) == "not a library folder"
+    parts.append(("terminal n", ok, f"exit {code}, {sharing_of(dn.parent)}"))
+
+    # At a terminal, from the review prompt: [s], then Enter (no by default).
+    lib_e = library_folder("lib-enter", False)
+    ce = rip("lib-enter", "Answer Enter")
+    q = f"Share the library folder {lib_e}? [y/N] "
+    code, text = on_terminal([ARGS.szn, "--data-dir", n.dir, "import", ce], [("discard > ", "s\n"), (q, "\n")])
+    shown["terminal, review prompt, Enter"] = text
+    line = f"The library folder {lib_e} is not shared: others cannot download this release."
+    ok = code == 0 and signed(text) and sharing_of(lib_e) == "not shared" and line in text
+    parts.append(("terminal Enter", ok, f"exit {code}, {sharing_of(lib_e)}, review line shown {line in text}"))
+
+    # At a terminal with --no-share: no question.
+    f = rip("outside", "No Share Flag")
+    code, text = on_terminal([ARGS.szn, "--data-dir", n.dir, "import", f, "--yes", "--no-share"], [])
+    ok = code == 0 and signed(text) and "[y/N]" not in text and "\nwarning: " not in text
+    ok = ok and sharing_of(f) == "not a library folder"
+    parts.append(("--no-share", ok, f"exit {code}, {sharing_of(f)}"))
+
+    for k, v in shown.items():
+        log(f"check 17 output, {k}:\n{v}")
+    n.stop()
+    result(17, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -1614,15 +1763,18 @@ def main():
     signal.signal(signal.SIGINT, on_signal)
     c = Ctx()
     crashed = None
+    alone = ARGS.checks is not None and ARGS.checks <= ALONE
     try:
-        i = prepare_inputs()
-        phase_a(c, i)
+        i = None if alone else prepare_inputs()
+        if not alone:
+            phase_a(c, i)
         for n, f in [(11, check_11), (1, check_1), (2, check_2)]:
             if wanted(n):
                 guarded(n, f, c, i)
-        phase_b(c, i)
+        if not alone:
+            phase_b(c, i)
         for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
-                     (10, check_10), (12, check_12)]:
+                     (10, check_10), (12, check_12), (17, check_17)]:
             if wanted(n) or (n == 3 and wanted(4)):
                 guarded(n, f, c, i)
     except Exception as e:

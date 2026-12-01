@@ -1,0 +1,225 @@
+//! The DHT (SPEC §8): provider records through the SQLite record store, 20 per key with replacement, the caps per
+//! peer and per IP, budget eviction, the announce budget's order, and provides that reached no peer made again.
+//!
+//! One node runs Kademlia in server mode; the providers run in client mode, so their `AddProvider` goes to it.
+
+use std::time::{Duration, Instant};
+
+use libp2p::PeerId;
+use szn_model::{Announce, FeedClass, PublicKey, TocId, VersionId};
+use szn_net::DhtKey;
+use szn_net::limits::{KEYS_PER_IP, KEYS_PER_PEER, PROVIDERS_PER_KEY};
+use szn_net::records::StoreStats;
+
+use crate::common::*;
+use crate::over_all_nets;
+
+over_all_nets!(twenty_per_key, replacement_scenario);
+over_all_nets!(caps_per_peer_and_ip, caps_scenario);
+over_all_nets!(budget_eviction, budget_scenario);
+over_all_nets!(announce_order, announce_order_scenario);
+over_all_nets!(missed_provides_again, missed_scenario);
+
+async fn provider(net: Net, name: &str, k: &TestNode, per_hour: u32, announces: Vec<Announce>) -> TestNode {
+    let p = TestNode::builder(net, name).kad_client().per_hour(per_hour).start().await;
+    *p.announces.announces.lock().unwrap() = announces;
+    p.connect(k).await;
+    p
+}
+
+async fn peer_keys(k: &TestNode, p: PeerId) -> u64 {
+    k.node.with_record_store(move |s| s.keys_of_peer(&p)).await.unwrap()
+}
+
+async fn stats(k: &TestNode) -> StoreStats {
+    k.node.with_record_store(|s| s.stats()).await.unwrap()
+}
+
+/// Waits until `p` has provided `n` keys and `k` has handled each (stored, refused or evicted since `before`, the
+/// stats taken before `p` started); returns the count stored. The limits only stop a hang: thousands of provides
+/// take about 5 s, but several times longer when the disk is busy (SQLite's checkpoints wait on fsync), and a
+/// provide that reached no peer is made again at the announcer's next run.
+async fn settle(k: &TestNode, p: &TestNode, n: u64, before: StoreStats) -> u64 {
+    let t0 = Instant::now();
+    until("all keys provided", Duration::from_secs(300), || async {
+        p.node.announce_status().is_some_and(|s| s.provided.len() as u64 >= n && s.in_flight == 0)
+    })
+    .await;
+    let provided_in = t0.elapsed();
+    let id = p.id();
+    let t1 = Instant::now();
+    loop {
+        let st = stats(k).await;
+        let mine = peer_keys(k, id).await;
+        let handled = mine + (st.refused - before.refused) + (st.evicted - before.evicted);
+        if handled >= n {
+            return mine;
+        }
+        assert!(
+            t1.elapsed() < Duration::from_secs(120),
+            "{handled} of {n} records handled 120 s after the provides ({mine} stored, {st:?}; provides took \
+             {provided_in:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn tocs(seed: u32, n: u32) -> Vec<Announce> {
+    (0..n)
+        .map(|i| Announce::Toc(TocId(*blake3::hash(&[seed.to_le_bytes(), i.to_le_bytes()].concat()).as_bytes())))
+        .collect()
+}
+
+/// 22 providers of the mirror key, one after the other: 20 records stay, and the newest is always among them.
+async fn replacement_scenario(net: Net) {
+    let k = TestNode::builder(net, "repl-k").kad_server().start().await;
+    let key = DhtKey::mirror();
+    let mut ps = Vec::new();
+    for i in 0..22 {
+        let p = provider(net, &format!("repl-p{i}"), &k, 300, vec![Announce::Mirror]).await;
+        let id = p.id();
+        until("the record is stored", Duration::from_secs(30), || async {
+            k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == id)).await.unwrap()
+        })
+        .await;
+        ps.push(p);
+    }
+    let stored = k.node.with_record_store(move |s| s.remote_providers(&key.0)).await.unwrap();
+    assert_eq!(stored.len(), PROVIDERS_PER_KEY);
+    assert!(stored.iter().any(|(q, _)| *q == ps[21].id()), "the newest provider replaced another");
+    assert!(stored.iter().all(|(_, addrs)| !addrs.is_empty()));
+    // Another node finds providers of the key through the DHT, with addresses to dial.
+    let f = TestNode::builder(net, "repl-f").kad_client().start().await;
+    f.connect(&k).await;
+    until("routing", Duration::from_secs(10), || async { f.node.routing_peers().await.unwrap() > 0 }).await;
+    let found = f.node.find_providers(key, Duration::from_secs(10)).await;
+    assert!(found.len() >= PROVIDERS_PER_KEY, "{} providers found", found.len());
+    assert!(found.iter().all(|p| !f.node.addresses_of(p).is_empty()));
+    for p in ps {
+        p.stop().await;
+    }
+    f.stop().await;
+    k.stop().await;
+}
+
+/// A peer announcing 2,001 keys gets 2,000 stored; peers on the same IP stop at 10,000 keys together.
+async fn caps_scenario(net: Net) {
+    let k = TestNode::builder(net, "caps-k").kad_server().start().await;
+    let before = stats(&k).await;
+    let p0 = provider(net, "caps-p0", &k, 100_000, tocs(0, 2_001)).await;
+    assert_eq!(settle(&k, &p0, 2_001, before).await, KEYS_PER_PEER);
+    assert_eq!(stats(&k).await.refused, 1);
+    let mut ps = vec![p0];
+    for i in 1..=4 {
+        let before = stats(&k).await;
+        let p = provider(net, &format!("caps-p{i}"), &k, 100_000, tocs(i, 2_000)).await;
+        assert_eq!(settle(&k, &p, 2_000, before).await, 2_000);
+        ps.push(p);
+    }
+    let ip = net.ip();
+    assert_eq!(k.node.with_record_store(move |s| s.keys_of_ip(ip)).await.unwrap(), KEYS_PER_IP);
+    let before = stats(&k).await;
+    let p5 = provider(net, "caps-p5", &k, 100_000, tocs(5, 2_000)).await;
+    assert_eq!(settle(&k, &p5, 2_000, before).await, 0, "the IP has 10,000 keys already");
+    assert_eq!(k.node.with_record_store(move |s| s.keys_of_ip(ip)).await.unwrap(), KEYS_PER_IP);
+    let st = stats(&k).await;
+    assert_eq!((st.records, st.refused), (KEYS_PER_IP, 2_001));
+    eprintln!("[{}] caps: {st:?}", net.name());
+    ps.push(p5);
+    for p in ps {
+        p.stop().await;
+    }
+    k.stop().await;
+}
+
+/// Over its byte budget the store evicts the records closest to expiry.
+async fn budget_scenario(net: Net) {
+    let budget = 20_000;
+    let k = TestNode::builder(net, "budget-k").kad_server().budget(budget).start().await;
+    let before = stats(&k).await;
+    let p = provider(net, "budget-p", &k, 100_000, tocs(9, 300)).await;
+    settle(&k, &p, 300, before).await;
+    let st = stats(&k).await;
+    assert!(st.bytes <= budget, "{st:?}");
+    assert!(st.evicted > 0 && st.records < 300, "{st:?}");
+    assert_eq!(st.records + st.evicted, 300);
+    eprintln!("[{}] budget {budget}: {st:?}", net.name());
+    p.stop().await;
+    k.stop().await;
+}
+
+/// At 2 announces an hour the budget keeps 44 keys, dropping in §8 order, and the first step provides only the
+/// mirror key.
+async fn announce_order_scenario(net: Net) {
+    let k = TestNode::builder(net, "order-k").kad_server().start().await;
+    let mut announces = vec![Announce::Feed { author: PublicKey([1; 32]), class: FeedClass::Own }, Announce::Mirror];
+    let other: Vec<Announce> =
+        (0..10u8).map(|i| Announce::Feed { author: PublicKey([100 + i; 32]), class: FeedClass::Other }).collect();
+    let followed: Vec<Announce> =
+        (0..10u8).map(|i| Announce::Feed { author: PublicKey([50 + i; 32]), class: FeedClass::Followed }).collect();
+    let versions: Vec<Announce> =
+        (0..30u64).map(|i| Announce::Version { id: VersionId([i as u8; 32]), last_used_ms: 1_000 + i }).collect();
+    announces.extend(other.iter().copied());
+    announces.extend(versions.iter().copied());
+    announces.extend(tocs(1, 10));
+    announces.extend(followed.iter().copied());
+    let p = provider(net, "order-p", &k, 2, announces).await;
+    until("a plan", Duration::from_secs(30), || async {
+        p.node.announce_status().is_some_and(|s| !s.provided.is_empty())
+    })
+    .await;
+    let st = p.node.announce_status().unwrap();
+    assert_eq!(st.plan.kept.len(), 44);
+    assert_eq!(st.plan.dropped.len(), 62 - 44);
+    let kept: Vec<Announce> = st.plan.kept.iter().map(|(_, a)| *a).collect();
+    assert_eq!(kept[0], Announce::Mirror);
+    assert_eq!(kept[1], Announce::Feed { author: PublicKey([1; 32]), class: FeedClass::Own });
+    assert!(kept[2..12].iter().all(|a| matches!(a, Announce::Toc(_))));
+    let v: Vec<u64> = kept[12..42]
+        .iter()
+        .map(|a| match a {
+            Announce::Version { last_used_ms, .. } => *last_used_ms,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(v.windows(2).all(|w| w[0] > w[1]), "versions most recently used first");
+    assert!(kept[42..].iter().all(|a| followed.contains(a)));
+    let dropped: Vec<Announce> = st.plan.dropped.iter().map(|(_, a)| *a).collect();
+    assert_eq!(dropped.iter().filter(|a| followed.contains(a)).count(), 8);
+    assert!(other.iter().all(|a| dropped.contains(a)), "other feeds go first");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let st = p.node.announce_status().unwrap();
+    let provided: Vec<DhtKey> = st.provided.keys().copied().collect();
+    assert_eq!(provided, vec![DhtKey::mirror()], "a bucket of 1 at 2 an hour, the mirror key first");
+    let key = DhtKey::mirror();
+    let id = p.id();
+    until("the mirror record", Duration::from_secs(30), || async {
+        k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == id)).await.unwrap()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(peer_keys(&k, p.id()).await, 1, "one provide this hour so far");
+    p.stop().await;
+    k.stop().await;
+}
+
+/// Provides that reached no peer (the only one stopped) are not counted as done: the keys are provided again once a
+/// peer answers.
+async fn missed_scenario(net: Net) {
+    let k1 = TestNode::builder(net, "missed-k1").kad_server().start().await;
+    let p = provider(net, "missed-p", &k1, 100_000, Vec::new()).await;
+    until("routing", Duration::from_secs(10), || async { p.node.routing_peers().await.unwrap() > 0 }).await;
+    k1.stop().await;
+    *p.announces.announces.lock().unwrap() = tocs(7, 20);
+    // A run provides all 20 keys at once (the bucket holds 8,333); a key missing afterwards was forgotten.
+    until("a provide that reached no peer", Duration::from_secs(60), || async {
+        p.node.announce_status().is_some_and(|s| s.plan.kept.len() == 20 && s.provided.len() < 20)
+    })
+    .await;
+    let k2 = TestNode::builder(net, "missed-k2").kad_server().start().await;
+    let before = stats(&k2).await;
+    p.connect(&k2).await;
+    assert_eq!(settle(&k2, &p, 20, before).await, 20);
+    p.stop().await;
+    k2.stop().await;
+}

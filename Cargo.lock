@@ -4924,11 +4924,13 @@ dependencies = [
  "bao-tree",
  "blake3",
  "bytes",
+ "ciborium",
  "futures",
  "libp2p",
  "negentropy",
  "rand 0.10.4",
  "rusqlite",
+ "rustix",
  "serde",
  "szn-model",
  "szn-vectors",
@@ -4936,6 +4938,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

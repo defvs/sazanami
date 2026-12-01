@@ -1,0 +1,983 @@
+//! The download scheduler (SPEC §9, §10): finds peers (DHT providers of the version, peers given with the download,
+//! peers learned from `Have`), asks them what they hold, fetches each outboard whole from one peer, then pieces
+//! rarest first from every peer at once (at most 4 requests in flight per peer), verifies each piece against its
+//! outboard and keeps it in the download store, where other peers can fetch it at once.
+//!
+//! A peer that sends data failing verification is dropped for the rest of the download. Timeouts, `busy`, `not_found`
+//! and lost connections are not failures: the piece goes back to the pool and the peer is tried again later.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use libp2p::{Multiaddr, PeerId};
+use szn_model::{BlobHash, ContentId, PcmId, PieceAudio, TrackHolding, VersionId};
+use tokio::sync::{mpsc, watch};
+
+use crate::dstore::{ContentKind, DownloadId, DownloadSpec, DownloadState, DownloadStore};
+use crate::keys::DhtKey;
+use crate::limits::{AUDIO_DATA_MAX, OUTBOUND_PER_PEER_PER_PROTOCOL, SMALL_BLOB_MAX};
+use crate::node::{RequestError, Requester};
+use crate::outboard;
+use crate::pieces::{TrackPiece, piece_count};
+use crate::serve::{AddressBook, Pex, Request, Response, Stores};
+use crate::wire::{
+    AudioRequest, AudioResponse, BlobRequest, BlobResponse, Fixed, HaveRequest, HaveResponse, WireHolding,
+};
+
+/// What the scheduler needs from the node.
+#[derive(Clone)]
+pub(crate) struct Ctx {
+    pub req: Requester,
+    pub dstore: Arc<DownloadStore>,
+    pub stores: Stores,
+    pub pex: Arc<Pex>,
+    pub book: Arc<Mutex<AddressBook>>,
+    pub local: PeerId,
+    pub have_interval: Duration,
+}
+
+/// Per-peer counters of a download.
+#[derive(Clone, Debug, Default)]
+pub struct PeerStats {
+    /// Pieces received and verified.
+    pub pieces: u64,
+    /// Bytes of `S` and blobs verified.
+    pub bytes: u64,
+    /// Outboard bytes received.
+    pub outboard_bytes: u64,
+    /// Requests that timed out.
+    pub timeouts: u32,
+    /// `busy` answers.
+    pub busy: u32,
+    /// `not_found` answers.
+    pub not_found: u32,
+    /// Lost connections and failed dials.
+    pub unreachable: u32,
+    /// Why the peer was dropped (data failing verification), if it was.
+    pub dropped: Option<String>,
+    /// When its first verified piece arrived.
+    pub first_piece: Option<Instant>,
+    /// When its last verified piece arrived.
+    pub last_piece: Option<Instant>,
+}
+
+/// Counters of a download.
+#[derive(Clone, Debug, Default)]
+pub struct DownloadStats {
+    /// Per peer.
+    pub peers: HashMap<PeerId, PeerStats>,
+    /// Most peers with piece requests in flight at the same time.
+    pub peak_peers: usize,
+    /// Pieces already verified when the scheduler started (a resume).
+    pub resumed_pieces: u64,
+    /// `Have` requests sent.
+    pub haves: u64,
+    /// When the scheduler started.
+    pub started: Option<Instant>,
+    /// When the last piece was verified.
+    pub finished: Option<Instant>,
+}
+
+struct Content {
+    id: [u8; 32],
+    kind: ContentKind,
+    pieces: u32,
+    done: Vec<bool>,
+    n_done: u32,
+    in_flight: HashSet<u32>,
+    outboard: Option<Arc<Vec<u8>>>,
+    ob_fetch: Option<ObFetch>,
+    /// A blob of at most 1 MiB, fetched whole with `/szn/blob/1`.
+    whole: bool,
+    whole_in_flight: bool,
+}
+
+impl Content {
+    fn complete(&self) -> bool {
+        self.n_done == self.pieces
+    }
+}
+
+struct ObFetch {
+    peer: PeerId,
+    size: Option<u64>,
+    data: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Peer {
+    holdings: Option<Holdings>,
+    have_in_flight: bool,
+    last_have: Option<Instant>,
+    audio_in_flight: usize,
+    blob_in_flight: usize,
+    dropped: bool,
+    backoff_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Holdings {
+    tracks: HashMap<[u8; 32], TrackHolding>,
+    blobs: HashSet<[u8; 32]>,
+}
+
+impl Holdings {
+    fn has(&self, c: &Content, k: u32) -> bool {
+        match c.kind {
+            ContentKind::Track(_) => match self.tracks.get(&c.id) {
+                Some(TrackHolding::Complete) => true,
+                Some(TrackHolding::Partial(b)) => b.get(k),
+                None => false,
+            },
+            ContentKind::Blob(_) => self.blobs.contains(&c.id),
+        }
+    }
+
+    fn has_any(&self, c: &Content) -> bool {
+        match c.kind {
+            ContentKind::Track(_) => self.tracks.contains_key(&c.id),
+            ContentKind::Blob(_) => self.blobs.contains(&c.id),
+        }
+    }
+
+    fn clear(&mut self, c: &Content, k: u32) {
+        match c.kind {
+            ContentKind::Track(_) => {
+                let n = c.pieces;
+                if let Some(h) = self.tracks.get_mut(&c.id) {
+                    if let TrackHolding::Complete = h {
+                        let mut b = szn_model::PieceBitmap::new(n);
+                        (0..n).for_each(|i| b.set(i));
+                        *h = TrackHolding::Partial(b);
+                    }
+                    if let TrackHolding::Partial(b) = h
+                        && k < b.pieces
+                    {
+                        b.bits[(k / 8) as usize] &= !(1 << (k % 8));
+                    }
+                }
+            }
+            ContentKind::Blob(_) => {
+                self.blobs.remove(&c.id);
+            }
+        }
+    }
+}
+
+enum Ev {
+    Have(PeerId, Result<Response, RequestError>),
+    Outboard(PeerId, usize, u64, u64, Result<Response, RequestError>),
+    ObChecked(PeerId, usize, Result<(u64, Vec<u8>), String>),
+    Piece(PeerId, usize, u32, Result<Response, RequestError>),
+    Verified(PeerId, usize, u32, Result<u64, Verdict>),
+    Whole(PeerId, usize, Result<Response, RequestError>),
+    WholeStored(PeerId, usize, Result<u64, Verdict>),
+}
+
+enum Verdict {
+    Bad(String),
+    Store(String),
+}
+
+/// Runs a download until it completes, fails or is cancelled (`cancel` set to true). Returns `None` when cancelled.
+pub(crate) async fn run(
+    ctx: Ctx,
+    id: DownloadId,
+    spec: DownloadSpec,
+    stats: Arc<Mutex<DownloadStats>>,
+    mut cancel: watch::Receiver<bool>,
+) -> Option<DownloadState> {
+    let mut s = match Sched::new(ctx, id, spec, stats).await {
+        Ok(s) => s,
+        Err(e) => return Some(DownloadState::Failed(e)),
+    };
+    let state = tokio::select! {
+        st = s.drive() => st,
+        _ = cancel.wait_for(|c| *c) => return None,
+    };
+    let _ = s.ctx.dstore.set_state(id, &state);
+    Some(state)
+}
+
+struct Sched {
+    ctx: Ctx,
+    spec: DownloadSpec,
+    contents: Vec<Content>,
+    track_ids: Vec<[u8; 32]>,
+    blob_ids: Vec<[u8; 32]>,
+    peers: HashMap<PeerId, Peer>,
+    stats: Arc<Mutex<DownloadStats>>,
+    futs: FuturesUnordered<BoxFuture<'static, Ev>>,
+    providers: Option<mpsc::UnboundedReceiver<PeerId>>,
+    last_lookup: Option<Instant>,
+    failed: Option<String>,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())
+}
+
+impl Sched {
+    async fn new(
+        ctx: Ctx,
+        _id: DownloadId,
+        spec: DownloadSpec,
+        stats: Arc<Mutex<DownloadStats>>,
+    ) -> Result<Self, String> {
+        let c2 = ctx.clone();
+        let sp = spec.clone();
+        let contents = blocking(move || -> szn_model::Result<Vec<Content>> {
+            let mut out = Vec::new();
+            for t in &sp.tracks {
+                let pcm = t.shape.pcm_id;
+                if matches!(c2.stores.library.holding(&pcm)?, Some(TrackHolding::Complete)) {
+                    continue;
+                }
+                out.push(Content::load(&c2.dstore, pcm.0, ContentKind::Track(t.shape))?);
+            }
+            for b in &sp.blobs {
+                if c2.stores.blobs.size(&b.hash)?.is_some() {
+                    continue;
+                }
+                out.push(Content::load(&c2.dstore, b.hash.0, ContentKind::Blob(b.size))?);
+            }
+            Ok(out)
+        })
+        .await?
+        .map_err(|e| e.to_string())?;
+        let mut contents = contents;
+        let mut seen = HashSet::new();
+        contents.retain(|c| seen.insert(c.id));
+        let resumed: u64 = contents.iter().filter(|c| !c.whole).map(|c| c.n_done as u64).sum();
+        {
+            let mut st = stats.lock().unwrap();
+            st.resumed_pieces = resumed;
+            st.started = Some(Instant::now());
+        }
+        let track_ids = contents.iter().filter(|c| matches!(c.kind, ContentKind::Track(_))).map(|c| c.id).collect();
+        let blob_ids = contents.iter().filter(|c| matches!(c.kind, ContentKind::Blob(_))).map(|c| c.id).collect();
+        let mut s = Self {
+            ctx,
+            spec,
+            contents,
+            track_ids,
+            blob_ids,
+            peers: HashMap::new(),
+            stats,
+            futs: FuturesUnordered::new(),
+            providers: None,
+            last_lookup: None,
+            failed: None,
+        };
+        let given = s.spec.peers.clone();
+        for (p, addrs) in given {
+            s.add_peer(p, &addrs);
+        }
+        Ok(s)
+    }
+
+    fn add_peer(&mut self, p: PeerId, addrs: &[Multiaddr]) {
+        if p == self.ctx.local {
+            return;
+        }
+        {
+            let mut book = self.ctx.book.lock().unwrap();
+            for a in addrs {
+                book.add(p, a.clone());
+            }
+        }
+        self.peers.entry(p).or_default();
+    }
+
+    fn version(&self) -> Option<VersionId> {
+        self.spec.version
+    }
+
+    async fn drive(&mut self) -> DownloadState {
+        let mut tick = tokio::time::interval(self.ctx.have_interval.min(Duration::from_secs(1)));
+        loop {
+            if let Some(e) = &self.failed {
+                return DownloadState::Failed(e.clone());
+            }
+            if self.contents.iter().all(Content::complete) {
+                return self.finish().await;
+            }
+            self.lookup();
+            self.schedule();
+            tokio::select! {
+                Some(ev) = self.futs.next(), if !self.futs.is_empty() => self.on_event(ev),
+                p = recv_opt(&mut self.providers) => match p {
+                    Some(p) => self.add_peer(p, &[]),
+                    None => self.providers = None,
+                },
+                _ = tick.tick() => {}
+            }
+        }
+    }
+
+    /// Looks the version's providers up in the DHT, again every minute.
+    fn lookup(&mut self) {
+        let Some(v) = self.version() else { return };
+        if self.providers.is_some() || self.last_lookup.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.last_lookup = Some(Instant::now());
+        self.providers = Some(self.ctx.req.providers(DhtKey::version(&v)));
+    }
+
+    async fn finish(&mut self) -> DownloadState {
+        // Large blobs go to the blob store whole once verified.
+        let large: Vec<BlobHash> = self
+            .contents
+            .iter()
+            .filter(|c| matches!(c.kind, ContentKind::Blob(_)) && !c.whole)
+            .map(|c| BlobHash(c.id))
+            .collect();
+        let ctx = self.ctx.clone();
+        let r = blocking(move || -> szn_model::Result<()> {
+            for h in large {
+                if ctx.stores.blobs.size(&h)?.is_none()
+                    && let Some(data) = ctx.dstore.blob(&h)?
+                {
+                    ctx.stores.blobs.put(&data)?;
+                }
+            }
+            Ok(())
+        })
+        .await;
+        self.stats.lock().unwrap().finished = Some(Instant::now());
+        match r {
+            Ok(Ok(())) => DownloadState::Complete,
+            Ok(Err(e)) => DownloadState::Failed(format!("storing blobs: {e}")),
+            Err(e) => DownloadState::Failed(e),
+        }
+    }
+
+    fn push(&mut self, f: impl std::future::Future<Output = Ev> + Send + 'static) {
+        self.futs.push(f.boxed());
+    }
+
+    fn send_have(&mut self, p: PeerId) {
+        let req = Request::Have(HaveRequest::Have {
+            version: self.version().map(|v| Fixed(v.0)),
+            pcm_ids: self.track_ids.iter().map(|i| Fixed(*i)).collect(),
+            blobs: Some(self.blob_ids.iter().map(|i| Fixed(*i)).collect()),
+        });
+        let peer = self.peers.get_mut(&p).unwrap();
+        peer.have_in_flight = true;
+        peer.last_have = Some(Instant::now());
+        self.stats.lock().unwrap().haves += 1;
+        let r = self.ctx.req.clone();
+        self.push(async move { Ev::Have(p, r.request(p, req).await) });
+    }
+
+    fn schedule(&mut self) {
+        let now = Instant::now();
+        // Availability of each needed piece among usable peers, for rarest first.
+        let mut avail: HashMap<(usize, u32), u32> = HashMap::new();
+        for peer in self.peers.values().filter(|p| !p.dropped) {
+            let Some(h) = &peer.holdings else { continue };
+            for (ci, c) in self.contents.iter().enumerate() {
+                if c.complete() || c.whole || !h.has_any(c) {
+                    continue;
+                }
+                for k in 0..c.pieces {
+                    if !c.done[k as usize] && h.has(c, k) {
+                        *avail.entry((ci, k)).or_default() += 1;
+                    }
+                }
+            }
+        }
+        let mut ids: Vec<PeerId> = self.peers.keys().copied().collect();
+        ids.sort();
+        for p in ids {
+            let peer = &self.peers[&p];
+            if peer.dropped || peer.backoff_until.is_some_and(|t| t > now) {
+                continue;
+            }
+            let needs_have = match (&peer.holdings, peer.last_have) {
+                (None, _) => true,
+                (Some(h), Some(t)) => {
+                    now.duration_since(t) >= self.ctx.have_interval
+                        && self.contents.iter().any(|c| {
+                            !c.complete()
+                                && match c.kind {
+                                    ContentKind::Track(_) => {
+                                        !matches!(h.tracks.get(&c.id), Some(TrackHolding::Complete))
+                                    }
+                                    ContentKind::Blob(_) => !h.blobs.contains(&c.id),
+                                }
+                        })
+                }
+                (Some(_), None) => true,
+            };
+            if needs_have && !peer.have_in_flight {
+                self.send_have(p);
+            }
+            if self.peers[&p].holdings.is_none() {
+                continue;
+            }
+            // Outboards: whole, from one peer.
+            for ci in 0..self.contents.len() {
+                let c = &self.contents[ci];
+                let peer = &self.peers[&p];
+                if c.complete() || c.whole || c.outboard.is_some() || c.ob_fetch.is_some() {
+                    continue;
+                }
+                if peer.audio_in_flight >= OUTBOUND_PER_PEER_PER_PROTOCOL || !peer.holdings.as_ref().unwrap().has_any(c)
+                {
+                    continue;
+                }
+                self.contents[ci].ob_fetch = Some(ObFetch { peer: p, size: None, data: Vec::new() });
+                self.request_outboard(p, ci, 0);
+            }
+            // Small blobs, whole.
+            for ci in 0..self.contents.len() {
+                let c = &self.contents[ci];
+                let peer = &self.peers[&p];
+                if !c.whole
+                    || c.complete()
+                    || c.whole_in_flight
+                    || peer.blob_in_flight >= OUTBOUND_PER_PEER_PER_PROTOCOL
+                {
+                    continue;
+                }
+                if !peer.holdings.as_ref().unwrap().blobs.contains(&c.id) {
+                    continue;
+                }
+                let req = Request::Blob(BlobRequest::Get { hash: Fixed(c.id) });
+                self.contents[ci].whole_in_flight = true;
+                self.peers.get_mut(&p).unwrap().blob_in_flight += 1;
+                let r = self.ctx.req.clone();
+                self.push(async move { Ev::Whole(p, ci, r.request(p, req).await) });
+            }
+            // Pieces, rarest first.
+            while self.peers[&p].audio_in_flight < OUTBOUND_PER_PEER_PER_PROTOCOL {
+                let h = self.peers[&p].holdings.as_ref().unwrap();
+                let mut best: Option<(u32, usize, u32)> = None;
+                for (ci, c) in self.contents.iter().enumerate() {
+                    if c.complete() || c.whole || c.outboard.is_none() || !h.has_any(c) {
+                        continue;
+                    }
+                    for k in 0..c.pieces {
+                        if c.done[k as usize] || c.in_flight.contains(&k) || !h.has(c, k) {
+                            continue;
+                        }
+                        let a = avail.get(&(ci, k)).copied().unwrap_or(0);
+                        if best.is_none_or(|(b, _, _)| a < b) {
+                            best = Some((a, ci, k));
+                        }
+                    }
+                }
+                let Some((_, ci, k)) = best else { break };
+                self.request_piece(p, ci, k);
+            }
+        }
+        let busy_peers = self.peers.values().filter(|p| p.audio_in_flight > 0).count();
+        let mut st = self.stats.lock().unwrap();
+        st.peak_peers = st.peak_peers.max(busy_peers);
+    }
+
+    fn request_outboard(&mut self, p: PeerId, ci: usize, offset: u64) {
+        let c = &self.contents[ci];
+        let expected = outboard::outboard_len(c.kind.size());
+        let total = c.ob_fetch.as_ref().and_then(|f| f.size).map_or(expected, outboard::outboard_len);
+        let len = total.saturating_sub(offset).min(AUDIO_DATA_MAX) as u32;
+        let req = Request::Audio(AudioRequest::Outboard { id: Fixed(c.id), offset, len });
+        self.peers.get_mut(&p).unwrap().audio_in_flight += 1;
+        let r = self.ctx.req.clone();
+        self.push(async move { Ev::Outboard(p, ci, offset, len as u64, r.request(p, req).await) });
+    }
+
+    fn request_piece(&mut self, p: PeerId, ci: usize, k: u32) {
+        let c = &mut self.contents[ci];
+        c.in_flight.insert(k);
+        let req = match c.kind {
+            ContentKind::Track(_) => Request::Audio(AudioRequest::PieceAudio { pcm_id: Fixed(c.id), k }),
+            ContentKind::Blob(_) => Request::Audio(AudioRequest::PieceBlob { hash: Fixed(c.id), k }),
+        };
+        self.peers.get_mut(&p).unwrap().audio_in_flight += 1;
+        let r = self.ctx.req.clone();
+        self.push(async move { Ev::Piece(p, ci, k, r.request(p, req).await) });
+    }
+
+    fn drop_peer(&mut self, p: PeerId, why: String) {
+        tracing::info!(peer = %p, "dropped for the download: {why}");
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.dropped = true;
+        }
+        self.stats.lock().unwrap().peers.entry(p).or_default().dropped = Some(why);
+        for c in &mut self.contents {
+            if c.ob_fetch.as_ref().is_some_and(|f| f.peer == p) {
+                c.ob_fetch = None;
+            }
+        }
+    }
+
+    /// A request failed without bad data: back off and count it.
+    fn soft_failure(&mut self, p: PeerId, e: &RequestError) {
+        let mut st = self.stats.lock().unwrap();
+        let ps = st.peers.entry(p).or_default();
+        let backoff = match e {
+            RequestError::Timeout => {
+                ps.timeouts += 1;
+                None
+            }
+            _ => {
+                ps.unreachable += 1;
+                Some(Duration::from_secs(5))
+            }
+        };
+        drop(st);
+        if let (Some(b), Some(peer)) = (backoff, self.peers.get_mut(&p)) {
+            peer.backoff_until = Some(Instant::now() + b);
+        }
+    }
+
+    fn busy(&mut self, p: PeerId) {
+        self.stats.lock().unwrap().peers.entry(p).or_default().busy += 1;
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.backoff_until = Some(Instant::now() + Duration::from_secs(1));
+        }
+    }
+
+    fn on_event(&mut self, ev: Ev) {
+        match ev {
+            Ev::Have(p, r) => self.on_have(p, r),
+            Ev::Outboard(p, ci, offset, len, r) => self.on_outboard(p, ci, offset, len, r),
+            Ev::ObChecked(p, ci, r) => self.on_ob_checked(p, ci, r),
+            Ev::Piece(p, ci, k, r) => self.on_piece(p, ci, k, r),
+            Ev::Verified(p, ci, k, r) => self.on_verified(p, ci, k, r),
+            Ev::Whole(p, ci, r) => self.on_whole(p, ci, r),
+            Ev::WholeStored(p, ci, r) => self.on_whole_stored(p, ci, r),
+        }
+    }
+
+    fn on_have(&mut self, p: PeerId, r: Result<Response, RequestError>) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.have_in_flight = false;
+        }
+        let (tracks, blobs, others) = match r {
+            Ok(Response::Have(HaveResponse::Have { tracks, blobs, peers })) => (tracks, blobs, peers),
+            Ok(Response::Have(HaveResponse::Busy)) => return self.busy(p),
+            Ok(_) => {
+                // Refused or malformed: try again later.
+                if let Some(peer) = self.peers.get_mut(&p) {
+                    peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                }
+                return;
+            }
+            Err(e) => return self.soft_failure(p, &e),
+        };
+        if tracks.len() != self.track_ids.len() || blobs.len() != self.blob_ids.len() {
+            if let Some(peer) = self.peers.get_mut(&p) {
+                peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+            }
+            return;
+        }
+        let mut h = Holdings::default();
+        for (id, t) in self.track_ids.iter().zip(tracks) {
+            let Some(c) = self.contents.iter().find(|c| c.id == *id) else { continue };
+            match t {
+                WireHolding::None => {}
+                WireHolding::Complete => {
+                    h.tracks.insert(*id, TrackHolding::Complete);
+                }
+                WireHolding::Partial { pieces, bits } => {
+                    // A bitmap that does not fit the track's piece count is ignored.
+                    if pieces == c.pieces && bits.0.len() == pieces.div_ceil(8) as usize {
+                        let bm = szn_model::PieceBitmap { pieces, bits: bits.0 };
+                        if bm.count() > 0 {
+                            h.tracks.insert(*id, TrackHolding::Partial(bm));
+                        }
+                    }
+                }
+            }
+        }
+        for (id, held) in self.blob_ids.iter().zip(blobs) {
+            if held {
+                h.blobs.insert(*id);
+            }
+        }
+        if let Some(v) = self.version()
+            && (!h.tracks.is_empty() || !h.blobs.is_empty())
+        {
+            self.ctx.pex.note_serving(v, p);
+        }
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.holdings = Some(h);
+        }
+        for o in others {
+            let Ok(id) = PeerId::from_bytes(&o.id.0) else { continue };
+            let addrs: Vec<Multiaddr> = o.addrs.into_iter().filter_map(|a| Multiaddr::try_from(a.0).ok()).collect();
+            if !self.peers.contains_key(&id) {
+                self.add_peer(id, &addrs);
+            }
+        }
+    }
+
+    fn on_outboard(&mut self, p: PeerId, ci: usize, offset: u64, len: u64, r: Result<Response, RequestError>) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.audio_in_flight -= 1;
+        }
+        let fetching_from_p = self.contents[ci].ob_fetch.as_ref().is_some_and(|f| f.peer == p);
+        if !fetching_from_p {
+            return;
+        }
+        let (size, data) = match r {
+            Ok(Response::Audio(AudioResponse::Outboard { size, data })) => (size, data.0),
+            Ok(Response::Audio(AudioResponse::Busy)) => {
+                self.contents[ci].ob_fetch = None;
+                return self.busy(p);
+            }
+            Ok(Response::Audio(AudioResponse::NotFound)) => {
+                self.contents[ci].ob_fetch = None;
+                self.stats.lock().unwrap().peers.entry(p).or_default().not_found += 1;
+                if let Some(h) = self.peers.get_mut(&p).and_then(|x| x.holdings.as_mut()) {
+                    h.tracks.remove(&self.contents[ci].id);
+                    h.blobs.remove(&self.contents[ci].id);
+                }
+                return;
+            }
+            Ok(other) => {
+                self.contents[ci].ob_fetch = None;
+                return self.drop_peer(p, format!("unexpected answer to Outboard: {other:?}"));
+            }
+            Err(e) => {
+                self.contents[ci].ob_fetch = None;
+                return self.soft_failure(p, &e);
+            }
+        };
+        let record_size = self.contents[ci].kind.size();
+        let f = self.contents[ci].ob_fetch.as_mut().unwrap();
+        if *f.size.get_or_insert(size) != size {
+            self.contents[ci].ob_fetch = None;
+            return self.drop_peer(p, "outboard size changed between slices".into());
+        }
+        // An outboard of one block is empty and proves nothing about the size; one far bigger than the record's would
+        // cost much to fetch. Neither can be checked cheaply, so the peer is dropped rather than the record blamed.
+        if outboard::blocks(size) == 1 {
+            self.contents[ci].ob_fetch = None;
+            return self.drop_peer(p, format!("claims {size} bytes where the record has {record_size}"));
+        }
+        let total = outboard::outboard_len(size);
+        if total > 2 * outboard::outboard_len(record_size) + AUDIO_DATA_MAX {
+            self.contents[ci].ob_fetch = None;
+            return self.drop_peer(p, format!("outboard size {size} far from the record's {record_size}"));
+        }
+        // The peer answers bytes [offset, offset + len) of its outboard, shorter only at its end.
+        let want = total.saturating_sub(offset).min(len);
+        if data.len() as u64 != want || f.data.len() as u64 != offset {
+            self.contents[ci].ob_fetch = None;
+            return self.drop_peer(p, format!("outboard slice of {} bytes, expected {want}", data.len()));
+        }
+        f.data.extend_from_slice(&data);
+        self.stats.lock().unwrap().peers.entry(p).or_default().outboard_bytes += data.len() as u64;
+        let have = f.data.len() as u64;
+        if have < total {
+            return self.request_outboard(p, ci, have);
+        }
+        // Whole: check it off the event loop.
+        let ob = std::mem::take(&mut f.data);
+        let root = self.contents[ci].id;
+        self.push(async move {
+            let r = blocking(move || outboard::verify(&root, size, &ob).map(|_| (size, ob)).map_err(|e| e.to_string()))
+                .await
+                .and_then(|r| r);
+            Ev::ObChecked(p, ci, r)
+        });
+    }
+
+    fn on_ob_checked(&mut self, p: PeerId, ci: usize, r: Result<(u64, Vec<u8>), String>) {
+        self.contents[ci].ob_fetch = None;
+        let (size, ob) = match r {
+            Ok(x) => x,
+            Err(e) => return self.drop_peer(p, format!("bad outboard: {e}")),
+        };
+        let c = &mut self.contents[ci];
+        if size != c.kind.size() {
+            // The outboard is right for the data: the record's size is wrong.
+            self.failed = Some(format!(
+                "the record is wrong: {} has {size} bytes, the record says {}",
+                hex8(&c.id),
+                c.kind.size()
+            ));
+            return;
+        }
+        let ob = Arc::new(ob);
+        c.outboard = Some(ob.clone());
+        let (id, ctx) = (c.id, self.ctx.clone());
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = ctx.dstore.put_outboard(&id, &ob) {
+                tracing::warn!("keeping an outboard: {e}");
+            }
+            if let Err(e) = ctx.stores.outboards.put_outboard(&ContentId(id), size, &ob) {
+                tracing::warn!("outboard store: {e}");
+            }
+        });
+    }
+
+    fn on_piece(&mut self, p: PeerId, ci: usize, k: u32, r: Result<Response, RequestError>) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.audio_in_flight -= 1;
+        }
+        let c = &self.contents[ci];
+        let release = |s: &mut Self| {
+            s.contents[ci].in_flight.remove(&k);
+        };
+        let resp = match r {
+            Ok(Response::Audio(a)) => a,
+            Ok(other) => {
+                release(self);
+                return self.drop_peer(p, format!("answer of another protocol: {other:?}"));
+            }
+            Err(e) => {
+                release(self);
+                return self.soft_failure(p, &e);
+            }
+        };
+        let ob = c.outboard.clone().expect("pieces are requested once the outboard is verified");
+        let id = c.id;
+        let kind = c.kind;
+        match (kind, resp) {
+            (ContentKind::Track(shape), AudioResponse::PieceAudio { first_frame, flac }) => {
+                if flac.0.len() as u64 > AUDIO_DATA_MAX {
+                    release(self);
+                    return self.drop_peer(p, "PieceAudio over 4 MiB".into());
+                }
+                let ctx = self.ctx.clone();
+                self.push(async move {
+                    let r = blocking(move || {
+                        let audio = PieceAudio { first_frame, flac: flac.0 };
+                        let bytes = ctx
+                            .stores
+                            .decoder
+                            .decode_piece(&shape, k, &audio)
+                            .map_err(|e| Verdict::Bad(e.to_string()))?;
+                        outboard::verify_piece(&shape.pcm_id.0, shape.s_len(), &ob, k, &bytes)
+                            .map_err(|e| Verdict::Bad(e.to_string()))?;
+                        let len = TrackPiece::new(&shape, k).map_or(0, |t| t.len());
+                        ctx.dstore
+                            .put_track_piece(&PcmId(id), k, &audio, len)
+                            .map_err(|e| Verdict::Store(e.to_string()))?;
+                        Ok(len)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(Verdict::Store(e)));
+                    Ev::Verified(p, ci, k, r)
+                });
+            }
+            (ContentKind::Blob(size), AudioResponse::PieceBlob { data }) => {
+                let ctx = self.ctx.clone();
+                self.push(async move {
+                    let r = blocking(move || {
+                        outboard::verify_piece(&id, size, &ob, k, &data.0).map_err(|e| Verdict::Bad(e.to_string()))?;
+                        ctx.dstore
+                            .put_blob_piece(&BlobHash(id), k, &data.0)
+                            .map_err(|e| Verdict::Store(e.to_string()))?;
+                        Ok(data.0.len() as u64)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(Verdict::Store(e)));
+                    Ev::Verified(p, ci, k, r)
+                });
+            }
+            (_, AudioResponse::Busy) => {
+                release(self);
+                self.busy(p);
+            }
+            (_, AudioResponse::NotFound) => {
+                release(self);
+                self.stats.lock().unwrap().peers.entry(p).or_default().not_found += 1;
+                let c = &self.contents[ci];
+                if let Some(h) = self.peers.get_mut(&p).and_then(|x| x.holdings.as_mut()) {
+                    h.clear(c, k);
+                }
+            }
+            (_, AudioResponse::Refused(r)) => {
+                release(self);
+                tracing::debug!(peer = %p, "piece refused: {r:?}");
+                if let Some(peer) = self.peers.get_mut(&p) {
+                    peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                }
+            }
+            (_, other) => {
+                release(self);
+                self.drop_peer(p, format!("unexpected answer to a piece request: {other:?}"));
+            }
+        }
+    }
+
+    fn on_verified(&mut self, p: PeerId, ci: usize, k: u32, r: Result<u64, Verdict>) {
+        let c = &mut self.contents[ci];
+        c.in_flight.remove(&k);
+        match r {
+            Ok(len) => {
+                if !c.done[k as usize] {
+                    c.done[k as usize] = true;
+                    c.n_done += 1;
+                }
+                let now = Instant::now();
+                let mut st = self.stats.lock().unwrap();
+                let ps = st.peers.entry(p).or_default();
+                ps.pieces += 1;
+                ps.bytes += len;
+                ps.first_piece.get_or_insert(now);
+                ps.last_piece = Some(now);
+                drop(st);
+                if let Some(v) = self.version() {
+                    // Peers that fetch from us learn of this peer through Have.
+                    self.ctx.pex.note_serving(v, p);
+                }
+            }
+            Err(Verdict::Bad(e)) => {
+                let why = format!("piece {k} of {}: {e}", hex8(&c.id));
+                self.drop_peer(p, why)
+            }
+            Err(Verdict::Store(e)) => {
+                self.failed = Some(format!("download store: {e}"));
+            }
+        }
+    }
+
+    fn on_whole(&mut self, p: PeerId, ci: usize, r: Result<Response, RequestError>) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.blob_in_flight -= 1;
+        }
+        let c = &self.contents[ci];
+        let (id, size) = (c.id, c.kind.size());
+        match r {
+            Ok(Response::Blob(BlobResponse::Blob { data })) => {
+                if data.0.len() as u64 > SMALL_BLOB_MAX {
+                    self.contents[ci].whole_in_flight = false;
+                    return self.drop_peer(p, "blob over 1 MiB".into());
+                }
+                let ctx = self.ctx.clone();
+                self.push(async move {
+                    let r = blocking(move || {
+                        if *blake3::hash(&data.0).as_bytes() != id {
+                            return Err(Verdict::Bad("blob does not match its hash".into()));
+                        }
+                        if data.0.len() as u64 != size {
+                            tracing::warn!("blob {} has {} bytes, the record says {size}", hex8(&id), data.0.len());
+                        }
+                        ctx.stores.blobs.put(&data.0).map_err(|e| Verdict::Store(e.to_string()))?;
+                        Ok(data.0.len() as u64)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(Verdict::Store(e)));
+                    Ev::WholeStored(p, ci, r)
+                });
+            }
+            Ok(Response::Blob(BlobResponse::Busy)) => {
+                self.contents[ci].whole_in_flight = false;
+                self.busy(p);
+            }
+            Ok(Response::Blob(BlobResponse::NotFound)) => {
+                self.contents[ci].whole_in_flight = false;
+                if let Some(h) = self.peers.get_mut(&p).and_then(|x| x.holdings.as_mut()) {
+                    h.blobs.remove(&id);
+                }
+            }
+            Ok(other) => {
+                self.contents[ci].whole_in_flight = false;
+                self.drop_peer(p, format!("unexpected answer to Get: {other:?}"));
+            }
+            Err(e) => {
+                self.contents[ci].whole_in_flight = false;
+                self.soft_failure(p, &e);
+            }
+        }
+    }
+
+    fn on_whole_stored(&mut self, p: PeerId, ci: usize, r: Result<u64, Verdict>) {
+        let c = &mut self.contents[ci];
+        c.whole_in_flight = false;
+        match r {
+            Ok(len) => {
+                c.done.iter_mut().for_each(|d| *d = true);
+                c.n_done = c.pieces;
+                let mut st = self.stats.lock().unwrap();
+                let ps = st.peers.entry(p).or_default();
+                ps.pieces += 1;
+                ps.bytes += len;
+            }
+            Err(Verdict::Bad(e)) => self.drop_peer(p, e),
+            Err(Verdict::Store(e)) => self.failed = Some(format!("blob store: {e}")),
+        }
+    }
+}
+
+impl Content {
+    fn load(dstore: &DownloadStore, id: [u8; 32], kind: ContentKind) -> szn_model::Result<Self> {
+        let size = kind.size();
+        let whole = matches!(kind, ContentKind::Blob(n) if n <= SMALL_BLOB_MAX);
+        let pieces = if whole { 1 } else { piece_count(size) };
+        let mut done = vec![false; pieces as usize];
+        let mut n_done = 0;
+        let mut outboard = None;
+        if !whole {
+            for k in dstore.verified(&id)? {
+                if (k as usize) < done.len() && !done[k as usize] {
+                    done[k as usize] = true;
+                    n_done += 1;
+                }
+            }
+            outboard = if outboard::blocks(size) == 1 {
+                // Data of 16 KiB or less has no outboard: pieces are checked against the hash.
+                Some(Arc::new(Vec::new()))
+            } else {
+                dstore.outboard(&id)?.filter(|ob| ob.len() as u64 == outboard::outboard_len(size)).map(Arc::new)
+            };
+        }
+        Ok(Self {
+            id,
+            kind,
+            pieces,
+            done,
+            n_done,
+            in_flight: HashSet::new(),
+            outboard,
+            ob_fetch: None,
+            whole,
+            whole_in_flight: false,
+        })
+    }
+}
+
+fn hex8(id: &[u8; 32]) -> String {
+    crate::feed::hex(&id[..8])
+}
+
+async fn recv_opt(rx: &mut Option<mpsc::UnboundedReceiver<PeerId>>) -> Option<PeerId> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Why a download did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum DownloadError {
+    /// Not enough free space (SPEC §10: 2 × the estimate + 1 GiB).
+    #[error("not enough free space: {needed} bytes needed, {free} free")]
+    NoSpace {
+        /// Bytes needed.
+        needed: u64,
+        /// Bytes free.
+        free: u64,
+    },
+    /// A store failed.
+    #[error("{0}")]
+    Store(#[from] szn_model::Error),
+    /// No such download.
+    #[error("no download {0}")]
+    Unknown(DownloadId),
+    /// The spec is refused: a track shape outside SPEC §5, or more pieces than the wire can number.
+    #[error("invalid download: {0}")]
+    Invalid(String),
+}

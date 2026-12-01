@@ -1,0 +1,54 @@
+[package]
+name = "szn-net-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: the main workspace excludes crates/*/fuzz.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+szn-net = { path = ".." }
+szn-model = { path = "../../szn-model", features = ["test-util"] }
+libp2p = { version = "=0.57.1", default-features = false }
+negentropy = "=0.5.3"
+blake3 = "=1.8.9"
+
+[[bin]]
+name = "wire_requests"
+path = "fuzz_targets/wire_requests.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_responses"
+path = "fuzz_targets/wire_responses.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "piece_audio"
+path = "fuzz_targets/piece_audio.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outboard"
+path = "fuzz_targets/outboard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "feed_reconcile"
+path = "fuzz_targets/feed_reconcile.rs"
+test = false
+doc = false
+bench = false

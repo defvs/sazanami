@@ -2,4 +2,25 @@
 //!
 //! The libp2p swarm, the SQLite-backed Kademlia record store and announce budget (SPEC §8), bootstrap, the peer
 //! protocols (§9) and the download scheduler. It works against the `szn-model` traits (`EntryStore`, `BlobStore`,
-//! `OutboardStore`, `PieceSource`, `PieceDecoder`).
+//! `OutboardStore`, `PieceSource`, `PieceDecoder`, `AnnounceSource`).
+
+#![warn(missing_docs)]
+
+pub mod announce;
+pub mod download;
+pub mod dstore;
+pub mod feed;
+pub mod keys;
+pub mod limits;
+pub mod node;
+pub mod outboard;
+pub mod pieces;
+pub mod records;
+pub mod serve;
+pub mod wire;
+
+pub use download::{DownloadError, DownloadStats, PeerStats};
+pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
+pub use keys::DhtKey;
+pub use node::{AnnounceStatus, FindError, Found, Node, NodeConfig, NodeError, PeerInfo, RequestError, Requester};
+pub use serve::{Request, Response, Stores};

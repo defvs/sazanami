@@ -18,8 +18,9 @@ In:
   path, ZIP shape, thumbnails; downloads rebuild the release as a folder or ZIP; optional curator corrections.
 - Import review: every file shown; paths, user names, e-mail addresses and URLs in logs and the tags snapshot
   highlighted; files can be dropped before signing.
-- Identity: root key (optional passphrase), device keys with neutral default labels, revocation with keep lists,
-  profile, follow links, bech32m keys and 80-bit fingerprints.
+- Identity: root key (optional passphrase, 24-word recovery phrase), device keys with neutral default labels,
+  revocation with keep lists, several identities per node, joining an identity without its root key, profile, follow
+  links, bech32m keys and 80-bit fingerprints.
 - Curators: trust/untrust/block/unblock, notes (preferred, bad_rip, metadata, same_release, comment), supersede,
   retract, priority order, album groups from strong links, ranking with reasons, feed quotas.
 - Library: shared/not-shared folders, scan, watch plus periodic rescan, caches, import of rip folders, ZIPs and store
@@ -111,7 +112,10 @@ Every third-party dependency is pinned to an exact version in the root `Cargo.to
 ## CLI (target)
 
 ```
-szn init [--passphrase]            create root key (to move offline) and this device's key
+szn init [--passphrase]            create root key (to move offline), its recovery phrase and this device's key
+szn init --recover                 restore a root key from its 24 words                       (Phase B2)
+szn identity join <key>            add an identity whose root key is elsewhere; prints the new device key (Phase B2)
+--as <identity>                    on commands that sign: act as another identity of this node (Phase B2)
 szn device add|revoke|list         (add and revoke need the root key file; revoke --keep <entries…>)
 szn daemon [--listen <addr>]       run the node
 szn ui                             print a one-time login link for the web UI
@@ -337,6 +341,28 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
+
+### Phase B2: identities (after Phase B merges)
+
+Command names above are a sketch; this phase settles them.
+
+- **Recovery phrase.** Every root key can be written down as 24 words (BIP-39 English list) and restored from them.
+  `szn init` shows the words once. Device and node keys need no backup: a lost device key is revoked and replaced
+  with the root key, and a lost node key is made again.
+- **Several identities per node.** One node holds a device key for each of its identities, in the same data folder
+  and on the same ports. Commands that sign take `--as <identity>`. Browsing, search, ranking and downloads use the
+  main identity's follows. The node announces every identity's feed, which shows they share a node (accepted). One
+  identity can still run on several nodes.
+- **Joining an identity without its root key** (group admins):
+  1. The founder creates the group identity and keeps its root key private.
+  2. An admin's node joins with the group's `szn1…` key. It makes a new device key for it and prints the public
+     `szd1…` key. The admin sends that key to the founder, and they check its fingerprint another way.
+  3. The founder adds that device key with the root key (`szn device add`). The admin's node picks it up at its next
+     sync and can then act for the group.
+
+  Removing an admin: the founder revokes that device key. The admin never held the root key, so they cannot come
+  back on their own.
+- DESIGN.md (Identity), SPEC.md (phrase encoding, data folder, API) and the CLI list above are updated with it.
 
 ### Phase C: real network
 

@@ -128,6 +128,21 @@ pub struct EntryMeta {
     pub small_blobs: Vec<BlobHash>,
 }
 
+/// [`EntryMeta`] read with the real decoder ([`crate::codec`]): bytes that fail the size or encoding check are an
+/// error; the signature and the validity rules are not checked.
+pub fn entry_meta(e: &SignedEntry) -> Result<EntryMeta> {
+    let env = crate::codec::decode_envelope(&e.entry_bytes).map_err(|err| crate::Error::Encoding(err.to_string()))?;
+    let entry = env.to_entry().ok();
+    Ok(EntryMeta {
+        author: env.author,
+        ts: env.ts,
+        key_entry: env.v == 1 && crate::validity::root_signed(&env.type_name),
+        device_signed: env.signer != env.author,
+        mentions: entry.as_ref().map(crate::refs::mentions).unwrap_or_default(),
+        small_blobs: entry.as_ref().map(crate::refs::small_blobs).unwrap_or_default(),
+    })
+}
+
 type MetaFn = dyn Fn(&SignedEntry) -> Result<EntryMeta> + Send + Sync;
 
 /// Entries in a map. `insert` stores whatever the meta function accepts (an error from it reads as an encoding

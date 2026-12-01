@@ -9,6 +9,8 @@
 pub mod audio;
 pub mod cbor;
 pub mod codec;
+#[cfg(any(test, feature = "test-util"))]
+pub mod conformance;
 pub mod draft;
 pub mod entry;
 pub mod error;
@@ -18,6 +20,7 @@ pub mod keys;
 #[cfg(any(test, feature = "test-util"))]
 pub mod mem;
 pub mod paths;
+pub mod refs;
 pub mod release;
 pub mod search;
 pub mod store;

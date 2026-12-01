@@ -64,6 +64,19 @@ const CACHE_SAVE: Duration = Duration::from_secs(300);
 /// Provide queries run at once; the rest of a step waits. Each query opens a Kademlia stream to each of the closest
 /// peers, and libp2p-kad drops inbound streams past 32 per connection, so a burst of thousands loses records.
 const PROVIDES_IN_FLIGHT: usize = 8;
+/// Events a connection queues for the swarm task before it stops reading the connection (libp2p's default is 7).
+/// The swarm task writes to SQLite, which can wait seconds on a busy disk; a connection that stopped reading meanwhile
+/// fails the remote's stream negotiations (10 s in libp2p), and a Kademlia `AddProvider` lost that way is not reported.
+const CONN_EVENT_BUFFER: usize = 64;
+
+/// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
+/// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
+fn disk_write<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
 
 /// How the node runs.
 #[derive(Clone, Debug)]
@@ -499,7 +512,10 @@ impl Task {
             }
             Command::AnnounceNow => self.start_announce(),
             Command::AnnouncePlan(plan) => self.on_plan(plan),
-            Command::WithStore(f) => f(self.kad().store_mut()),
+            Command::WithStore(f) => {
+                let store = self.kad().store_mut();
+                disk_write(|| f(store))
+            }
             Command::InboundDone { peer, chan, resp } => {
                 if let Some(n) = self.inbound.get_mut(&peer) {
                     *n = n.saturating_sub(1);
@@ -671,7 +687,8 @@ impl Task {
         match e {
             kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(record) } } => {
                 let ip = self.direct_ip(&record.provider);
-                match self.kad().store_mut().add_remote(&record, ip) {
+                let store = self.kad().store_mut();
+                match disk_write(|| store.add_remote(&record, ip)) {
                     Ok(outcome) => tracing::trace!("provider record from {}: {outcome:?}", record.provider),
                     Err(e) => tracing::warn!("record store: {e}"),
                 }
@@ -774,10 +791,14 @@ impl Task {
             self.provide_queue.retain(|k| !stop.contains(k));
         }
         self.provide_queue.extend(step.provide.iter().copied());
-        for k in &step.stop {
-            self.kad().stop_providing(&k.record_key());
-        }
-        if let Err(e) = Announcer::save(self.kad().store_mut().conn(), &step, now) {
+        let kad = self.kad();
+        let saved = disk_write(|| {
+            for k in &step.stop {
+                kad.stop_providing(&k.record_key());
+            }
+            Announcer::save(kad.store_mut().conn(), &step, now)
+        });
+        if let Err(e) = saved {
             tracing::warn!("saving announces: {e}");
         }
         // Started before the status is written, so that it never shows the step's keys provided with nothing in
@@ -796,7 +817,8 @@ impl Task {
         while self.providing.len() < PROVIDES_IN_FLIGHT
             && let Some(k) = self.provide_queue.pop_front()
         {
-            match self.kad().start_providing(k.record_key()) {
+            let kad = self.kad();
+            match disk_write(|| kad.start_providing(k.record_key())) {
                 Ok(id) => {
                     self.providing.insert(id);
                 }
@@ -814,7 +836,8 @@ impl Task {
         let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
         tracing::debug!("provide of {} reached no peer", crate::feed::hex(&k.0));
         let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
-        if let Err(e) = self.announcer.forget(conn, &k) {
+        let announcer = &mut self.announcer;
+        if let Err(e) = disk_write(|| announcer.forget(conn, &k)) {
             tracing::warn!("saving announces: {e}");
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
@@ -833,7 +856,7 @@ impl Task {
                 .collect()
         };
         let conn = self.kad().store_mut().conn();
-        let r = (|| -> rusqlite::Result<()> {
+        let r = disk_write(|| -> rusqlite::Result<()> {
             for (p, a) in &rows {
                 conn.execute(
                     "INSERT INTO peer_cache (peer, addrs, seen_ms) VALUES (?1, ?2, ?3)
@@ -846,7 +869,7 @@ impl Task {
                 [CACHE_KEEP as i64],
             )?;
             Ok(())
-        })();
+        });
         if let Err(e) = r {
             tracing::warn!("peer cache: {e}");
         }
@@ -955,7 +978,10 @@ fn build_swarm(
             })
         })
         .map_err(|e| err(&e))?
-        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .with_swarm_config(|c| {
+            c.with_idle_connection_timeout(Duration::from_secs(60))
+                .with_per_connection_event_buffer_size(CONN_EVENT_BUFFER)
+        })
         .build();
     Ok(swarm)
 }

@@ -1,0 +1,874 @@
+//! Entries: the SPEC §5 checks on insert, each entry's validity status, re-checks when something it depends on
+//! arrives (a `device` or `revoke` entry, a keep-list blob, a retract's target, the clock), the tables derived from
+//! valid entries, and the `EntryStore` trait.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use szn_model::codec::{DecodeError, decode_envelope, entry_id};
+use szn_model::entry::{Device, Entry, EntryBody, NoteTarget, Revoke, SignedEntry};
+use szn_model::hashes::version_tracks;
+use szn_model::keys::{signing_input, verify};
+use szn_model::store::{
+    EntryBundle, EntryState, EntryStore, FindKeys, FindPage, FindQuery, InsertOutcome, PendingReason, RejectReason,
+    SyncItem,
+};
+use szn_model::validity::{CLOCK_SLACK_MS, KeyState, TargetInfo, Verdict, evaluate};
+use szn_model::{BlobHash, EntryId, Error, PublicKey, Result, Signature, version_id};
+
+use crate::{Db, Inner, Store, b32, blobs, search, trust};
+
+/// Largest number of entries a `Find` page holds (SPEC §9).
+pub const FIND_LIMIT: u32 = 200;
+
+/// The validity status of an entry ID the store knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Valid and interpreted.
+    Valid,
+    /// Valid, stored and relayed, not interpreted (unknown `type`, other `v`, unknown note kind or target).
+    Uninterpreted,
+    /// Stored, not interpreted or relayed until the reason clears.
+    Pending(PendingReason),
+    /// Signed by a revoked device and in no keep list: invalid, bytes kept in case a later `revoke` lists it.
+    Revoked,
+    /// Invalid; only the ID and envelope are kept.
+    Invalid,
+    /// Refused by local policy ([`Store::refuse`]); only the ID and envelope are kept.
+    Refused,
+}
+
+const VALID: i64 = 0;
+const UNINTERPRETED: i64 = 1;
+const FUTURE: i64 = 2;
+const WAITING_KEEP_LIST: i64 = 3;
+const UNKNOWN_DEVICE: i64 = 4;
+const REVOKED: i64 = 5;
+const INVALID: i64 = 6;
+const REFUSED: i64 = 7;
+
+/// SQL condition: in the reconciliation set (SPEC §9).
+pub(crate) const IN_SYNC_SET: &str = "status IN (0, 1)";
+
+impl Status {
+    fn code(self) -> i64 {
+        match self {
+            Status::Valid => VALID,
+            Status::Uninterpreted => UNINTERPRETED,
+            Status::Pending(PendingReason::FromTheFuture) => FUTURE,
+            Status::Pending(PendingReason::WaitingForKeepList(_)) => WAITING_KEEP_LIST,
+            Status::Pending(_) => UNKNOWN_DEVICE,
+            Status::Revoked => REVOKED,
+            Status::Invalid => INVALID,
+            Status::Refused => REFUSED,
+        }
+    }
+
+    fn wait_blob(self) -> Option<BlobHash> {
+        match self {
+            Status::Pending(PendingReason::WaitingForKeepList(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn from_row(code: i64, wait: Option<Vec<u8>>) -> Result<Self> {
+        Ok(match code {
+            VALID => Status::Valid,
+            UNINTERPRETED => Status::Uninterpreted,
+            FUTURE => Status::Pending(PendingReason::FromTheFuture),
+            WAITING_KEEP_LIST => {
+                let b = wait.ok_or_else(|| Error::Backend("pending entry without its keep-list blob".into()))?;
+                Status::Pending(PendingReason::WaitingForKeepList(BlobHash(b32(&b)?)))
+            }
+            UNKNOWN_DEVICE => Status::Pending(PendingReason::UnknownDevice),
+            REVOKED => Status::Revoked,
+            INVALID => Status::Invalid,
+            REFUSED => Status::Refused,
+            c => return Err(Error::Backend(format!("unknown entry status {c}").into())),
+        })
+    }
+
+    /// Whether the entry's bytes are kept.
+    fn keeps_bytes(self) -> bool {
+        !matches!(self, Status::Invalid | Status::Refused)
+    }
+
+    /// Held in the sense of [`EntryState::Held`].
+    pub fn held(self) -> bool {
+        matches!(self, Status::Valid | Status::Uninterpreted | Status::Pending(_))
+    }
+
+    /// In the reconciliation set and relayed.
+    pub fn in_sync_set(self) -> bool {
+        matches!(self, Status::Valid | Status::Uninterpreted)
+    }
+}
+
+/// What the store knows of one entry ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryInfo {
+    /// The entry ID.
+    pub id: EntryId,
+    /// `author`.
+    pub author: PublicKey,
+    /// `signer`.
+    pub signer: PublicKey,
+    /// `ts`.
+    pub ts: u64,
+    /// `type`.
+    pub type_name: String,
+    /// `v`.
+    pub v: u64,
+    /// Validity.
+    pub status: Status,
+    /// Why invalid, revoked or refused.
+    pub reason: Option<String>,
+    /// When the node stored it (local clock, Unix ms).
+    pub received: u64,
+    /// The user acted on it (follow, download, import): it stays in the unknown-author cache.
+    pub kept: bool,
+}
+
+/// u64 to the i64 with the same bits, for SQLite.
+pub(crate) fn i(x: u64) -> i64 {
+    x as i64
+}
+
+/// The u64 stored by [`i`].
+pub(crate) fn u(x: i64) -> u64 {
+    x as u64
+}
+
+/// The key state of each author seen, rebuilt when it changes.
+pub(crate) type Keys = HashMap<PublicKey, KeyState>;
+
+/// Above this many cached key states the cache starts over.
+const KEYS_CACHE_MAX: usize = 4096;
+
+fn key_state<'a>(conn: &Connection, keys: &'a mut Keys, author: &PublicKey) -> Result<&'a KeyState> {
+    if !keys.contains_key(author) {
+        if keys.len() >= KEYS_CACHE_MAX {
+            keys.clear();
+        }
+        let mut ks = KeyState::new(*author);
+        let mut st = conn
+            .prepare_cached(
+                "SELECT id, bytes FROM entries
+                 WHERE author = ?1 AND status = 0 AND v = 1 AND type IN ('device', 'revoke') AND bytes IS NOT NULL",
+            )
+            .db()?;
+        let rows = st.query_map([author.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
+        for row in rows {
+            let (id, bytes) = row.db()?;
+            if let Ok(entry) = szn_model::decode_entry(&bytes) {
+                ks.add(EntryId(b32(&id)?), &entry);
+            }
+        }
+        for blob in ks.missing_keep_blobs() {
+            if let Some(data) = blobs::get_stored(conn, &blob)? {
+                ks.add_keep_blob(blob, &data);
+            }
+        }
+        keys.insert(*author, ks);
+    }
+    Ok(&keys[author])
+}
+
+/// The author and `type` of a held or recorded entry, for rule 7.
+fn target_info(conn: &Connection, id: &EntryId) -> Result<Option<(PublicKey, String)>> {
+    conn.prepare_cached("SELECT author, type FROM entries WHERE id = ?1")
+        .db()?
+        .query_row([id.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))
+        .optional()
+        .db()?
+        .map(|(a, t)| Ok((PublicKey(b32(&a)?), t)))
+        .transpose()
+}
+
+fn verdict(
+    conn: &Connection,
+    keys: &mut Keys,
+    entry: &Entry,
+    id: &EntryId,
+    now: u64,
+) -> Result<(Status, Option<String>)> {
+    let target = match &entry.body {
+        EntryBody::Retract(r) => target_info(conn, &r.entry)?,
+        _ => None,
+    };
+    let ks = key_state(conn, keys, &entry.author)?;
+    let t = target.as_ref().map(|(author, type_name)| TargetInfo { author: *author, type_name });
+    Ok(match evaluate(entry, id, ks, t, now) {
+        Verdict::Valid => (Status::Valid, None),
+        Verdict::Uninterpreted => (Status::Uninterpreted, None),
+        Verdict::Pending(r) => (Status::Pending(r), None),
+        Verdict::Revoked => (Status::Revoked, Some("signed by a revoked device key".into())),
+        Verdict::Invalid(reason) => (Status::Invalid, Some(reason)),
+    })
+}
+
+fn outcome(status: Status, reason: Option<String>) -> InsertOutcome {
+    match status {
+        Status::Valid | Status::Uninterpreted => InsertOutcome::Stored,
+        Status::Pending(r) => InsertOutcome::Pending(r),
+        Status::Revoked | Status::Invalid | Status::Refused => InsertOutcome::Invalid(reason.unwrap_or_default()),
+    }
+}
+
+/// The checks before an entry is decoded (SPEC §5 rule 1, in order: size, encoding, signature).
+fn check_envelope(e: &SignedEntry) -> std::result::Result<szn_model::Envelope, RejectReason> {
+    let env = decode_envelope(&e.entry_bytes).map_err(|err| match err {
+        DecodeError::TooLarge => RejectReason::TooLarge,
+        _ => RejectReason::Encoding,
+    })?;
+    if !verify(&env.signer, &signing_input(&e.entry_bytes), &e.sig) {
+        return Err(RejectReason::Signature);
+    }
+    Ok(env)
+}
+
+struct NewRow<'a> {
+    id: &'a EntryId,
+    env: &'a szn_model::Envelope,
+    signed: &'a SignedEntry,
+    status: Status,
+    reason: Option<&'a str>,
+    now: u64,
+}
+
+fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
+    let keep = row.status.keeps_bytes();
+    conn.prepare_cached(
+        "INSERT INTO entries (id, author, signer, ts, type, v, bytes, sig, status, wait_blob, reason, received, last_used)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+    )
+    .db()?
+    .execute(params![
+        row.id.0,
+        row.env.author.0,
+        row.env.signer.0,
+        i(row.env.ts),
+        row.env.type_name,
+        i(row.env.v),
+        keep.then_some(&row.signed.entry_bytes),
+        keep.then_some(row.signed.sig.0.as_slice()),
+        row.status.code(),
+        row.status.wait_blob().map(|b| b.0),
+        row.reason,
+        i(row.now),
+    ])
+    .db()?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn insert_in(
+    conn: &Connection,
+    keys: &mut Keys,
+    e: &SignedEntry,
+    id: &EntryId,
+    env: &szn_model::Envelope,
+    now: u64,
+) -> Result<InsertOutcome> {
+    let entry = match env.to_entry() {
+        Ok(entry) => entry,
+        Err(err) => {
+            let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now };
+            insert_row(conn, row)?;
+            return Ok(InsertOutcome::Invalid(err.0));
+        }
+    };
+    let (status, reason) = verdict(conn, keys, &entry, id, now)?;
+    let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now })?;
+    changed(conn, keys, rowid, id, &entry, None, status, now)?;
+    // Retracts that arrived before their target are checked again now (rule 7).
+    let retracts: Vec<i64> = conn
+        .prepare_cached("SELECT entry FROM retracts WHERE target = ?1")
+        .db()?
+        .query_map([id.0], |r| r.get(0))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    for r in retracts {
+        reevaluate(conn, keys, r, now)?;
+    }
+    Ok(outcome(status, reason))
+}
+
+/// Updates the derived tables after an entry's status went from `old` to `new`, and re-checks the entries that
+/// depend on it.
+#[allow(clippy::too_many_arguments)]
+fn changed(
+    conn: &Connection,
+    keys: &mut Keys,
+    rowid: i64,
+    id: &EntryId,
+    entry: &Entry,
+    old: Option<Status>,
+    new: Status,
+    now: u64,
+) -> Result<()> {
+    let was = old == Some(Status::Valid);
+    let is = new == Status::Valid;
+    if was == is {
+        return Ok(());
+    }
+    if was {
+        underive(conn, rowid)?;
+    } else {
+        derive(conn, rowid, id, entry)?;
+    }
+    match &entry.body {
+        // A new device key can only make entries valid: re-check those waiting for it.
+        EntryBody::Device(Device { key, .. }) => {
+            keys.remove(&entry.author);
+            recheck(conn, keys, &entry.author, key, &[UNKNOWN_DEVICE], now)
+        }
+        EntryBody::Revoke(Revoke { key, .. }) => {
+            keys.remove(&entry.author);
+            recheck(conn, keys, &entry.author, key, &[VALID, UNINTERPRETED, FUTURE, WAITING_KEEP_LIST, REVOKED], now)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Re-checks the entries of `author` signed by `device` whose status is one of `statuses`.
+fn recheck(
+    conn: &Connection,
+    keys: &mut Keys,
+    author: &PublicKey,
+    device: &PublicKey,
+    statuses: &[i64],
+    now: u64,
+) -> Result<()> {
+    let list = statuses.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
+    let rows: Vec<i64> = conn
+        .prepare(&format!(
+            "SELECT rowid FROM entries WHERE author = ?1 AND signer = ?2 AND bytes IS NOT NULL AND status IN ({list})"
+        ))
+        .db()?
+        .query_map(params![author.0, device.0], |r| r.get(0))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    for rowid in rows {
+        reevaluate(conn, keys, rowid, now)?;
+    }
+    Ok(())
+}
+
+/// Checks one stored entry again and records a changed status.
+fn reevaluate(conn: &Connection, keys: &mut Keys, rowid: i64, now: u64) -> Result<()> {
+    let row = conn
+        .prepare_cached("SELECT id, bytes, status, wait_blob FROM entries WHERE rowid = ?1")
+        .db()?
+        .query_row([rowid], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, i64>(2)?, r.get(3)?))
+        })
+        .optional()
+        .db()?;
+    let Some((id, Some(bytes), code, wait)) = row else { return Ok(()) };
+    let id = EntryId(b32(&id)?);
+    let old = Status::from_row(code, wait)?;
+    let Ok(entry) = szn_model::decode_entry(&bytes) else { return Ok(()) };
+    let (new, reason) = verdict(conn, keys, &entry, &id, now)?;
+    if new == old {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "UPDATE entries SET status = ?2, wait_blob = ?3, reason = ?4,
+             bytes = CASE WHEN ?5 THEN bytes END, sig = CASE WHEN ?5 THEN sig END
+         WHERE rowid = ?1",
+    )
+    .db()?
+    .execute(params![rowid, new.code(), new.wait_blob().map(|b| b.0), reason, new.keeps_bytes()])
+    .db()?;
+    changed(conn, keys, rowid, &id, &entry, Some(old), new, now)
+}
+
+/// Re-checks the entries a newly stored keep-list blob may make valid.
+pub(crate) fn blob_added(conn: &Connection, keys: &mut Keys, hash: &BlobHash, now: u64) -> Result<()> {
+    let revokes: Vec<(Vec<u8>, Vec<u8>)> = conn
+        .prepare_cached("SELECT author, device FROM keep_blobs WHERE blob = ?1")
+        .db()?
+        .query_map([hash.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    for (author, device) in revokes {
+        let author = PublicKey(b32(&author)?);
+        keys.remove(&author);
+        recheck(conn, keys, &author, &PublicKey(b32(&device)?), &[WAITING_KEEP_LIST, REVOKED], now)?;
+    }
+    Ok(())
+}
+
+/// Entries whose `ts` the clock has reached are checked again (SPEC §5 Clocks).
+pub(crate) fn promote_due(conn: &Connection, keys: &mut Keys, now: u64) -> Result<()> {
+    let due: Vec<i64> = conn
+        .prepare_cached("SELECT rowid FROM entries WHERE status = 2 AND ts >= 0 AND ts <= ?1")
+        .db()?
+        .query_map([i(now.saturating_add(CLOCK_SLACK_MS).min(i64::MAX as u64))], |r| r.get(0))
+        .db()?
+        .collect::<rusqlite::Result<_>>()
+        .db()?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().db()?;
+    for rowid in due {
+        reevaluate(&tx, keys, rowid, now)?;
+    }
+    tx.commit().db()
+}
+
+fn target_parts(t: &NoteTarget) -> (i64, [u8; 32]) {
+    match t {
+        NoteTarget::Entry(x) => (0, x.0),
+        NoteTarget::Version(x) => (1, x.0),
+        NoteTarget::Track(x) => (2, x.0),
+        NoteTarget::Toc(x) => (3, x.0),
+    }
+}
+
+/// Fills the derived tables for a valid entry.
+fn derive(conn: &Connection, rowid: i64, id: &EntryId, entry: &Entry) -> Result<()> {
+    let mut st = conn.prepare_cached("INSERT OR IGNORE INTO mentions (key, entry) VALUES (?1, ?2)").db()?;
+    for m in szn_model::refs::mentions(entry) {
+        st.execute(params![m, rowid]).db()?;
+    }
+    let mut st = conn.prepare_cached("INSERT OR IGNORE INTO small_blobs (entry, blob) VALUES (?1, ?2)").db()?;
+    for b in szn_model::refs::small_blobs(entry) {
+        st.execute(params![rowid, b.0]).db()?;
+    }
+    let author = entry.author.0;
+    let register = |kind: i64, key: Option<&PublicKey>, on: bool| -> Result<()> {
+        conn.prepare_cached(
+            "INSERT INTO registers (entry, author, kind, key, on_, ts, id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .db()?
+        .execute(params![rowid, author, kind, key.map(|k| k.0), on, i(entry.ts), id.0])
+        .db()?;
+        Ok(())
+    };
+    match &entry.body {
+        EntryBody::Release(r) => {
+            let ids = r.ids.as_ref();
+            conn.prepare_cached(
+                "INSERT INTO records (entry, version, kind, title, artist, mb_release, vgmdb, supersedes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .db()?
+            .execute(params![
+                rowid,
+                version_id(r).0,
+                r.kind.name(),
+                r.title,
+                r.artist,
+                ids.and_then(|i| i.mb_release.as_deref()),
+                ids.and_then(|i| i.vgmdb.as_deref()),
+                r.supersedes.map(|s| s.0),
+            ])
+            .db()?;
+            let mut st = conn.prepare_cached("INSERT INTO record_tocs (entry, disc, toc) VALUES (?1, ?2, ?3)").db()?;
+            for d in &r.discs {
+                if let Some(toc) = d.cd.as_ref().and_then(|cd| cd.toc_id()) {
+                    st.execute(params![rowid, d.n, toc.0]).db()?;
+                }
+            }
+            let mut st =
+                conn.prepare_cached("INSERT OR IGNORE INTO record_tracks (pcm_id, entry) VALUES (?1, ?2)").db()?;
+            for p in version_tracks(r) {
+                st.execute(params![p.0, rowid]).db()?;
+            }
+            conn.prepare_cached("INSERT INTO search (rowid, norm) VALUES (?1, ?2)")
+                .db()?
+                .execute(params![rowid, search::index_text(r)])
+                .db()?;
+        }
+        EntryBody::Trust(t) => register(0, Some(&t.key), true)?,
+        EntryBody::Untrust(k) => register(0, Some(&k.key), false)?,
+        EntryBody::Block(b) => register(1, Some(&b.key), true)?,
+        EntryBody::Unblock(k) => register(1, Some(&k.key), false)?,
+        EntryBody::Profile(_) => register(2, None, true)?,
+        EntryBody::Note(n) => {
+            let (tk, t) = target_parts(&n.target);
+            let other = n.other.as_ref().map(target_parts);
+            conn.prepare_cached(
+                "INSERT INTO notes (entry, author, kind, target_kind, target, other_kind, other, ts, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .db()?
+            .execute(params![
+                rowid,
+                author,
+                n.kind.name(),
+                tk,
+                t,
+                other.map(|o| o.0),
+                other.map(|o| o.1),
+                i(entry.ts),
+                id.0
+            ])
+            .db()?;
+        }
+        EntryBody::Retract(r) => {
+            conn.prepare_cached("INSERT INTO retracts (entry, target) VALUES (?1, ?2)")
+                .db()?
+                .execute(params![rowid, r.entry.0])
+                .db()?;
+        }
+        EntryBody::Revoke(Revoke { key, keep_blob: Some(b), .. }) => {
+            conn.prepare_cached("INSERT INTO keep_blobs (entry, blob, author, device) VALUES (?1, ?2, ?3, ?4)")
+                .db()?
+                .execute(params![rowid, b.0, author, key.0])
+                .db()?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Empties the derived tables of an entry that is no longer valid (or is deleted).
+pub(crate) fn underive(conn: &Connection, rowid: i64) -> Result<()> {
+    for table in [
+        "mentions",
+        "small_blobs",
+        "records",
+        "record_tocs",
+        "record_tracks",
+        "registers",
+        "notes",
+        "retracts",
+        "keep_blobs",
+    ] {
+        conn.prepare_cached(&format!("DELETE FROM {table} WHERE entry = ?1")).db()?.execute([rowid]).db()?;
+    }
+    conn.prepare_cached("DELETE FROM search WHERE rowid = ?1").db()?.execute([rowid]).db()?;
+    Ok(())
+}
+
+fn signed(bytes: Vec<u8>, sig: Vec<u8>) -> Result<SignedEntry> {
+    let sig: [u8; 64] = sig.try_into().map_err(|_| Error::Backend("stored signature of the wrong length".into()))?;
+    Ok(SignedEntry { entry_bytes: bytes, sig: Signature(sig) })
+}
+
+/// The held entries among `ids` that are in the reconciliation set, with the key entries and small blobs that travel
+/// with them (SPEC §5, §9).
+pub(crate) fn bundle_of(conn: &Connection, ids: impl IntoIterator<Item = EntryId>) -> Result<EntryBundle> {
+    let mut bundle = EntryBundle::default();
+    let mut rowids = Vec::new();
+    let mut authors: Vec<[u8; 32]> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut st = conn
+        .prepare_cached(&format!(
+            "SELECT rowid, bytes, sig, author, signer FROM entries WHERE id = ?1 AND {IN_SYNC_SET} AND bytes IS NOT NULL"
+        ))
+        .db()?;
+    for id in ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        let row = st
+            .query_row([id.0], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })
+            .optional()
+            .db()?;
+        if let Some((rowid, bytes, sig, author, signer)) = row {
+            bundle.entries.push(signed(bytes, sig)?);
+            rowids.push(rowid);
+            let author = b32(&author)?;
+            if signer != author && !authors.contains(&author) {
+                authors.push(author);
+            }
+        }
+    }
+    let mut st = conn
+        .prepare_cached(
+            "SELECT rowid, bytes, sig FROM entries
+             WHERE author = ?1 AND status = 0 AND v = 1 AND type IN ('device', 'revoke') AND bytes IS NOT NULL
+             ORDER BY ts, id",
+        )
+        .db()?;
+    for a in &authors {
+        let rows = st.query_map([a], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?))).db()?;
+        for row in rows {
+            let (rowid, bytes, sig) = row.db()?;
+            bundle.key_entries.push(signed(bytes, sig)?);
+            rowids.push(rowid);
+        }
+    }
+    let mut st = conn.prepare_cached("SELECT blob FROM small_blobs WHERE entry = ?1 ORDER BY blob").db()?;
+    let mut seen = HashSet::new();
+    for rowid in rowids {
+        let list: Vec<Vec<u8>> = st.query_map([rowid], |r| r.get(0)).db()?.collect::<rusqlite::Result<_>>().db()?;
+        for b in list {
+            let b = BlobHash(b32(&b)?);
+            if seen.insert(b) && blobs::held(conn, &b)? {
+                bundle.blobs.push(b);
+            }
+        }
+    }
+    Ok(bundle)
+}
+
+fn decode_cursor(c: &[u8]) -> Result<(u8, [u8; 32])> {
+    match c {
+        [rank, id @ ..] if id.len() == 32 => Ok((*rank, b32(id)?)),
+        _ => Err(Error::Encoding("bad Find cursor".into())),
+    }
+}
+
+fn encode_cursor((rank, id): (u8, [u8; 32])) -> Vec<u8> {
+    let mut c = vec![rank];
+    c.extend_from_slice(&id);
+    c
+}
+
+impl Store {
+    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>) -> Result<InsertOutcome> {
+        let id = entry_id(&e.entry_bytes);
+        let now = self.now();
+        let mut g = self.lock();
+        let Inner { conn, keys } = &mut *g;
+        let known: Option<i64> = conn
+            .prepare_cached("SELECT 1 FROM entries WHERE id = ?1")
+            .db()?
+            .query_row([id.0], |r| r.get(0))
+            .optional()
+            .db()?;
+        if known.is_some() {
+            return Ok(InsertOutcome::Known);
+        }
+        let env = match check_envelope(e) {
+            Ok(env) => env,
+            Err(reason) => return Ok(InsertOutcome::Rejected(reason)),
+        };
+        let tx = conn.unchecked_transaction().db()?;
+        let res = match refuse {
+            Some(reason) => {
+                let row = NewRow { id: &id, env: &env, signed: e, status: Status::Refused, reason: Some(reason), now };
+                insert_row(&tx, row).map(|_| InsertOutcome::Invalid(reason.to_string()))
+            }
+            None => insert_in(&tx, keys, e, &id, &env, now),
+        };
+        match res {
+            Ok(out) => {
+                tx.commit().db()?;
+                Ok(out)
+            }
+            Err(err) => {
+                keys.clear();
+                Err(err)
+            }
+        }
+    }
+
+    /// Records an entry as refused by local policy (for example its author is blocked) without storing it: its ID
+    /// reads as [`EntryState::Invalid`], so it is not fetched again until [`Store::forget_refused`] clears the
+    /// author's refusals. The size, encoding and signature checks run first, as for [`EntryStore::insert`].
+    pub fn refuse(&self, e: &SignedEntry, reason: &str) -> Result<InsertOutcome> {
+        self.insert_checked(e, Some(reason))
+    }
+
+    /// Forgets the refused entry IDs of an author (after an unblock, or a raised quota), so they can be fetched again.
+    pub fn forget_refused(&self, author: &PublicKey) -> Result<usize> {
+        let g = self.lock();
+        g.conn.execute("DELETE FROM entries WHERE author = ?1 AND status = ?2", params![author.0, REFUSED]).db()
+    }
+
+    /// Several entries in one transaction, `device` and `revoke` entries first (as a response's entries go in).
+    pub fn insert_all(&self, entries: &[SignedEntry]) -> Result<Vec<InsertOutcome>> {
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        let root = |e: &SignedEntry| {
+            decode_envelope(&e.entry_bytes)
+                .is_ok_and(|env| env.v == 1 && szn_model::validity::root_signed(&env.type_name))
+        };
+        order.sort_by_key(|&n| !root(&entries[n]));
+        let mut out = vec![InsertOutcome::Known; entries.len()];
+        for n in order {
+            out[n] = self.insert_checked(&entries[n], None)?;
+        }
+        Ok(out)
+    }
+
+    /// What the store knows of an entry ID.
+    pub fn entry_info(&self, id: &EntryId) -> Result<Option<EntryInfo>> {
+        let g = self.lock();
+        let row = g
+            .conn
+            .query_row(
+                "SELECT author, signer, ts, type, v, status, wait_blob, reason, received, kept FROM entries WHERE id = ?1",
+                [id.0],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, i64>(8)?,
+                        r.get::<_, bool>(9)?,
+                    ))
+                },
+            )
+            .optional()
+            .db()?;
+        row.map(|(author, signer, ts, type_name, v, status, wait, reason, received, kept)| {
+            Ok(EntryInfo {
+                id: *id,
+                author: PublicKey(b32(&author)?),
+                signer: PublicKey(b32(&signer)?),
+                ts: u(ts),
+                type_name,
+                v: u(v),
+                status: Status::from_row(status, wait)?,
+                reason,
+                received: u(received),
+                kept,
+            })
+        })
+        .transpose()
+    }
+
+    /// The decoded entry, when held (in any status that keeps the bytes).
+    pub fn entry(&self, id: &EntryId) -> Result<Option<Entry>> {
+        let g = self.lock();
+        let bytes: Option<Option<Vec<u8>>> =
+            g.conn.query_row("SELECT bytes FROM entries WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
+        bytes.flatten().map(|b| szn_model::decode_entry(&b).map_err(|e| Error::Encoding(e.to_string()))).transpose()
+    }
+
+    /// Runs the clock rule for entries that were from the future (also done by every view).
+    pub fn refresh(&self) -> Result<()> {
+        let now = self.now();
+        let mut g = self.lock();
+        let Inner { conn, keys } = &mut *g;
+        promote_due(conn, keys, now)
+    }
+
+    /// The lock, after the clock rule ran.
+    pub(crate) fn fresh(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+        let now = self.now();
+        let mut g = self.lock();
+        let Inner { conn, keys } = &mut *g;
+        if let Err(e) = promote_due(conn, keys, now) {
+            keys.clear();
+            return Err(e);
+        }
+        Ok(g)
+    }
+}
+
+impl EntryStore for Store {
+    fn state(&self, id: &EntryId) -> Result<EntryState> {
+        let g = self.lock();
+        let row: Option<(i64, Option<Vec<u8>>)> = g
+            .conn
+            .prepare_cached("SELECT status, wait_blob FROM entries WHERE id = ?1")
+            .db()?
+            .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .db()?;
+        Ok(match row {
+            None => EntryState::Unknown,
+            Some((code, wait)) => {
+                if Status::from_row(code, wait)?.held() {
+                    EntryState::Held
+                } else {
+                    EntryState::Invalid
+                }
+            }
+        })
+    }
+
+    /// Held entries in any status that is not invalid: valid, uninterpreted or pending. What to send peers comes from
+    /// [`EntryStore::bundle`], which leaves pending entries out.
+    fn get(&self, id: &EntryId) -> Result<Option<SignedEntry>> {
+        let g = self.lock();
+        let row: Option<(Vec<u8>, Vec<u8>)> = g
+            .conn
+            .prepare_cached("SELECT bytes, sig FROM entries WHERE id = ?1 AND status IN (0, 1, 2, 3, 4)")
+            .db()?
+            .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .db()?;
+        row.map(|(b, s)| signed(b, s)).transpose()
+    }
+
+    fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
+        self.insert_checked(entry, None)
+    }
+
+    fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
+        let g = self.fresh()?;
+        let mut st =
+            g.conn.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
+        let mut items = Vec::new();
+        for a in authors.iter().collect::<HashSet<_>>() {
+            let rows = st.query_map([a.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
+            for row in rows {
+                let (ts, id) = row.db()?;
+                items.push(SyncItem { ts: u(ts), id: EntryId(b32(&id)?) });
+            }
+        }
+        items.sort();
+        Ok(items)
+    }
+
+    fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
+        let g = self.fresh()?;
+        bundle_of(&g.conn, ids.iter().copied())
+    }
+
+    /// Matches in the order `authors_first`, then the user's trusted authors (SPEC §6), then others, each by entry
+    /// ID. The cursor is the rank and ID of the last entry returned (33 bytes). At most [`FIND_LIMIT`] per page.
+    fn find(&self, query: &FindQuery) -> Result<FindPage> {
+        let g = self.fresh()?;
+        let conn = &g.conn;
+        let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+        let trust = trust::sets(conn)?;
+        let keys: Vec<[u8; 32]> = match &query.keys {
+            FindKeys::Tracks(ids) => ids.iter().map(|i| i.0).collect(),
+            FindKeys::Tocs(ids) => ids.iter().map(|i| i.0).collect(),
+        };
+        let mut st = conn
+            .prepare_cached(
+                "SELECT e.id, e.author FROM mentions m JOIN entries e ON e.rowid = m.entry
+                 WHERE m.key = ?1 AND e.status = 0",
+            )
+            .db()?;
+        let mut matches: HashMap<[u8; 32], u8> = HashMap::new();
+        for k in keys.iter().collect::<HashSet<_>>() {
+            let rows = st.query_map([k], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
+            for row in rows {
+                let (id, author) = row.db()?;
+                let author = PublicKey(b32(&author)?);
+                let rank = if query.authors_first.contains(&author) {
+                    0
+                } else if trust.is_trusted(&author) {
+                    1
+                } else {
+                    2
+                };
+                matches.insert(b32(&id)?, rank);
+            }
+        }
+        let mut list: Vec<(u8, [u8; 32])> = matches.into_iter().map(|(id, rank)| (rank, id)).collect();
+        list.sort();
+        list.retain(|x| after.is_none_or(|c| *x > c));
+        let limit = query.limit.min(FIND_LIMIT) as usize;
+        let page = &list[..limit.min(list.len())];
+        let cursor = (list.len() > page.len() && !page.is_empty()).then(|| encode_cursor(page[page.len() - 1]));
+        Ok(FindPage { bundle: bundle_of(conn, page.iter().map(|(_, id)| EntryId(*id)))?, cursor })
+    }
+}

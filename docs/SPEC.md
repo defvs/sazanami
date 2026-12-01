@@ -61,12 +61,20 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   listed (enhanced and mixed-mode CDs).
 - `toc_id = BLAKE3("SZT1" || u8 track_count || for each track: u8 n, u32 LE lba, u8 audio || u32 LE leadout)`.
 - Derived IDs (for lookups only): MusicBrainz DiscID, AccurateRip disc IDs (id1, id2, CDDB ID), CTDB TOC string.
-  **(verify)** against MusicBrainz and AccurateRip reference code, with data tracks first and last.
+  AccurateRip's id1 is the sum of the audio tracks' LBAs plus the lead-out; id2 the sum of `max(lba, 1) × k` over the
+  audio tracks (k = 1, 2, …) plus `max(leadout, 1) × (audio tracks + 1)`; the CDDB ID is CUETools'
+  `CalculateCDDBId`, over every track, data tracks included. The lead-out is the disc's (after a final data track).
+  Verified: equal to the DiscID XLD prints in 6/6 OPS fixture logs (one with track 1 at LBA 35), and the dBAR files
+  of 3 sample discs on accuraterip.com carry the same id1, id2 and CDDB ID (all-audio discs). MusicBrainz DiscID
+  and CTDB TOC string, and all IDs on discs with data tracks first or last, **(verify)**.
 - **First and last audio track**: the lowest- and highest-numbered audio tracks of the TOC. On a mixed-mode CD (track
   1 is data) the first audio track is track 2.
 - **Track boundaries**: track n spans from its index 01 to the index 01 of the next TOC entry (gaps appended to the
   previous track). The last audio track ends at the lead-out, or, when a data track follows, at that track's LBA
-  minus 11400 **(verify)**.
+  minus 11400 (verified: EAC's TOC table ends it exactly 11400 sectors before the data track in both enhanced-CD
+  logs of the OPS fixtures, and CUETools' log parser uses the same gap, 152 × 75). A log's TOC table does not mark
+  data tracks: a last track that starts exactly 11400 sectors after the previous track's end is a data track; others
+  are known only from a cue sheet (`TRACK nn MODE1/2352` and the like).
 - **Track 0 (HTOA)**: the audio between LBA 0 and track 1's index 01, when track 1 is an audio track and its index 01
   is above 0. Track 0 is not in the TOC.
 - **crc32**: CRC-32 (IEEE 802.3, as zlib `crc32`) over the track's sample bytes (`S` without its header). Equals EAC
@@ -529,7 +537,12 @@ At import, and for fallback names, each name (one component) is mapped to meet t
 7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again;
 8. a name that is empty after these steps (`...`, or only control characters) becomes `_`.
 
-A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
+A ZIP member name that is absolute (a leading `/` or `\`, or a drive letter such as `C:`) or contains a `..`
+component is refused, and the importer says so; in member names `\` separates components like `/`. Names without the
+UTF-8 flag (bit 11) are decoded with one encoding for the whole archive: ASCII when they all are, else UTF-8 when
+they all are valid UTF-8, else Shift_JIS (CP932) when it decodes them all and they hold a double-byte character,
+else the detected GBK, Big5, EUC-KR or EUC-JP when it decodes them all, else CP437. The member is read by its raw
+name.
 
 ### Local API
 
@@ -609,9 +622,9 @@ spec in the same commit. Each file has a `description` of its fields.
 | `version.json` | `version_id` and the hashed bytes for a 2-disc record with a track 0 (left out), and for the same tracks on one disc |
 | `entries.json` | the three test keys; every entry type (`device` with and without label, `profile`, `release` cd and digital, `trust`, `untrust`, `block`, `unblock`, `note` metadata and same_release, `retract`, `revoke` with `keep` and with `keep_blob`): diagnostic notation, `entry_bytes`, `entry_id`, the signature and the wire array; the blobs they name (log, cue, playlist, pictures, thumb, tags snapshot, keep list) |
 | `cbor_reject.json` | 21 encodings receivers must reject (unsorted keys, also nested; duplicate key; indefinite map, array, text and bytes; non-shortest integer and length; tag; half and double floats; `null`; `undefined`; other simple value; integer and byte-string keys; invalid UTF-8; trailing bytes; truncated; depth 17), each validly signed; 3 the check must pass (base entry, unknown key, depth 16) |
-| `keys.json` | seed, public key, `szn`/`szd` text and both fingerprints for RFC 8032 test keys 1–3; 12 strings a decoder must reject, with the reason |
+| `keys.json` | seed, public key, `szn`/`szd` text and both fingerprints for RFC 8032 test keys 1–3; 2 keys in all upper case a decoder accepts; 12 strings a decoder must reject, with the reason |
 | `dht.json` | each DHT key in §8 for fixed IDs |
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
 | `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide (equal, or one a folder of another) and sets that do not; records' track and file paths, per disc with its layout, valid together or not (§5) |
-| `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash and long vowel forms, case folding and whitespace |
+| `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash, long vowel and dash forms (U+2014 and U+2212 folded, `-` kept), case folding and whitespace |

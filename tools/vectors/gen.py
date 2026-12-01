@@ -294,6 +294,11 @@ def gen_keys():
         ("no separator", good.replace("1", "", 1), "szn"),
         ("empty", "", "szn"),
     ]
+    accepted = []
+    for name, s, hrp, k in [("identity key in upper case", valid[0]["szn"].upper(), "szn", KEYS[0]),
+                            ("device key in upper case", valid[1]["szd"].upper(), "szd", KEYS[1])]:
+        assert bech32m.decode_key(s, hrp) == k.pub
+        accepted.append({"name": name, "text": s, "expected_hrp": hrp, "public": k.pub.hex()})
     inv = []
     for name, s, hrp in invalid:
         try:
@@ -304,10 +309,12 @@ def gen_keys():
     return {
         "description": "Key text (SPEC §1): bech32m of the 32-byte ed25519 public key, HRP szn (identity) or szd "
                        "(device). The fingerprint is the 16 data characters after `szn1` (`szd1` for devices). "
-                       "`invalid` strings must be rejected by a decoder expecting `expected_hrp`.",
+                       "`accepted` strings (all upper case, as BIP-350 allows) decode to `public`; `invalid` strings must be "
+                       "rejected by a decoder expecting `expected_hrp`.",
         "spec": "§1",
         "generator": GENERATOR,
         "valid": valid,
+        "accepted": accepted,
         "invalid": inv,
     }
 
@@ -728,7 +735,7 @@ def gen_normalise():
         "あいうえお", "ｱｲｳｴｵ", "ｶﾞｷﾞｸﾞ", "ﾎﾟｯﾌﾟ", "１２３ＡＢＣ", "Ｔｏｕｈｏｕ　Ｐｒｏｊｅｃｔ",
         "東方〜幻想郷", "東方～幻想郷", "a⁓b", "a~b", "ゲーム", "ｹﾞｰﾑ", "ゲ―ム", "ゲ‐ム",
         "  Hello   World  ", "a\tb\nc", "Straße", "ΣΊΣΥΦΟΣ", "ゔゕゖ", "Ⅷ", "㈱テスト", "Ǆ", "",
-        "東方Project ～ 幻想郷", "ＴＥＳＴ－０００１",
+        "東方Project ～ 幻想郷", "ＴＥＳＴ－０００１", "ゲ\u2014ム", "TEST\u22120001", "a-b",
     ]
     return {
         "description": "Search normalisation (SPEC §11): input and output. Whitespace is Unicode White_Space.",

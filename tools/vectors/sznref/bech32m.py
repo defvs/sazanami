@@ -62,10 +62,11 @@ def encode(hrp, data, const=BECH32M_CONST):
 
 
 def decode_key(text, hrp):
-    """Strict key decoding as SPEC §1 asks: lowercase only, bech32m checksum, given HRP, 32 bytes, zero padding.
-    Returns the key bytes, or raises ValueError naming the first failed rule."""
-    if text != text.lower():
-        raise ValueError("not lowercase")
+    """Strict key decoding as SPEC §1 asks: all lower or all upper case, bech32m checksum, given HRP, 32 bytes, zero
+    padding. Returns the key bytes, or raises ValueError naming the first failed rule."""
+    if text != text.lower() and text != text.upper():
+        raise ValueError("mixed case")
+    text = text.lower()
     pos = text.rfind("1")
     if pos < 1:
         raise ValueError("no separator")

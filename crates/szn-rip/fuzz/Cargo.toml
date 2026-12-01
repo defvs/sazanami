@@ -1,0 +1,43 @@
+[package]
+name = "szn-rip-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+szn-rip = { path = ".." }
+
+# Outside the main workspace (its root Cargo.toml excludes crates/*/fuzz).
+[workspace]
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cue"
+path = "fuzz_targets/cue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "zip_names"
+path = "fuzz_targets/zip_names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dbar"
+path = "fuzz_targets/dbar.rs"
+test = false
+doc = false
+bench = false

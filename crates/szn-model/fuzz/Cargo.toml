@@ -1,0 +1,44 @@
+[package]
+name = "szn-model-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: the main workspace excludes crates/*/fuzz.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+szn-model = { path = ".." }
+bech32 = "=0.12.0"
+
+[[bin]]
+name = "entry"
+path = "fuzz_targets/entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tags_snapshot"
+path = "fuzz_targets/tags_snapshot.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keep_list"
+path = "fuzz_targets/keep_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_text"
+path = "fuzz_targets/key_text.rs"
+test = false
+doc = false
+bench = false

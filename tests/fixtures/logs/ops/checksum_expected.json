@@ -1,0 +1,41 @@
+{
+ "eac/checksum": {
+  "01.log": "checksum_ok",
+  "02.log": "checksum_ok",
+  "03.log": "checksum_missing",
+  "04.log": "checksum_missing",
+  "05.log": "checksum_ok",
+  "06.log": "checksum_missing",
+  "07.log": "checksum_missing",
+  "08.log": "checksum_invalid",
+  "09.log": "checksum_missing",
+  "10.log": "checksum_missing",
+  "11.log": "checksum_missing",
+  "12.log": "checksum_ok",
+  "13.log": "checksum_ok",
+  "14.log": "checksum_missing",
+  "15.log": "checksum_invalid",
+  "16.log": "checksum_invalid",
+  "17.log": "checksum_missing",
+  "18.log": "checksum_ok",
+  "19.log": "checksum_missing",
+  "20.log": "checksum_missing",
+  "21.log": "checksum_missing",
+  "22.log": "checksum_missing",
+  "23.log": "checksum_missing",
+  "24.log": "checksum_missing",
+  "25.log": "checksum_missing",
+  "26.log": "checksum_invalid",
+  "27.log": "checksum_invalid"
+ },
+ "xld/checksum": {
+  "01.log": "checksum_ok",
+  "02.log": "checksum_ok",
+  "03.log": "checksum_invalid",
+  "04.log": "checksum_missing",
+  "05.log": "checksum_ok",
+  "06.log": "checksum_ok",
+  "07.log": "checksum_missing",
+  "08.log": "checksum_ok"
+ }
+}

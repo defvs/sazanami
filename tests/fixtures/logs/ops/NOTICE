@@ -1,0 +1,16 @@
+Rip logs from the OPS Logchecker test suite, copied unchanged.
+
+Source:   https://github.com/OPSnet/Logchecker, folder tests/logs/
+Commit:   ca565479ed2928c3cc43a067c82de1e002d02509 (2026-05-31)
+Licence:  The Unlicense (public domain dedication), from the repository's LICENSE file.
+
+The logs are rip logs made by third parties and may contain their folder paths and drive names.
+
+Layout (as in the source):
+- eac/originals, xld/originals: logs. eac/details, xld/details: the expected Logchecker result for the log of the
+  same name (ripper, version, language, combined, score, checksum state, deduction messages).
+- eac/utf8/<language>: a log in that language (N.log) and its English translation by Logchecker (N_en.log).
+- eac/checksum, xld/checksum, xld/utf8: logs for the log checksum (signature) check.
+
+checksum_expected.json is not from the source tree's log folders: it lists the expected checksum state of each log
+in eac/checksum and xld/checksum, taken from the source's tests/Check/Checksum/EACTest.php and XLDTest.php.

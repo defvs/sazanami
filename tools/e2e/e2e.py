@@ -19,7 +19,7 @@ checks have made-up names.
 
 Nodes: `boot` (the bootstrap peer); `n1` (holds and imports every sample); `n1b` (a second device of n1's identity);
 `m` (a mirror that trusts n1); `n2` (a WavPack copy of a sample in its library, and a renamed, retagged copy outside
-it); `c1` and `c2` (curators); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
+it); `c1` and `c2` (curators: both trust n1, c2 also n5); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
 for check 10).
 """
 
@@ -843,6 +843,7 @@ def phase_b(c, i):
     c2.szn("profile", "set", "--name", "Curator Two")
     c1.szn("trust", c.n1.key, "--reason", "good rips")
     c2.szn("trust", n5.key, "--reason", "new circle")
+    c2.szn("trust", c.n1.key, "--reason", "good rips")
     c1.szn("library", "add", i.c1_lib, "--share", timeout=3600)
     c2.szn("library", "add", i.c2_lib, "--share", timeout=3600)
     with concurrent.futures.ThreadPoolExecutor(4) as ex:
@@ -984,6 +985,7 @@ def check_5(c, i):
     parts.append(("bad_rip", before[0] == c.s_version and after[-1] == c.s_version and flagged,
                   f"order {[v[:8] for v in before]} -> {[v[:8] for v in after]} after c1's bad_rip (flagged)"))
     # Two curators disagree: c2 prefers S's version; c1 (first) wins, then c2 once it is put first.
+    wait_for("c2 to hold n1's S", lambda: has_record(c2, c.s_entry), 300, on_retry=c2.sync)
     c2.szn("note", c.s_version, "preferred", "--text", "test")
     wait_for("n3 to hold c2's note", lambda: any(
         n.get("kind") == "preferred" for n in n3.szn("show", c.s_entry)["notes"]), 300, on_retry=n3.sync)
@@ -1114,6 +1116,9 @@ def check_7(c, i):
     images = sorted(out.rglob("*.flac"))
     cues = sorted(out.rglob("*.cue"))
     need(len(images) == 1, f"{len(images)} FLAC files in the image rebuild")
+    # The record's own cue (for the track files) is written too; the image gets a cue of its own name.
+    image_cue = images[0].with_suffix(".cue")
+    cue_ok = image_cue in cues and images[0].name in image_cue.read_text(errors="replace")
     crc = pcm_crc(images[0])
     fixture_crc = pcm_crc(next((i.fix_lib / "image-flac0-eac").rglob("*.flac")))
     logtext = next((i.fix_lib / "image-flac0-eac").rglob("*.log")).read_bytes()
@@ -1123,10 +1128,10 @@ def check_7(c, i):
         text = logtext.decode("latin-1")
     log_crcs = re.findall(r"Copy CRC\s*:?\s*([0-9A-Fa-f]{8})", text)
     match = f"{crc:08X}" in [x.upper() for x in log_crcs]
-    result(7, same and match and len(cues) == 1 and crc == fixture_crc,
+    result(7, same and match and cue_ok and crc == fixture_crc,
            f"image fixture and tracks fixture: same version {tr['version'] == im['version']}, same {len(pi)} "
-           f"pcm_ids {pt == pi}; n3's --layout image rebuild of the tracks record: {len(images)} image + {len(cues)} "
-           f"cue, CRC32 {crc:08X} (fixture image {fixture_crc:08X}), the image log's copy CRC {log_crcs} -> {'match' if match else 'NO MATCH'}")
+           f"pcm_ids {pt == pi}; n3's --layout image rebuild of the tracks record: {len(images)} image with its own "
+           f"cue {cue_ok} ({len(cues)} cues with the record's), CRC32 {crc:08X} (fixture image {fixture_crc:08X}), the image log's copy CRC {log_crcs} -> {'match' if match else 'NO MATCH'}")
 
 
 def check_8(c, i):

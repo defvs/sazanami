@@ -1,0 +1,18 @@
+[package]
+name = "szn-fixtures"
+description = "Sazanami: synthetic CD rips (tracks or image, FLAC, WAV, WavPack) with cues and EAC or XLD logs, for tests"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+szn-audio = { workspace = true }
+szn-model = { workspace = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+szn-model = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }

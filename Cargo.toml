@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "tools/fixtures"]
 # cargo-fuzz targets live in crates/<crate>/fuzz as standalone packages.
 exclude = ["crates/*/fuzz"]
 

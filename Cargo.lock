@@ -4802,6 +4802,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "szn-fixtures"
+version = "0.1.0"
+dependencies = [
+ "szn-audio",
+ "szn-model",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "szn-model"
 version = "0.1.0"
 dependencies = [

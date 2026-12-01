@@ -44,8 +44,8 @@ sample tracks).
 | FLAC | STREAMINFO bits per sample | as decoded. symphonia returns them shifted left by `32 − bits`: shift right arithmetically |
 | WAV | `wValidBitsPerSample` if the format is `WAVE_FORMAT_EXTENSIBLE`, else `wBitsPerSample` | container value shifted right arithmetically by (container bits − valid bits). A nonzero bit below the valid bits rejects the file |
 | AIFF | `sampleSize` | as for WAV, big-endian container |
-| ALAC | bit depth in the magic cookie | as decoded |
-| TAK, APE, WavPack, TTA (ffmpeg) | `bits_per_raw_sample` from ffprobe | ffmpeg `s16` as is; ffmpeg `s32` shifted right arithmetically by `32 − bits` |
+| ALAC | bit depth in the magic cookie | as decoded. symphonia returns them shifted left by `32 − bits`: shift right arithmetically |
+| TAK, APE, WavPack, TTA (ffmpeg) | the container header; ffprobe's `bits_per_raw_sample` must agree when it is not 0 (its 16-bit decoders report 0) | ffmpeg's output as `pcm_s32le`, shifted right arithmetically by `32 − bits` (the same values as `s16` as is and `s32` shifted) |
 
 v1 accepts only bits 16 or 24 and 1 or 2 channels. Everything else is rejected at import: 8-bit, 20-bit and other
 depths, 32-bit, float PCM, more than 2 channels, a sample rate of 0. Nothing is measured: a 24-bit file whose low byte
@@ -573,6 +573,7 @@ be decoded again.
 | APEv2 (TAK, APE, WavPack, TTA) | key upper-cased; `YEAR`→`DATE`, `TRACK`→`TRACKNUMBER`, `DISC`→`DISCNUMBER`, `ALBUM ARTIST`→`ALBUMARTIST`; binary cover items → pictures |
 | ID3v2 (AIFF, WAV, TTA) | `TIT2` TITLE, `TPE1` ARTIST, `TALB` ALBUM, `TPE2` ALBUMARTIST, `TRCK` TRACKNUMBER, `TPOS` DISCNUMBER, `TDRC`/`TYER` DATE, `TCON` GENRE, `TCOM` COMPOSER, `COMM` COMMENT, `TXXX:<desc>` desc upper-cased; `APIC` → pictures |
 | MP4 (ALAC) | `©nam` TITLE, `©ART` ARTIST, `©alb` ALBUM, `aART` ALBUMARTIST, `trkn` TRACKNUMBER and TRACKTOTAL, `disk` DISCNUMBER and DISCTOTAL, `©day` DATE, `©gen` GENRE, `©wrt` COMPOSER, `©cmt` COMMENT, `----:com.apple.iTunes:<name>` name upper-cased; `covr` → pictures (type 3) |
+| AIFF text chunks (AIFF) | `NAME` TITLE, `AUTH` ARTIST, `(c) ` COPYRIGHT, `ANNO` COMMENT (one per chunk), before the ID3v2 tag |
 | RIFF INFO (WAV) | `INAM` TITLE, `IART` ARTIST, `IPRD` ALBUM, `ICRD` DATE, `IGNR` GENRE, `ICMT` COMMENT, `ITRK` TRACKNUMBER |
 
 Other keys keep their name upper-cased. Values are written as UTF-8.

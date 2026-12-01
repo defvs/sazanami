@@ -20,6 +20,7 @@ futures = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true }
+rustix = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

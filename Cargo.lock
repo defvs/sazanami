@@ -4831,6 +4831,7 @@ dependencies = [
  "negentropy",
  "rand 0.10.4",
  "rusqlite",
+ "rustix",
  "serde",
  "szn-model",
  "szn-vectors",

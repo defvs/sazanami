@@ -28,6 +28,7 @@ pub mod outboard;
 pub mod pcm;
 pub mod pieces;
 pub mod rawkey;
+pub mod rebuild;
 pub mod source;
 pub mod tags;
 pub mod thumb;

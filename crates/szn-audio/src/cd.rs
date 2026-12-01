@@ -118,7 +118,7 @@ pub fn cd_values(body: &[u8], position: Option<CdTrackPosition>) -> CdValues {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use szn_vectors::{array, hash, lcg_samples, load, uint};
 

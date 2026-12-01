@@ -749,7 +749,7 @@ Details:
 | `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
 | `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
 | `GET /api/import/candidates` | | `import --candidates` |
-| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>` |
+| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>`, `import --as` |
 | `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
 | `GET /api/search` | `?q=&limit=` | `search <text>` |
 | `GET /api/show/{id}` | | `show <id>` |

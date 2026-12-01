@@ -386,19 +386,21 @@ impl Node {
         }
     }
 
-    /// Signs an entry as the main identity; see [`Node::publish_as`].
-    pub fn publish(&self, body: EntryBody) -> Result<EntryId> {
-        self.publish_as(&self.identity, body)
+    /// The identity a signing request acts as ([`Node::resolve_as`]), refused before anything else when the node
+    /// cannot sign as it (see [`Node::can_sign`]).
+    pub fn signer(&self, as_: Option<&str>) -> Result<PublicKey> {
+        let identity = self.resolve_as(as_)?;
+        self.can_sign(&identity)?;
+        Ok(identity)
     }
 
-    /// Signs an entry as one of the node's identities with the node's device key for it (`ts` by the register rule
-    /// of SPEC §5 Clocks), stores it and keeps it. Refused while the device key has no `device` entry (a joined
+    /// The node's keys for an identity it can sign as: refused while the device key has no `device` entry (a joined
     /// identity waiting for its root key holder) and once it is revoked.
-    pub fn publish_as(&self, identity: &PublicKey, body: EntryBody) -> Result<EntryId> {
+    pub fn can_sign(&self, identity: &PublicKey) -> Result<Arc<Local>> {
         let local = self.local(identity)?;
         let device = local.device.public();
         match self.standing(&local)? {
-            Standing::Active => {}
+            Standing::Active => Ok(local),
             Standing::Waiting => bail!(
                 "cannot sign as {} yet: waiting for the founder to add this node's device key {} \
                  (szn device add, with the root key)",
@@ -411,6 +413,19 @@ impl Node {
                 crate::views::device_text(&device)
             ),
         }
+    }
+
+    /// Signs an entry as the main identity; see [`Node::publish_as`].
+    pub fn publish(&self, body: EntryBody) -> Result<EntryId> {
+        self.publish_as(&self.identity, body)
+    }
+
+    /// Signs an entry as one of the node's identities with the node's device key for it (`ts` by the register rule
+    /// of SPEC §5 Clocks), stores it and keeps it. Refused while the device key has no `device` entry (a joined
+    /// identity waiting for its root key holder) and once it is revoked.
+    pub fn publish_as(&self, identity: &PublicKey, body: EntryBody) -> Result<EntryId> {
+        let local = self.can_sign(identity)?;
+        let device = local.device.public();
         let _g = self.sign.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let ts = match Register::of(&body) {

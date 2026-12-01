@@ -12,8 +12,8 @@ Build first (release), then run under a memory cap from the repository root:
 `--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
 (converted and changed copies of samples, synthetic releases, fixtures) and every download (about 7 GB). Prepared
 inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
-that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); check 17 needs no
-samples.
+that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); checks 13 to 17 need
+no samples.
 
 Samples are picked by their properties (CD or digital, size, bit depth), never by name. Releases made up for the
 checks have made-up names.
@@ -21,7 +21,9 @@ checks have made-up names.
 Nodes: `boot` (the bootstrap peer); `n1` (holds and imports every sample); `n1b` (a second device of n1's identity);
 `m` (a mirror that trusts n1); `n2` (a WavPack copy of a sample in its library, and a renamed, retagged copy outside
 it); `c1` and `c2` (curators: both trust n1, c2 also n5); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
-for check 10); `imp` (check 17: imports from folders that are not shared).
+for check 10); `w1` to `w4` (check 13: recovery words); `fd` (a founder: their identity and a group), `ad` (the
+group's admin, joining without its root key) and `fl` (follows both) for checks 14 to 16, with `idboot` as their
+bootstrap peer when the samples are not run; `imp` (check 17: imports from folders that are not shared).
 """
 
 import argparse
@@ -33,6 +35,7 @@ import re
 import select
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,7 +52,7 @@ NODES = {}
 T0 = time.time()
 
 # Checks with their own node and inputs: `--checks` naming only these skips the samples and the other nodes.
-ALONE = {17}
+ALONE = {13, 14, 15, 16, 17}
 
 # Upload rate of n1 and n2, bytes per second: slow enough that a download of the smallest CD sample lasts long
 # enough for a second node to join it (check 4) and to kill a node in the middle (check 10).
@@ -222,12 +225,17 @@ class Node:
         st = self.szn("status")
         return st["net"]["listen"][0]
 
-    def szn_raw(self, *args, json_out=True, timeout=1800):
+    def szn_raw(self, *args, json_out=True, timeout=1800, stdin=None, env=None):
         cmd = [ARGS.szn, "--data-dir", self.dir] + (["--json"] if json_out else []) + list(args)
-        return run(cmd, timeout=timeout, check=False)
+        kw = {}
+        if stdin is not None:
+            kw["input"] = stdin.encode()
+        if env:
+            kw["env"] = dict(os.environ, **env)
+        return run(cmd, timeout=timeout, check=False, **kw)
 
-    def szn(self, *args, json_out=True, timeout=1800, ok_codes=(0,)):
-        p = self.szn_raw(*args, json_out=json_out, timeout=timeout)
+    def szn(self, *args, json_out=True, timeout=1800, ok_codes=(0,), stdin=None, env=None):
+        p = self.szn_raw(*args, json_out=json_out, timeout=timeout, stdin=stdin, env=env)
         if p.returncode not in ok_codes:
             raise Fail(
                 f"{self.name}: szn {' '.join(map(str, args))[:200]}: exit {p.returncode}: "
@@ -1589,12 +1597,12 @@ def check_12(c, i):
     result(12, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
 
 
-def on_terminal(cmd, answers, timeout=900):
+def on_terminal(cmd, answers, timeout=900, env=None):
     """Runs cmd with stdin, stdout and stderr on a new terminal (a pty) and answers its questions: for each (text,
     answer) in turn, waits for text in what was printed since the last answer, then types answer. Returns (exit code,
     everything printed, with what was typed as the terminal echoes it)."""
     master, slave = os.openpty()
-    env = dict(os.environ, NO_COLOR="1")
+    env = dict(os.environ, NO_COLOR="1", **(env or {}))
     p = subprocess.Popen([str(x) for x in cmd], stdin=slave, stdout=slave, stderr=slave, env=env,
                          start_new_session=True)
     os.close(slave)
@@ -1732,6 +1740,263 @@ def check_17(c, i):
     n.stop()
     result(17, all(p[1] for p in parts), "; ".join(f"{p[0]}: {'ok' if p[1] else 'FAILED'} ({p[2]})" for p in parts))
 
+# ---------------------------------------------------------------------------------------------------------------
+# Identities (Phase B2)
+
+
+def masked(text, words):
+    """Text with recovery words replaced by dots, for the log."""
+    for w in set(words.split()):
+        text = re.sub(rf"\b{re.escape(w)}\b", "·" * len(w), text)
+    return text
+
+
+def entry_of(node, entry):
+    """`szn entry` (with its status), or None when the node does not hold it."""
+    p = node.szn_raw("entry", entry, timeout=120)
+    return json.loads(p.stdout.decode()) if p.returncode == 0 else None
+
+
+def status_of(node, entry):
+    return (entry_of(node, entry) or {}).get("status")
+
+
+def identity_state(node, key):
+    return next((x["state"] for x in node.szn("identity", "list")["identities"] if x["key"] == key), None)
+
+
+def fixture_copy(name, preset):
+    """A copy of a synthetic rip (szn-fixtures) of its own, to import once."""
+    gen = ARGS.scratch / "run" / "id-fixtures"
+    if not (gen / preset).exists():
+        run([ARGS.bin / "szn-fixtures", gen, preset])
+    d = ARGS.scratch / "run" / "id-imports" / name
+    shutil.copytree(gen / preset, d)
+    return d
+
+
+def import_as(node, path, who=None):
+    """Imports a release and signs it (as `who`, else the main identity) without sharing its folder."""
+    review = node.szn("import", path)
+    need(not review.get("blocked"), f"{node.name}: the import of {path} is blocked")
+    return node.szn("import", "--sign", str(review["id"]), "--no-share", *(["--as", who] if who else []))
+
+
+def check_13(c, i):
+    """Recovery words: the 24 words szn init shows restore the same root key file on another computer (typed at a
+    terminal over two lines); szn identity words shows them again, also from an encrypted root key file; a group made
+    with szn identity new is restored from its words read from standard input (identity join --recover); a wrong
+    word is refused."""
+    parts, shown = [], {}
+    w1, w2, w3, w4 = Node("w1"), Node("w2"), Node("w3"), Node("w4")
+    for n in (w1, w2, w3, w4):
+        n.dir.mkdir(parents=True, exist_ok=True)
+        n.dl.mkdir(parents=True, exist_ok=True)
+    v = w1.init()
+    words = v["words"]
+    again = w1.szn("identity", "words", w1.root_key)["words"]
+    parts.append(("szn init shows 24 words, szn identity words the same", len(words.split()) == 24 and again == words,
+                  ""))
+
+    # At a terminal on another computer: 12 words, then the other 12.
+    ws = words.split()
+    code, text = on_terminal([ARGS.szn, "--data-dir", w2.dir, "init", "--recover", "--root-key-out", w2.root_key],
+                             [("Recovery words: ", " ".join(ws[:12]) + "\n"), ("More words: ", " ".join(ws[12:]) + "\n")])
+    shown["szn init --recover at a terminal"] = masked(text, words)
+    same_key = f"Identity {v['identity']}" in text
+    same_file = w2.root_key.exists() and w2.root_key.read_bytes() == w1.root_key.read_bytes()
+    parts.append(("init --recover", code == 0 and same_key and same_file,
+                  f"exit {code}, same identity {same_key}, byte-identical root key file {same_file}"))
+
+    # An encrypted root key file.
+    pw = {"SZN_PASSPHRASE": "made-up passphrase 7"}
+    v3 = w3.szn("init", "--passphrase", "--root-key-out", w3.root_key, env=pw)
+    enc = w3.root_key.read_bytes().startswith(b"age-encryption.org/v1")
+    w3words = w3.szn("identity", "words", w3.root_key, env=pw)["words"]
+    wrong_pw = w3.szn_raw("identity", "words", w3.root_key, env={"SZN_PASSPHRASE": "not it"}).returncode != 0
+    parts.append(("encrypted", enc and w3words == v3["words"] and wrong_pw,
+                  f"age-encrypted {enc}, same words {w3words == v3['words']}, wrong passphrase refused {wrong_pw}"))
+
+    # A group's root key, restored on another node from standard input.
+    for n in (w1, w2):
+        n.config()
+    start_all([w1, w2])
+    g = w1.szn("identity", "new", "--root-key-out", w1.dir / "group.key")
+    gwords = w1.szn("identity", "words", w1.dir / "group.key")["words"]
+    j = w2.szn("identity", "join", "--recover", "--root-key-out", w2.dir / "group.key", stdin=gwords + "\n")
+    same_group = (j["key"] == g["key"] and gwords == g["words"] and j["state"] == "active"
+                  and (w2.dir / "group.key").read_bytes() == (w1.dir / "group.key").read_bytes())
+    listed = [x["key"] for x in w2.szn("identity", "list")["identities"]]
+    parts.append(("group", same_group and listed == [w2.key, g["key"]],
+                  f"same key, words and file, {j['state']}; w2 holds {len(listed)} identities"))
+    w1.stop()
+    w2.stop()
+
+    # A wrong word: refused, and no node made.
+    bad = ws[:23] + [next(x for x in ("abandon", "zoo") if x != ws[23])]
+    p = w4.szn_raw("init", "--recover", "--root-key-out", w4.root_key, json_out=False, stdin=" ".join(bad) + "\n")
+    err = p.stderr.decode(errors="replace").strip()
+    shown["a wrong last word"] = err
+    p2 = w4.szn_raw("init", "--recover", "--root-key-out", w4.root_key, json_out=False, stdin=" ".join(ws[:20]))
+    shown["20 words"] = p2.stderr.decode(errors="replace").strip()
+    refused = (p.returncode != 0 and p2.returncode != 0 and not w4.root_key.exists()
+               and not (w4.dir / "identities").exists())
+    parts.append(("wrong words", refused, f"exit {p.returncode} and {p2.returncode}"))
+
+    for k, t in shown.items():
+        log(f"check 13 output, {k}:\n{t}")
+    result(13, all(x[1] for x in parts),
+           "; ".join(f"{x[0]}: {'ok' if x[1] else 'FAILED'}" + (f" ({x[2]})" if x[2] else "") for x in parts))
+
+
+def id_nodes(c):
+    """The nodes of checks 14 to 16: `fd` (a founder: their own identity, and a group made with szn identity new),
+    `ad` (an admin who joins the group without its root key) and `fl` (follows the founder and the group)."""
+    if getattr(c, "fd", None):
+        return
+    if not getattr(ARGS, "boot_addr", None):
+        boot = Node("idboot")
+        boot.init()
+        boot.config()
+        boot.start()
+        ARGS.boot_addr = boot.p2p_addr()
+    fd, ad, fl = Node("fd"), Node("ad"), Node("fl")
+    for n in (fd, ad, fl):
+        n.init()
+        n.config()
+    start_all([fd, ad, fl])
+    g = fd.szn("identity", "new", "--root-key-out", fd.dir / "group.key", "--label", "founder desk")
+    c.group, c.group_fp, c.group_root = g["key"], g["fp"], fd.dir / "group.key"
+    fd.szn("profile", "set", "--name", "Wren Calloway")
+    fd.szn("profile", "set", "--as", c.group_fp[:6], "--name", "Lantern Row")
+    c.group_link = fd.szn("link", "--as", "lantern row")["link"]
+    fl.szn("follow", fd.key)
+    fl.szn("follow", c.group_link)
+    c.fd, c.ad, c.fl = fd, ad, fl
+
+
+def check_14(c, i):
+    """One node, two identities: the founder publishes a release as themself and one as the group (--as with the
+    group's profile name); a follower of both sees both, each under its own author."""
+    id_nodes(c)
+    fd, fl = c.fd, c.fl
+    ids = fd.szn("identity", "list")["identities"]
+    a = import_as(fd, fixture_copy("founder", "tracks-flac8-eac"))
+    b = import_as(fd, fixture_copy("group", "tracks-flac5-xld"), "Lantern Row")
+    c.group_version = b["version"]
+
+    def seen():
+        ea, eb = entry_of(fl, a["entry"]), entry_of(fl, b["entry"])
+        return ea and eb and ea["status"] == "valid" and eb["status"] == "valid" and (ea, eb)
+
+    ea, eb = wait_for("fl to see both records", seen, 300, every=3, on_retry=fl.sync)
+    order = [(x["key"], x["main"], x["state"]) for x in ids] == [(fd.key, True, "active"), (c.group, False, "active")]
+    authors = ea["author"]["key"] == fd.key and eb["author"]["key"] == c.group
+    signers = ea["signer"] != eb["signer"]
+    st = fd.szn("status")
+    result(14, order and authors and signers and st.get("identities") == 2,
+           f"fd holds {len(ids)} identities (main first, both active: {order}); fl sees the founder's record and the "
+           f"group's, both {ea['author'].get('class')}/{eb['author'].get('class')} (right authors: {authors}, one "
+           f"device key each: {signers})")
+
+
+def check_15(c, i):
+    """Joining the group without its root key: the admin's node prints a device key and its fingerprint and refuses to
+    sign as the group; the founder's szn device add shows the same fingerprint and asks (y); at its next sync the
+    admin's node signs a release as the group, and a follower of the group sees it."""
+    id_nodes(c)
+    fd, ad, fl = c.fd, c.ad, c.fl
+    shown = {}
+    code, text = on_terminal([ARGS.szn, "--data-dir", ad.dir, "identity", "join", c.group_link, "--label", "admin desk"],
+                             [])
+    shown["identity join on the admin's node"] = text
+    dev = re.search(r"Device key\s+(szd1\w+)", text)
+    fp = re.search(r"Fingerprint\s+(\w{4} \w{4} \w{4} \w{4})", text)
+    need(code == 0 and dev and fp, f"identity join: exit {code}: {text[-400:]}")
+    dev, fp = dev.group(1), fp.group(1)
+    waiting = identity_state(ad, c.group)
+    p = ad.szn_raw("note", c.group_version, "preferred", "--text", "too early", "--as", c.group_fp[:6],
+                   json_out=False)
+    early = p.stderr.decode(errors="replace").strip()
+    shown["signing as the group before device add"] = early
+    refused = p.returncode != 0 and "waiting for the founder" in early
+
+    code2, text2 = on_terminal([ARGS.szn, "--data-dir", fd.dir, "device", "add", dev, "--root-key", c.group_root,
+                                "--label", "admin desk"], [("[y/N] ", "y\n")])
+    shown["device add on the founder's node, at a terminal"] = text2
+    same_fp = fp in text2
+    wait_for("ad to sign as the group", lambda: identity_state(ad, c.group) == "active", 300, every=3,
+             on_retry=ad.sync)
+    r = import_as(ad, fixture_copy("admin", "image-flac0-eac"), c.group_fp[:6])
+    c.admin_device, c.admin_record = dev, r["entry"]
+
+    def seen():
+        e = entry_of(fl, r["entry"])
+        return e if e and e["status"] == "valid" else None
+
+    e = wait_for("fl to see the admin's record", seen, 300, every=3, on_retry=fl.sync)
+    for k, t in shown.items():
+        log(f"check 15 output, {k}:\n{t}")
+    ok = (waiting == "waiting" and refused and code2 == 0 and same_fp and e["author"]["key"] == c.group
+          and e["signer"] == dev)
+    result(15, ok, f"before device add: {waiting}, signing refused {refused}; device add showed the join's "
+           f"fingerprint {same_fp} (exit {code2}); fl sees the admin's record ({e['author'].get('class')}; author the "
+           f"group: {e['author']['key'] == c.group}, signed by the admin's device: {e['signer'] == dev})")
+
+
+def check_16(c, i):
+    """Revoking the admin's device key: with the founder's node offline, the founder revokes it keeping what it signed
+    so far; the admin signs one more note as the group, which the follower gets; once the founder's node is back,
+    that note is revoked at the follower (and at the founder's node), what was kept stays valid, and the admin's node
+    refuses to sign as the group."""
+    fd, ad, fl = c.fd, c.ad, c.fl
+    need(getattr(c, "admin_device", None), "check 15 did not add the admin's device")
+    gas = c.group_fp[:6]
+    kept = ad.szn("note", c.group_version, "preferred", "--text", "kept", "--as", gas)["entry"]
+    wait_for("fd to hold the admin's note", lambda: status_of(fd, kept) == "valid", 300, every=3, on_retry=fd.sync)
+
+    # The founder's node offline: no bootstrap peer, and none of the peer addresses it keeps (peer cache, provider
+    # records), so it dials nobody and nobody knows its new port.
+    fd.stop()
+    db = sqlite3.connect(fd.dir / "net" / "net.sqlite")
+    db.execute("DELETE FROM peer_cache")
+    db.execute("DELETE FROM providers")
+    db.commit()
+    db.close()
+    fd.config(bootstrap=[])
+    fd.start()
+    rv = fd.szn("device", "revoke", c.admin_device, "--root-key", c.group_root, "--keep-all")
+    peers = fd.szn("peers")["peers"]
+    later = ad.szn("note", c.group_version, "bad-rip", "--text", "after the revoke", "--as", gas)["entry"]
+    wait_for("fl to get the admin's later note", lambda: status_of(fl, later) == "valid", 300, every=3,
+             on_retry=fl.sync)
+    peers += fd.szn("peers")["peers"]
+    alone = peers == []
+    if not alone:
+        log(f"check 16: the founder's node was not offline: {json.dumps(peers)[:600]}")
+
+    # Back online.
+    fd.stop()
+    fd.extra.pop("bootstrap")
+    fd.config()
+    fd.start()
+    wait_for("fl to revoke the admin's later note", lambda: status_of(fl, later) == "revoked", 600, every=3,
+             on_retry=fl.sync)
+    wait_for("fd to revoke the admin's later note", lambda: status_of(fd, later) == "revoked", 600, every=3,
+             on_retry=fd.sync)
+    wait_for("ad to learn of the revoke", lambda: identity_state(ad, c.group) == "revoked", 600, every=3,
+             on_retry=ad.sync)
+    still = {e: status_of(fl, e) for e in (kept, c.admin_record)}
+    p = ad.szn_raw("note", c.group_version, "preferred", "--text", "refused", "--as", gas, json_out=False)
+    after = p.stderr.decode(errors="replace").strip()
+    log(f"check 16 output, signing as the group after the revoke:\n{after}")
+    refused = p.returncode != 0 and "was revoked" in after
+    ok = alone and all(v == "valid" for v in still.values()) and refused
+    result(16, ok, f"revoke {rv.get('id', '?')[:12]} made offline ({alone}); the note signed after it: revoked at "
+           f"fl and fd; kept note and record at fl: {', '.join(still.values())}; the admin's node then refuses to "
+           f"sign as the group: {refused}")
+
+
 
 def main():
     global ARGS
@@ -1774,8 +2039,10 @@ def main():
         if not alone:
             phase_b(c, i)
         for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
-                     (10, check_10), (12, check_12), (17, check_17)]:
-            if wanted(n) or (n == 3 and wanted(4)):
+                     (10, check_10), (12, check_12), (13, check_13), (14, check_14), (15, check_15), (16, check_16),
+                     (17, check_17)]:
+            # 4 needs 3; 16 needs 15, which needs the group's release of 14.
+            if wanted(n) or (n == 3 and wanted(4)) or (n in (14, 15) and wanted(16)) or (n == 14 and wanted(15)):
                 guarded(n, f, c, i)
     except Exception as e:
         crashed = e

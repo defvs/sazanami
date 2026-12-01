@@ -354,8 +354,8 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
-`tools/e2e/e2e.py` runs acceptance checks 1–12 below with local daemons driven through `szn` (its header gives the
-command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
+`tools/e2e/e2e.py` runs acceptance checks 1–17 below (13–17 from Phase B2) with local daemons driven through `szn`
+(its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
 
@@ -435,6 +435,18 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
     as they are; a fixed folder gets no extras; `--extras`, `--no-extras` and `--skip` pick the extras;
     `--embed-cover` puts the cover in a track without one; a template giving two tracks one path is refused before
     anything is fetched.
+13. **Recovery words**: the 24 words `szn init` shows restore a byte-identical root key file on another node (typed
+    at a terminal, or read from standard input for a group's key); an encrypted root key file shows the same words;
+    a wrong word is refused.
+14. **Two identities on one node**: a node publishes a release as its main identity and one as a group (`--as`); a
+    follower of both sees each under its own author.
+15. **Joining a group**: an admin's node joins the group without its root key and refuses to sign as it; the
+    founder's `szn device add` shows the fingerprint the admin's node printed; after its next sync the admin's node
+    publishes as the group and a follower of the group sees it.
+16. **Removing an admin**: the founder revokes the admin's device key; an entry the admin signs afterwards is revoked
+    at the follower, what was kept stays valid, and the admin's node refuses to sign as the group.
+17. **Import from a folder that is not shared**: without a terminal `szn import` warns and does not share; `--share`
+    shares; at a terminal `y` shares, `n` and Enter do not; `--no-share` does not ask.
 
 ## Open questions for the owner (not blocking Phase A)
 

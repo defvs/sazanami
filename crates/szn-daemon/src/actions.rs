@@ -110,7 +110,7 @@ pub struct ProfileRequest {
 
 /// Publishes a new profile from the current one and the changes.
 pub fn set_profile(node: &Node, req: &ProfileRequest) -> Result<EntryId> {
-    let identity = node.resolve_as(req.as_.as_deref())?;
+    let identity = node.signer(req.as_.as_deref())?;
     let cur = node.store.profile(&identity)?.map(|(_, p)| p);
     let name = match (&req.name, &cur) {
         (Some(n), _) if !n.trim().is_empty() => n.trim().to_owned(),
@@ -152,7 +152,7 @@ pub fn link(node: &Node, as_: Option<&str>) -> Result<Value> {
 
 /// `trust`, `untrust`, `block` or `unblock` of a key.
 pub fn register(node: &Node, what: &str, key: &str, text: Option<String>, as_: Option<&str>) -> Result<EntryId> {
-    let identity = node.resolve_as(as_)?;
+    let identity = node.signer(as_)?;
     let k = resolve::identity_key(key)?;
     if k == identity {
         bail!("that is your own identity");
@@ -191,7 +191,7 @@ pub struct NoteRequest {
 
 /// Publishes a note.
 pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
-    let identity = node.resolve_as(req.as_.as_deref())?;
+    let identity = node.signer(req.as_.as_deref())?;
     let kind = views::note_kind(&req.kind).ok_or_else(|| anyhow!("unknown note kind {}", req.kind))?;
     let target = resolve::note_target(node, &req.target)?;
     let other = req.other.as_deref().map(|o| resolve::note_target(node, o)).transpose()?;
@@ -207,7 +207,7 @@ pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
 
 /// Retracts one of the entries of the identity acted as.
 pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<EntryId> {
-    let identity = node.resolve_as(as_)?;
+    let identity = node.signer(as_)?;
     let id = resolve::entry(node, entry)?;
     let e = crate::show::valid_entry(node, &id)?.ok_or_else(|| anyhow!("{entry} is not a valid entry"))?;
     if e.author != identity {

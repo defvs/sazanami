@@ -321,7 +321,7 @@ impl Imports {
 
     /// Signs a ready draft: stores its blobs, signs the release with the device key, sets its ranking facts.
     pub fn sign(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
-        let identity = node.resolve_as(as_)?;
+        let identity = node.signer(as_)?;
         let (path, draft, dropped) = {
             let jobs = node.imports.lock();
             let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;

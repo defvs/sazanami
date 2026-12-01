@@ -345,7 +345,7 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
-`tools/e2e/e2e.py` runs acceptance checks 1–11 below with local daemons driven through `szn` (its header gives the
+`tools/e2e/e2e.py` runs acceptance checks 1–12 below with local daemons driven through `szn` (its header gives the
 command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
@@ -398,8 +398,8 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
    mirror node; node 1 being offline still works when node 2 follows a key that holds node 1's feed.
 3. **Swarm**: node 3 downloads a release from node 1 (the original ZIP) and node 2 (WavPack copy) at once; the result
    verifies, the log CRCs match the new files, and the folder (and with `--zip` the ZIP, with or without a top folder
-   as the original) has the original folder name, file names, `Scans/`, log, cue, playlist, tags in the original order with the
-   original vendor string, and the embedded cover.
+   as the original) has the original folder name, file names, `Scans/`, log, cue, playlist, tags in the original
+   order with the original vendor string, and the embedded cover.
 4. **Partial seeding**: node 4 starts downloading while node 3 is still downloading, finds node 3 through the DHT or
    peer exchange, and gets pieces from it.
 5. **Curator**: node 3 follows a curator node that trusts node 1 and blocks node 5; node 3 sees node 1's releases in

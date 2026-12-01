@@ -14,6 +14,7 @@ szn-audio = { workspace = true }
 szn-rip = { workspace = true }
 szn-store = { workspace = true }
 szn-net = { workspace = true }
+libp2p = { workspace = true }
 axum = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 serde = { workspace = true }

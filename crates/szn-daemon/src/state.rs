@@ -10,6 +10,7 @@
 //! | `api.json` | the running daemon's API address and PID, for the CLI |
 //! | `daemon.lock` | held while a daemon runs |
 //! | `config.toml` | settings, when the data dir was given with `--data-dir` |
+//! | `downloads.json` | download jobs: what was asked, where it goes, how it ended |
 //! | `net/` | the network layer's data: node key, peer cache, DHT records, download store |
 //! | `cache/tracks`, `cache/outboards` | materialised tracks and outboards |
 //! | `tmp/` | temporary audio (ffmpeg output) |

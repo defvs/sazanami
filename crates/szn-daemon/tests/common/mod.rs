@@ -1,5 +1,7 @@
-//! Helpers for the library tests: a store in a temp dir, synthetic rips, track lookups.
+//! Helpers for the library and API tests: a store in a temp dir, synthetic rips, track lookups, a daemon.
 #![allow(dead_code)]
+
+pub mod daemon;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

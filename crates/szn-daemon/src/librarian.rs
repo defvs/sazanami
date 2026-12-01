@@ -1,7 +1,6 @@
 //! The library routes: folders, scans, status and import candidates, over [`crate::library`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -74,8 +73,9 @@ fn root_of(node: &Node, path: &Path) -> Result<i64> {
         .ok_or_else(|| anyhow::anyhow!("{} is not a library folder", path.display()))
 }
 
-/// `szn library add`: adds a folder; scans it in the background unless `scan` is false.
-pub fn add(node: &Arc<Node>, path: &Path, shared: bool, scan: bool) -> Result<Value> {
+/// `szn library add`: adds a folder; the library watcher scans it in the background unless `scan` is false (then the
+/// next full scan does).
+pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> {
     let p = folder(path)?;
     if p.starts_with(&node.paths.data) || node.paths.data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
@@ -85,15 +85,7 @@ pub fn add(node: &Arc<Node>, path: &Path, shared: bool, scan: bool) -> Result<Va
             bail!("{} is a library folder already", p.display());
         }
     }
-    let id = node.library.add(&p, shared)?;
-    if scan {
-        let lib = node.library.clone();
-        std::thread::Builder::new().name("szn-scan".into()).spawn(move || {
-            if let Err(e) = lib.scan(id) {
-                tracing::warn!("scan of library folder {id}: {e}");
-            }
-        })?;
-    }
+    let id = node.library.add_with(&p, shared, scan)?;
     Ok(json!({ "id": id, "path": p, "shared": shared, "scanning": scan }))
 }
 

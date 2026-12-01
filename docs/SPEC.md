@@ -614,10 +614,14 @@ Details:
   sets the cookie `szn_session` (`HttpOnly; SameSite=Strict; Path=/`) and redirects to `/`; a used or expired code
   gets 403. Sessions last until the daemon stops.
 - Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
-  `Content-Type: application/json`, 503 for network operations while the network is not running, 400 with
-  `{"error": "<message>"}` for a request that fails. Every other answer is JSON (the login page and `/` excepted).
+  `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
+  an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
+  `{"error": "<message>"}`. Every other answer is JSON too (the login page and `/` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
-  keys or follow links.
+  keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
+  refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
+- `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
+  (`rescan_minutes`) or `library scan`. An import refuses a `set` it cannot apply before it starts.
 
 | Endpoint | Body or query | `szn` |
 |---|---|---|

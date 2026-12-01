@@ -210,10 +210,36 @@ fn apply_set(node: &Node, d: &mut ReleaseDraft, set: &BTreeMap<String, String>) 
     Ok(())
 }
 
+/// What [`apply_set`] can refuse without the draft, checked before an import starts so that a bad `set` is refused
+/// at once and does not fail the import later.
+fn check_set(node: &Node, set: &BTreeMap<String, String>) -> Result<()> {
+    for (k, v) in set {
+        match k.as_str() {
+            "title" | "artist" if v.is_empty() => bail!("{k} cannot be empty"),
+            "title" | "artist" | "title_latin" | "artist_latin" | "catalog" | "event" | "label" | "date"
+            | "comment" | "ripper" | "store" | "url" | "mb_release" | "mb_release_group" | "vgmdb" => {}
+            "folder" => szn_model::check_component(v).map_err(|e| anyhow!("folder: {e:?}"))?,
+            "kind" if !["digital", "vinyl", "cassette", "other", "cd"].contains(&v.as_str()) => {
+                bail!("unknown kind {v}")
+            }
+            "kind" => {}
+            "as_downloaded" if !["true", "yes", "1", "false", "no", "0", ""].contains(&v.as_str()) => {
+                bail!("as_downloaded is true or false")
+            }
+            "as_downloaded" => {}
+            "supersedes" if !v.is_empty() => crate::resolve::own_release(node, v).map(drop)?,
+            "supersedes" => {}
+            _ => bail!("unknown field {k}"),
+        }
+    }
+    Ok(())
+}
+
 impl Imports {
     /// Starts importing a folder or ZIP; the draft is ready when [`Imports::view`] says so.
     pub fn start(node: &Arc<Node>, req: ImportRequest) -> Result<u64> {
         let path = req.path.canonicalize().with_context(|| format!("{}", req.path.display()))?;
+        check_set(node, &req.set)?;
         let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = Edit { drop: req.drop, undrop: Vec::new(), set: req.set };
         node.imports.lock().insert(

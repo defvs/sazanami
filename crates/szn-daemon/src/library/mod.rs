@@ -285,6 +285,8 @@ struct RootState {
     last: Mutex<Option<(u64, ScanReport)>>,
     errors: Mutex<Vec<ScanError>>,
     watch_error: Mutex<Option<String>>,
+    /// Added without a scan: the watcher does not scan it as a new folder.
+    no_first_scan: AtomicBool,
 }
 
 /// The library index and its scans. See the module documentation.
@@ -338,6 +340,11 @@ impl Library {
     /// Adds a folder (or changes whether it is shared) and returns its ID. It is not scanned: call
     /// [`Library::scan`], or let the [`Watcher`] find it.
     pub fn add(&self, path: &Path, shared: bool) -> Result<i64> {
+        self.add_with(path, shared, true)
+    }
+
+    /// [`Library::add`]; with `scan` false, the [`Watcher`] leaves the new folder for the next full scan.
+    pub fn add_with(&self, path: &Path, shared: bool, scan: bool) -> Result<i64> {
         let path = std::fs::canonicalize(path)?;
         if !path.is_dir() {
             return Err(Error::Invalid(format!("{} is not a folder", path.display())));
@@ -348,6 +355,7 @@ impl Library {
             if states.get(&id).is_some_and(|s| s.removed.load(Ordering::SeqCst)) {
                 states.insert(id, Arc::default());
             }
+            states.entry(id).or_default().no_first_scan.store(!scan, Ordering::SeqCst);
         }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         Ok(id)

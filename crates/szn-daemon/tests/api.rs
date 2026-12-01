@@ -118,6 +118,27 @@ fn access_checks() {
         assert_eq!((r.status, r.json()), (200, json!({ "mirror": false })), "Content-Type {ct}");
     }
 
+    // Bodies, IDs and routes the API cannot take: refused as JSON, a body that does not fit with 400.
+    let json_ct = [("Authorization", bearer.as_str()), ("Content-Type", "application/json")];
+    for (method, path, body) in [
+        ("POST", "/api/mirror", Some(r#"{"on": "yes"}"#)),
+        ("POST", "/api/get", Some(r#"{"target": "00000000", "nope": 1}"#)),
+        ("POST", "/api/mirror", Some(r#"{"on": "#)),
+        ("POST", "/api/mirror", Some("[]")),
+        ("GET", "/api/import/abc", None),
+        ("GET", "/api/no-such-route", None),
+        ("GET", "/api/mirror", None),
+    ] {
+        let r = call(method, path, &json_ct, body);
+        let want = match path {
+            "/api/no-such-route" => 404,
+            "/api/mirror" if method == "GET" => 405,
+            _ => 400,
+        };
+        assert_eq!(r.status, want, "{method} {path} {body:?}: {}", r.body);
+        assert!(r.json()["error"].as_str().is_some_and(|m| !m.is_empty()), "{method} {path} {body:?}: {}", r.body);
+    }
+
     // A one-time login link sets a session cookie.
     let r = call("POST", "/api/ui/login", &[("Authorization", &bearer), ("Content-Type", "application/json")], {
         Some("{}")

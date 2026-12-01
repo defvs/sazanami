@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use szn_audio::rebuild::Corrections;
-use szn_model::{EntryBody, EntryId, NoteKind, NoteTarget, PublicKey, Release, VersionId, version_id};
-use szn_store::{EdgeReason, RankReason, Resolved, TrustSets};
+use szn_model::{Entry, EntryBody, EntryId, NoteKind, NoteTarget, PublicKey, Release, VersionId, version_id};
+use szn_store::{EdgeReason, RankReason, Resolved, Status, TrustSets};
 
 use crate::state::Node;
 use crate::views::{self, author_json, class_name, root_text};
@@ -18,13 +18,28 @@ pub const ALBUM_FIELDS: [&str; 6] = ["ALBUM", "ALBUMARTIST", "DATE", "CATALOGNUM
 
 /// A record and its release, when the entry is a valid release.
 pub fn release(node: &Node, id: &EntryId) -> Result<Option<(PublicKey, u64, Release)>> {
-    Ok(match node.store.entry(id)? {
+    Ok(match valid_entry(node, id)? {
         Some(e) => match e.body {
             EntryBody::Release(r) => Some((e.author, e.ts, *r)),
             _ => None,
         },
         None => None,
     })
+}
+
+/// An entry the store holds as valid: not pending, revoked, invalid or refused (the store keeps the bytes of a
+/// revoked device's entries in case a later revoke keeps them).
+pub fn valid_entry(node: &Node, id: &EntryId) -> Result<Option<Entry>> {
+    match node.store.entry_info(id)? {
+        Some(i) if i.status == Status::Valid => Ok(node.store.entry(id)?),
+        _ => Ok(None),
+    }
+}
+
+/// Why an entry the store holds is not valid, for messages.
+fn not_valid(node: &Node, text: &str, id: &EntryId) -> anyhow::Error {
+    let why = node.store.entry_info(id).ok().flatten().and_then(|i| i.reason).unwrap_or_else(|| "not valid".into());
+    anyhow::anyhow!("{text} is not a valid entry: {why}")
 }
 
 /// The display name of a key: its active profile's name.
@@ -199,11 +214,14 @@ pub fn show(node: &Node, text: &str) -> Result<Value> {
     if let Resolved::Entry(id, t) = crate::resolve::resolve(node, text)?
         && t != "release"
     {
-        let e = node.store.entry(&id)?.ok_or_else(|| anyhow::anyhow!("{text} is not a valid entry"))?;
+        let e = valid_entry(node, &id)?.ok_or_else(|| not_valid(node, text, &id))?;
         let trust = node.store.trust_sets()?;
         return Ok(json!({ "entry": views::entry_json(&id, &e, Some(&trust)) }));
     }
     let record = record_for(node, text)?;
+    if release(node, &record)?.is_none() {
+        return Err(not_valid(node, text, &record));
+    }
     page(node, &record)
 }
 

@@ -96,7 +96,9 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
     let debounce = lib.cfg.debounce;
     let max_delay = (debounce * 10).max(Duration::from_secs(10));
     let stop = &sh.stop;
-    let mut watched: HashMap<i64, PathBuf> = HashMap::new();
+    // Each folder watched, with its state: a folder removed and added again between two looks (it can get the same
+    // ID) has a new state, and is scanned again.
+    let mut watched: HashMap<i64, (PathBuf, Arc<super::RootState>)> = HashMap::new();
     let mut epoch: Option<u64> = None;
     let mut next_full = Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -107,8 +109,9 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
             epoch = Some(e);
             match lib.store.roots() {
                 Ok(roots) => {
-                    watched.retain(|id, path| {
-                        let keep = roots.iter().any(|r| r.id == *id && &r.path == path);
+                    watched.retain(|id, (path, state)| {
+                        let keep =
+                            roots.iter().any(|r| r.id == *id && &r.path == path) && Arc::ptr_eq(state, &lib.state(*id));
                         if !keep && let Some(w) = watcher.as_mut() {
                             let _ = w.unwatch(path);
                         }
@@ -125,8 +128,12 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
                             }
                             *lib.state(r.id).watch_error.lock().unwrap() = err;
                         }
-                        watched.insert(r.id, r.path.clone());
-                        if !first && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], Some(stop)) {
+                        watched.insert(r.id, (r.path.clone(), lib.state(r.id)));
+                        let skip = lib.state(r.id).no_first_scan.swap(false, Ordering::SeqCst);
+                        if !first
+                            && !skip
+                            && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], Some(stop))
+                        {
                             tracing::warn!(root = %r.path.display(), "library scan failed: {e}");
                         }
                     }

@@ -155,8 +155,44 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/mirror", post(mirror))
         .route("/api/devices", get(devices))
         .route("/api/devices/{key}/entries", get(device_entries))
+        .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
         .with_state(app)
+}
+
+/// Answers every refusal under `/api/` as `{"error": …}`, as the routes' own errors are: axum's (a body that is not
+/// what the route takes, a bad ID in the path, an unknown route) come as plain text. A body that does not fit the
+/// route is a 400, as other bad requests are.
+async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = req.uri().path().starts_with("/api/");
+    let res = next.run(req).await;
+    let status = res.status();
+    let json = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if !api || json || !(status.is_client_error() || status.is_server_error()) {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024).await.unwrap_or_default();
+    let mut msg = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if msg.is_empty() {
+        msg = match status {
+            StatusCode::NOT_FOUND => "no such route".to_owned(),
+            StatusCode::METHOD_NOT_ALLOWED => "this route does not take this method".to_owned(),
+            s => s.canonical_reason().unwrap_or("refused").to_lowercase(),
+        };
+    }
+    let status = if status == StatusCode::UNPROCESSABLE_ENTITY { StatusCode::BAD_REQUEST } else { status };
+    let mut out = (status, Json(json!({ "error": msg }))).into_response();
+    for (k, v) in &parts.headers {
+        if k != header::CONTENT_TYPE && k != header::CONTENT_LENGTH {
+            out.headers_mut().append(k.clone(), v.clone());
+        }
+    }
+    out
 }
 
 async fn index(State(app): State<Arc<App>>) -> Html<String> {

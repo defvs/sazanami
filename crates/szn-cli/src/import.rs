@@ -135,8 +135,10 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
     if v["blocked"] == true {
         if !ctx.json {
             println!();
-            println!("Signing is blocked (see the findings marked BLOCKING). Drop or fix the files, then:");
-            println!("  szn import --review {id} --drop <path>    szn import --sign {id}");
+            println!(
+                "Signing is blocked (see the findings marked BLOCKING). Fix or remove those files where they are,"
+            );
+            println!("then import the folder again.");
         }
         if !interactive {
             std::process::exit(3);

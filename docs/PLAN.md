@@ -337,6 +337,8 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
+`tools/e2e/e2e.py` runs acceptance checks 1–11 below with local daemons driven through `szn` (its header gives the
+command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase C: real network
 

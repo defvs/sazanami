@@ -198,7 +198,7 @@ pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
 /// Retracts one of the user's entries.
 pub fn retract(node: &Node, entry: &str) -> Result<EntryId> {
     let id = resolve::entry(node, entry)?;
-    let e = node.store.entry(&id)?.ok_or_else(|| anyhow!("{entry} is not a valid entry"))?;
+    let e = crate::show::valid_entry(node, &id)?.ok_or_else(|| anyhow!("{entry} is not a valid entry"))?;
     if e.author != node.identity {
         bail!("{entry} is not yours");
     }

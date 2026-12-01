@@ -50,12 +50,14 @@ pub fn resolve(node: &Node, text: &str) -> Result<Resolved> {
     let prefix: HexPrefix = hex.parse().map_err(|_| anyhow!("{text}: an ID is at least 8 hex characters"))?;
     let mut found = node.store.resolve(&prefix)?;
     if let Some(k) = kind {
-        found.retain(|r| match (k, r) {
-            ("entry", Resolved::Entry(..)) => true,
-            ("version", Resolved::Version(_)) => true,
-            ("track", Resolved::Track(_)) => true,
-            ("blob", Resolved::Blob(_)) => true,
-            _ => false,
+        found.retain(|r| {
+            matches!(
+                (k, r),
+                ("entry", Resolved::Entry(..))
+                    | ("version", Resolved::Version(_))
+                    | ("track", Resolved::Track(_))
+                    | ("blob", Resolved::Blob(_))
+            )
         });
     }
     match found.len() {

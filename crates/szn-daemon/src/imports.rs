@@ -399,12 +399,34 @@ fn view(id: u64, j: &Job) -> Value {
             f["dropped"] = json!(dropped);
         }
     }
+    // Every file of the release, audio included, in path order (the tags snapshot, which has no path, last).
+    let mut files: Vec<Value> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for disc in &d.release.discs {
+        for t in &disc.tracks {
+            if let Some(p) = &t.path
+                && seen.insert(p.clone())
+            {
+                files
+                    .push(json!({ "path": p, "role": "audio", "disc": disc.n, "size": t.orig.as_ref().map(|o| o.size),
+                                   "dropped": false }));
+            }
+        }
+    }
+    files.extend(release["files"].as_array().cloned().unwrap_or_default());
+    files.sort_by(|a, b| match (a["path"].as_str(), b["path"].as_str()) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (x, y) => x.is_none().cmp(&y.is_none()),
+    });
+    v["files"] = json!(files);
     v["release"] = release;
     v["tracks"] = json!(
         d.tracks
             .iter()
             .map(|t| json!({
-                "disc": t.disc, "n": t.n, "file": file_text(&t.file),
+                "disc": t.disc, "n": t.n,
+                "file": track_path(&d.release, t.disc, t.n).unwrap_or_else(|| file_text(&t.file)),
+                "source": file_text(&t.file),
                 "slice": t.frames.map(|(a, b)| json!([a, b])),
                 "pcm_id": t.facts.pcm_id.to_hex(),
                 "rate": t.facts.format.rate, "bits": t.facts.format.bits, "channels": t.facts.format.channels,
@@ -431,6 +453,11 @@ fn view(id: u64, j: &Job) -> Value {
     v["blocked"] = json!(d.blocked());
     v["dropped"] = json!(j.dropped);
     v
+}
+
+/// A track's path in the release.
+fn track_path(r: &szn_model::Release, disc: u32, n: u32) -> Option<String> {
+    r.discs.iter().find(|d| d.n == disc)?.tracks.iter().find(|t| t.n == n)?.path.clone()
 }
 
 /// Whether `path` lies in one of the node's library folders.

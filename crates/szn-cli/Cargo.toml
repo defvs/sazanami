@@ -17,5 +17,7 @@ szn-model = { workspace = true }
 szn-daemon = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
-ureq = { workspace = true }
 serde_json = { workspace = true }
+hex = { workspace = true }
+dirs = { workspace = true }
+tracing-subscriber = { workspace = true }

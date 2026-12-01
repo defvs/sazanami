@@ -13,6 +13,7 @@ pub mod imports;
 pub mod keys;
 pub mod librarian;
 pub mod library;
+pub mod net;
 pub mod resolve;
 pub mod run;
 pub mod show;

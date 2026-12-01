@@ -2,7 +2,8 @@
 
 `gen.py` writes the golden vectors of SPEC Appendix A to `tests/vectors/`. It is an independent reference: nothing
 here shares code with the Rust crates, and `crates/szn-vectors/tests/crosscheck.rs` checks every file against
-third-party Rust crates (blake3, bao-tree, crc32fast, md-5, ed25519-dalek, bech32, ciborium, ICU4X, symphonia).
+third-party Rust crates (blake3, bao-tree, crc32fast, md-5, ed25519-dalek, bech32, bip39, sha2, ciborium, ICU4X,
+symphonia).
 
 ## Setup
 
@@ -40,6 +41,11 @@ AccurateRip, FLAC MD5), using the `flac` command line tool. It prints counts and
   RFC 8949 diagnostic notation.
 - `bech32m.py`: BIP-350 bech32m from the BIP's reference algorithm, with a strict key decoder (lowercase only, HRP,
   checksum constant, padding, length) giving the reasons used in `keys.json`.
+- `bip39.py`: BIP-39 words from the BIP (entropy, then the first ENT/32 bits of its SHA-256 by `hashlib`, as 11-bit
+  indices), and the recovery phrase decoder of SPEC §5 (Unicode White_Space, ASCII case, 24 whole words, checks in
+  order) giving the reasons used in `phrase.json`. It reads the English list from the crate's copy
+  (`crates/szn-model/src/bip39_english.txt`) and asserts its SHA-256; `gen.py` asserts BIP-39's own 256-bit vectors
+  (python-mnemonic), copied into it.
 - ed25519: the `cryptography` package, with RFC 8032 test keys 1 (root), 2 (device) and 3 (a trusted or blocked key);
   `gen.py` asserts the RFC's test-1 signature of the empty message.
 - `audio.py`: the header of `S`, sample packing, zlib CRC-32, crc32_skip_zero and AccurateRip v1/v2 from the SPEC §3

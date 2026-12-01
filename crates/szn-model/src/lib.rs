@@ -20,6 +20,7 @@ pub mod keys;
 #[cfg(any(test, feature = "test-util"))]
 pub mod mem;
 pub mod paths;
+pub mod phrase;
 pub mod refs;
 pub mod release;
 pub mod search;

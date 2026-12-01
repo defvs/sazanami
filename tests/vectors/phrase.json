@@ -1,0 +1,158 @@
+{
+ "description": "Recovery phrase of a root key (SPEC §5): the 32-byte ed25519 seed is the BIP-39 entropy; its 264 bits with the checksum (the first byte of SHA-256 of the seed) are 24 indices of 11 bits into the BIP-39 English list (`word_list`). `standard` are BIP-39's own 256-bit English vectors; `keys` are the RFC 8032 test keys of keys.json: words, seed, public key, `szn` text and fingerprint. `accepted` texts (words split on Unicode White_Space, ASCII case ignored) decode to `seed`. `invalid` texts must be refused; `reason` is the first check that fails, in this order: `count` (not 24 words; `count` is the number found), `unknown word` (the first one: `position` from 1, `word` as typed), `checksum`.",
+ "spec": "§5",
+ "generator": "tools/vectors/gen.py",
+ "word_list": {
+  "file": "crates/szn-model/src/bip39_english.txt",
+  "words": 2048,
+  "sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+ },
+ "standard": [
+  {
+   "entropy": "0000000000000000000000000000000000000000000000000000000000000000",
+   "words": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art"
+  },
+  {
+   "entropy": "7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f",
+   "words": "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title"
+  },
+  {
+   "entropy": "8080808080808080808080808080808080808080808080808080808080808080",
+   "words": "letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic avoid letter advice cage absurd amount doctor acoustic bless"
+  },
+  {
+   "entropy": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+   "words": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote"
+  },
+  {
+   "entropy": "68a79eaca2324873eacc50cb9c6eca8cc68ea5d936f98787c60c7ebc74e6ce7c",
+   "words": "hamster diagram private dutch cause delay private meat slide toddler razor book happy fancy gospel tennis maple dilemma loan word shrug inflict delay length"
+  },
+  {
+   "entropy": "9f6a2878b2520799a44ef18bc7df394e7061a224d2c33cd015b157d746869863",
+   "words": "panda eyebrow bullet gorilla call smoke muffin taste mesh discover soft ostrich alcohol speed nation flash devote level hobby quick inner drive ghost inside"
+  },
+  {
+   "entropy": "066dca1a2bb7e8a1db2832148ce9933eea0f3ac9548d793112d9a95c9407efad",
+   "words": "all hour make first leader extend hole alien behind guard gospel lava path output census museum junior mass reopen famous sing advance salt reform"
+  },
+  {
+   "entropy": "f585c11aec520db57dd353c69554b21a89b20fb0650966fa0a9d6f74fd989d8f",
+   "words": "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold"
+  }
+ ],
+ "keys": [
+  {
+   "name": "rfc8032-test-1",
+   "words": "output assault guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrive",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+   "public": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+   "szn": "szn16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq3nfkkr",
+   "fingerprint": "6adfsqvzky9t042t"
+  },
+  {
+   "name": "rfc8032-test-2",
+   "words": "error hair chat faint west hood item such eight gauge fatal burger reward boat lamp rely plate chat permit universe stay sword orbit guilt",
+   "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+   "public": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+   "szn": "szn184qp0slggwy44y4hp2n56xm7hjwfstx09mzfdrxqe42lz2h5vcxqau5g5l",
+   "fingerprint": "84qp0slggwy44y4h"
+  },
+  {
+   "name": "rfc8032-test-3",
+   "words": "shield federal laptop left wealth sadness replace trigger connect moment combine glare honey secret staff unknown announce found inform inmate thing peasant glow wild",
+   "seed": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+   "public": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+   "szn": "szn1l3gumrnzrzs68rdy0mgqyv8stqypdmgnhges8tzaawg32jyssqjscvamj9",
+   "fingerprint": "l3gumrnzrzs68rdy"
+  }
+ ],
+ "accepted": [
+  {
+   "name": "upper case",
+   "text": "OUTPUT ASSAULT GUESS THAT STICK CORE TUBE MATTER VIRUS NUMBER ARCTIC MASS DUTY TIRED PLANET GREEN HARBOR SLIDE AUCTION FIX CRACK FIRE WORK ARRIVE",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  },
+  {
+   "name": "each word capitalised",
+   "text": "Output Assault Guess That Stick Core Tube Matter Virus Number Arctic Mass Duty Tired Planet Green Harbor Slide Auction Fix Crack Fire Work Arrive",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  },
+  {
+   "name": "mixed case within words",
+   "text": "ErrOr HaiR cHat faInt weSt HooD iTem suCh EigHt GauGe FatAl BurGer reWarD bOat laMp RelY pLatE cHat peRmiT uNivErsE sTay swOrd orBit guIlt",
+   "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+  },
+  {
+   "name": "tabs, newlines and extra spaces",
+   "text": "  output\tassault\tguess\tthat   \nstick\tcore\ttube\tmatter   \nvirus\tnumber\tarctic\tmass   \nduty\ttired\tplanet\tgreen   \nharbor\tslide\tauction\tfix   \ncrack\tfire\twork\tarrive   \n\n",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  },
+  {
+   "name": "Windows line ends, six words a line",
+   "text": "error hair chat faint west hood\r\nitem such eight gauge fatal burger\r\nreward boat lamp rely plate chat\r\npermit universe stay sword orbit guilt\r\n",
+   "seed": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+  },
+  {
+   "name": "no-break and ideographic spaces",
+   "text": "output assault guess that stick core tube matter virus number arctic mass　duty　tired　planet　green　harbor　slide　auction　fix　crack　fire　work　arrive",
+   "seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  }
+ ],
+ "invalid": [
+  {
+   "name": "23 words",
+   "text": "output assault guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work",
+   "reason": "count",
+   "count": 23
+  },
+  {
+   "name": "25 words",
+   "text": "output assault guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrive output",
+   "reason": "count",
+   "count": 25
+  },
+  {
+   "name": "empty",
+   "text": "",
+   "reason": "count",
+   "count": 0
+  },
+  {
+   "name": "only whitespace",
+   "text": " \t\n",
+   "reason": "count",
+   "count": 0
+  },
+  {
+   "name": "numbered words",
+   "text": "1. output 2. assault 3. guess 4. that 5. stick 6. core 7. tube 8. matter 9. virus 10. number 11. arctic 12. mass 13. duty 14. tired 15. planet 16. green 17. harbor 18. slide 19. auction 20. fix 21. crack 22. fire 23. work 24. arrive",
+   "reason": "count",
+   "count": 48
+  },
+  {
+   "name": "unknown word",
+   "text": "output assault guess that stick core abandom matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrive",
+   "reason": "unknown word",
+   "position": 7,
+   "word": "abandom"
+  },
+  {
+   "name": "4-letter prefix",
+   "text": "outp assault guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrive",
+   "reason": "unknown word",
+   "position": 1,
+   "word": "outp"
+  },
+  {
+   "name": "last word changed",
+   "text": "output assault guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrow",
+   "reason": "checksum"
+  },
+  {
+   "name": "first two words swapped",
+   "text": "assault output guess that stick core tube matter virus number arctic mass duty tired planet green harbor slide auction fix crack fire work arrive",
+   "reason": "checksum"
+  }
+ ]
+}

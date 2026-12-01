@@ -33,6 +33,8 @@ blake3 = "=1.8.9"
 bao-tree = { version = "=0.17.0", default-features = false }
 crc32fast = "=1.5.6"
 md-5 = "=0.11.0"
+# The recovery phrase checksum (SPEC §5). Already in the lock through ed25519-dalek.
+sha2 = "=0.11.3"
 ed25519-dalek = "=3.0.0"
 getrandom = "=0.4.3"
 rand = "=0.10.4"
@@ -89,6 +91,8 @@ tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 # Tests
 tempfile = "=3.27.0"
 proptest = "=1.12.0"
+# Third-party BIP-39 for the phrase.json cross-check (szn-vectors dev-dependency only).
+bip39 = { version = "=3.0.0", default-features = false }
 
 # Dependencies (ed25519, BLAKE3, symphonia, flacenc, zstd) are slow unoptimised; tests of the workspace's own crates
 # stay quick to build.

@@ -23,3 +23,5 @@ bech32 = { workspace = true }
 icu_normalizer = { workspace = true }
 icu_casemap = { workspace = true }
 symphonia = { workspace = true }
+bip39 = { workspace = true }
+sha2 = { workspace = true }

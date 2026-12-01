@@ -530,7 +530,7 @@ fn absolute(p: &Path) -> PathBuf {
 }
 
 /// The library folder holding `path` (the deepest one, when folders are nested) and the path relative to it.
-fn owner<'a>(roots: &'a [LibraryRoot], path: &Path) -> Option<(&'a LibraryRoot, PathBuf)> {
+pub(crate) fn owner<'a>(roots: &'a [LibraryRoot], path: &Path) -> Option<(&'a LibraryRoot, PathBuf)> {
     roots
         .iter()
         .filter_map(|r| path.strip_prefix(&r.path).ok().map(|rel| (r, rel.to_path_buf())))

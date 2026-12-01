@@ -448,6 +448,79 @@ fn library_import_and_record() {
     d.stop();
 }
 
+/// The `sharing` of an import's view, from the library folders as they are when it is read: outside every library
+/// folder, the release folder, or the folder holding the ZIP with the count of the other files and folders in it; in a
+/// library folder that is not shared, that folder; in a shared one (the deepest library folder decides), none.
+/// `library add` on a library folder changes whether it is shared, and says whether it changed.
+#[test]
+fn import_sharing() {
+    let d = Daemon::start("");
+    let spec = RipSpec { log: None, cue: false, ..tidewater(Layout::Tracks, Codec::FlacInternal) };
+    let incoming = d.dir("incoming");
+    write_rip(&incoming.join(ALBUM), &spec).unwrap();
+    let incoming = std::fs::canonicalize(&incoming).unwrap();
+    let rip_dir = incoming.join(ALBUM);
+    let zip = incoming.join(format!("{ALBUM}.zip"));
+    szn_fixtures::zip_dir(&rip_dir, &zip, Some(ALBUM)).unwrap();
+    std::fs::write(incoming.join("notes.txt"), "made-up notes").unwrap();
+    std::fs::write(incoming.join(".hidden"), "").unwrap();
+
+    // Outside every library folder.
+    let (dir_id, v) = d.import(&rip_dir);
+    assert_eq!(v["state"], "ready", "{v}");
+    assert_eq!(v["sharing"], json!({ "folder": rip_dir, "library": false, "others": 0 }));
+    let (zip_id, v) = d.import(&zip);
+    assert_eq!(v["state"], "ready", "{v}");
+    assert_eq!(
+        v["sharing"],
+        json!({ "folder": incoming, "library": false, "others": 2 }),
+        "the rip folder and notes.txt; hidden names left out"
+    );
+    let sharing = |id: u64| d.get(&format!("/api/import/{id}"))["sharing"].clone();
+
+    // In a library folder that is not shared.
+    let added = d.post("/api/library/add", json!({ "path": incoming, "shared": false, "scan": false }));
+    assert_eq!(
+        (added["added"].clone(), added["changed"].clone(), added["shared"].clone()),
+        (json!(true), json!(true), json!(false))
+    );
+    let lib = json!({ "folder": incoming, "library": true });
+    assert_eq!(sharing(dir_id), lib);
+    assert_eq!(sharing(zip_id), lib);
+    assert_eq!(d.post(&format!("/api/import/{dir_id}/edit"), json!({}))["sharing"], lib, "edits answer the view");
+
+    // A shared library folder inside it: the deepest library folder decides.
+    d.post("/api/library/add", json!({ "path": rip_dir, "shared": true, "scan": false }));
+    assert_eq!(sharing(dir_id), Value::Null);
+    assert_eq!(sharing(zip_id), lib);
+
+    // `library add` on a library folder: its sharing changes, without a scan.
+    let on = d.post("/api/library/add", json!({ "path": incoming, "shared": true }));
+    assert_eq!(
+        on,
+        json!({ "id": added["id"], "path": incoming, "shared": true, "scanning": false, "added": false,
+                "changed": true })
+    );
+    assert_eq!(folder(&d, &incoming)["shared"], true);
+    assert_eq!(sharing(zip_id), Value::Null);
+    let again = d.post("/api/library/add", json!({ "path": incoming, "shared": true }));
+    assert_eq!((again["added"].clone(), again["changed"].clone()), (json!(false), json!(false)));
+    let off = d.post("/api/library/add", json!({ "path": incoming, "shared": false }));
+    assert_eq!(
+        (off["id"].clone(), off["shared"].clone(), off["changed"].clone()),
+        (added["id"].clone(), json!(false), json!(true))
+    );
+    assert_eq!(folder(&d, &incoming)["shared"], false);
+    assert_eq!(sharing(zip_id), lib);
+    assert_eq!(sharing(dir_id), Value::Null, "its own library folder is still shared");
+    assert_eq!(d.get("/api/library")["folders"].as_array().unwrap().len(), 3, "the download folder and these two");
+
+    // Signing does not depend on it.
+    let s = d.post(&format!("/api/import/{zip_id}/sign"), json!({}));
+    assert!(is_hex64(&s["entry"]), "{s}");
+    d.stop();
+}
+
 /// The image rip and the tracks rip of one disc give the same tracks and the same version.
 #[test]
 fn image_and_tracks_rips_give_one_version() {

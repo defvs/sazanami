@@ -329,7 +329,15 @@ fn yes() -> bool {
 
 async fn library_add(State(app): State<Arc<App>>, Json(b): Json<LibraryAdd>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || crate::librarian::add(&node, &b.path, b.shared, b.scan)).await?))
+    let v = blocking(move || crate::librarian::add(&node, &b.path, b.shared, b.scan)).await?;
+    // A folder whose sharing changed has its files indexed already: announce them (or stop) soon.
+    if v["added"] == false
+        && v["changed"] == true
+        && let Some(n) = &app.net
+    {
+        n.changed();
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -365,7 +373,8 @@ async fn import_candidates(State(app): State<Arc<App>>) -> R {
 }
 
 async fn import_view(State(app): State<Arc<App>>, Path(id): Path<u64>) -> R {
-    Ok(Json(app.node.imports.view(id)?))
+    let node = app.node.clone();
+    Ok(Json(blocking(move || node.imports.view(&node, id)).await?))
 }
 
 async fn import_edit(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(e): Json<imports::Edit>) -> R {

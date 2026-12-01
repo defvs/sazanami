@@ -218,6 +218,32 @@ pub fn library(v: &Value) {
     }
 }
 
+/// `szn library add`: a folder added, or the sharing of a library folder changed.
+pub fn library_added(v: &Value) {
+    let path = s(&v["path"]);
+    let shared = if v["shared"] == true { "shared" } else { "not shared" };
+    match (v["added"] == true, v["changed"] == true, v["shared"] == true) {
+        (true, ..) => println!(
+            "Added {path} ({shared}){}",
+            if v["scanning"] == true { "; scanning in the background (szn library status)" } else { "" }
+        ),
+        (false, true, true) => println!("{path} is now shared"),
+        (false, true, false) => println!("{path} is no longer shared"),
+        (false, false, _) => println!("{path} is a library folder already ({shared})"),
+    }
+}
+
+/// The line saying that others cannot download an import's release, from the `sharing` of its view (`None` when
+/// they can).
+pub fn not_shared(sharing: &Value) -> Option<String> {
+    let folder = sharing["folder"].as_str()?;
+    Some(if sharing["library"] == true {
+        format!("The library folder {folder} is not shared: others cannot download this release.")
+    } else {
+        format!("{folder} is not in a library folder: others cannot download this release.")
+    })
+}
+
 /// `szn import --candidates`.
 pub fn candidates(v: &Value) {
     let list = v["candidates"].as_array().cloned().unwrap_or_default();
@@ -352,6 +378,10 @@ pub fn review(v: &Value, full: bool) {
                 }
             }
         }
+    }
+    if let Some(line) = not_shared(&v["sharing"]) {
+        println!();
+        println!("{line}");
     }
 }
 

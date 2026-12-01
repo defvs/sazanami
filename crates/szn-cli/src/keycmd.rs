@@ -374,7 +374,7 @@ pub fn device(ctx: &Ctx, cmd: DeviceCmd) -> Result<()> {
                 );
                 println!("Device key  {}", key_to_text(&k, KeyRole::Device));
                 println!("Fingerprint {}", grouped(&fingerprint(&k, KeyRole::Device)));
-                if !crate::ask("Is this the fingerprint the device shows? Add it? [y/N] ")? {
+                if !crate::import::ask("Is this the fingerprint the device shows? Add it? [y/N] ")? {
                     bail!("not added");
                 }
             }

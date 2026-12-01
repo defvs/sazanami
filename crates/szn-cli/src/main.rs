@@ -293,7 +293,7 @@ enum DeviceCmd {
 
 #[derive(Subcommand)]
 enum LibraryCmd {
-    /// Add a folder.
+    /// Add a folder, or change whether a library folder is shared.
     Add {
         /// The folder.
         dir: PathBuf,
@@ -636,16 +636,6 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     }
 }
 
-/// Asks a yes/no question at the terminal; anything but `y` or `yes` (a plain Enter included) is no.
-fn ask(question: &str) -> Result<bool> {
-    use std::io::Write;
-    print!("{question}");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
-}
-
 /// `?as=…` for a GET of the API, or nothing.
 fn as_query(as_: &Option<String>) -> String {
     as_.as_deref().map(|a| format!("?as={}", query(a))).unwrap_or_default()
@@ -707,14 +697,7 @@ fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
             }
             let v =
                 c.post("/api/library/add", &json!({ "path": absolute(&dir), "shared": share, "scan": !no_scan }))?;
-            ctx.print(&v, |v| {
-                println!(
-                    "Added {} ({}){}",
-                    v["path"].as_str().unwrap_or_default(),
-                    if v["shared"] == true { "shared" } else { "not shared" },
-                    if v["scanning"] == true { "; scanning in the background (szn library status)" } else { "" }
-                )
-            });
+            ctx.print(&v, out::library_added);
         }
         LibraryCmd::List | LibraryCmd::Status => {
             let v = c.get("/api/library")?;

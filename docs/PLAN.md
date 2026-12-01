@@ -129,9 +129,9 @@ szn device add|revoke|list|entries (add and revoke need the root key file; add s
                                    asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
 szn ui                             print a one-time login link for the web UI
-szn library add <dir> --share|--no-share | list | remove | scan | status
+szn library add <dir> --share|--no-share | list | remove | scan | status   (add on a library folder sets its sharing)
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
-                                   (Phase B2: warns and asks y/n to share the folder when it is not shared)
+           [--share|--no-share]    share its folder when it is not shared, or not (else asks y/n, or warns)
 szn import --candidates            rip folders, ZIPs and store downloads found in the library
 szn whois <file>                   records for a file (or a file inside a ZIP), log check results
 szn search <text>

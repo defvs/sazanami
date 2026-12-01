@@ -15,6 +15,7 @@ use szn_model::{
     AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, ReleaseDraft, ReleaseIds,
     ReleaseKind, Severity, version_id,
 };
+use szn_store::LibraryRoot;
 
 use crate::state::Node;
 use crate::views;
@@ -297,18 +298,20 @@ impl Imports {
     }
 
     /// A job with its draft for review.
-    pub fn view(&self, id: u64) -> Result<Value> {
+    pub fn view(&self, node: &Node, id: u64) -> Result<Value> {
+        let roots = node.store.roots()?;
         let jobs = self.lock();
         let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
-        Ok(view(id, j))
+        Ok(view(id, j, &roots))
     }
 
     /// Edits a draft and returns the new view.
     pub fn edit(&self, node: &Node, id: u64, e: &Edit) -> Result<Value> {
+        let roots = node.store.roots()?;
         let mut jobs = self.lock();
         let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
         edit_job(node, j, e)?;
-        Ok(view(id, j))
+        Ok(view(id, j, &roots))
     }
 
     /// Forgets a job.
@@ -420,8 +423,31 @@ fn state_name(s: &State) -> &'static str {
     }
 }
 
-fn view(id: u64, j: &Job) -> Value {
-    let mut v = json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started });
+/// Whether other people can download a release at `path` (canonical): `null` when the deepest library folder holding
+/// it is shared. Otherwise the folder to share: that library folder (`library: true`), or, outside every library
+/// folder, the release folder itself or the folder holding the ZIP (`library: false`, with `others`, the files and
+/// folders directly in it besides the release, names starting with `.` left out as scans leave them out).
+pub fn sharing(roots: &[LibraryRoot], path: &Path) -> Value {
+    match crate::library::owner(roots, path) {
+        Some((r, _)) if r.shared => Value::Null,
+        Some((r, _)) => json!({ "folder": r.path, "library": true }),
+        None if path.is_dir() => json!({ "folder": path, "library": false, "others": 0 }),
+        None => {
+            let folder = path.parent().unwrap_or(path);
+            let others = std::fs::read_dir(folder).map_or(0, |list| {
+                list.flatten()
+                    .filter(|e| Some(e.file_name().as_os_str()) != path.file_name())
+                    .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+                    .count()
+            });
+            json!({ "folder": folder, "library": false, "others": others })
+        }
+    }
+}
+
+fn view(id: u64, j: &Job, roots: &[LibraryRoot]) -> Value {
+    let mut v = json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started,
+                        "sharing": sharing(roots, &j.path) });
     match &j.state {
         State::Failed(e) => v["error"] = json!(e),
         State::Signed(e) => v["entry"] = json!(e.to_hex()),

@@ -64,7 +64,8 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   AccurateRip's id1 is the sum of the audio tracks' LBAs plus the lead-out; id2 the sum of `max(lba, 1) × k` over the
   audio tracks (k = 1, 2, …) plus `max(leadout, 1) × (audio tracks + 1)`; the CDDB ID is CUETools'
   `CalculateCDDBId`, over every track, data tracks included. The lead-out is the disc's (after a final data track).
-  Verified: equal to the DiscID XLD prints in 6/6 OPS fixture logs (one with track 1 at LBA 35). MusicBrainz DiscID
+  Verified: equal to the DiscID XLD prints in 6/6 OPS fixture logs (one with track 1 at LBA 35), and the dBAR files
+  of 3 sample discs on accuraterip.com carry the same id1, id2 and CDDB ID (all-audio discs). MusicBrainz DiscID
   and CTDB TOC string, and all IDs on discs with data tracks first or last, **(verify)**.
 - **First and last audio track**: the lowest- and highest-numbered audio tracks of the TOC. On a mixed-mode CD (track
   1 is data) the first audio track is track 2.

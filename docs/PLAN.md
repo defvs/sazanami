@@ -123,6 +123,7 @@ szn daemon [--listen <addr>]       run the node
 szn ui                             print a one-time login link for the web UI
 szn library add <dir> --share|--no-share | list | remove | scan | status
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
+                                   (Phase B2: warns and asks y/n to share the folder when it is not shared)
 szn import --candidates            rip folders, ZIPs and store downloads found in the library
 szn whois <file>                   records for a file (or a file inside a ZIP), log check results
 szn search <text>
@@ -368,6 +369,10 @@ Command names above are a sketch; this phase settles them.
 
   Removing an admin: the founder revokes that device key. The admin never held the root key, so they cannot come
   back on their own.
+- **Import from a folder that is not shared** (owner, 2026-12-01: "warn and then ask with a y/n"). Other people can
+  only download a release whose files sit in a shared library folder. When `szn import` gets a rip that is not in one,
+  it says so and asks `y/n` whether to share the folder, naming the exact folder it would share. Without a terminal
+  (scripts, `--json`) it only warns; a flag answers the question ahead of time.
 - DESIGN.md (Identity), SPEC.md (phrase encoding, data folder, API) and the CLI list above are updated with it.
 
 ### Phase C: real network

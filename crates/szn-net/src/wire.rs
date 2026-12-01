@@ -21,6 +21,8 @@
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use libp2p::StreamProtocol;
@@ -449,12 +451,13 @@ pub async fn read_limited<T: AsyncRead + Unpin + Send>(io: &mut T, max: u64) -> 
 /// not checked: responders size their responses, and requests come from this crate.
 pub struct Codec<Req, Resp> {
     response_max: u64,
+    refused: Option<Arc<AtomicU64>>,
     _types: PhantomData<fn() -> (Req, Resp)>,
 }
 
 impl<Req, Resp> Clone for Codec<Req, Resp> {
     fn clone(&self) -> Self {
-        Self { response_max: self.response_max, _types: PhantomData }
+        Self { response_max: self.response_max, refused: self.refused.clone(), _types: PhantomData }
     }
 }
 
@@ -463,7 +466,14 @@ impl<Req, Resp> Codec<Req, Resp> {
     /// the others.
     pub fn for_protocol(protocol: &StreamProtocol) -> Self {
         let response_max = if *protocol == AUDIO { AUDIO_RESPONSE_MAX } else { RESPONSE_MAX };
-        Self { response_max, _types: PhantomData }
+        Self { response_max, refused: None, _types: PhantomData }
+    }
+
+    /// Counts the requests refused while reading (over 1 MiB or undecodable) in `counter`. libp2p resets the stream
+    /// and reports no event for them.
+    pub fn counting_refused(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.refused = Some(counter);
+        self
     }
 }
 
@@ -473,7 +483,13 @@ impl<Req: Message, Resp: Message> libp2p::request_response::Codec for Codec<Req,
     type Response = Resp;
 
     async fn read_request<T: AsyncRead + Unpin + Send>(&mut self, _: &StreamProtocol, io: &mut T) -> io::Result<Req> {
-        decode(&read_limited(io, REQUEST_MAX).await?)
+        let r = read_limited(io, REQUEST_MAX).await.and_then(|b| decode(&b));
+        if r.is_err()
+            && let Some(c) = &self.refused
+        {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        r
     }
 
     async fn read_response<T: AsyncRead + Unpin + Send>(&mut self, _: &StreamProtocol, io: &mut T) -> io::Result<Resp> {

@@ -401,7 +401,9 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     encoding checks are never stored, and the peer that sent them is dropped for the session.
   - Each message carries `session: u64` and the authors (at most 1,000 per session). The responder keeps at most 8
     sessions per peer, each for 60 s after its last message. A message whose authors differ from its session's starts
-    that session over, so an initiator can reuse its session IDs. `frame_size_limit` = 60,000.
+    that session over, so an initiator can reuse its session IDs. The responder may answer from a copy of its set up
+    to 10 s old, so an initiator starting a reconciliation takes the session ID it used least recently.
+    `frame_size_limit` = 60,000.
   - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
     blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
@@ -438,7 +440,7 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
 - A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
-  failures.
+  failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
 
 **Limits** (fixed, not settings):
 

@@ -977,4 +977,7 @@ pub enum DownloadError {
     /// No such download.
     #[error("no download {0}")]
     Unknown(DownloadId),
+    /// The spec is refused: a track shape outside SPEC §5, or more pieces than the wire can number.
+    #[error("invalid download: {0}")]
+    Invalid(String),
 }

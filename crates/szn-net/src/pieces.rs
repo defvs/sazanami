@@ -21,6 +21,33 @@ pub fn piece_count(size: u64) -> u32 {
     size.div_ceil(PIECE).max(1) as u32
 }
 
+/// Checks a track's shape against SPEC §5 (`rate` > 0, `bits` 16 or 24, `channels` 1 or 2, `frames` > 0) and that
+/// its pieces can be numbered on the wire ([`check_size`]). Shapes from signed records pass the first part already;
+/// the scheduler checks again so that a bad shape cannot reach the piece arithmetic.
+pub fn check_shape(track: &TrackShape) -> Result<()> {
+    let f = &track.format;
+    if f.rate == 0 || !matches!(f.bits, 16 | 24) || !matches!(f.channels, 1 | 2) || track.frames == 0 {
+        return Err(Error::Invalid(format!(
+            "track of {} Hz, {} bits, {} channels, {} frames (SPEC §5)",
+            f.rate, f.bits, f.channels, track.frames
+        )));
+    }
+    let len = track
+        .frames
+        .checked_mul(f.frame_size())
+        .and_then(|b| b.checked_add(16))
+        .ok_or_else(|| Error::Invalid(format!("a track of {} frames overflows", track.frames)))?;
+    check_size(len)
+}
+
+/// Checks that data of `size` bytes has at most `u32::MAX` pieces, so that each has an index on the wire.
+pub fn check_size(size: u64) -> Result<()> {
+    if size.div_ceil(PIECE) > u32::MAX as u64 {
+        return Err(Error::Invalid(format!("{size} bytes have more pieces than the wire can number")));
+    }
+    Ok(())
+}
+
 /// Bytes `[b0, b1)` of piece `k` of data of `size` bytes. `None` if `k` is past the end.
 pub fn byte_range(size: u64, k: u32) -> Option<Range<u64>> {
     if k >= piece_count(size) {
@@ -112,6 +139,29 @@ mod tests {
 
     fn shape(bits: u16, channels: u16, frames: u64) -> TrackShape {
         TrackShape { pcm_id: PcmId([0; 32]), format: PcmFormat { rate: 44100, bits, channels }, frames }
+    }
+
+    #[test]
+    fn shapes() {
+        for (bits, ch) in [(16, 1), (16, 2), (24, 1), (24, 2)] {
+            check_shape(&shape(bits, ch, 1)).unwrap();
+        }
+        for (bits, ch, frames) in
+            [(8, 2, 10), (20, 2, 10), (32, 2, 10), (0, 2, 10), (16, 0, 10), (16, 3, 10), (16, 2, 0)]
+        {
+            assert!(check_shape(&shape(bits, ch, frames)).is_err(), "{bits} {ch} {frames}");
+        }
+        let mut no_rate = shape(16, 2, 10);
+        no_rate.format.rate = 0;
+        assert!(check_shape(&no_rate).is_err());
+        assert!(check_shape(&shape(24, 2, u64::MAX / 6 + 1)).is_err(), "overflow");
+        // u32::MAX pieces are numbered 0 ..= u32::MAX − 1; one more byte needs another piece.
+        let max = u32::MAX as u64 * PIECE;
+        check_size(max).unwrap();
+        assert!(check_size(max + 1).is_err());
+        check_shape(&shape(16, 2, (max - 16) / 4)).unwrap();
+        assert!(check_shape(&shape(16, 2, (max - 16) / 4 + 1)).is_err());
+        check_size(0).unwrap();
     }
 
     #[test]

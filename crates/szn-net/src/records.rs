@@ -141,6 +141,8 @@ pub struct StoreStats {
     pub provided: u64,
     /// Records evicted by the budget since start.
     pub evicted: u64,
+    /// Records refused since start (`PeerCap`, `IpCap`, `BadKey`).
+    pub refused: u64,
 }
 
 /// The Kademlia record store: provider records only, with the caps and budget of SPEC §8.
@@ -151,6 +153,7 @@ pub struct ProviderStore {
     clock: Clock,
     bytes: u64,
     evicted: u64,
+    refused: u64,
     last_prune_ms: u64,
 }
 
@@ -159,7 +162,7 @@ impl ProviderStore {
     /// bytes.
     pub fn open(path: &Path, local: PeerId, budget: u64, clock: Clock) -> Result<Self> {
         let conn = open_db(path)?;
-        let mut s = Self { conn, local, budget, clock, bytes: 0, evicted: 0, last_prune_ms: 0 };
+        let mut s = Self { conn, local, budget, clock, bytes: 0, evicted: 0, refused: 0, last_prune_ms: 0 };
         s.prune();
         s.bytes = s.sum_bytes()?;
         Ok(s)
@@ -213,6 +216,14 @@ impl ProviderStore {
     /// Stores a provider record received from the network (an inbound `AddProvider`), from a connection with IP
     /// address `ip` (`None` for a relayed connection: only the per-peer cap applies).
     pub fn add_remote(&mut self, record: &ProviderRecord, ip: Option<IpAddr>) -> Result<AddOutcome> {
+        let outcome = self.add_remote_inner(record, ip);
+        if let Ok(AddOutcome::PeerCap | AddOutcome::IpCap | AddOutcome::BadKey) = outcome {
+            self.refused += 1;
+        }
+        outcome
+    }
+
+    fn add_remote_inner(&mut self, record: &ProviderRecord, ip: Option<IpAddr>) -> Result<AddOutcome> {
         let key = record.key.as_ref();
         if key.len() != 32 {
             return Ok(AddOutcome::BadKey);
@@ -331,6 +342,7 @@ impl ProviderStore {
             bytes: self.bytes,
             provided: one("SELECT COUNT(*) FROM provided"),
             evicted: self.evicted,
+            refused: self.refused,
         }
     }
 
@@ -615,6 +627,7 @@ mod tests {
         // IPv4-mapped IPv6 counts as the IPv4 address.
         let mapped = IpAddr::V6(std::net::Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped());
         assert_eq!(f.store.add_remote(&rec(&key(2), PeerId::random()), Some(mapped)).unwrap(), AddOutcome::IpCap);
+        assert_eq!(f.store.stats().refused, 3);
         // Once expired, the records no longer count.
         f.now.fetch_add(49 * HOUR, Ordering::SeqCst);
         assert_eq!(f.store.add_remote(&rec(&key(5_000_000), p), ip(1)).unwrap(), AddOutcome::Added);

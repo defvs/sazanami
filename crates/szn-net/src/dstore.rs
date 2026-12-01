@@ -75,6 +75,17 @@ impl DownloadSpec {
         self.blobs.iter().map(|b| b.size).fold(audio, u64::saturating_add)
     }
 
+    /// Checks every track's shape and blob's size ([`crate::pieces::check_shape`], [`crate::pieces::check_size`]).
+    pub fn validate(&self) -> Result<()> {
+        for t in &self.tracks {
+            crate::pieces::check_shape(&t.shape)?;
+        }
+        for b in &self.blobs {
+            crate::pieces::check_size(b.size)?;
+        }
+        Ok(())
+    }
+
     /// The free space needed: 2 × the estimate + 1 GiB.
     pub fn space_needed(&self) -> u64 {
         self.estimate().saturating_mul(2).saturating_add(crate::limits::FREE_SPACE_MARGIN)
@@ -582,9 +593,10 @@ impl DownloadStore {
         };
         for c in gone {
             if let Ok(id) = <[u8; 32]>::try_from(c.as_slice()) {
-                let dir = self.content_dir(&id);
-                if dir.exists() {
-                    fs::remove_dir_all(dir)?;
+                // A piece write racing the cancel may remove the directory first (see `commit_file`).
+                match fs::remove_dir_all(self.content_dir(&id)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
                 }
             }
         }
@@ -686,6 +698,20 @@ mod tests {
         s.tracks[0].orig_size = None;
         assert_eq!(s.space_needed(), u64::MAX);
         assert!(free_space(Path::new("/")).unwrap() > 0);
+    }
+
+    #[test]
+    fn validate() {
+        spec().validate().unwrap();
+        let mut s = spec();
+        s.tracks[0].shape.format.channels = 6;
+        assert!(s.validate().is_err());
+        let mut s = spec();
+        s.tracks[0].shape.frames = u64::MAX;
+        assert!(s.validate().is_err());
+        let mut s = spec();
+        s.blobs[0].size = u64::MAX;
+        assert!(s.validate().is_err());
     }
 
     #[test]

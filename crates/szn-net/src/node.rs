@@ -9,11 +9,11 @@
 // AutoNAT v2) under this compiler.
 #![allow(unreachable_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +61,9 @@ const CACHE_DIAL: usize = 50;
 const CACHE_KEEP: usize = 200;
 /// How often the peer cache is saved.
 const CACHE_SAVE: Duration = Duration::from_secs(300);
+/// Provide queries run at once; the rest of a step waits. Each query opens a Kademlia stream to each of the closest
+/// peers, and libp2p-kad drops inbound streams past 32 per connection, so a burst of thousands loses records.
+const PROVIDES_IN_FLIGHT: usize = 8;
 
 /// How the node runs.
 #[derive(Clone, Debug)]
@@ -213,6 +216,8 @@ pub struct AnnounceStatus {
     pub provided: HashMap<DhtKey, u64>,
     /// Provides started by the last run, in order.
     pub last_step: Vec<DhtKey>,
+    /// Provides queued or running (each looks up the closest peers, then sends them the record).
+    pub in_flight: usize,
 }
 
 /// One page of `Find` results.
@@ -265,9 +270,10 @@ struct Behaviour {
 fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     protocol: StreamProtocol,
     timeout: Duration,
+    refused: &Arc<AtomicU64>,
 ) -> rr::Behaviour<Codec<Req, Resp>> {
     rr::Behaviour::with_codec(
-        Codec::for_protocol(&protocol),
+        Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
         rr::Config::default().with_request_timeout(timeout),
     )
@@ -283,6 +289,14 @@ enum Proto {
 }
 
 impl Proto {
+    /// The SPEC §9 timeout.
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Audio => AUDIO_TIMEOUT,
+            _ => OTHER_TIMEOUT,
+        }
+    }
+
     fn of(r: &Request) -> Self {
         match r {
             Request::Feed(_) => Self::Feed,
@@ -358,11 +372,13 @@ struct Task {
     server: Arc<Server>,
     book: Arc<Mutex<AddressBook>>,
     out: HashMap<(PeerId, Proto), OutQueue>,
-    pending: HashMap<(Proto, OutboundRequestId), (PeerId, Reply)>,
+    pending: HashMap<(Proto, OutboundRequestId), (PeerId, Reply, std::time::Instant)>,
     inbound: HashMap<PeerId, usize>,
     conns: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
     queries: HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>>,
+    providing: HashSet<kad::QueryId>,
+    provide_queue: VecDeque<DhtKey>,
     announcer: Announcer,
     announcing: bool,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -523,12 +539,17 @@ impl Task {
                 Request::Audio(r) => b.audio.send_request_with_addresses(&peer, r, a),
                 Request::Blob(r) => b.blob.send_request_with_addresses(&peer, r, a),
             };
-            self.pending.insert((proto, id), (peer, reply));
+            self.pending.insert((proto, id), (peer, reply, std::time::Instant::now()));
         }
     }
 
-    fn complete(&mut self, proto: Proto, id: OutboundRequestId, r: Result<Response, RequestError>) {
-        let Some((peer, reply)) = self.pending.remove(&(proto, id)) else { return };
+    fn complete(&mut self, proto: Proto, id: OutboundRequestId, mut r: Result<Response, RequestError>) {
+        let Some((peer, reply, sent)) = self.pending.remove(&(proto, id)) else { return };
+        // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
+        // out, which can reach us before our timer does. A stream failing once the timeout has passed is a timeout.
+        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= proto.timeout() {
+            r = Err(RequestError::Timeout);
+        }
         let _ = reply.send(r);
         if let Some(q) = self.out.get_mut(&(peer, proto)) {
             q.in_flight = q.in_flight.saturating_sub(1);
@@ -683,8 +704,20 @@ impl Task {
                     self.queries.remove(&id);
                 }
             }
-            kad::Event::OutboundQueryProgressed { result: QueryResult::StartProviding(Err(e)), .. } => {
-                tracing::debug!("providing: {e:?}");
+            kad::Event::OutboundQueryProgressed { id, result: QueryResult::StartProviding(r), stats, .. } => {
+                match r {
+                    Err(e) => tracing::debug!("providing: {e:?}"),
+                    Ok(ok) => tracing::debug!(
+                        "provided {}: {} requests, {} succeeded, {} failed",
+                        crate::feed::hex(ok.key.as_ref()),
+                        stats.num_requests(),
+                        stats.num_successes(),
+                        stats.num_failures()
+                    ),
+                }
+                if self.providing.remove(&id) {
+                    self.pump_provides();
+                }
             }
             _ => {}
         }
@@ -724,19 +757,43 @@ impl Task {
         let Some(plan) = plan else { return };
         let now = (self.kad().store_mut().clock())();
         let step = self.announcer.step(&plan, now);
-        for k in &step.provide {
-            if let Err(e) = self.kad().start_providing(k.record_key()) {
-                tracing::warn!("providing: {e}");
-            }
+        if !step.stop.is_empty() {
+            let stop: HashSet<&DhtKey> = step.stop.iter().collect();
+            self.provide_queue.retain(|k| !stop.contains(k));
         }
+        self.provide_queue.extend(step.provide.iter().copied());
         for k in &step.stop {
             self.kad().stop_providing(&k.record_key());
         }
         if let Err(e) = Announcer::save(self.kad().store_mut().conn(), &step, now) {
             tracing::warn!("saving announces: {e}");
         }
-        *self.status.lock().unwrap() =
-            Some(AnnounceStatus { plan, provided: self.announcer.last().clone(), last_step: step.provide });
+        // Started before the status is written, so that it never shows the step's keys provided with nothing in
+        // flight.
+        self.pump_provides();
+        *self.status.lock().unwrap() = Some(AnnounceStatus {
+            plan,
+            provided: self.announcer.last().clone(),
+            last_step: step.provide,
+            in_flight: self.providing.len() + self.provide_queue.len(),
+        });
+    }
+
+    /// Starts queued provides, at most [`PROVIDES_IN_FLIGHT`] at once.
+    fn pump_provides(&mut self) {
+        while self.providing.len() < PROVIDES_IN_FLIGHT
+            && let Some(k) = self.provide_queue.pop_front()
+        {
+            match self.kad().start_providing(k.record_key()) {
+                Ok(id) => {
+                    self.providing.insert(id);
+                }
+                Err(e) => tracing::warn!("providing: {e}"),
+            }
+        }
+        if let Some(st) = self.status.lock().unwrap().as_mut() {
+            st.in_flight = self.providing.len() + self.provide_queue.len();
+        }
     }
 
     fn save_peer_cache(&mut self) {
@@ -805,7 +862,12 @@ fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
     }
 }
 
-fn build_swarm(cfg: &NodeConfig, key: Keypair, store: ProviderStore) -> Result<Swarm<Behaviour>, NodeError> {
+fn build_swarm(
+    cfg: &NodeConfig,
+    key: Keypair,
+    store: ProviderStore,
+    refused: Arc<AtomicU64>,
+) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, data_relay, kad_mode) =
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.data_relay, cfg.kad_server);
@@ -855,11 +917,11 @@ fn build_swarm(cfg: &NodeConfig, key: Keypair, store: ProviderStore) -> Result<S
                 autonat_server: autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()),
                 upnp: upnp_on.then(upnp::tokio::Behaviour::default).into(),
                 kad,
-                feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT),
-                recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT),
-                have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT),
-                audio: rr_behaviour(crate::wire::AUDIO, AUDIO_TIMEOUT),
-                blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT),
+                feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
+                recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
+                have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused),
+                audio: rr_behaviour(crate::wire::AUDIO, AUDIO_TIMEOUT, &refused),
+                blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused),
             })
         })
         .map_err(|e| err(&e))?
@@ -875,7 +937,8 @@ struct Running {
     handle: Option<JoinHandle<()>>,
 }
 
-/// Session IDs of `/szn/feed/1` syncs per peer: at most 8 at once, reused.
+/// Session IDs of `/szn/feed/1` syncs per peer: at most 8 at once, reused least recently used first (a responder may
+/// answer a reused ID from a set up to 10 s old, so back-to-back syncs use different IDs).
 #[derive(Default)]
 struct SessionIds {
     peers: Mutex<HashMap<PeerId, Arc<PeerSessions>>>,
@@ -883,7 +946,7 @@ struct SessionIds {
 
 struct PeerSessions {
     sem: Arc<Semaphore>,
-    free: Mutex<Vec<u64>>,
+    free: Mutex<VecDeque<u64>>,
 }
 
 struct SessionGuard {
@@ -894,7 +957,7 @@ struct SessionGuard {
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.of.free.lock().unwrap().push(self.id);
+        self.of.free.lock().unwrap().push_back(self.id);
     }
 }
 
@@ -908,12 +971,12 @@ impl SessionIds {
             .or_insert_with(|| {
                 Arc::new(PeerSessions {
                     sem: Arc::new(Semaphore::new(SESSIONS_PER_PEER)),
-                    free: Mutex::new((0..SESSIONS_PER_PEER as u64).rev().collect()),
+                    free: Mutex::new((0..SESSIONS_PER_PEER as u64).collect()),
                 })
             })
             .clone();
         let permit = of.sem.clone().acquire_owned().await.expect("never closed");
-        let id = of.free.lock().unwrap().pop().expect("a permit means a free ID");
+        let id = of.free.lock().unwrap().pop_front().expect("a permit means a free ID");
         SessionGuard { id, of, _permit: permit }
     }
 }
@@ -972,7 +1035,8 @@ impl Node {
         let announcer = Announcer::load(store.conn(), cfg.announce_per_hour)?;
         let cached = load_peer_cache(&store);
         let dstore = Arc::new(dstore);
-        let mut swarm = build_swarm(&cfg, key, store)?;
+        let serve_stats = Arc::new(ServeStats::default());
+        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone())?;
         for a in &cfg.listen {
             swarm.listen_on(a.clone()).map_err(|e| NodeError::Libp2p(format!("listen on {a}: {e}")))?;
         }
@@ -990,7 +1054,6 @@ impl Node {
             }
         }
         let pex = Arc::new(Pex::default());
-        let serve_stats = Arc::new(ServeStats::default());
         let server = Arc::new(Server {
             stores: stores.clone(),
             dstore: dstore.clone(),
@@ -1015,6 +1078,8 @@ impl Node {
             conns: HashMap::new(),
             dials: HashMap::new(),
             queries: HashMap::new(),
+            providing: HashSet::new(),
+            provide_queue: VecDeque::new(),
             announcer,
             announcing: false,
             status: status.clone(),
@@ -1228,9 +1293,10 @@ impl Node {
         self.inner.book.lock().unwrap().get(peer)
     }
 
-    /// Starts a download after checking free space (SPEC §10: 2 × the estimate + 1 GiB on the data dir's file
-    /// system, and on the download dir's when set).
+    /// Starts a download after checking the spec ([`DownloadSpec::validate`]) and free space (SPEC §10: 2 × the
+    /// estimate + 1 GiB on the data dir's file system, and on the download dir's when set).
     pub async fn download(&self, spec: DownloadSpec) -> Result<DownloadId, DownloadError> {
+        spec.validate().map_err(|e| DownloadError::Invalid(e.to_string()))?;
         let needed = spec.space_needed();
         let mut dirs = vec![self.inner.data_dir.clone()];
         dirs.extend(self.inner.download_dir.clone());

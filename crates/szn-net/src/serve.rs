@@ -303,8 +303,10 @@ pub struct ServeStats {
     pub busy_inbound: AtomicU64,
     /// Audio requests answered `busy` because every upload slot was taken.
     pub busy_slots: AtomicU64,
-    /// Requests that failed before an answer (oversize, undecodable, stream errors).
+    /// Requests that failed after they were read (the answer could not be sent, or timed out).
     pub inbound_failures: AtomicU64,
+    /// Requests refused while reading: over 1 MiB, undecodable, or the stream failed (libp2p resets the stream).
+    pub refused_requests: Arc<AtomicU64>,
     /// Track and blob pieces served.
     pub pieces_served: AtomicU64,
 }

@@ -4807,6 +4807,7 @@ version = "0.1.0"
 dependencies = [
  "szn-audio",
  "szn-model",
+ "szn-rip",
  "tempfile",
  "zip",
 ]

@@ -15,4 +15,5 @@ zip = { workspace = true }
 
 [dev-dependencies]
 szn-model = { workspace = true, features = ["test-util"] }
+szn-rip = { workspace = true }
 tempfile = { workspace = true }

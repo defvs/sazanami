@@ -8,8 +8,10 @@
 //! - **CD discs** take their TOC from the disc's log (the last session with a TOC table; data tracks from the cue) and
 //!   are track rips, or image rips when the disc has one audio file and an image cue sheet (a `.cue` file or one
 //!   embedded in the file). Track files get their numbers from the cue's `FILE` names, else the log's file names,
-//!   else `TRACKNUMBER` tags, else their order, counted from the TOC's first audio track. The log's CRCs and
-//!   AccurateRip values are bound to the audio (SPEC §3); deductions, mismatches and missing tracks are findings.
+//!   else `TRACKNUMBER` tags, else their order, counted from the TOC's first audio track. The hidden track one
+//!   audio's own file is track 0, with CRCs but no AccurateRip values; a file the cue fills with a later track's
+//!   pre-gap only blocks signing (see `Importer::track_numbers`). The log's CRCs and AccurateRip values are bound to
+//!   the audio (SPEC §3); deductions, mismatches and missing tracks are findings.
 //!   A disc without a usable log makes the whole release `other` (with a warning).
 //! - **Other discs**: each audio file is one track, numbered by `TRACKNUMBER`, or 1..N in file order when numbers
 //!   are missing or repeated.
@@ -73,6 +75,15 @@ struct DiscPlan {
     audio: Vec<usize>,
     log: Option<usize>,
     cue: Option<usize>,
+}
+
+/// What an audio file of a CD track rip is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FileIs {
+    /// Track n; 0 is the hidden track one audio.
+    Track(u32),
+    /// Only the pre-gap of track n, which belongs to the previous track (SPEC §3): not a track of the record.
+    Gap(u32),
 }
 
 /// One track as built: where it comes from and what it is.
@@ -525,7 +536,13 @@ impl<'a> Importer<'a> {
                 let logs: Vec<usize> = cd_logs.iter().copied().filter(here).collect();
                 let fits = |l: &usize| {
                     last_toc_session(&self.logs[l]).is_some_and(|s| {
-                        if p.audio.len() == 1 { s.range || s.toc.len() == 1 } else { s.toc.len() >= p.audio.len() }
+                        // A track rip may hold one file more than the TOC: the hidden track one audio.
+                        let htoa = s.toc.first().is_some_and(|r| r.n == 1 && r.start > 0);
+                        if p.audio.len() == 1 {
+                            s.range || s.toc.len() == 1
+                        } else {
+                            s.toc.len() + usize::from(htoa) >= p.audio.len()
+                        }
                     })
                 };
                 p.log = logs.iter().copied().find(fits).or(logs.first().copied());
@@ -597,18 +614,53 @@ impl<'a> Importer<'a> {
             }
         } else {
             let numbers = self.track_numbers(plan, cue.as_ref(), &session, &toc);
-            for (&entry, n) in plan.audio.iter().zip(numbers) {
+            for (&entry, is) in plan.audio.iter().zip(numbers) {
+                let n = match is {
+                    FileIs::Track(n) => n,
+                    FileIs::Gap(n) => {
+                        let message = if n == 1 && !toc.has_htoa() {
+                            "The cue puts only track 1's pre-gap in this file, but the log's TOC has no hidden track \
+                             one audio"
+                                .to_owned()
+                        } else if n == 1 {
+                            "The cue puts only track 1's pre-gap in this file, but not from the disc's start, so it \
+                             is not the hidden track one audio"
+                                .to_owned()
+                        } else {
+                            format!(
+                                "The cue puts only the pre-gap of track {n} in this file; it belongs at the end of \
+                                 track {}'s file (gaps are appended to the previous track)",
+                                n - 1
+                            )
+                        };
+                        self.findings.push(finding(
+                            Severity::Blocking,
+                            FindingKind::Unsupported,
+                            Some(&self.paths[entry]),
+                            message,
+                        ));
+                        continue;
+                    }
+                };
+                // Track 0 (the HTOA) has no AccurateRip position (SPEC §3), so it gets CRCs only.
                 let req = [TrackSlice { start: 0, end: None, cd: true, ar_position: toc.position(n) }];
                 let Some((_, orig, mut facts)) = self.analyze(entry, &req) else { continue };
                 let f = facts.remove(0);
-                if toc.position(n).is_none() {
+                if n == 0 && !toc.has_htoa() {
+                    self.findings.push(finding(
+                        Severity::Blocking,
+                        FindingKind::LogMismatch,
+                        Some(&self.paths[entry]),
+                        "Track 0 is a hidden track one audio, but the log's TOC has none".into(),
+                    ));
+                } else if n > 0 && toc.position(n).is_none() {
                     self.findings.push(finding(
                         Severity::Blocking,
                         FindingKind::LogMismatch,
                         Some(&self.paths[entry]),
                         format!("Track {n} is not an audio track of the log's TOC"),
                     ));
-                } else if session.settings.gaps_appended_to_previous()
+                } else if (n == 0 || session.settings.gaps_appended_to_previous())
                     && toc.frames(n).is_some_and(|want| want != f.frames)
                 {
                     self.findings.push(finding(
@@ -624,6 +676,8 @@ impl<'a> Importer<'a> {
                 }
                 built.push(Built { disc, n, entry, frames: None, orig, facts: f });
             }
+            // Files numbered by the log or the tags need not sort in track order.
+            built.sort_by_key(|b| b.n);
         }
         self.bind(li, &built, image_values.as_ref());
         let s = &session.settings;
@@ -654,18 +708,40 @@ impl<'a> Importer<'a> {
         Some((cd, built))
     }
 
-    /// Track numbers of a CD disc's track files: from the cue, the log's file names, the tags, or their order.
-    fn track_numbers(&self, plan: &DiscPlan, cue: Option<&CueSheet>, session: &Session, toc: &Toc) -> Vec<u32> {
+    /// What each of a CD disc's track files is: numbered from the cue, the log's file names, the tags, or their order.
+    ///
+    /// The hidden track one audio's own file is track 0 (SPEC §12): in the cue, the file holding only track 1's
+    /// `INDEX 00`, at the disc's start; by the log's file names or the tags, the first file when only it has no
+    /// number (a log may list no section for it, and it may be untagged); by order, the first file when there is one file
+    /// more than the TOC has audio tracks. Each needs the TOC to have an HTOA. A cue file holding only another
+    /// pre-gap is [`FileIs::Gap`].
+    fn track_numbers(&self, plan: &DiscPlan, cue: Option<&CueSheet>, session: &Session, toc: &Toc) -> Vec<FileIs> {
         let names: Vec<&str> = plan.audio.iter().map(|&i| name_of(&self.entries[i].path)).collect();
-        let unique = |v: &[Option<u32>]| {
+        let unique = |v: &[Option<FileIs>]| {
             let mut s = HashSet::new();
             v.iter().all(|n| n.is_some_and(|n| s.insert(n)))
+        };
+        let htoa = toc.has_htoa();
+        let htoa_first = |v: &mut [Option<FileIs>]| {
+            if htoa && v.len() > 1 && v[0].is_none() && v[1..].iter().all(|n| n.is_some_and(|n| n != FileIs::Track(0)))
+            {
+                v[0] = Some(FileIs::Track(0));
+            }
         };
         if let Some(cue) = cue {
             let mut v = vec![None; names.len()];
             for (n, f) in cue.track_files() {
                 if let Some(k) = cue::match_file(&cue.files[f].name, &names) {
-                    v[k].get_or_insert(n);
+                    v[k].get_or_insert(FileIs::Track(n));
+                }
+            }
+            for g in cue.gap_files() {
+                if let Some(k) = cue::match_file(&cue.files[g.file].name, &names) {
+                    v[k].get_or_insert(if g.n == 1 && g.disc_start && htoa {
+                        FileIs::Track(0)
+                    } else {
+                        FileIs::Gap(g.n)
+                    });
                 }
             }
             if unique(&v) {
@@ -677,19 +753,24 @@ impl<'a> Importer<'a> {
             if let (Some(n), Some(f)) = (t.n, &t.filename)
                 && let Some(k) = cue::match_file(f, &names)
             {
-                v[k].get_or_insert(n);
+                v[k].get_or_insert(FileIs::Track(n));
             }
         }
+        htoa_first(&mut v);
         if unique(&v) {
             return v.into_iter().flatten().collect();
         }
-        let v: Vec<Option<u32>> =
-            plan.audio.iter().map(|i| tag(&self.probes[i].tags, "TRACKNUMBER").and_then(|t| tag_number(&t))).collect();
+        let mut v: Vec<Option<FileIs>> = plan
+            .audio
+            .iter()
+            .map(|i| tag(&self.probes[i].tags, "TRACKNUMBER").and_then(|t| tag_number(&t)).map(FileIs::Track))
+            .collect();
+        htoa_first(&mut v);
         if unique(&v) {
             return v.into_iter().flatten().collect();
         }
-        let first = u32::from(toc.first_audio());
-        (0..names.len() as u32).map(|k| first + k).collect()
+        let first = if htoa && names.len() == toc.audio_tracks() + 1 { 0 } else { u32::from(toc.first_audio()) };
+        (0..names.len() as u32).map(|k| FileIs::Track(first + k)).collect()
     }
 
     /// A disc of a release other than `cd`: one track per file, numbered by tags or renumbered.

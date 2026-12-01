@@ -76,7 +76,8 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
   data tracks: a last track that starts exactly 11400 sectors after the previous track's end is a data track; others
   are known only from a cue sheet (`TRACK nn MODE1/2352` and the like).
 - **Track 0 (HTOA)**: the audio between LBA 0 and track 1's index 01, when track 1 is an audio track and its index 01
-  is above 0. Track 0 is not in the TOC.
+  is above 0. Track 0 is not in the TOC. In a track rip it is a file of its own (§12), in an image rip the image's
+  first slice.
 - **crc32**: CRC-32 (IEEE 802.3, as zlib `crc32`) over the track's sample bytes (`S` without its header). Equals EAC
   "Copy CRC" when the log says "Null samples used in CRC calculations: Yes" (verified: 77/77 sample tracks), and XLD
   "CRC32 hash".
@@ -589,6 +590,12 @@ be decoded again.
   signing.
 - For releases other than `cd`, tracks are numbered 1..N in file order when track numbers are missing or repeated. The
   original numbers stay in the tags snapshot.
+- In a CD track rip of a disc with a track 0 (by the log's TOC), the file of track 0 is: in the cue, the first `FILE`,
+  holding only track 1's `INDEX 00` at `00:00:00` (track 1's `INDEX 01` starts the next `FILE`); without a usable
+  cue, the first file in name order when it is the only one the log's file names or the `TRACKNUMBER` tags leave
+  without a number, or, numbering by file order, when there is one file more than the TOC has audio tracks. Its CRCs
+  are bound to the log when the log gives any; it has no AccurateRip values (§3). A `FILE` holding only a later
+  track's `INDEX 00` (a pre-gap ripped as a file of its own) is not a track and blocks signing.
 - **Import review**, before signing:
   - shows every file of the release with its role;
   - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL

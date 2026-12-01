@@ -373,7 +373,8 @@ impl Store {
         let rows = st
             .query_map(params![hash.0, shared_only], |r| {
                 let (id, file) = file_from_row(r)?;
-                let root = LibraryRoot { id: file.root, path: bytes_path(&r.get::<_, Vec<u8>>(10)?), shared: r.get(11)? };
+                let root =
+                    LibraryRoot { id: file.root, path: bytes_path(&r.get::<_, Vec<u8>>(10)?), shared: r.get(11)? };
                 Ok((root, id, file))
             })
             .db()?;

@@ -1,0 +1,140 @@
+//! A client of a running daemon's local API, for the `szn` command and tests: finds the daemon through `api.json`
+//! and `api.token` in the data dir.
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde_json::Value;
+
+use crate::run::ApiFile;
+use crate::state::Paths;
+
+/// The User-Agent sent to the daemon.
+const AGENT: &str = "szn-cli";
+
+/// A connection to a daemon.
+pub struct Client {
+    base: String,
+    host: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    /// Connects to the daemon running on a data dir.
+    pub fn for_data_dir(data: &Path) -> Result<Self> {
+        let paths = Paths::new(data);
+        if !paths.device_key().exists() {
+            bail!("{} holds no node; run `szn init` first", data.display());
+        }
+        let api = std::fs::read(paths.api()).map_err(|_| {
+            anyhow!(
+                "no daemon runs on {}; start one with `szn daemon` (or `szn --data-dir {} daemon`)",
+                data.display(),
+                data.display()
+            )
+        })?;
+        let api: ApiFile = serde_json::from_slice(&api).context("reading api.json")?;
+        let token = crate::keys::read_private_string(&paths.token())?;
+        Ok(Self::new(api.addr, token.trim()))
+    }
+
+    /// A client of an API address with a token.
+    pub fn new(addr: std::net::SocketAddr, token: &str) -> Self {
+        let ip = if addr.ip().is_unspecified() {
+            if addr.is_ipv4() { "127.0.0.1".to_string() } else { "[::1]".to_string() }
+        } else if addr.is_ipv6() {
+            format!("[{}]", addr.ip())
+        } else {
+            addr.ip().to_string()
+        };
+        let host = format!("{ip}:{}", addr.port());
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .user_agent(AGENT)
+            .timeout_global(None)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        Self { base: format!("http://{host}"), host, token: token.to_owned(), agent }
+    }
+
+    /// The API's base URL.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn finish(&self, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>, what: &str) -> Result<Value> {
+        let mut r = r.map_err(|e| anyhow!("{what}: cannot reach the daemon at {}: {e}", self.host))?;
+        let status = r.status();
+        let text = r
+            .body_mut()
+            .with_config()
+            .limit(1 << 32)
+            .read_to_string()
+            .map_err(|e| anyhow!("{what}: reading the answer: {e}"))?;
+        let v: Value =
+            if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+        if !status.is_success() {
+            let msg = v.get("error").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| v.to_string());
+            bail!("{msg}");
+        }
+        Ok(v)
+    }
+
+    /// `GET` a route (path and query).
+    pub fn get(&self, path: &str) -> Result<Value> {
+        let r = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call();
+        self.finish(r, path)
+    }
+
+    /// `GET` raw bytes.
+    pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>> {
+        let mut r = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .call()
+            .map_err(|e| anyhow!("cannot reach the daemon at {}: {e}", self.host))?;
+        if !r.status().is_success() {
+            let t = r.body_mut().read_to_string().unwrap_or_default();
+            bail!(
+                "{}",
+                serde_json::from_str::<Value>(&t)
+                    .ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_owned))
+                    .unwrap_or(t)
+            );
+        }
+        r.body_mut().with_config().limit(1 << 32).read_to_vec().map_err(|e| anyhow!("reading the answer: {e}"))
+    }
+
+    /// `POST` JSON to a route.
+    pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        let r = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .content_type("application/json")
+            .send(body.to_string());
+        self.finish(r, path)
+    }
+}
+
+/// Percent-encodes a query value.
+pub fn query(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}

@@ -1,0 +1,154 @@
+//! The node's settings (SPEC §10, Local API): `config.toml` in `$XDG_CONFIG_HOME/sazanami/`, or in the data dir when
+//! `--data-dir` is given, so that several local nodes keep apart.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// Default address of the local API.
+pub const DEFAULT_API: &str = "127.0.0.1:7740";
+
+/// Every setting, with its default when the file does not name it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Address of the local HTTP API. Not loopback: the daemon warns that the token crosses the network unencrypted.
+    pub api_listen: SocketAddr,
+    /// Extra names the API accepts in the Host header (besides `127.0.0.1:<port>` and `localhost:<port>`).
+    pub api_host_names: Vec<String>,
+    /// Peer-to-peer listen addresses (multiaddrs); empty: every interface, TCP and QUIC, any port.
+    pub p2p_listen: Vec<String>,
+    /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start.
+    pub bootstrap: Vec<String>,
+    /// Find peers on the LAN by mDNS.
+    pub mdns: bool,
+    /// Ask the router for a port mapping (UPnP).
+    pub upnp: bool,
+    /// Serve as a relay when publicly reachable.
+    pub relay_server: bool,
+    /// Relay data with higher circuit limits (off by default).
+    pub data_relay: bool,
+    /// Act as a Kademlia server even before AutoNAT confirms reachability (tests on one machine, LAN).
+    pub assume_reachable: bool,
+    /// Provider announces per hour (SPEC §8).
+    pub announce_per_hour: u32,
+    /// DHT record store disk budget, bytes.
+    pub record_budget: u64,
+    /// Peers served at once.
+    pub upload_slots: u32,
+    /// Upload rate limit, bytes per second; 0 for none.
+    pub upload_rate: u64,
+    /// Where downloads go (a library folder). Default: the user's music folder + `Sazanami`, else
+    /// `<data dir>/downloads`.
+    pub download_dir: Option<PathBuf>,
+    /// Whether the download folder is shared with peers.
+    pub download_dir_shared: bool,
+    /// Feed sync with connected peers, every this many seconds.
+    pub sync_interval_secs: u64,
+    /// Library rescan, every this many minutes (0: never; the watcher still runs).
+    pub rescan_minutes: u64,
+    /// Watch library folders for changes.
+    pub watch: bool,
+    /// Materialised track cache size (decoded tracks of formats that cannot be cut into pieces in place), bytes.
+    pub track_cache_bytes: u64,
+    /// Outboard cache size, bytes.
+    pub outboard_cache_bytes: u64,
+    /// Unknown-author entry cache (records found by lookups), bytes.
+    pub entry_cache_bytes: u64,
+    /// Ask the AccurateRip database about CD records when checking logs.
+    pub accuraterip: bool,
+    /// The ffmpeg and ffprobe programs (TAK, APE, WavPack, TTA).
+    pub ffmpeg: PathBuf,
+    /// See `ffmpeg`.
+    pub ffprobe: PathBuf,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            api_listen: DEFAULT_API.parse().expect("valid default"),
+            api_host_names: Vec::new(),
+            p2p_listen: Vec::new(),
+            bootstrap: Vec::new(),
+            mdns: true,
+            upnp: true,
+            relay_server: true,
+            data_relay: false,
+            assume_reachable: false,
+            announce_per_hour: 300,
+            record_budget: 1_000_000_000,
+            upload_slots: 8,
+            upload_rate: 0,
+            download_dir: None,
+            download_dir_shared: true,
+            sync_interval_secs: 300,
+            rescan_minutes: 60,
+            watch: true,
+            track_cache_bytes: 4 << 30,
+            outboard_cache_bytes: 1 << 30,
+            entry_cache_bytes: 256 << 20,
+            accuraterip: true,
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+        }
+    }
+}
+
+impl Config {
+    /// Reads the file, or the defaults when it does not exist.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The download folder for a node whose data dir is `data`.
+    pub fn download_dir(&self, data: &Path) -> PathBuf {
+        if let Some(d) = &self.download_dir {
+            return d.clone();
+        }
+        match dirs::audio_dir() {
+            Some(m) if !is_custom_data_dir(data) => m.join("Sazanami"),
+            _ => data.join("downloads"),
+        }
+    }
+}
+
+/// Whether `data` is not the default data dir (a test or extra local node): its downloads stay inside it.
+fn is_custom_data_dir(data: &Path) -> bool {
+    default_data_dir().is_none_or(|d| d != data)
+}
+
+/// `$XDG_DATA_HOME/sazanami`.
+pub fn default_data_dir() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("sazanami"))
+}
+
+/// Where the config of a node is: `<data dir>/config.toml` when a data dir is given, else
+/// `$XDG_CONFIG_HOME/sazanami/config.toml`.
+pub fn config_path(data_dir_given: Option<&Path>) -> Option<PathBuf> {
+    match data_dir_given {
+        Some(d) => Some(d.join("config.toml")),
+        None => dirs::config_dir().map(|c| c.join("sazanami").join("config.toml")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_overrides() {
+        let c: Config = toml::from_str("mdns = false\napi_listen = \"127.0.0.1:0\"").unwrap();
+        assert!(!c.mdns);
+        assert_eq!(c.api_listen.port(), 0);
+        assert_eq!(c.announce_per_hour, 300);
+        assert!(toml::from_str::<Config>("nope = 1").is_err());
+        let round = toml::to_string(&Config::default()).unwrap();
+        assert!(toml::from_str::<Config>(&round).is_ok());
+    }
+}

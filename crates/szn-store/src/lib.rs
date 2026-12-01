@@ -20,6 +20,7 @@ pub mod library;
 mod schema;
 pub mod search;
 pub mod trust;
+pub mod views;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -35,6 +36,7 @@ pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVe
 pub use library::{LibraryFile, LibraryRoot, TrackLocation};
 pub use search::SearchHit;
 pub use trust::{AuthorClass, Quota, QuotaUse, TrustSets};
+pub use views::{NoteRef, Resolved};
 
 /// The local clock in Unix milliseconds.
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;

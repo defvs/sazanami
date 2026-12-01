@@ -255,5 +255,7 @@ fn tags_snapshot_blob() {
         })
         .collect();
     let t = TagsSnapshot { v: uint(&d["v"]), files };
-    assert_eq!(szn_rip::tagsblob::encode(&t), bytes(&blob["bytes"]));
+    let want = bytes(&blob["bytes"]);
+    assert_eq!(t.to_cbor(), want);
+    assert_eq!(TagsSnapshot::from_cbor(&want).unwrap(), t);
 }

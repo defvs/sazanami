@@ -3,7 +3,13 @@
 //! [`szn_model::ReleaseDraft`] (SPEC §12).
 
 pub mod bind;
+pub mod classify;
 pub mod cue;
+pub mod import;
 pub mod log;
+pub mod personal;
+pub mod source;
+pub mod tagsblob;
 pub mod text;
 pub mod toc;
+pub mod zipname;

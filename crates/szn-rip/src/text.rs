@@ -53,7 +53,7 @@ pub fn decode_prefer_sjis(bytes: &[u8]) -> Decoded {
 }
 
 /// Whether the bytes hold a Shift_JIS double-byte sequence (a lead byte 0x81–0x9F or 0xE0–0xFC and a trail byte).
-fn sjis_double_byte(bytes: &[u8]) -> bool {
+pub(crate) fn sjis_double_byte(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];

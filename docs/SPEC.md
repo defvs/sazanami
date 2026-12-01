@@ -521,7 +521,12 @@ At import, and for fallback names, each name (one component) is mapped to meet t
 7. if step 6 made the name longer than 255 bytes, steps 4 and 5 are applied again;
 8. a name that is empty after these steps (`...`, or only control characters) becomes `_`.
 
-A ZIP member name that is absolute or contains a `..` component is refused, and the importer says so.
+A ZIP member name that is absolute (a leading `/` or `\`, or a drive letter such as `C:`) or contains a `..`
+component is refused, and the importer says so; in member names `\` separates components like `/`. Names without the
+UTF-8 flag (bit 11) are decoded with one encoding for the whole archive: ASCII when they all are, else UTF-8 when
+they all are valid UTF-8, else Shift_JIS (CP932) when it decodes them all and they hold a double-byte character,
+else the detected GBK, Big5, EUC-KR or EUC-JP when it decodes them all, else CP437. The member is read by its raw
+name.
 
 ### Local API
 

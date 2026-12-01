@@ -1,6 +1,8 @@
 //! Synthetic EAC and XLD logs and cue sheets for the tests, in the layout of the OPS fixture logs.
 #![allow(dead_code)]
 
+pub mod fake;
+
 use std::fmt::Write;
 use std::path::PathBuf;
 

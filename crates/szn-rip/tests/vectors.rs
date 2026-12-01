@@ -211,3 +211,49 @@ fn xld_disc_id() {
     }
     assert_eq!(n, 6, "every OPS XLD log that prints a DiscID");
 }
+
+#[test]
+fn tags_snapshot_blob() {
+    // The tags snapshot of entries.json, rebuilt from its diagnostic notation (byte strings `h'..'` read as hex).
+    use szn_model::release::{Picture, TagsFile, TagsSnapshot};
+    let v = load("entries.json");
+    let blob = array(&v["blobs"]).iter().find(|b| text(&b["name"]).starts_with("tags snapshot")).unwrap();
+    let mut diag = String::new();
+    let mut rest = text(&blob["diag"]);
+    while let Some(i) = rest.find("h'") {
+        let end = rest[i + 2..].find('\'').unwrap();
+        diag.push_str(&rest[..i]);
+        diag.push('"');
+        diag.push_str(&rest[i + 2..i + 2 + end]);
+        diag.push('"');
+        rest = &rest[i + 3 + end..];
+    }
+    diag.push_str(rest);
+    let d: serde_json::Value = serde_json::from_str(&diag).unwrap();
+    let files = array(&d["files"])
+        .iter()
+        .map(|f| TagsFile {
+            path: f.get("path").map(|p| text(p).to_owned()),
+            disc: f.get("disc").map(|x| uint(x) as u32),
+            n: f.get("n").map(|x| uint(x) as u32),
+            vendor: bytes(&f["vendor"]),
+            comments: array(&f["comments"]).iter().map(bytes).collect(),
+            pictures: array(&f["pictures"])
+                .iter()
+                .map(|p| Picture {
+                    picture_type: uint(&p["type"]) as u32,
+                    mime: text(&p["mime"]).to_owned(),
+                    desc: bytes(&p["desc"]),
+                    width: uint(&p["width"]) as u32,
+                    height: uint(&p["height"]) as u32,
+                    depth: uint(&p["depth"]) as u32,
+                    colors: uint(&p["colors"]) as u32,
+                    blob: szn_model::BlobHash(hash(&p["blob"])),
+                })
+                .collect(),
+            cuesheet: f.get("cuesheet").map(bytes),
+        })
+        .collect();
+    let t = TagsSnapshot { v: uint(&d["v"]), files };
+    assert_eq!(szn_rip::tagsblob::encode(&t), bytes(&blob["bytes"]));
+}

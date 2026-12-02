@@ -253,6 +253,7 @@ QtObject {
         const d = new Date(ms);
         return isNaN(d) ? "" : d.toISOString().slice(0, 10);
     }
+    // (Not `short`: Qt 6.8 still takes it for a reserved word.)
     function shortId(hex) { return (hex || "").slice(0, 12); }
     function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 

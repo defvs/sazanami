@@ -1,0 +1,23 @@
+import QtQuick
+import QtQuick.Layouts
+
+// A framed box of content (a column).
+Rectangle {
+    id: p
+    default property alias content: col.data
+    property alias spacing: col.spacing
+    property real padding: Theme.pad
+    Layout.fillWidth: true
+    implicitWidth: col.implicitWidth + 2 * padding
+    implicitHeight: col.implicitHeight + 2 * padding
+    color: Theme.surface
+    border.color: Theme.border
+    radius: 8
+    ColumnLayout {
+        id: col
+        x: p.padding
+        y: p.padding
+        width: p.width - 2 * p.padding
+        spacing: Theme.gap
+    }
+}

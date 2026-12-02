@@ -1,0 +1,156 @@
+"""Runs the native app (`sazanami --control`) offscreen and drives it through its control channel: one JSON command
+per line on stdin, one JSON answer per line on stdout (see crates/szn-app/qml/Driver.qml)."""
+
+import json
+import os
+import select
+import subprocess
+import time
+from pathlib import Path
+
+
+class Fail(Exception):
+    pass
+
+
+def need(cond, msg):
+    if not cond:
+        raise Fail(msg)
+
+
+class App:
+    def __init__(self, binary, data_dir, config_dir, log_path, scale=1, size=(1440, 900), env=None):
+        e = dict(os.environ)
+        e.update({
+            "QT_QPA_PLATFORM": "offscreen",
+            "QT_QUICK_BACKEND": "software",
+            "QT_SCALE_FACTOR": str(scale),
+            "QT_FORCE_STDERR_LOGGING": "1",
+            "XDG_CONFIG_HOME": str(config_dir),
+            "LANG": "C.UTF-8",
+        })
+        e.pop("SZN_DATA_DIR", None)
+        e.update(env or {})
+        Path(config_dir).mkdir(parents=True, exist_ok=True)
+        self.log_path = Path(log_path)
+        self.log = open(self.log_path, "ab")
+        args = [str(binary), "--control"]
+        if data_dir is not None:
+            args += ["--data-dir", str(data_dir)]
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=e)
+        self.buf = b""
+        self.seq = 0
+        self.scale = scale
+        ready = self._line(30)
+        need(ready.get("ready"), f"app not ready: {ready}")
+        self.size(*size)
+
+    def _line(self, timeout):
+        end = time.time() + timeout
+        while b"\n" not in self.buf:
+            left = end - time.time()
+            if left <= 0:
+                raise Fail("the app did not answer")
+            r, _, _ = select.select([self.p.stdout], [], [], left)
+            if not r:
+                continue
+            chunk = os.read(self.p.stdout.fileno(), 65536)
+            if not chunk:
+                raise Fail(f"the app exited ({self.p.poll()}); see {self.log_path}")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        return json.loads(line)
+
+    def cmd(self, c, timeout=30):
+        self.seq += 1
+        c = dict(c, id=self.seq)
+        self.p.stdin.write((json.dumps(c) + "\n").encode())
+        self.p.stdin.flush()
+        while True:
+            a = self._line(timeout)
+            if a.get("id") == self.seq:
+                break
+        if not a.get("ok"):
+            raise Fail(f"{c.get('cmd')} {c.get('name') or c.get('text') or c.get('js', '')[:80]}: {a.get('error')}")
+        return a.get("value")
+
+    def js(self, body):
+        return self.cmd({"cmd": "eval", "js": body})
+
+    def wait(self, what, body, timeout=30, every=0.1):
+        """Waits until the JS function body returns a truthy value (and no request is in flight)."""
+        end = time.time() + timeout
+        last = None
+        while time.time() < end:
+            try:
+                v = self.js(f"if (App.inflight > 0) return null; {body}")
+                if v:
+                    return v
+            except Fail as e:
+                last = e
+            time.sleep(every)
+        raise Fail(f"timed out waiting for {what}" + (f" ({last})" if last else ""))
+
+    def idle(self, timeout=30):
+        """Waits until no request is in flight and no picture is loading, twice in a row."""
+        self.wait("idle", "return App.inflight === 0 && !d.all().some((it) => it.status === 'loading' && d.shown(it));", timeout)
+        time.sleep(0.15)
+        self.wait("idle", "return App.inflight === 0 && !d.all().some((it) => it.status === 'loading' && d.shown(it));", timeout)
+
+    def go(self, route, ready=None, timeout=30):
+        self.js(f"App.go({json.dumps(route)}); return true;")
+        if ready:
+            self.wait(f"{route}: {ready}", ready, timeout)
+        self.idle(timeout)
+
+    def click(self, name=None, text=None, index=0):
+        c = {"cmd": "click", "index": index}
+        if name:
+            c["name"] = name
+        else:
+            c["text"] = text
+        return self.cmd(c)
+
+    def has(self, name=None, text=None):
+        if name:
+            return self.js(f"return !!d.find({json.dumps(name)});")
+        return self.js(f"return !!d.byText({json.dumps(text)});")
+
+    def type(self, text):
+        return self.cmd({"cmd": "type", "text": text})
+
+    def fill(self, name, text, index=0):
+        """Focuses a field, clears it and types into it."""
+        self.cmd({"cmd": "focus", "name": name, "index": index})
+        self.js("const f = d.win.activeFocusItem; if (f && f.selectAll) { f.selectAll(); f.remove(0, f.length); } return true;")
+        self.type(text)
+
+    def key(self, key, mods=0):
+        return self.cmd({"cmd": "key", "key": key, "mods": mods})
+
+    def texts(self):
+        return self.cmd({"cmd": "texts"})
+
+    def not_plain(self):
+        return self.cmd({"cmd": "plain"})
+
+    def size(self, w, h):
+        self.cmd({"cmd": "size", "w": w, "h": h})
+
+    def theme(self, dark):
+        self.js(f"Theme.store.theme = {json.dumps('dark' if dark else 'light')}; return true;")
+
+    def grab(self, path):
+        need(self.cmd({"cmd": "grab", "path": str(path)}), f"grab {path}")
+
+    def quit(self):
+        try:
+            self.cmd({"cmd": "quit"}, timeout=10)
+        except Fail:
+            pass
+        try:
+            self.p.wait(20)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+        self.log.close()

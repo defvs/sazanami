@@ -836,7 +836,13 @@ fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>, as_: Option<String>) -> Result<()
         Some(ProfileCmd::Set { name, about, avatar }) => {
             let avatar = match avatar {
                 Some(p) if p.as_os_str().is_empty() => Some(String::new()),
-                Some(p) => Some(hex::encode(std::fs::read(&p).with_context(|| format!("{}", p.display()))?)),
+                // The daemon reads the file itself (SPEC §10 `POST /api/profile`), so it gets the full path.
+                Some(p) => Some(
+                    std::fs::canonicalize(&p)
+                        .with_context(|| format!("{}", p.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 None => None,
             };
             let v = c.post("/api/profile", &json!({ "name": name, "about": about, "avatar": avatar, "as": as_ }))?;

@@ -107,6 +107,7 @@ Page {
                         fontSize: Theme.small
                         Layout.fillWidth: true
                     }
+                    QuotaWarning { author: row.a; onDoubled: p.load() }
                 }
                 Row {
                     id: acts
@@ -155,14 +156,22 @@ Page {
     }
     Repeater {
         model: p.f ? p.f.trusted : []
-        KeyList {
+        ColumnLayout {
+            id: trow
             required property var modelData
             readonly property var a: modelData
+            readonly property var authors: by.authors
             objectName: "trusted-row"
             Layout.fillWidth: true
-            lead: a
-            label: a.by && a.by.length ? "· by" : ""
-            keys: a.by || []
+            spacing: 3
+            KeyList {
+                id: by
+                Layout.fillWidth: true
+                lead: trow.a
+                label: trow.a.by && trow.a.by.length ? "· by" : ""
+                keys: trow.a.by || []
+            }
+            QuotaWarning { author: trow.a; onDoubled: p.load() }
         }
     }
     Heading {

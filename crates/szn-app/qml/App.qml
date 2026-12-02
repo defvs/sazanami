@@ -243,6 +243,13 @@ QtObject {
         while (x >= 1000 && i < u.length - 1) { x /= 1000; i++; }
         return (i === 0 ? String(x) : x.toFixed(x < 10 ? 1 : 0)) + " " + u[i];
     }
+    function count(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+    // What a key uses of its quota, on the measure closest to the limit: 812 MB of 1 GB.
+    function quotaText(q) {
+        if (q.measure === "entries") return count(q.used) + " of " + count(q.of) + " entries";
+        if (q.measure === "per_day") return count(q.used) + " of " + count(q.of) + " entries in one day";
+        return size(q.used).replace(".0 ", " ") + " of " + size(q.of).replace(".0 ", " ");
+    }
     function length(frames, rate) {
         if (!frames || !rate) return "";
         const s = Math.round(frames / rate);

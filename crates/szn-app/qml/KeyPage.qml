@@ -141,6 +141,12 @@ Page {
             keys: p.k ? p.k.blocks : []
             Layout.fillWidth: true
         }
+        Muted { visible: quota.visible; text: "Quota"; Layout.alignment: Qt.AlignVCenter }
+        QuotaWarning {
+            id: quota
+            author: p.k
+            onDoubled: p.load()
+        }
     }
 
     Flow {

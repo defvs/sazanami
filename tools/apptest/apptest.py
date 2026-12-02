@@ -40,12 +40,12 @@ SCALES = (1, 2)
 
 # The steps, in order; each is a function `check_<name>(t)` in one of the check modules, returning a line for the log.
 STEPS = [
-    "connect", "login_link", "first_run", "import", "import_outside", "import_hostile", "follow", "library",
+    "connect", "login_link", "first_run", "import", "import_outside", "import_hostile", "follow", "quota", "library",
     "search", "release", "log", "hostile_release", "curator", "second_identity", "downloads", "files",
     "keyboard", "theme", "pages",
 ]
 # Earlier modules win when two define a step.
-MODULES = ["checks_people", "checks_release", "checks_core"]
+MODULES = ["checks_people", "checks_release", "checks_quota", "checks_core"]
 
 # QML warnings in the app's log that fail a step.
 LOG_BAD = re.compile(r"qrc:/qt/qml/net/sazanami|TypeError|ReferenceError|Binding loop|QML \w+: |Unable to assign")

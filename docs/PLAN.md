@@ -426,8 +426,9 @@ The owner asked for the UI as a native desktop app, not a web page: `sazanami` (
 page and action of the Phase D web page, which stays as it is: library and search with thumbnails, the first-run
 view, release pages (versions, records, ranking reasons, cover and scans, the log viewer with check results,
 suggested corrections, "also on", notes), import review with the share question, downloads (with the choices of `szn
-get`, progress and cancel), follows and curators, identity (follow link, devices, identities, "Sign as"), library
-folders, and the short explanations of "version", "record", "trusted" and "unknown".
+get`, progress and cancel), follows and curators (with the feed quota warnings and "Double the limit"), identity
+(follow link, devices, identities, "Sign as"), library folders, and the short explanations of "version", "record",
+"trusted" and "unknown".
 
 Toolkit: Qt 6 from Rust through cxx-qt (KDAB), with QML and Qt Quick Controls (Fusion style, the system's fonts,
 light and dark from the system with a switch); every crate pinned; the system's Qt linked dynamically. The app is a
@@ -443,10 +444,11 @@ Rust (JPEG and PNG decoders only, size and allocation limits).
 Tests: `tools/apptest/apptest.py` runs the real app offscreen (`QT_QPA_PLATFORM=offscreen`, Qt Quick's software
 renderer) against the world `tools/uitest/seed.py` seeds, driving it through a test-only control channel (`--control`:
 one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers
-every page and the main actions (connecting, starting and stopping the daemon, a login link, follow, import review
-and sign with the share question, start and cancel a download, act as a second identity), walks the live item tree
-for any text element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in
-light and dark at 800×600 and 1440×900, at device pixel ratio 1 and 2.
+every page and the main actions (connecting, starting and stopping the daemon, a login link, follow, the quota
+warnings and their buttons, import review and sign with the share question, start and cancel a download, act as a
+second identity), walks the live item tree for any text element not in plain text, fails on QML warnings in the
+app's log, and saves screenshots of every page in light and dark at 800×600 and 1440×900, at device pixel ratio 1
+and 2.
 
 ### Phase E: private groups (right after the MVP)
 

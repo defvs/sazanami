@@ -91,7 +91,8 @@ pub fn status(v: &Value) {
     println!("Identity  {}  ({}){name}", s(&v["identity"]), s(&v["fp"]));
     println!("Device    {}", s(&v["device"]));
     if v["identities"].as_u64().is_some_and(|n| n > 1) {
-        println!("Others    {} more identities (szn identity list)", v["identities"].as_u64().unwrap_or(1) - 1);
+        let n = v["identities"].as_u64().unwrap_or(1) - 1;
+        println!("Others    {n} more {} (szn identity list)", if n == 1 { "identity" } else { "identities" });
     }
     println!("API       http://{}   version {}", s(&v["api"]), s(&v["version"]));
     println!("Data      {}", s(&v["data_dir"]));
@@ -685,7 +686,8 @@ pub fn identities(v: &Value) {
             "revoked" => "  device key revoked",
             _ => "",
         };
-        println!("{} {}  ({}){name}{state}", if i["main"] == true { "*" } else { " " }, s(&i["key"]), s(&i["fp"]));
+        let main = if i["main"] == true { "  main" } else { "" };
+        println!("{}  ({}){name}{main}{state}", s(&i["key"]), s(&i["fp"]));
     }
 }
 

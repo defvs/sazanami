@@ -211,8 +211,8 @@ fn quotas() {
     assert_eq!(FOLLOWED_QUOTA, Quota { entries: 200_000, blob_bytes: 1_000_000_000, per_day: 20_000 });
 }
 
-/// The node's other identities (SPEC §6, Phase B2): replicated without a quota, announced as the user's own feeds and
-/// never pruned from the cache, while trust and ranking still follow the main identity's follows only.
+/// The node's other identities (SPEC §6, Phase B2): followed, replicated without a quota, announced as the user's own
+/// feeds and never pruned from the cache.
 #[test]
 fn other_identities_of_the_node() {
     let s = TestStore::new();
@@ -228,11 +228,13 @@ fn other_identities_of_the_node() {
     let t = s.trust_sets().unwrap();
     assert_eq!(t.local, [me.key(), group.key()]);
     assert!(t.is_local(&group.key()));
-    assert_eq!(t.class(&group.key()), AuthorClass::Unknown, "not followed by the main identity");
-    assert!(!t.is_trusted(&group.key()));
+    assert_eq!(t.class(&group.key()), AuthorClass::Followed, "followed without the main identity following it");
+    assert!(t.is_trusted(&group.key()));
+    assert!(s.follows().unwrap().is_empty(), "the main identity's follow list is unchanged");
     let q = s.replicated().unwrap();
+    assert_eq!(q.iter().map(|q| q.author).collect::<Vec<_>>(), [me.key(), group.key()]);
     let qg = q.iter().find(|q| q.author == group.key()).expect("replicated");
-    assert_eq!(qg.quota, None);
+    assert_eq!((qg.class, qg.quota), (AuthorClass::Followed, None));
     assert!(s.sync_authors().unwrap().contains(&group.key()));
 
     let got = s.announces().unwrap();
@@ -246,13 +248,79 @@ fn other_identities_of_the_node() {
     let got = s.announces().unwrap();
     assert!(got.iter().any(|a| matches!(a, Announce::Feed { author, .. } if *author == group.key())));
 
-    // Followed by the main identity: a followed key, still without a quota.
+    // Followed by the main identity too: no change, still without a quota.
     s.follow(&group.key()).unwrap();
     let t = s.trust_sets().unwrap();
     assert_eq!(t.class(&group.key()), AuthorClass::Followed);
+    assert_eq!(t.followed, [me.key(), group.key()]);
     let q = s.replicated().unwrap();
     assert_eq!(q.iter().filter(|q| q.author == group.key()).count(), 1);
     assert_eq!(q.iter().find(|q| q.author == group.key()).unwrap().quota, None);
+}
+
+/// Every identity of the node counts as followed (SPEC §6), right after the main one and before the keys it follows:
+/// its `trust` and `block` entries apply one level, a followed key's block does not touch it, and a joined identity
+/// counts whether its device key was added or not, or revoked.
+#[test]
+fn every_identity_of_the_node_is_followed() {
+    let s = TestStore::new();
+    let me = user();
+    let (group, waiting, revoked) = (ident(42), ident(43), ident(44));
+    let f1 = key3();
+    let (t1, t2, x, y) = (ident(45), ident(46), ident(47), ident(48));
+    setup(&s, &[&me, &group, &revoked, &f1, &t1, &t2, &x, &y]);
+    s.set_identity(&me.key()).unwrap();
+    s.follow(&f1.key()).unwrap();
+    for i in [&group, &waiting, &revoked] {
+        s.add_identity(&i.key()).unwrap();
+    }
+    let dev = revoked.device.public();
+    s.add(&revoked.sign(T0 + 1, EntryBody::Revoke(Revoke { key: dev, keep: Some(vec![]), keep_blob: None })));
+    assert_eq!(s.device_status(&waiting.key(), &waiting.device.public()).unwrap(), szn_store::DeviceState::Unknown);
+    assert_eq!(s.device_status(&revoked.key(), &dev).unwrap(), szn_store::DeviceState::Revoked);
+
+    // The group trusts t1, whom t1's trust of t2 does not carry further; the group blocks x.
+    s.add(&trust(&group, T0 + 2, &t1));
+    s.add(&trust(&t1, T0 + 2, &t2));
+    s.add(&block(&group, T0 + 3, &x));
+    // The main identity trusts y and the group blocks it: blocked, as between any two followed keys.
+    s.add(&trust(&me, T0 + 4, &y));
+    s.add(&block(&group, T0 + 4, &y));
+    // The group's blocks of a key the main identity follows, and of the main identity, do nothing; nor does a
+    // followed key's block of the group.
+    s.add(&block(&group, T0 + 5, &f1));
+    s.add(&block(&group, T0 + 5, &me));
+    s.add(&block(&f1, T0 + 5, &group));
+
+    let t = s.trust_sets().unwrap();
+    assert_eq!(t.followed, [me.key(), group.key(), waiting.key(), revoked.key(), f1.key()]);
+    assert_eq!(s.follows().unwrap(), [f1.key()], "the main identity's follow list is unchanged");
+    assert_eq!((t.priority(&me.key()), t.priority(&group.key()), t.priority(&f1.key())), (Some(0), Some(1), Some(4)));
+    assert_eq!(t.class(&me.key()), AuthorClass::Own);
+    for i in [&group, &waiting, &revoked, &f1] {
+        assert_eq!(t.class(&i.key()), AuthorClass::Followed);
+        assert!(t.is_trusted(&i.key()));
+    }
+    let set = |v: &[&TestIdentity]| v.iter().map(|i| i.key()).collect::<std::collections::HashSet<_>>();
+    assert_eq!(t.trusted, set(&[&me, &group, &waiting, &revoked, &f1, &t1]));
+    assert_eq!(t.blocked, set(&[&x, &y]));
+    assert_eq!(t.class(&t1.key()), AuthorClass::Trusted);
+    assert_eq!(t.class(&t2.key()), AuthorClass::Unknown, "one level");
+    assert_eq!(t.trusted_by[&t1.key()], [group.key()]);
+    assert_eq!(t.blocked_by[&x.key()], [group.key()]);
+    assert_eq!(t.blocked_by[&y.key()], [group.key()]);
+    let q = s.replicated().unwrap();
+    assert_eq!(
+        q.iter().map(|q| q.author).collect::<Vec<_>>(),
+        [me.key(), group.key(), waiting.key(), revoked.key(), f1.key(), t1.key()]
+    );
+    assert!(q.iter().filter(|q| t.is_local(&q.author)).all(|q| q.quota.is_none()));
+
+    // A main identity that follows the group keeps it where it was; unfollowing it changes nothing either.
+    s.set_follows(&[f1.key(), group.key()]).unwrap();
+    assert_eq!(s.trust_sets().unwrap().followed, [me.key(), group.key(), waiting.key(), revoked.key(), f1.key()]);
+    s.unfollow(&group.key()).unwrap();
+    assert_eq!(s.trust_sets().unwrap().class(&group.key()), AuthorClass::Followed);
 }
 
 /// Where a device key stands: unknown, authorised, revoked.

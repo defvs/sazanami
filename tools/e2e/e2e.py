@@ -1877,7 +1877,9 @@ def id_nodes(c):
 
 def check_14(c, i):
     """One node, two identities: the founder publishes a release as themself and one as the group (--as with the
-    group's profile name); a follower of both sees both, each under its own author."""
+    group's profile name); a follower of both sees both, each under its own author. The founder's node counts the
+    group as followed: on szn show, a made-up release only the group signed has its record followed and 1 trusted
+    author, and the version both signed has 2."""
     id_nodes(c)
     fd, fl = c.fd, c.fl
     ids = fd.szn("identity", "list")["identities"]
@@ -1894,10 +1896,25 @@ def check_14(c, i):
     authors = ea["author"]["key"] == fd.key and eb["author"]["key"] == c.group
     signers = ea["signer"] != eb["signer"]
     st = fd.szn("status")
-    result(14, order and authors and signers and st.get("identities") == 2,
+
+    def trusted_authors(page, version):
+        return next((v["trusted_authors"] for v in page["versions"] if v["version"] == version), None)
+
+    only = ARGS.scratch / "run" / "id-imports" / "group only"
+    synth_release(only, "Lantern Row", "Tin Roof Signals", 1, seed=140)
+    g = import_as(fd, only, "Lantern Row")
+    page = fd.szn("show", g["version"])
+    log(f"check 14 output, szn show on the founder's node of a release only the group signed:\n"
+        f"{fd.szn('show', g['version'], json_out=False)}")
+    own_class = page["records"][g["entry"]]["author"].get("class")
+    own_authors = trusted_authors(page, g["version"])
+    both = trusted_authors(fd.szn("show", b["version"]), b["version"])
+    own_view = own_class == "followed" and own_authors == 1 and both == 2
+    result(14, order and authors and signers and st.get("identities") == 2 and own_view,
            f"fd holds {len(ids)} identities (main first, both active: {order}); fl sees the founder's record and the "
            f"group's, both {ea['author'].get('class')}/{eb['author'].get('class')} (right authors: {authors}, one "
-           f"device key each: {signers})")
+           f"device key each: {signers}); on fd, a release only the group signed: {own_class}, {own_authors} trusted "
+           f"author; the version both signed: {both} trusted authors")
 
 
 def check_15(c, i):

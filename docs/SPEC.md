@@ -319,17 +319,20 @@ releases supersede one record and are themselves not superseded, all of them are
 
 ## 6. Trust computation (local)
 
-- `followed` = keys the user follows, in the user's priority order (local setting, not published).
-- `blocked` = the user's own blocks ∪ keys with an active `block` from a followed key, minus keys the user follows
-  directly.
+- `followed` = every identity the node holds (§10), then the keys the user follows, in priority order: the main
+  identity, the node's other identities in the order added, then the followed keys in the user's order (a local
+  setting, not published). An identity of the node counts whether the node can sign as it or not (a joined identity
+  whose device key is not added yet, or was revoked).
+- `blocked` = the user's own blocks ∪ keys with an active `block` from a followed key, minus `followed`.
 - `trusted` = (`followed` ∪ keys with an active `trust` from a followed key) − `blocked`. A key both trusted and
   blocked by followed keys is blocked.
 - One level only: trusts made by trusted-but-not-followed keys are not applied.
 - Notes (`preferred`, `bad_rip`, `metadata`) count only from followed keys. Conflicting notes: the higher key in the
   priority order wins. Notes from other keys are shown, never applied.
-- These sets are the main identity's (§10): its own entries and the keys it follows. The node's other identities
-  count only as the main identity treats them (a key like any other: followed, trusted or not).
-- Replicated feeds = `followed` ∪ `trusted` ∪ the node's identities, with per-author quotas. Quotas count the
+- The keys the user follows are the main identity's follow list (§10). The node's other identities have none: no
+  follows are stored or published for them. Like the main identity, each of them counts as followed: its `trust`
+  and `block` entries apply (one level), its notes count, and its records are trusted.
+- Replicated feeds = `followed` ∪ `trusted` (the node's identities included), with per-author quotas. Quotas count the
   entries in the reconciliation set (§9) and the small blobs they reference. Over a quota, the node stops syncing that
   author, keeps what it holds and shows a warning. The node's identities are never pruned from the unknown-author
   cache.
@@ -506,10 +509,11 @@ Upload slots (default 8 peers) and the upload rate are settings.
   or `szn identity join` (an identity made elsewhere: the node makes a device key for it; with `--root-key` or
   `--recover` the CLI also signs its `device` entry, otherwise the root key holder adds it with `szn device add`).
   Each identity has its own device key in `identities/`, listed in the store's `identities` table. The main
-  identity's follows drive browsing, search, ranking and downloads (§6); every identity's feed is replicated without a
-  quota, announced (`szn/v1/feed`, and `szn/v1/toc` and `szn/v1/version` for its records) and kept. A node signs as an
-  identity only while its device key for it has a valid `device` entry and no `revoke`; otherwise it refuses with a
-  message saying it waits for the root key holder, or that the key was revoked.
+  identity's follows drive browsing, search, ranking and downloads, with every identity of the node counted as
+  followed (§6); every identity's feed is replicated without a quota, announced (`szn/v1/feed`, and `szn/v1/toc` and
+  `szn/v1/version` for its records) and kept. A node signs as an identity only while its device key for it has a
+  valid `device` entry and no `revoke`; otherwise it refuses with a message saying it waits for the root key holder,
+  or that the key was revoked.
 
 ### Data folder and settings
 

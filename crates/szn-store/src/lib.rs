@@ -106,7 +106,8 @@ impl Store {
         (self.clock)()
     }
 
-    /// The user's main identity key, once set: the one whose follows drive browsing, search, ranking and downloads.
+    /// The user's main identity key, once set: the one whose follows drive browsing, search, ranking and downloads,
+    /// with every identity of the node counted as followed (SPEC §6).
     pub fn identity(&self) -> Result<Option<PublicKey>> {
         let db = self.lock();
         get_meta(&db.conn, "identity")?.map(|v| b32(&v).map(PublicKey)).transpose()
@@ -122,7 +123,8 @@ impl Store {
     }
 
     /// The identities this node holds a device key for, in the order added (the main one first, as `szn init` adds
-    /// it). Their feeds are replicated without a quota, announced and never pruned, like the main identity's.
+    /// it). They all count as followed, and their feeds are replicated without a quota, announced and never pruned,
+    /// like the main identity's.
     pub fn identities(&self) -> Result<Vec<PublicKey>> {
         trust::local(&self.lock().conn)
     }

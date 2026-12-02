@@ -785,7 +785,7 @@ fn social_actions() {
 
 /// Several identities on one node (SPEC §10, Phase B2): an identity added without its root key waits for its
 /// `device` entry before it can sign; `as` picks the identity by key, fingerprint or profile name; a revoked device
-/// key cannot sign any more.
+/// key cannot sign any more. Every identity of the node counts as followed (SPEC §6), whatever its device key's state.
 #[test]
 fn identities_and_acting_as() {
     use szn_model::{Device, EntryBody, Revoke, SecretKey, fingerprint};
@@ -818,6 +818,15 @@ fn identities_and_acting_as() {
     assert!(msg.contains("waiting for the founder") && msg.contains(&device), "{msg}");
     let msg = d.post_refused("/api/trust", json!({ "key": identity(7), "as": group }), 400);
     assert!(msg.contains("waiting for the founder"), "{msg}");
+    // The group already counts as followed: here, the founder's own device key reaching this node.
+    let founder_dev = SecretKey::from_seed(&[62; 32]).public();
+    let other =
+        szn_daemon::state::sign_root(&root, EntryBody::Device(Device { key: founder_dev, label: None })).unwrap();
+    let r = d.post("/api/entries", json!({ "wire": hex::encode(other.to_wire()) }));
+    let e = d.get(&format!("/api/entries/{}", r["id"].as_str().unwrap()));
+    assert_eq!((e["status"].as_str(), e["author"]["class"].as_str()), (Some("valid"), Some("followed")), "{e}");
+    assert_eq!(d.get("/api/identities")["identities"][1]["state"], "waiting");
+    assert_eq!(d.get("/api/follows")["following"], json!([]), "the main identity follows nobody");
 
     // The founder's `device` entry, signed with the root key.
     let dev_key = szn_model::key_from_text(&device, KeyRole::Device).unwrap();
@@ -853,14 +862,20 @@ fn identities_and_acting_as() {
     let signed = d.post(&format!("/api/import/{id}/sign"), json!({ "as": fp }));
     let entry = signed["entry"].as_str().unwrap().to_owned();
     assert_eq!(d.get(&format!("/api/entries/{entry}"))["author"]["key"], group.as_str());
+    // On this node the group's record is followed, and its version has one trusted author.
+    let page = d.get(&format!("/api/show/{}", signed["version"].as_str().unwrap()));
+    let a = &page["records"][&entry]["author"];
+    assert_eq!((a["class"].as_str(), a["priority"].clone()), (Some("followed"), json!(1)), "{page}");
+    assert_eq!(page["versions"][0]["trusted_authors"], 1, "{page}");
     let msg = d.post_refused("/api/retract", json!({ "entry": entry }), 400);
     assert!(msg.contains("retract it with --as"), "{msg}");
     d.post("/api/retract", json!({ "entry": entry, "as": fp }));
 
-    // Devices of the group: this node's is marked.
+    // Devices of the group (the founder's and this node's): this node's is marked.
     let devs = d.get(&format!("/api/devices?as={fp}"));
     assert_eq!(devs["identity"], group.as_str());
-    assert_eq!(devs["devices"][0]["this"], true, "{devs}");
+    let marked: Vec<&Value> = devs["devices"].as_array().unwrap().iter().filter(|x| x["this"] == true).collect();
+    assert_eq!((marked.len(), marked[0]["key"].as_str()), (1, Some(device.as_str())), "{devs}");
     let signed_by = d.get(&format!("/api/devices/{}/entries?as={fp}", szn_daemon::client::query(&device)));
     let types: Vec<&str> = signed_by.as_array().unwrap().iter().map(|e| e["type"].as_str().unwrap()).collect();
     assert_eq!(types, ["profile", "trust", "release", "retract"]);
@@ -871,8 +886,9 @@ fn identities_and_acting_as() {
         EntryBody::Revoke(Revoke { key: dev_key, keep: Some(vec![]), keep_blob: None }),
     )
     .unwrap();
-    d.post("/api/entries", json!({ "wire": hex::encode(rev.to_wire()) }));
+    let r = d.post("/api/entries", json!({ "wire": hex::encode(rev.to_wire()) }));
     assert_eq!(d.get("/api/identities")["identities"][1]["state"], "revoked");
+    assert_eq!(d.get(&format!("/api/entries/{}", r["id"].as_str().unwrap()))["author"]["class"], "followed");
     let msg = d.post_refused("/api/note", json!({ "target": entry, "kind": "comment", "text": "x", "as": fp }), 400);
     assert!(msg.contains("was revoked"), "{msg}");
     // The main identity signs as before.

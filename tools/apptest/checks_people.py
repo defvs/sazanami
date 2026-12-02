@@ -96,7 +96,9 @@ def check_import(t):
     # A finding opens the log at its line.
     jump = text_of(app, "finding-line")
     if jump:
-        app.click("finding-line")
+        # By keyboard: a link clicked offscreen stays hovered (underlined) in the screenshots.
+        app.cmd({"cmd": "focus", "name": "finding-line"})
+        app.key("Return")
         file, line = jump.rsplit(":", 1)
         app.wait("the marked line", f"""
             const x = d.findAll('import-file').find((x) => x.f.path === {js_str(file)});
@@ -104,7 +106,6 @@ def check_import(t):
             if (!tv || tv.marked !== {int(line)}) return false;
             const y = tv.mapToItem(null, 0, 0).y;
             return y >= 0 && y < d.win.height;""")
-        app.js("d.unhover(); return true;")
         opened = f"a finding opened {file} at line {line}"
     else:
         click_in(app, "import-file", "x.f.path.endsWith('.log')", "file-view")
@@ -207,7 +208,7 @@ def check_import_hostile(t):
     mapped = list(st["hostile_import"]["mapped_names"].values())
     for m in mapped:
         need(m in paths, f"{m!r} not listed: {paths}")
-    n = app.js("const b = d.findAll('file-view'); for (const x of b) d.click(x); d.unhover(); return b.length;")
+    n = app.js("const b = d.findAll('file-view'); for (const x of b) x.clicked(); return b.length;")
     need(n > 0, "no text to view")
     app.wait("the texts", f"return d.findAll('file-text').length === {n};")
     shown = "\n".join(app.js("return d.findAll('file-text').map((x) => x.text);"))
@@ -217,7 +218,7 @@ def check_import_hostile(t):
     scroll_to(app, "import-file")
     t.shoot("import-hostile-files", views=FEW, prepare=lambda a: (
         a.wait("review", "return !!d.find('import-sign');"),
-        a.js("for (const b of d.findAll('file-view')) d.click(b); d.unhover(); return true;"),
+        a.js("for (const b of d.findAll('file-view')) b.clicked(); return true;"),
         a.wait("the texts", f"return d.findAll('file-text').length === {n};"), a.idle(), scroll_to(a, "import-file")))
     to_top(app)
     t.shoot("import-hostile", views=FEW, prepare=lambda a: (a.wait("review", "return !!d.find('import-sign');"), to_top(a)))

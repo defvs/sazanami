@@ -1,7 +1,8 @@
 import QtQuick
 import QtQuick.Layouts
 
-// Labelled facts, one per row: `rows` of [label, value] (rows with an empty value are left out).
+// Labelled facts, one per row: `rows` of [label, value] or [label, value, tone] (tone "ok" or "bad"); rows with an
+// empty value are left out.
 GridLayout {
     id: f
     property var rows: []
@@ -17,7 +18,7 @@ GridLayout {
             readonly property var row: f.shown[Math.floor(index / 2)]
             readonly property bool key: index % 2 === 0
             text: row ? (key ? row[0] : (Array.isArray(row[1]) ? row[1].join(", ") : String(row[1]))) : ""
-            color: key ? Theme.muted : Theme.text
+            color: key ? Theme.muted : !row ? Theme.text : row[2] === "ok" ? Theme.ok : row[2] === "bad" ? Theme.danger : Theme.text
             wrapMode: key ? Text.NoWrap : Text.Wrap
             Layout.fillWidth: !key
             Layout.alignment: Qt.AlignTop

@@ -14,7 +14,7 @@ ScrollView {
         return s;
     }
     clip: true
-    contentWidth: Math.max(availableWidth, edit.implicitWidth)
+    contentWidth: edit.implicitWidth
 
     function showLine(n) {
         if (n < 1 || n > starts.length) return;

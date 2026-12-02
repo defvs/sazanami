@@ -7,6 +7,9 @@ Item {
     property string word: "version"
     property string text: word
     property string kind: ""
+    // The word's look (not as a badge).
+    property alias font: label.font
+    property alias color: label.color
     implicitWidth: kind ? badge.implicitWidth : label.implicitWidth
     implicitHeight: kind ? badge.implicitHeight : label.implicitHeight
     activeFocusOnTab: true
@@ -64,6 +67,8 @@ Item {
         }
         width: Math.min(360, (t.Window.window ? t.Window.window.width : 400) - 24)
         padding: 12
+        // With focus, so that Escape closes it.
+        focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: Rectangle {
             color: Theme.surface

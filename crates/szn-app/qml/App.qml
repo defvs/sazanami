@@ -253,7 +253,7 @@ QtObject {
         const d = new Date(ms);
         return isNaN(d) ? "" : d.toISOString().slice(0, 10);
     }
-    function short(hex) { return (hex || "").slice(0, 12); }
+    function shortId(hex) { return (hex || "").slice(0, 12); }
     function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
 
     readonly property var kinds: ({ cd: "CD", digital: "Digital", vinyl: "Vinyl", cassette: "Cassette" })

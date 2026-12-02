@@ -68,8 +68,10 @@ Rectangle {
                 objectName: "sign-as"
                 Layout.fillWidth: true
                 choices: App.identities.map((i) => [i.key, i.name || i.fp])
-                value: App.asKey()
                 onPicked: (v) => App.setAs(v)
+                // Kept in step with App.actAs, which the identity page sets too (picking a choice assigns `value`,
+                // which would end a plain binding).
+                Binding on value { value: App.asKey() }
             }
         }
 

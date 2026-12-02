@@ -65,6 +65,10 @@ Item {
         reveal(it);
         ev.mouseClick(it, it.width / 2, it.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
     }
+    // Moves the mouse to the window's top left corner, so that nothing clicked before stays hovered in a screenshot.
+    function unhover() {
+        ev.mouseMove(win.contentItem, 0, 0, -1, Qt.NoButton, Qt.NoModifier);
+    }
     // Text elements that can show text in another format than plain text.
     function notPlain() {
         const bad = [];

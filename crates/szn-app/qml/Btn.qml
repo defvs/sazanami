@@ -1,8 +1,8 @@
 import QtQuick
 import QtQuick.Controls
 
-// A button whose label is plain text. `primary` for the main action, `danger` for a destructive one, `flat` for a
-// link-like one.
+// A button whose label is plain text. `primary` for the main action, `danger` for a destructive one. A use that binds
+// `enabled` includes `!busy` in it.
 Button {
     id: b
     property bool primary: false
@@ -14,8 +14,8 @@ Button {
     focusPolicy: Qt.StrongFocus
     font.pixelSize: small ? Theme.small : Theme.base
     font.weight: primary ? Font.DemiBold : Font.Normal
-    palette.button: primary ? Theme.accent : Theme.surface2
-    palette.buttonText: primary ? Theme.accentText : danger ? Theme.danger : Theme.text
+    palette.button: primary && enabled ? Theme.accent : Theme.surface2
+    palette.buttonText: primary && enabled ? Theme.accentText : danger ? Theme.danger : Theme.text
     topPadding: small ? 2 : 5
     bottomPadding: small ? 2 : 5
     leftPadding: small ? 8 : 12

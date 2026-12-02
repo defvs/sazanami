@@ -37,7 +37,7 @@ Panel {
             objectName: "folder-add"
             text: "Add"
             primary: true
-            enabled: path.text.trim() !== ""
+            enabled: path.text.trim() !== "" && !busy
             onClicked: {
                 f.error = "";
                 busy = true;

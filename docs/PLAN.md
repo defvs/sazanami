@@ -103,10 +103,14 @@ crates/szn-net        libp2p swarm, record store, bootstrap, DHT keys, peer prot
                       partial seeding, resume
 crates/szn-daemon     daemon, local HTTP API, later the web UI
 crates/szn-cli        the `szn` binary
+crates/szn-app        the `sazanami` binary: the desktop app (Qt 6 and QML through cxx-qt); README.md lists the
+                      packages it needs
 crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); its tests cross-check every vector
                       against third-party crates
 crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
+tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
+tools/apptest         tests of the desktop app (the real app, offscreen)
 tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
 tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)
@@ -413,6 +417,34 @@ identity for actions that sign (`--as`). `crates/szn-daemon/tests/ui.rs` tests t
 picture and text routes; `tools/uitest/uitest.py` drives the page in a headless Chromium against local nodes seeded
 by `tools/uitest/seed.py` (made-up releases, some with markup and odd Unicode in every peer field), through every
 page and the main actions, and saves screenshots in both themes at desktop and phone widths.
+
+### Phase D2: native app
+
+The owner asked for the UI as a native desktop app, not a web page: `sazanami` (`crates/szn-app`). It has every
+page and action of the Phase D web page, which stays as it is: library and search with thumbnails, the first-run
+view, release pages (versions, records, ranking reasons, cover and scans, the log viewer with check results,
+suggested corrections, "also on", notes), import review with the share question, downloads (with the choices of `szn
+get`, progress and cancel), follows and curators, identity (follow link, devices, identities, "Sign as"), library
+folders, and the short explanations of "version", "record", "trusted" and "unknown".
+
+Toolkit: Qt 6 from Rust through cxx-qt (KDAB), with QML and Qt Quick Controls (Fusion style, the system's fonts,
+light and dark from the system with a switch); every crate pinned; the system's Qt linked dynamically. The app is a
+client of the local API only, through `szn-daemon`'s client (the folder's token, or a `szn ui` login link to a node
+on another machine); it starts the node's daemon when asked and stops only a daemon it started. Building `szn` alone
+(`-p szn-cli -p szn-fixtures`) needs no Qt.
+
+Peer data is shown only as plain text: text goes only through the app's components that force `Text.PlainText`,
+and `src/qml_check.rs` (a unit test) fails on any QML text element without it, on rich text, on URLs opened, on QML
+or pictures loaded from anywhere but the app's resources. Pictures come only from `/api/image` and are decoded in
+Rust (JPEG and PNG decoders only, size and allocation limits).
+
+Tests: `tools/apptest/apptest.py` runs the real app offscreen (`QT_QPA_PLATFORM=offscreen`, Qt Quick's software
+renderer) against the world `tools/uitest/seed.py` seeds, driving it through a test-only control channel (`--control`:
+one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers
+every page and the main actions (connecting, starting and stopping the daemon, a login link, follow, import review
+and sign with the share question, start and cancel a download, act as a second identity), walks the live item tree
+for any text element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in
+light and dark at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
 ### Phase E: private groups (right after the MVP)
 

@@ -172,7 +172,8 @@ impl Conn {
         if let Some(c) = &self.local.config {
             cmd.arg("--config").arg(c);
         }
-        cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log));
+        let out = log.try_clone().with_context(|| format!("opening {}", log_path.display()))?;
+        cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::from(out)).stderr(Stdio::from(log));
         let mut child = cmd.spawn().with_context(|| format!("starting {}", szn.display()))?;
         let end = Instant::now() + Duration::from_secs(90);
         loop {

@@ -199,7 +199,7 @@ def check_files(t):
     need(sorted(shown) == sorted(f["path"] for f in folders), f"folders {shown}")
     t.shoot("files")
     # Add a folder (not shared), then remove it after the question.
-    extra = t.scratch / "extra folder ✓"
+    extra = t.scratch / "extra folder ✓ 音楽 🎵"
     extra.mkdir(parents=True, exist_ok=True)
     app.fill("folder-path", str(extra))
     app.click("folder-shared")

@@ -124,7 +124,7 @@ Page {
                 objectName: "import-review"
                 text: "Review"
                 primary: true
-                enabled: path.text.trim() !== ""
+                enabled: path.text.trim() !== "" && !busy
                 onClicked: {
                     p.importError = "";
                     busy = true;

@@ -92,7 +92,7 @@ Flickable {
                     objectName: "retry"
                     text: "Try again"
                     visible: v.st === "failed" || v.st === "not-running" || v.st === "no-node"
-                    enabled: v.st !== "starting"
+                    enabled: v.st !== "starting" && !busy
                     onClicked: Backend.connectLocal()
                 }
             }
@@ -115,7 +115,7 @@ Flickable {
                     id: go
                     objectName: "login"
                     text: "Connect"
-                    enabled: link.text.trim() !== ""
+                    enabled: link.text.trim() !== "" && !busy
                     onClicked: { App.loggedOut = false; Backend.connectLink(link.text.trim()); link.text = ""; }
                 }
             }

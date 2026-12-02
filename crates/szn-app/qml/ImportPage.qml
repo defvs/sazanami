@@ -208,7 +208,7 @@ Page {
                         text: jumps ? f.file + ":" + f.span.line : ""
                         font.pixelSize: Theme.small
                         Layout.fillWidth: true
-                        Layout.maximumWidth: implicitWidth
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
                         wrapMode: Text.WrapAnywhere
                         onClicked: p.showText(f.file, f.span.line)
                     }

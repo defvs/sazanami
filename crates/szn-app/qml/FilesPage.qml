@@ -144,7 +144,7 @@ Page {
                 text: modelData.path
                 to: "/import/" + modelData.id
                 elide: Text.ElideMiddle
-                Layout.maximumWidth: implicitWidth
+                Layout.maximumWidth: Math.ceil(implicitWidth)
                 Layout.fillWidth: true
             }
             Badge { text: modelData.state }

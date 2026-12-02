@@ -60,7 +60,7 @@ Page {
                     objectName: "key-name"
                     text: p.k ? App.authorName(p.k) : ""
                     Layout.fillWidth: true
-                    Layout.maximumWidth: implicitWidth
+                    Layout.maximumWidth: Math.ceil(implicitWidth)
                 }
                 ClassBadge {
                     cls: p.k ? p.k.class || "" : ""

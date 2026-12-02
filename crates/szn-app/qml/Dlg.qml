@@ -53,5 +53,5 @@ Dialog {
             layoutDirection: Qt.RightToLeft
         }
     }
-    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, 0.4) }
+    Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, Theme.dark ? 0.6 : 0.4) }
 }

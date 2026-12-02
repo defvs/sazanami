@@ -7,8 +7,9 @@ Item {
     property string word: "version"
     property string text: word
     property string kind: ""
-    // The word's font (a section heading can be a term).
+    // The word's look, not as a badge (a section heading can be a term).
     property alias font: label.font
+    property alias color: label.color
     implicitWidth: kind ? badge.implicitWidth : label.implicitWidth
     implicitHeight: kind ? badge.implicitHeight : label.implicitHeight
     activeFocusOnTab: true

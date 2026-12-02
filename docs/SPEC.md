@@ -421,7 +421,34 @@ reachable nodes:
 - run a libp2p relay server with the default limits;
 - optionally run a data relay (setting, off by default) with higher circuit limits.
 
-Nodes use AutoNAT v2 per address and DCUtR. The UI shows when a peer is reachable only through a relay.
+**Reachability**:
+- A node has the addresses peers see it at (identify) tested by AutoNAT v2; an address a peer dialled back is
+  confirmed. UPnP mappings and the `p2p_external` setting confirm addresses too; configured ones are also tested, for
+  the status.
+- A node is *public* when a public IP address or a DNS name of it is confirmed, *private* when AutoNAT found a public
+  address of it unreachable and none is confirmed, else *unknown*.
+- Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
+  LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
+- Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
+- A node that is not public listens through up to 2 connected peers that offer a relay, one reservation at a time; a
+  relay whose reservation failed or closed is left alone for 2 minutes. It stops once it is public. Its circuit
+  addresses go out with identify and in its provider records.
+- DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
+  direct connection to a peer is open, its relayed connections are closed, and a request whose connection closed is
+  sent again once over the other (not `/szn/feed/1` rounds, which have state).
+- Relays with the default limits (2 minutes, 128 KiB per circuit) carry DHT, identify and feed traffic but not audio;
+  a data relay (`data_relay`: 1 hour, 4 GiB per circuit) relays downloads.
+- UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container
+  bridges or VPNs), TCP and UDP. A stopping node removes its mappings.
+
+**Addresses peers report** (identify, provider records): public addresses, DNS names and relay circuits are kept;
+private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
+machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
+never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
+count against the IP address of the relay (the per-IP cap above).
+
+The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
+relay.
 
 ## 9. Peer protocols
 
@@ -532,9 +559,11 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `api_listen` | `127.0.0.1:7740` | the API's address (`--listen` overrides it) |
 | `api_host_names` | none | extra names accepted in the Host header |
 | `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
+| `p2p_external` | none | addresses peers reach this node at that it cannot find out (a port forwarded by hand, or mapped to another port by a host): confirmed and tested (§8) |
 | `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>` |
 | `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
 | `data_relay` | off | relay data with higher circuit limits |
+| `hole_punching` | on | turn relayed connections into direct ones (DCUtR) |
 | `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |

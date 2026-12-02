@@ -1,6 +1,9 @@
 //! `szn-fixtures <out dir> [preset…]`: writes the preset rips (all of them when none is named) into
 //! `<out dir>/<preset>/`, each with a ZIP of it next to the folder (`<preset>.zip`, top folder `<preset>`), and prints
 //! their tracks' values.
+//!
+//! `szn-fixtures <out dir> --album <name> <seed> <tracks> <seconds>`: writes a larger rip of noise tracks into
+//! `<out dir>/<name>/` (no ZIP), for transfer tests; each seed gives other audio.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -12,6 +15,9 @@ fn main() -> ExitCode {
         eprintln!("usage: szn-fixtures <out dir> [preset…]\npresets: {}", names.join(", "));
         return ExitCode::from(2);
     };
+    if args.get(1).map(String::as_str) == Some("--album") {
+        return album(&out, &args[2..]);
+    }
     let wanted = &args[1..];
     for (name, spec) in szn_fixtures::presets() {
         if !wanted.is_empty() && !wanted.iter().any(|w| w == name) {
@@ -51,4 +57,30 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn album(out: &std::path::Path, args: &[String]) -> ExitCode {
+    let parsed = match args {
+        [name, seed, tracks, seconds] => seed
+            .parse::<u32>()
+            .ok()
+            .zip(tracks.parse::<usize>().ok())
+            .zip(seconds.parse::<u64>().ok())
+            .map(|((seed, tracks), seconds)| (name.as_str(), seed, tracks, seconds)),
+        _ => None,
+    };
+    let Some((name, seed, tracks, seconds)) = parsed.filter(|p| p.2 > 0 && p.3 > 0) else {
+        eprintln!("usage: szn-fixtures <out dir> --album <name> <seed> <tracks> <seconds>");
+        return ExitCode::from(2);
+    };
+    match szn_fixtures::write_rip(&out.join(name), &szn_fixtures::album(seed, tracks, seconds)) {
+        Ok(rip) => {
+            println!("{name}: {} files, {} tracks", rip.files.len(), rip.tracks.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{name}: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }

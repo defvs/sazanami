@@ -1,0 +1,248 @@
+//! Reachability over real networks (SPEC §8, "Reachability"): which addresses peers report are worth keeping, what
+//! kind of path a connection is, and what the node knows about its own reachability.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use libp2p::Multiaddr;
+use libp2p::multiaddr::Protocol;
+use serde::Serialize;
+
+/// Where an address leads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Through a relay (`/p2p-circuit`).
+    Relayed,
+    /// A DNS name.
+    Dns,
+    /// A public IP address.
+    Global,
+    /// A private network: RFC 1918, shared (CGNAT) and unique local IPv6 addresses.
+    Lan,
+    /// This machine.
+    Loopback,
+    /// Nothing another machine can dial: unspecified, link-local (no zone), multicast, documentation, reserved.
+    Unusable,
+}
+
+/// The scope of an address.
+pub fn scope(a: &Multiaddr) -> Scope {
+    if a.iter().any(|p| matches!(p, Protocol::P2pCircuit)) {
+        return Scope::Relayed;
+    }
+    match a.iter().next() {
+        Some(Protocol::Ip4(ip)) => ip4_scope(ip),
+        Some(Protocol::Ip6(ip)) => match ip.to_ipv4_mapped() {
+            Some(v4) => ip4_scope(v4),
+            None => ip6_scope(ip),
+        },
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)) => Scope::Dns,
+        _ => Scope::Unusable,
+    }
+}
+
+/// The scope of an IP address.
+pub fn ip_scope(ip: IpAddr) -> Scope {
+    match ip {
+        IpAddr::V4(v4) => ip4_scope(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(|| ip6_scope(v6), ip4_scope),
+    }
+}
+
+fn ip4_scope(ip: Ipv4Addr) -> Scope {
+    let o = ip.octets();
+    if ip.is_loopback() {
+        Scope::Loopback
+    } else if ip.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 0x40) {
+        Scope::Lan
+    } else if ip.is_unspecified()
+        || o[0] == 0
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (o[1] & 0xfe) == 18)
+        || o[0] >= 240
+    {
+        Scope::Unusable
+    } else {
+        Scope::Global
+    }
+}
+
+fn ip6_scope(ip: Ipv6Addr) -> Scope {
+    let s = ip.segments();
+    if ip.is_loopback() {
+        Scope::Loopback
+    } else if (s[0] & 0xfe00) == 0xfc00 {
+        Scope::Lan
+    } else if (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8) {
+        // Global unicast (2000::/3), documentation excepted.
+        Scope::Global
+    } else {
+        Scope::Unusable
+    }
+}
+
+/// Whether an address a peer reported about itself (identify, a provider record) is kept, given the remote address
+/// of the connection it came over (`None`: not known). Public addresses, names and relay circuits are always kept;
+/// loopback addresses only from a peer on this machine, private ones only from a peer on a private network (the
+/// same LAN, or the same machine), so that a node on the internet never dials, stores or passes on its peers'
+/// LAN addresses.
+pub fn keep_reported(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
+    let via = via.map(scope);
+    match scope(addr) {
+        Scope::Global | Scope::Dns | Scope::Relayed => true,
+        Scope::Loopback => via == Some(Scope::Loopback),
+        Scope::Lan => matches!(via, Some(Scope::Lan | Scope::Loopback)),
+        Scope::Unusable => false,
+    }
+}
+
+/// Whether an address goes into the Kademlia routing table: a direct address [`keep_reported`] keeps. Peers
+/// reachable only through a relay are left out of the routing table (Kademlia traffic does not go through relays).
+pub fn kad_worthy(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
+    scope(addr) != Scope::Relayed && keep_reported(addr, via)
+}
+
+/// The kind of path a connection takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    /// A direct connection, dialled or accepted.
+    Direct,
+    /// Through a relay.
+    Relayed,
+    /// A direct connection made by hole punching (DCUtR) from a relayed one.
+    HolePunched,
+}
+
+impl PathKind {
+    /// Every kind, in a fixed order.
+    pub const ALL: [PathKind; 3] = [PathKind::Direct, PathKind::Relayed, PathKind::HolePunched];
+
+    /// The kind's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Relayed => "relayed",
+            Self::HolePunched => "hole_punched",
+        }
+    }
+}
+
+/// What the node knows about its reachability from the internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reachability {
+    /// A public address of the node is confirmed (by AutoNAT, a UPnP mapping, or the `p2p_external` setting).
+    Public,
+    /// AutoNAT tested a public address of the node and peers could not reach it, and none is confirmed.
+    Private,
+    /// Not known yet: no public address tested or confirmed.
+    Unknown,
+}
+
+/// The node's verdict from its confirmed external addresses and the public addresses AutoNAT found unreachable.
+pub fn reachability<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>, public_failures: usize) -> Reachability {
+    if confirmed.into_iter().any(|a| matches!(scope(a), Scope::Global | Scope::Dns)) {
+        Reachability::Public
+    } else if public_failures > 0 {
+        Reachability::Private
+    } else {
+        Reachability::Unknown
+    }
+}
+
+/// Whether the node is reachable directly on some network (a confirmed external address that is not a relay
+/// circuit, on a LAN or the internet): it then serves the DHT.
+pub fn directly_reachable<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
+    confirmed.into_iter().any(|a| matches!(scope(a), Scope::Global | Scope::Dns | Scope::Lan | Scope::Loopback))
+}
+
+/// The peer ID of the relay of a circuit address (`…/p2p/<relay>/p2p-circuit…`).
+pub fn relay_of(a: &Multiaddr) -> Option<libp2p::PeerId> {
+    let mut last = None;
+    for p in a.iter() {
+        match p {
+            Protocol::P2p(id) => last = Some(id),
+            Protocol::P2pCircuit => return last,
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(s: &str) -> Multiaddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn scopes() {
+        for (a, s) in [
+            ("/ip4/82.1.2.3/tcp/1", Scope::Global),
+            ("/ip4/192.168.1.4/udp/1/quic-v1", Scope::Lan),
+            ("/ip4/10.0.0.1/tcp/1", Scope::Lan),
+            ("/ip4/172.17.0.1/tcp/1", Scope::Lan),
+            ("/ip4/100.64.0.9/tcp/1", Scope::Lan),
+            ("/ip4/127.0.0.1/tcp/1", Scope::Loopback),
+            ("/ip4/0.0.0.0/tcp/1", Scope::Unusable),
+            ("/ip4/169.254.1.1/tcp/1", Scope::Unusable),
+            ("/ip4/203.0.113.5/tcp/1", Scope::Unusable),
+            ("/ip6/2a01:e0a::1/tcp/1", Scope::Global),
+            ("/ip6/2001:db8::1/tcp/1", Scope::Unusable),
+            ("/ip6/fd00::1/tcp/1", Scope::Lan),
+            ("/ip6/fe80::1/tcp/1", Scope::Unusable),
+            ("/ip6/::1/tcp/1", Scope::Loopback),
+            ("/ip6/::ffff:192.168.0.1/tcp/1", Scope::Lan),
+            ("/dns4/example.org/tcp/1", Scope::Dns),
+            (
+                "/ip4/82.1.2.3/tcp/1/p2p/12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn/p2p-circuit",
+                Scope::Relayed,
+            ),
+        ] {
+            assert_eq!(scope(&m(a)), s, "{a}");
+        }
+    }
+
+    #[test]
+    fn reported_addresses() {
+        let wan = m("/ip4/82.1.2.3/udp/4001/quic-v1");
+        let lan = m("/ip4/192.168.1.4/tcp/4001");
+        let lo = m("/ip4/127.0.0.1/tcp/4001");
+        let circuit = m("/ip4/82.1.2.3/tcp/1/p2p/12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn/p2p-circuit");
+        // From a peer on the internet: only its public addresses and circuits.
+        assert!(keep_reported(&wan, Some(&wan)));
+        assert!(!keep_reported(&lan, Some(&wan)));
+        assert!(!keep_reported(&lo, Some(&wan)));
+        assert!(keep_reported(&circuit, Some(&wan)));
+        assert!(!kad_worthy(&circuit, Some(&wan)));
+        // Over a relay: the same.
+        assert!(!keep_reported(&lan, Some(&circuit)));
+        // From the LAN: private addresses too, not loopback.
+        assert!(keep_reported(&lan, Some(&lan)));
+        assert!(!keep_reported(&lo, Some(&lan)));
+        // From this machine: everything usable.
+        assert!(keep_reported(&lo, Some(&lo)) && keep_reported(&lan, Some(&lo)) && kad_worthy(&lo, Some(&lo)));
+        assert!(!keep_reported(&m("/ip6/fe80::1/tcp/1"), Some(&lan)));
+        assert!(!keep_reported(&lan, None) && keep_reported(&wan, None));
+    }
+
+    #[test]
+    fn verdicts() {
+        let wan = m("/ip4/82.1.2.3/tcp/1");
+        let lan = m("/ip4/192.168.1.4/tcp/1");
+        let circuit = m("/ip4/82.1.2.3/tcp/1/p2p/12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn/p2p-circuit");
+        assert_eq!(reachability([&wan], 3), Reachability::Public);
+        assert_eq!(reachability([&lan, &circuit], 1), Reachability::Private);
+        assert_eq!(reachability([&lan], 0), Reachability::Unknown);
+        assert!(directly_reachable([&circuit, &lan]));
+        assert!(!directly_reachable([&circuit]));
+        assert_eq!(relay_of(&circuit).unwrap().to_string(), "12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn");
+        assert_eq!(relay_of(&wan), None);
+    }
+}

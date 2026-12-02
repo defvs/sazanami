@@ -82,11 +82,13 @@ fn node_config(node: &Node) -> Result<NodeConfig> {
     if !c.p2p_listen.is_empty() {
         cfg.listen = multiaddrs(&c.p2p_listen, "p2p_listen")?;
     }
+    cfg.external = multiaddrs(&c.p2p_external, "p2p_external")?;
     cfg.bootstrap = multiaddrs(&c.bootstrap, "bootstrap")?;
     cfg.mdns = c.mdns;
     cfg.upnp = c.upnp;
     cfg.relay_server = c.relay_server;
     cfg.data_relay = c.data_relay;
+    cfg.hole_punching = c.hole_punching;
     cfg.assume_reachable = c.assume_reachable;
     cfg.record_budget = c.record_budget;
     cfg.announce_per_hour = c.announce_per_hour;
@@ -563,11 +565,12 @@ impl NetApi for Net {
     fn status(&self) -> Value {
         let Ok(p2p) = self.p2p() else { return json!({ "running": false }) };
         let me = p2p.peer_id();
-        let (listen, connected, routing) = self.rt.block_on(async {
+        let (listen, connected, routing, reach) = self.rt.block_on(async {
             (
                 p2p.listen_addrs().await.unwrap_or_default(),
                 p2p.connected().await.unwrap_or_default(),
                 p2p.routing_peers().await.unwrap_or(0),
+                p2p.net_status().await.ok(),
             )
         });
         let listen: Vec<String> = listen.iter().map(|a| format!("{a}/p2p/{me}")).collect();
@@ -587,6 +590,7 @@ impl NetApi for Net {
             "connected": connected.len(),
             "relayed_only": connected.iter().filter(|p| p.relayed_only).count(),
             "routing_peers": routing,
+            "reach": reach,
             "announce": ann,
             "serving": {
                 "pieces_served": load(&s.pieces_served), "busy_slots": load(&s.busy_slots),
@@ -607,6 +611,7 @@ impl NetApi for Net {
                 json!({
                     "peer": p.peer.to_string(),
                     "addrs": p.addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                    "paths": p.paths,
                     "relayed_only": p.relayed_only,
                 })
             })

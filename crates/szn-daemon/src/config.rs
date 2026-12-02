@@ -20,6 +20,9 @@ pub struct Config {
     pub api_host_names: Vec<String>,
     /// Peer-to-peer listen addresses (multiaddrs); empty: every interface, TCP and QUIC, any port.
     pub p2p_listen: Vec<String>,
+    /// Addresses peers can reach this node at that it cannot find out by itself (multiaddrs): a port forwarded by
+    /// hand, or mapped by a host to another port. Announced at once, and tested by AutoNAT.
+    pub p2p_external: Vec<String>,
     /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start.
     pub bootstrap: Vec<String>,
     /// Find peers on the LAN by mDNS.
@@ -30,6 +33,8 @@ pub struct Config {
     pub relay_server: bool,
     /// Relay data with higher circuit limits (off by default).
     pub data_relay: bool,
+    /// Turn relayed connections into direct ones by hole punching (DCUtR).
+    pub hole_punching: bool,
     /// Act as a Kademlia server even before AutoNAT confirms reachability (tests on one machine, LAN).
     pub assume_reachable: bool,
     /// Provider announces per hour (SPEC §8).
@@ -83,11 +88,13 @@ impl Default for Config {
             api_listen: DEFAULT_API.parse().expect("valid default"),
             api_host_names: Vec::new(),
             p2p_listen: Vec::new(),
+            p2p_external: Vec::new(),
             bootstrap: Vec::new(),
             mdns: true,
             upnp: true,
             relay_server: true,
             data_relay: false,
+            hole_punching: true,
             assume_reachable: false,
             announce_per_hour: 300,
             announce_tick_secs: 60,

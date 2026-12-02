@@ -15,6 +15,7 @@ pub mod limits;
 pub mod node;
 pub mod outboard;
 pub mod pieces;
+pub mod reach;
 pub mod records;
 pub mod serve;
 pub mod wire;
@@ -22,5 +23,9 @@ pub mod wire;
 pub use download::{DownloadError, DownloadStats, PeerStats};
 pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
 pub use keys::DhtKey;
-pub use node::{AnnounceStatus, FindError, Found, Node, NodeConfig, NodeError, PeerInfo, RequestError, Requester};
+pub use node::{
+    AnnounceStatus, AutonatTest, FindError, Found, NetStatus, Node, NodeConfig, NodeError, PeerInfo, RelayListen,
+    RequestError, Requester, Traffic,
+};
+pub use reach::{PathKind, Reachability};
 pub use serve::{Request, Response, Stores};

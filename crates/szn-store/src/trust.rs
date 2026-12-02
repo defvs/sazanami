@@ -193,6 +193,57 @@ pub const FOLLOWED_QUOTA: Quota = Quota { entries: 200_000, blob_bytes: 1_000_00
 /// The quota of a key trusted but not followed.
 pub const TRUSTED_QUOTA: Quota = Quota { entries: 20_000, blob_bytes: 100_000_000, per_day: 2_000 };
 
+/// The largest limit the user can set (bytes of small blobs).
+pub const MAX_LIMIT: u64 = i64::MAX as u64;
+
+/// From this share of a limit on (in percent), the node warns that the author is near it.
+pub const WARN_PERCENT: u64 = 80;
+
+/// Most `device` and `revoke` entries the node takes from one author with a quota (SPEC §6).
+pub const MAX_KEY_ENTRIES: u64 = 1_000;
+
+impl Quota {
+    /// The quota of an author whose limit the user set to `bytes` of small blobs: the entry and per-day limits scale
+    /// with it as in the default quotas, one entry per 5,000 bytes and one entry a day per 50,000 bytes (SPEC §6).
+    pub fn of_bytes(bytes: u64) -> Quota {
+        Quota { entries: bytes.div_ceil(5_000), blob_bytes: bytes, per_day: bytes.div_ceil(50_000) }
+    }
+}
+
+/// How close an author is to its quota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum QuotaLevel {
+    /// Under 80 % of every limit, or no quota.
+    Ok,
+    /// At 80 % of the entry or blob limit or more, under every limit.
+    Near,
+    /// At or over a limit.
+    Over,
+}
+
+/// One of the three limits of a quota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuotaMeasure {
+    /// Entries in the reconciliation set.
+    Entries,
+    /// Bytes of small blobs.
+    BlobBytes,
+    /// Entries on the busiest UTC day.
+    PerDay,
+}
+
+/// What the node syncs of a replicated author (SPEC §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyncScope {
+    /// Every entry: no quota, or under it.
+    All,
+    /// Control entries only ([`szn_model::validity::CONTROL_TYPES`]): at or over the quota, under twice its entry and
+    /// blob limits.
+    Control,
+    /// `device` and `revoke` entries only: at twice the entry or blob limit or more.
+    Keys,
+}
+
 /// What a replicated author uses of their quota.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuotaUse {
@@ -206,56 +257,142 @@ pub struct QuotaUse {
     pub blob_bytes: u64,
     /// The most entries on one UTC day (by `ts`).
     pub busiest_day: u64,
-    /// `None` for the user's identities (no limit).
+    /// `device` and `revoke` entries the node holds or has recorded as invalid.
+    pub key_entries: u64,
+    /// The quota in force: `None` for the user's identities (no limit).
     pub quota: Option<Quota>,
+    /// The quota of the author's class, `None` for the user's identities.
+    pub default: Option<Quota>,
+    /// The limit the user set for this author (bytes of small blobs), when set; `quota` is then
+    /// [`Quota::of_bytes`] of it.
+    pub limit: Option<u64>,
+}
+
+/// Whether `a / b > c / d` (with `b`, `d` > 0).
+fn above(a: u64, b: u64, c: u64, d: u64) -> bool {
+    u128::from(a) * u128::from(d) > u128::from(c) * u128::from(b)
 }
 
 impl QuotaUse {
-    /// At or over one of the limits: the node stops syncing the author, keeps what it holds and shows a warning.
+    /// At or over one of the limits: the node syncs only the author's control entries, keeps what it holds and
+    /// shows a warning.
     pub fn full(&self) -> bool {
-        self.quota.is_some_and(|q| {
-            self.entries >= q.entries || self.blob_bytes >= q.blob_bytes || self.busiest_day >= q.per_day
-        })
+        self.level() == QuotaLevel::Over
+    }
+
+    /// How close the author is to the quota. The per-day limit counts only once reached.
+    pub fn level(&self) -> QuotaLevel {
+        let Some(q) = self.quota else { return QuotaLevel::Ok };
+        if self.entries >= q.entries || self.blob_bytes >= q.blob_bytes || self.busiest_day >= q.per_day {
+            return QuotaLevel::Over;
+        }
+        let near = |used: u64, of: u64| u128::from(used) * 100 >= u128::from(of) * u128::from(WARN_PERCENT);
+        if near(self.entries, q.entries) || near(self.blob_bytes, q.blob_bytes) {
+            QuotaLevel::Near
+        } else {
+            QuotaLevel::Ok
+        }
+    }
+
+    /// The measure to show, with what is used and the limit: the entry or blob limit, whichever the author is
+    /// closest to (blob bytes on a tie), or the per-day limit when that is the only one reached. `None` without a
+    /// quota.
+    pub fn measure(&self) -> Option<(QuotaMeasure, u64, u64)> {
+        let q = self.quota?;
+        let (e, b) = (
+            (QuotaMeasure::Entries, self.entries, q.entries),
+            (QuotaMeasure::BlobBytes, self.blob_bytes, q.blob_bytes),
+        );
+        let closest = if above(e.1, e.2.max(1), b.1, b.2.max(1)) { e } else { b };
+        if closest.1 < closest.2 && self.busiest_day >= q.per_day {
+            return Some((QuotaMeasure::PerDay, self.busiest_day, q.per_day));
+        }
+        Some(closest)
+    }
+
+    /// What the node syncs of this author now.
+    pub fn scope(&self) -> SyncScope {
+        match self.quota {
+            Some(q) if self.full() => {
+                if self.entries < q.entries.saturating_mul(2) && self.blob_bytes < q.blob_bytes.saturating_mul(2) {
+                    SyncScope::Control
+                } else {
+                    SyncScope::Keys
+                }
+            }
+            _ => SyncScope::All,
+        }
     }
 }
 
-fn quota_use(conn: &Connection, author: &PublicKey, class: AuthorClass, local: bool) -> Result<QuotaUse> {
-    let entries: i64 = conn
-        .prepare_cached(&format!("SELECT count(*) FROM entries WHERE author = ?1 AND {IN_SYNC_SET}"))
-        .db()?
-        .query_row([author.0], |r| r.get(0))
-        .db()?;
-    let busiest: Option<i64> = conn
-        .prepare_cached(&format!(
+fn count(conn: &Connection, sql: &str, author: &PublicKey) -> Result<u64> {
+    let n: Option<i64> = conn.prepare_cached(sql).db()?.query_row([author.0], |r| r.get(0)).optional().db()?;
+    Ok(n.map(u).unwrap_or(0))
+}
+
+fn quota_use(
+    conn: &Connection,
+    author: &PublicKey,
+    class: AuthorClass,
+    local: bool,
+    limit: Option<u64>,
+) -> Result<QuotaUse> {
+    let entries = count(conn, &format!("SELECT count(*) FROM entries WHERE author = ?1 AND {IN_SYNC_SET}"), author)?;
+    let busiest_day = count(
+        conn,
+        &format!(
             "SELECT count(*) AS n FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND ts >= 0
              GROUP BY ts / 86400000 ORDER BY n DESC LIMIT 1"
-        ))
-        .db()?
-        .query_row([author.0], |r| r.get(0))
-        .optional()
-        .db()?;
-    let bytes: i64 = conn
-        .prepare_cached(
-            "SELECT coalesce(sum(b.size), 0) FROM blobs b WHERE b.hash IN (
-                 SELECT s.blob FROM small_blobs s JOIN entries e ON e.rowid = s.entry WHERE e.author = ?1)",
-        )
-        .db()?
-        .query_row([author.0], |r| r.get(0))
-        .db()?;
-    let quota = match class {
+        ),
+        author,
+    )?;
+    let blob_bytes = count(
+        conn,
+        "SELECT coalesce(sum(b.size), 0) FROM blobs b WHERE b.hash IN (
+             SELECT s.blob FROM small_blobs s JOIN entries e ON e.rowid = s.entry WHERE e.author = ?1)",
+        author,
+    )?;
+    let key_entries =
+        count(conn, "SELECT count(*) FROM entries WHERE author = ?1 AND type IN ('device', 'revoke')", author)?;
+    let default = match class {
         _ if local => None,
         AuthorClass::Own => None,
         AuthorClass::Followed => Some(FOLLOWED_QUOTA),
         _ => Some(TRUSTED_QUOTA),
     };
+    let limit = default.and(limit);
     Ok(QuotaUse {
         author: *author,
         class,
-        entries: u(entries),
-        blob_bytes: u(bytes),
-        busiest_day: busiest.map(u).unwrap_or(0),
-        quota,
+        entries,
+        blob_bytes,
+        busiest_day,
+        key_entries,
+        quota: limit.map(Quota::of_bytes).or(default),
+        default,
+        limit,
     })
+}
+
+fn limits(conn: &Connection) -> Result<HashMap<PublicKey, u64>> {
+    let mut st = conn.prepare_cached("SELECT key, bytes FROM author_limits").db()?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))).db()?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (k, n) = row.db()?;
+        out.insert(PublicKey(b32(&k)?), u(n));
+    }
+    Ok(out)
+}
+
+fn limit(conn: &Connection, key: &PublicKey) -> Result<Option<u64>> {
+    let n: Option<i64> = conn
+        .prepare_cached("SELECT bytes FROM author_limits WHERE key = ?1")
+        .db()?
+        .query_row([key.0], |r| r.get(0))
+        .optional()
+        .db()?;
+    Ok(n.map(u))
 }
 
 impl Store {
@@ -306,13 +443,53 @@ impl Store {
     pub fn replicated(&self) -> Result<Vec<QuotaUse>> {
         let g = self.fresh()?;
         let t = sets(&g.conn)?;
+        let lim = limits(&g.conn)?;
         let mut others: Vec<PublicKey> = t.trusted.iter().filter(|k| !t.followed.contains(k)).copied().collect();
         others.sort();
-        t.followed.iter().chain(&others).map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k))).collect()
+        t.followed
+            .iter()
+            .chain(&others)
+            .map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k), lim.get(k).copied()))
+            .collect()
     }
 
-    /// The authors to sync now: the replicated authors that are not at or over a quota.
+    /// What one author uses of their quota, if the node replicates the author.
+    pub fn quota_use(&self, key: &PublicKey) -> Result<Option<QuotaUse>> {
+        let g = self.fresh()?;
+        let t = sets(&g.conn)?;
+        if !t.followed.contains(key) && !t.trusted.contains(key) {
+            return Ok(None);
+        }
+        let limit = limit(&g.conn, key)?;
+        quota_use(&g.conn, key, t.class(key), t.is_local(key), limit).map(Some)
+    }
+
+    /// The replicated authors not at or over a quota: those whose every entry is synced ([`SyncScope::All`]).
     pub fn sync_authors(&self) -> Result<Vec<PublicKey>> {
         Ok(self.replicated()?.into_iter().filter(|q| !q.full()).map(|q| q.author).collect())
+    }
+
+    /// The limit the user set for an author (bytes of small blobs), if any.
+    pub fn limit(&self, key: &PublicKey) -> Result<Option<u64>> {
+        limit(&self.lock().conn, key)
+    }
+
+    /// Sets the user's limit for an author, in bytes of small blobs (at most [`MAX_LIMIT`]; the entry and per-day
+    /// limits scale with it, [`Quota::of_bytes`]), or puts back the default (`None`). It applies while the author is
+    /// followed or trusted, and not to the node's identities.
+    pub fn set_limit(&self, key: &PublicKey, bytes: Option<u64>) -> Result<()> {
+        let g = self.lock();
+        match bytes {
+            Some(n) => g
+                .conn
+                .execute(
+                    "INSERT INTO author_limits (key, bytes) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET bytes = excluded.bytes",
+                    params![key.0, n.min(MAX_LIMIT) as i64],
+                )
+                .db()?,
+            None => g.conn.execute("DELETE FROM author_limits WHERE key = ?1", [key.0]).db()?,
+        };
+        Ok(())
     }
 }

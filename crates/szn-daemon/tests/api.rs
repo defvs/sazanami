@@ -895,3 +895,102 @@ fn identities_and_acting_as() {
     d.post("/api/profile", json!({ "name": "Fictional Listener" }));
     d.stop();
 }
+
+/// Per-author limits (SPEC §6, §10): set by size on follow and with `/api/limit`, doubled, put back to the default;
+/// `quota` in follows and key info, the warnings in status near and over the limit; the refusals.
+#[test]
+fn limits() {
+    use szn_model::{EntryBody, Profile};
+    let d = Daemon::start("");
+    let my_key = d.get("/api/link")["key"].as_str().unwrap().to_owned();
+    let (k7, k8) = (identity(7), identity(8));
+    let quota = |key: &str| d.get(&format!("/api/key/{key}"))["quota"].clone();
+
+    // Followed with a limit: 2 GB scales the entry and per-day limits.
+    assert_eq!(d.post("/api/follow", json!({ "key": k7, "limit": "2G" })), json!({ "following": k7 }));
+    let f = d.get("/api/follows");
+    assert_eq!(
+        f["following"][0]["quota"],
+        json!({
+            "level": "ok", "measure": "blob_bytes", "used": 0, "of": 2_000_000_000u64,
+            "entries": 0, "blob_bytes": 0, "busiest_day": 0,
+            "limit": 2_000_000_000u64, "limit_entries": 400_000, "limit_per_day": 40_000,
+            "default_limit": 1_000_000_000u64, "custom": true,
+        }),
+        "{f}"
+    );
+    assert_eq!(quota(&k7), f["following"][0]["quota"]);
+    // Doubled, set by number and by size text, back to the default.
+    let v = d.post("/api/limit", json!({ "key": k7, "limit": "double" }));
+    assert_eq!((v["key"].as_str(), v["class"].as_str()), (Some(k7.as_str()), Some("followed")));
+    assert_eq!(v["quota"]["limit"], 4_000_000_000u64);
+    for (limit, bytes) in [
+        (json!(1500), 1500u64),
+        (json!("1.5GB"), 1_500_000_000),
+        (json!("1 MiB"), 1 << 20),
+        (json!("500m"), 500_000_000),
+        (json!("250k"), 250_000),
+    ] {
+        assert_eq!(d.post("/api/limit", json!({ "key": k7, "limit": limit }))["quota"]["limit"], bytes, "{limit}");
+    }
+    let v = d.post("/api/limit", json!({ "key": k7, "limit": "default" }));
+    assert_eq!((v["quota"]["limit"].clone(), v["quota"]["custom"].clone()), (json!(1_000_000_000u64), json!(false)));
+
+    // Refusals; a follow with a bad limit does not follow.
+    assert_eq!(
+        d.post_refused("/api/limit", json!({ "key": my_key, "limit": "double" }), 400),
+        "your identities have no limit"
+    );
+    let msg = d.post_refused("/api/limit", json!({ "key": k8, "limit": "1G" }), 400);
+    assert!(msg.contains("neither followed nor trusted"), "{msg}");
+    for bad in [json!("lots"), json!("1.2.3G"), json!("-5"), json!(""), json!(true)] {
+        d.post_refused("/api/limit", json!({ "key": k7, "limit": bad }), 400);
+    }
+    assert_eq!(d.post_refused("/api/limit", json!({ "key": k7, "limit": 0 }), 400), "the limit is at least 1 byte");
+    assert_eq!(d.post_refused("/api/limit", json!({ "key": k7 }), 400), "no limit given");
+    assert!(d.post_refused("/api/follow", json!({ "key": k8, "limit": "lots" }), 400).contains("is not a size"));
+    assert_eq!(d.get("/api/follows")["following"].as_array().unwrap().len(), 1);
+    assert_eq!(quota(&k8), Value::Null);
+    assert_eq!(quota(&my_key), Value::Null, "no quota for the node's identity");
+
+    // k7's feed on this node: its device entry and a profile with a 200 KB avatar.
+    let k7_id = TestIdentity::new(7);
+    let avatar = vec![7u8; 200_000];
+    let hash = d.post("/api/blobs", json!({ "hex": hex::encode(&avatar) }))["hash"].as_str().unwrap().to_owned();
+    let profile = k7_id.sign(
+        szn_model::conformance::T0 + 1,
+        EntryBody::Profile(Profile {
+            name: "Night Choir".into(),
+            about: None,
+            avatar: Some(szn_model::BlobHash(hex::decode(&hash).unwrap().try_into().unwrap())),
+        }),
+    );
+    for e in [k7_id.device_entry(szn_model::conformance::T0), profile] {
+        assert_eq!(d.post("/api/entries", json!({ "wire": hex::encode(e.to_wire()) }))["outcome"], "Stored");
+    }
+    assert_eq!(d.get("/api/status")["quota_warnings"], json!([]));
+    // At 83 % of 240 KB: near.
+    d.post("/api/limit", json!({ "key": k7, "limit": "240K" }));
+    let w = d.get("/api/status")["quota_warnings"].clone();
+    assert_eq!((w[0]["key"].as_str(), w[0]["name"].as_str()), (Some(k7.as_str()), Some("Night Choir")), "{w}");
+    assert_eq!(
+        (
+            w[0]["quota"]["level"].as_str(),
+            w[0]["quota"]["measure"].as_str(),
+            w[0]["quota"]["used"].clone(),
+            w[0]["quota"]["of"].clone()
+        ),
+        (Some("near"), Some("blob_bytes"), json!(200_000), json!(240_000))
+    );
+    // Over at 150 KB, the same numbers; doubled to 300 KB: no warning.
+    d.post("/api/limit", json!({ "key": k7, "limit": 150_000 }));
+    let w = d.get("/api/status")["quota_warnings"].clone();
+    assert_eq!(
+        (w[0]["quota"]["level"].as_str(), w[0]["quota"]["used"].clone(), w[0]["quota"]["of"].clone()),
+        (Some("over"), json!(200_000), json!(150_000))
+    );
+    assert_eq!(d.get("/api/follows")["following"][0]["quota"]["level"], "over");
+    let v = d.post("/api/limit", json!({ "key": k7, "limit": "double" }));
+    assert_eq!((v["quota"]["limit"].clone(), v["quota"]["level"].as_str()), (json!(300_000), Some("ok")));
+    assert_eq!(d.get("/api/status")["quota_warnings"], json!([]));
+}

@@ -1,90 +1,163 @@
-//! Feed quotas at sync time (SPEC §6): the store that `szn-net` syncs into, which stops taking an author's entries
-//! once the author is at a quota.
+//! Feed quotas at sync time (SPEC §6): the store that `szn-net` syncs into, which takes only an author's control
+//! entries once the author is at its quota, and only its key entries at twice the quota.
 //!
-//! The sync loop asks only the authors under their quotas ([`QuotaEntries::refresh`] counts them exactly before
-//! each round). Within a round, this wrapper counts what it stores per author, so that a peer sending a whole large
-//! feed at once cannot take an author far past the entry or per-day limit: once the count reaches the limit, the
-//! author's further entries are not stored (they read as already known, so the sync goes on with other authors).
-//! What the node holds is kept; status shows the authors at a quota.
+//! [`QuotaEntries::refresh`] counts what each replicated author uses before each round and splits the authors by
+//! [`SyncScope`]: the sync loop runs full sessions for the authors under their quotas and typed sessions (SPEC §9)
+//! for the others, so that the IDs of an over-quota author's other entries are never learned or fetched. Within a
+//! round, this wrapper also counts what it stores per author, so that a peer sending a whole large feed at once cannot
+//! take an author far past a limit: entries past the room left are not stored (they read as already known, so the
+//! sync goes on with other authors). What the node holds is kept; status shows the authors near or at a quota.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use szn_model::codec::decode_envelope;
+use szn_model::validity::{CONTROL_TYPES, KEY_TYPES, control, root_signed};
 use szn_model::{
     EntryBundle, EntryId, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, PublicKey, Result, SignedEntry,
     SyncItem,
 };
-use szn_store::{QuotaUse, Store};
+use szn_store::trust::MAX_KEY_ENTRIES;
+use szn_store::{QuotaLevel, QuotaUse, Store, SyncScope};
 
 const DAY_MS: u64 = 86_400_000;
 
-/// Room left for one author until the next refresh.
+/// The authors of one sync round, by what is synced of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// Every entry (under their quotas, or no quota).
+    pub all: Vec<PublicKey>,
+    /// Control entries only.
+    pub control: Vec<PublicKey>,
+    /// `device` and `revoke` entries only.
+    pub keys: Vec<PublicKey>,
+}
+
+impl SyncPlan {
+    /// Every author of the round.
+    pub fn len(&self) -> usize {
+        self.all.len() + self.control.len() + self.keys.len()
+    }
+
+    /// Whether the round has no author.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The sessions to run with each peer: the authors and, for typed sessions, the types.
+    pub fn sessions(&self) -> Vec<(Vec<PublicKey>, Option<Vec<String>>)> {
+        let typed = |t: &[&str]| Some(t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let mut out = Vec::new();
+        for (authors, types) in
+            [(&self.all, None), (&self.control, typed(&CONTROL_TYPES)), (&self.keys, typed(&KEY_TYPES))]
+        {
+            for chunk in authors.chunks(szn_net::limits::AUTHORS_PER_SESSION) {
+                out.push((chunk.to_vec(), types.clone()));
+            }
+        }
+        out
+    }
+}
+
+/// Room left for one author with a quota until the next refresh.
 #[derive(Clone, Debug)]
 struct Room {
+    scope: SyncScope,
+    /// Entries under the quota.
     entries: u64,
+    /// Entries under twice the quota, for control entries.
+    control: u64,
+    /// `device` and `revoke` entries under [`MAX_KEY_ENTRIES`].
+    keys: u64,
     per_day: u64,
     days: HashMap<u64, u64>,
+}
+
+impl Room {
+    /// Whether one more entry of this type fits; counts it if so.
+    fn take(&mut self, type_name: &str, ts: u64) -> bool {
+        if root_signed(type_name) {
+            return take_one(&mut self.keys);
+        }
+        if self.scope == SyncScope::All {
+            let day = self.days.entry(ts / DAY_MS).or_insert(0);
+            if self.entries > 0 && *day < self.per_day {
+                self.entries -= 1;
+                *day += 1;
+                self.control = self.control.saturating_sub(1);
+                return true;
+            }
+        }
+        self.scope != SyncScope::Keys && control(type_name) && take_one(&mut self.control)
+    }
+}
+
+fn take_one(n: &mut u64) -> bool {
+    let ok = *n > 0;
+    *n = n.saturating_sub(1);
+    ok
 }
 
 /// The entry store as `szn-net` sees it: the node's store, with quotas.
 pub struct QuotaEntries {
     store: Arc<Store>,
     room: Mutex<HashMap<PublicKey, Room>>,
-    full: Mutex<Vec<QuotaUse>>,
+    uses: Mutex<Vec<QuotaUse>>,
 }
 
 impl QuotaEntries {
     /// Wraps the store. Call [`QuotaEntries::refresh`] before syncing.
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, room: Mutex::new(HashMap::new()), full: Mutex::new(Vec::new()) }
+        Self { store, room: Mutex::new(HashMap::new()), uses: Mutex::new(Vec::new()) }
     }
 
-    /// Counts what each replicated author uses and returns the authors to sync now (those under their quotas).
-    pub fn refresh(&self) -> Result<Vec<PublicKey>> {
+    /// Counts what each replicated author uses and returns what to sync of each now.
+    pub fn refresh(&self) -> Result<SyncPlan> {
         let uses = self.store.replicated()?;
         let mut room = HashMap::new();
-        let mut full = Vec::new();
-        let mut authors = Vec::new();
-        for u in uses {
-            if u.full() {
-                full.push(u);
-                continue;
+        let mut plan = SyncPlan::default();
+        for u in &uses {
+            let scope = u.scope();
+            match scope {
+                SyncScope::All => plan.all.push(u.author),
+                SyncScope::Control => plan.control.push(u.author),
+                SyncScope::Keys => plan.keys.push(u.author),
             }
-            authors.push(u.author);
             if let Some(q) = u.quota {
                 room.insert(
                     u.author,
-                    Room { entries: q.entries - u.entries, per_day: q.per_day, days: HashMap::new() },
+                    Room {
+                        scope,
+                        entries: q.entries.saturating_sub(u.entries),
+                        control: q.entries.saturating_mul(2).saturating_sub(u.entries),
+                        keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
+                        per_day: q.per_day,
+                        days: HashMap::new(),
+                    },
                 );
             }
         }
         *self.room.lock().unwrap_or_else(|e| e.into_inner()) = room;
-        *self.full.lock().unwrap_or_else(|e| e.into_inner()) = full;
-        Ok(authors)
+        *self.uses.lock().unwrap_or_else(|e| e.into_inner()) = uses;
+        Ok(plan)
     }
 
-    /// The authors at or over a quota at the last refresh.
-    pub fn full(&self) -> Vec<QuotaUse> {
-        self.full.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// The authors near or at a quota at the last refresh.
+    pub fn warnings(&self) -> Vec<QuotaUse> {
+        self.uses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|u| u.level() != QuotaLevel::Ok)
+            .cloned()
+            .collect()
     }
 
-    /// Whether one more entry of this author fits; counts it if so.
-    fn take(&self, author: &PublicKey, ts: u64) -> bool {
-        let full = self.full.lock().unwrap_or_else(|e| e.into_inner());
-        if full.iter().any(|u| u.author == *author) {
-            return false;
-        }
-        drop(full);
+    /// Whether one more entry of this author and type fits; counts it if so. Authors without a quota (the node's
+    /// identities, authors not replicated) always fit.
+    fn take(&self, author: &PublicKey, type_name: &str, ts: u64) -> bool {
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(r) = room.get_mut(author) else { return true };
-        let day = r.days.entry(ts / DAY_MS).or_insert(0);
-        if r.entries == 0 || *day >= r.per_day {
-            return false;
-        }
-        r.entries -= 1;
-        *day += 1;
-        true
+        room.get_mut(author).is_none_or(|r| r.take(type_name, ts))
     }
 }
 
@@ -98,11 +171,9 @@ impl EntryStore for QuotaEntries {
     }
 
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        // Key entries (device, revoke) always go in: other entries depend on them.
         if let Ok(env) = decode_envelope(&entry.entry_bytes)
-            && !szn_model::validity::root_signed(&env.type_name)
             && self.store.state(&EntryId(*blake3::hash(&entry.entry_bytes).as_bytes()))? == EntryState::Unknown
-            && !self.take(&env.author, env.ts)
+            && !self.take(&env.author, &env.type_name, env.ts)
         {
             return Ok(InsertOutcome::Known);
         }
@@ -111,6 +182,10 @@ impl EntryStore for QuotaEntries {
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
         self.store.sync_items(authors)
+    }
+
+    fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
+        self.store.sync_items_typed(authors, types)
     }
 
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {

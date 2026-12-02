@@ -122,6 +122,16 @@ enum Cmd {
     Follow {
         /// Link or key.
         key: String,
+        /// Its feed limit: a size (2G, 500M), or double.
+        #[arg(long, value_name = "SIZE")]
+        limit: Option<String>,
+    },
+    /// The feed limit of a followed or trusted key; with a size (2G, 500M), double or default, sets it.
+    Limit {
+        /// Link or key.
+        key: String,
+        /// A size, double or default.
+        limit: Option<String>,
     },
     /// Stop following a key.
     Unfollow {
@@ -555,9 +565,22 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         }
         Cmd::Get(a) => get(ctx, a),
         Cmd::Downloads { cmd } => downloads(ctx, cmd),
-        Cmd::Follow { key } => {
-            let v = ctx.client()?.post("/api/follow", &json!({ "key": key }))?;
+        Cmd::Follow { key, limit } => {
+            let mut body = json!({ "key": key });
+            if let Some(l) = limit {
+                body["limit"] = json!(l);
+            }
+            let v = ctx.client()?.post("/api/follow", &body)?;
             ctx.print(&v, |v| println!("Following {}", v["following"].as_str().unwrap_or_default()));
+            Ok(())
+        }
+        Cmd::Limit { key, limit } => {
+            let c = ctx.client()?;
+            let v = match limit {
+                Some(l) => c.post("/api/limit", &json!({ "key": key, "limit": l }))?,
+                None => c.get(&format!("/api/key/{}", query(&key)))?,
+            };
+            ctx.print(&v, out::limit);
             Ok(())
         }
         Cmd::Unfollow { key } => {

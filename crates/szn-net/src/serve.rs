@@ -353,9 +353,15 @@ impl Server {
 
     fn feed(&self, peer: PeerId, r: FeedRequest) -> FeedResponse {
         match r {
-            FeedRequest::Reconcile { session, authors, msg } => {
-                self.sessions.reconcile(&*self.stores.entries, peer, session, &authors, &msg.0, Instant::now())
-            }
+            FeedRequest::Reconcile { session, authors, msg, types } => self.sessions.reconcile_typed(
+                &*self.stores.entries,
+                peer,
+                session,
+                &authors,
+                types.as_deref(),
+                &msg.0,
+                Instant::now(),
+            ),
             FeedRequest::Get { ids } => crate::feed::get(&*self.stores.entries, &*self.stores.blobs, &ids),
         }
     }

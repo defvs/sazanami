@@ -146,7 +146,9 @@ szn get <version|entry|track> [<track>…] [--track N|D.N]… [--record <entry>]
         [--extras <kinds> | --no-extras] [--skip <glob>]… [--embed-cover] [--zip] [--layout tracks|image]
         [--apply-corrections] [--replace]
 szn downloads [cancel <id>]        list downloads with progress, or cancel one
-szn follow <link|key> | unfollow | following [--order <keys…>]
+szn follow <link|key> [--limit <size>] | unfollow | following [--order <keys…>]
+szn limit <link|key> [<size>|double|default]   an author's feed limit (followed or trusted): show it, set it (500M,
+                                   2G), double it, or put back the default
 szn profile set --name --about --avatar
 szn link                           my follow link
 szn trust|untrust|block|unblock <key> [--reason r]
@@ -359,8 +361,8 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
-`tools/e2e/e2e.py` runs acceptance checks 1–17 below (13–17 from Phase B2) with local daemons driven through `szn`
-(its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
+`tools/e2e/e2e.py` runs acceptance checks 1–17 and 29 below (13–17 from Phase B2) with local daemons driven through
+`szn` (its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
 
@@ -486,6 +488,11 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 27. **UPnP**: a node maps its port on the router, a node on the internet connects to the mapped address, and the
     mapping is gone once the daemon stops.
 28. **Throughput**: downloads against a plain TCP transfer on the same path.
+
+29. **Feed quotas**: a follower sets a small limit for an author (`szn follow --limit`, `szn limit`); near it,
+    `szn sync`, `szn status` and `szn following` say so with what is used and the limit; over it, the author's
+    retract and the revoke of a stolen device still arrive and a new release does not; after `szn limit double` the
+    release arrives without a restart, and `szn limit default` puts back the default.
 
 ## Open questions for the owner (not blocking Phase A)
 

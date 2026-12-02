@@ -47,6 +47,55 @@ pub fn bytes(n: u64) -> String {
     if i == 0 { format!("{n} B") } else { format!("{x:.1} {}", U[i]) }
 }
 
+/// Bytes in decimal units (1 GB = 10^9 bytes), as quotas are set.
+pub fn size(n: u64) -> String {
+    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut x = n as f64;
+    let mut i = 0;
+    while x >= 1000.0 && i < U.len() - 1 {
+        x /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        return format!("{n} B");
+    }
+    let t = if x < 10.0 { format!("{x:.1}") } else { format!("{x:.0}") };
+    format!("{} {}", t.strip_suffix(".0").unwrap_or(&t), U[i])
+}
+
+/// A count with thousands separators.
+pub fn count(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What an author uses of its quota, on the measure closest to its limit: `812 MB of 1 GB`.
+pub fn quota(q: &Value) -> String {
+    let (used, of) = (q["used"].as_u64().unwrap_or(0), q["of"].as_u64().unwrap_or(0));
+    match s(&q["measure"]) {
+        "entries" => format!("{} of {} entries", count(used), count(of)),
+        "per_day" => format!("{} of {} entries in one day", count(used), count(of)),
+        _ => format!("{} of {}", size(used), size(of)),
+    }
+}
+
+/// The quota warning of an author (`Near quota: Night Choir: 812 MB of 1 GB`), if near or over.
+fn quota_warning(a: &Value) -> Option<String> {
+    let label = match s(&a["quota"]["level"]) {
+        "near" => "Near quota",
+        "over" => "Over quota",
+        _ => return None,
+    };
+    Some(format!("{label}: {}: {}", who(a), quota(&a["quota"])))
+}
+
 /// A Unix ms time as UTC.
 pub fn time(v: &Value) -> String {
     let Some(ms) = v.as_u64() else { return String::new() };
@@ -76,9 +125,14 @@ fn duration(frames: &Value, rate: &Value) -> String {
     }
 }
 
+/// An author's name, or fingerprint.
+fn who(a: &Value) -> String {
+    a["name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&a["fp"]).to_owned())
+}
+
 /// An author: name or fingerprint, with the class.
 fn author(a: &Value) -> String {
-    let who = a["name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&a["fp"]).to_owned());
+    let who = who(a);
     match a["class"].as_str() {
         Some(c) if c != "unknown" => format!("{who} ({c})"),
         _ => format!("{who} (unknown signer)"),
@@ -106,13 +160,8 @@ pub fn status(v: &Value) {
     );
     println!("Blobs     {} stored, {}", v["stored_blobs"], bytes(v["stored_blob_bytes"].as_u64().unwrap_or(0)));
     println!("Mirror    {}", if v["mirror"] == true { "on" } else { "off" });
-    for q in v["over_quota"].as_array().into_iter().flatten() {
-        println!(
-            "Over quota: {} ({} entries, {})",
-            s(&q["key"]),
-            q["entries"],
-            bytes(q["blob_bytes"].as_u64().unwrap_or(0))
-        );
+    for w in v["quota_warnings"].as_array().into_iter().flatten().filter_map(quota_warning) {
+        println!("{w}");
     }
     let n = &v["net"];
     if n.is_null() {
@@ -209,8 +258,8 @@ pub fn sync(v: &Value) {
     if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
         println!("No peers to sync with.");
     }
-    for q in v["over_quota"].as_array().into_iter().flatten() {
-        println!("Over quota, not synced: {} ({} entries)", s(&q["author"]), q["entries"]);
+    for w in v["quota_warnings"].as_array().into_iter().flatten().filter_map(quota_warning) {
+        println!("{w}");
     }
 }
 
@@ -656,15 +705,12 @@ pub fn log(v: &Value) {
 pub fn following(v: &Value) {
     println!("{}", bold("Following (priority order)"));
     for (i, f) in v["following"].as_array().into_iter().flatten().enumerate() {
-        println!(
-            "  {}. {}  {}  {} entries, {}{}",
-            i + 1,
-            author(f),
-            s(&f["key"]),
-            f["entries"],
-            bytes(f["blob_bytes"].as_u64().unwrap_or(0)),
-            if f["over_quota"] == true { "  OVER QUOTA" } else { "" }
-        );
+        // What the key uses, or its quota warning when near or over.
+        let used = match quota_mark(&f["quota"]) {
+            m if m.is_empty() => format!("  {} entries, {}", f["entries"], size(f["blob_bytes"].as_u64().unwrap_or(0))),
+            m => m,
+        };
+        println!("  {}. {}  {}{used}", i + 1, author(f), s(&f["key"]));
     }
     let trusted = v["trusted"].as_array().cloned().unwrap_or_default();
     if !trusted.is_empty() {
@@ -672,7 +718,7 @@ pub fn following(v: &Value) {
         for t in trusted {
             let by: Vec<String> =
                 t["by"].as_array().into_iter().flatten().map(|b| s(b).chars().take(16).collect()).collect();
-            println!("  {}  {}  by {}", author(&t), s(&t["key"]), by.join(", "));
+            println!("  {}  {}  by {}{}", author(&t), s(&t["key"]), by.join(", "), quota_mark(&t["quota"]));
         }
     }
     let blocked = v["blocked"].as_array().cloned().unwrap_or_default();
@@ -681,6 +727,35 @@ pub fn following(v: &Value) {
         for b in blocked {
             println!("  {}  {}", author(&b), s(&b["key"]));
         }
+    }
+}
+
+/// `NEAR QUOTA` or `OVER QUOTA`, marked, if the author is near or over its quota.
+fn level_mark(q: &Value) -> Option<String> {
+    match s(&q["level"]) {
+        "near" => Some(mark("NEAR QUOTA", "warning")),
+        "over" => Some(mark("OVER QUOTA", "blocking")),
+        _ => None,
+    }
+}
+
+/// `  NEAR QUOTA 812 MB of 1 GB` after a followed or trusted key near or over its quota.
+fn quota_mark(q: &Value) -> String {
+    level_mark(q).map(|m| format!("  {m} {}", quota(q))).unwrap_or_default()
+}
+
+/// `szn limit`: what the author uses of its quota, and whether the limit is the default.
+pub fn limit(v: &Value) {
+    let q = &v["quota"];
+    if q.is_null() {
+        println!("{}: no limit", who(v));
+        return;
+    }
+    let default = if q["custom"] == true { "" } else { " (default)" };
+    let level = level_mark(q).map(|m| format!("  {m}")).unwrap_or_default();
+    println!("{}: {}{default}{level}", who(v), quota(q));
+    if s(&q["measure"]) != "blob_bytes" {
+        println!("Limit {}{default}", size(q["limit"].as_u64().unwrap_or(0)));
     }
 }
 
@@ -760,5 +835,33 @@ pub fn downloads(v: &Value) {
         for n in d["notes"].as_array().into_iter().flatten() {
             println!("     note: {}", s(n));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn quota_texts() {
+        assert_eq!(size(999), "999 B");
+        assert_eq!(size(1_000), "1 KB");
+        assert_eq!(size(1_500_000), "1.5 MB");
+        assert_eq!(size(812_400_000), "812 MB");
+        assert_eq!(size(1_000_000_000), "1 GB");
+        assert_eq!(count(7), "7");
+        assert_eq!(count(170_000), "170,000");
+        assert_eq!(count(1_234_567), "1,234,567");
+        let q =
+            |measure: &str, used: u64, of: u64| json!({ "level": "near", "measure": measure, "used": used, "of": of });
+        assert_eq!(quota(&q("blob_bytes", 812_000_000, 1_000_000_000)), "812 MB of 1 GB");
+        assert_eq!(quota(&q("entries", 170_000, 200_000)), "170,000 of 200,000 entries");
+        assert_eq!(quota(&q("per_day", 20_000, 20_000)), "20,000 of 20,000 entries in one day");
+        let a = json!({ "name": "Night Choir", "quota": q("blob_bytes", 812_000_000, 1_000_000_000) });
+        assert_eq!(quota_warning(&a).as_deref(), Some("Near quota: Night Choir: 812 MB of 1 GB"));
+        let ok = json!({ "fp": "ab12", "quota": { "level": "ok" } });
+        assert_eq!(quota_warning(&ok), None);
     }
 }

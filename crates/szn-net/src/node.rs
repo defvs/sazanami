@@ -1961,6 +1961,17 @@ impl Node {
     /// Reconciles the feeds of `authors` with a peer and fetches the entries this node lacks (SPEC §9
     /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused.
     pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncError> {
+        self.sync_feed_typed(peer, authors, None).await
+    }
+
+    /// [`Node::sync_feed`], as a typed session when `types` is given: only the authors' entries of those types
+    /// (SPEC §9).
+    pub async fn sync_feed_typed(
+        &self,
+        peer: PeerId,
+        authors: Vec<PublicKey>,
+        types: Option<Vec<String>>,
+    ) -> Result<SyncReport, SyncError> {
         // A round whose connection closed is not sent again (rounds have state), but the whole sync starts again
         // once, over the peer's other connection: hole punching closes the relayed one a sync often began on.
         let mut again = true;
@@ -1968,10 +1979,11 @@ impl Node {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let guard = self.inner.sessions.take(peer).await;
             let req = self.req.clone();
-            let r = feed::sync(
+            let r = feed::sync_typed(
                 self.inner.stores.entries.clone(),
                 self.inner.stores.blobs.clone(),
                 authors.clone(),
+                types.clone(),
                 guard.id,
                 |m| {
                     let req = req.clone();

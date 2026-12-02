@@ -12,8 +12,8 @@ Build first (release), then run under a memory cap from the repository root:
 `--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
 (converted and changed copies of samples, synthetic releases, fixtures) and every download (about 7 GB). Prepared
 inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
-that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); checks 13 to 17 need
-no samples.
+that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); checks 13 to 17 and
+29 need no samples.
 
 Samples are picked by their properties (CD or digital, size, bit depth), never by name. Releases made up for the
 checks have made-up names.
@@ -23,7 +23,9 @@ Nodes: `boot` (the bootstrap peer); `n1` (holds and imports every sample); `n1b`
 it); `c1` and `c2` (curators: both trust n1, c2 also n5); `n3` (follows c1, then c2); `n4`; `n5` (publishes a release c1 blocks, and downloads
 for check 10); `w1` to `w4` (check 13: recovery words); `fd` (a founder: their identity and a group), `ad` (the
 group's admin, joining without its root key) and `fl` (follows both) for checks 14 to 16, with `idboot` as their
-bootstrap peer when the samples are not run; `imp` (check 17: imports from folders that are not shared).
+bootstrap peer when the samples are not run; `imp` (check 17: imports from folders that are not shared); `qa` (an
+author), `qs` (a second device of qa's identity, then stolen) and `qf` (follows qa with a small limit) for check 29,
+with `qboot` as their bootstrap peer when no other check made one.
 """
 
 import argparse
@@ -52,7 +54,7 @@ NODES = {}
 T0 = time.time()
 
 # Checks with their own node and inputs: `--checks` naming only these skips the samples and the other nodes.
-ALONE = {13, 14, 15, 16, 17}
+ALONE = {13, 14, 15, 16, 17, 29}
 
 # Upload rate of n1 and n2, bytes per second: slow enough that a download of the smallest CD sample lasts long
 # enough for a second node to join it (check 4) and to kill a node in the middle (check 10).
@@ -2015,6 +2017,157 @@ def check_16(c, i):
 
 
 
+def qsize(n):
+    """Bytes as `szn` shows quotas: decimal units, one decimal under 10."""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    x, k = float(n), 0
+    while x >= 1000 and k < len(units) - 1:
+        x /= 1000
+        k += 1
+    if k == 0:
+        return f"{n} B"
+    t = f"{x:.1f}" if x < 10 else f"{x:.0f}"
+    return f"{t.removesuffix('.0')} {units[k]}"
+
+
+def check_29(c, i):
+    """Feed quotas: a follower sets a small limit for an author (szn follow --limit, then szn limit <size>). Near it,
+    szn sync, szn status and szn following say so with what is used and the limit. Once a release takes the author
+    over it, the author's retract and the revoke of a stolen second device still arrive, a newer release does not,
+    and later rounds store nothing; after szn limit double that release arrives without a restart, the one the stolen
+    device signed never does, and szn limit default puts back the default. Self-contained: its own nodes and made-up
+    releases, so `--checks 29` runs alone."""
+    base = ARGS.scratch / "run" / "c29"
+    shutil.rmtree(base, ignore_errors=True)
+    base.mkdir(parents=True)
+    if not getattr(ARGS, "boot_addr", None):
+        boot = Node("qboot")
+        boot.init()
+        boot.config()
+        boot.start()
+        ARGS.boot_addr = boot.p2p_addr()
+    qa, qs, qf = Node("qa"), Node("qs"), Node("qf")
+    qa.init()
+    qs.init(root_key=qa.root_key, label="laptop")
+    qf.init()
+    for n in (qa, qs, qf):
+        n.config()
+    start_all([qa, qs, qf])
+    name = "Marrow Lane"
+    parts, shown = [], {}
+
+    # The author: a profile with a 236 KB avatar, and three releases with a cover each (a thumbnail of 50 to 100 KB).
+    avatar = base / "avatar.png"
+    avatar.write_bytes(png_bytes(280, 280, 2900))
+    qa.szn("profile", "set", "--name", name, "--avatar", avatar)
+
+    def publish(node, title, seed):
+        d = base / "rips" / title
+        synth_release(d, name, title, 1, seed=seed, seconds=1)
+        (d / "cover.png").write_bytes(png_bytes(256, 256, seed))
+        return import_as(node, d)["entry"]
+
+    rel = [publish(qa, f"Quiet Hours {k}", 2900 + k) for k in (1, 2, 3)]
+
+    def held(e):
+        return status_of(qf, e) == "valid"
+
+    def use():
+        return qf.szn("limit", qa.key)["quota"]
+
+    def said(q):
+        return f"{qsize(q['used'])} of {qsize(q['of'])}"
+
+    def shows(level, q):
+        """What szn sync, szn status and szn following say of the author, and whether it is the warning expected."""
+        line = f"{level.capitalize()} quota: {name}: {said(q)}"
+        mark = f"[[{level.upper()} QUOTA]] {said(q)}"
+        outs = {cmd: qf.szn(cmd, json_out=False) for cmd in ("sync", "status", "following")}
+        for cmd, text in outs.items():
+            shown[f"szn {cmd}, {level}"] = "\n".join(x for x in text.splitlines() if "quota" in x.lower()
+                                                     or name in x)
+        ok = (line in outs["sync"].splitlines() and line in outs["status"].splitlines()
+              and any(x.startswith("  1. ") and x.endswith(mark) for x in outs["following"].splitlines()))
+        return ok, line
+
+    # Followed with a 2 MB limit: everything arrives.
+    qf.szn("follow", qa.key, "--limit", "2M")
+    wait_for("qf to hold the author's releases", lambda: all(held(e) for e in rel), 300, every=3, on_retry=qf.sync)
+    q = use()
+    ok = q["limit"] == 2_000_000 and q["custom"] and q["level"] == "ok"
+    parts.append(("follow --limit 2M", ok, f"limit {q['limit']}, {q['level']}, {q['entries']} entries, "
+                  f"{q['blob_bytes']} bytes of small blobs"))
+
+    # A limit the author's small blobs fill to 80 to 95 %: near. Its per-day limit (a 50,000th of it) stays above the
+    # entries held, which all date from today, and one more release (a thumbnail) takes the author over it.
+    blob, entries, day = q["blob_bytes"], q["entries"], q["busiest_day"]
+    per_release = (blob - avatar.stat().st_size) // len(rel)
+    lim = max(50_000 * (day + 2) + 1, -(-blob * 20 // 19))
+    need(blob * 5 >= lim * 4 and lim < blob + per_release * 4 // 5,
+         f"no limit fits {blob} bytes of small blobs ({per_release} a release) in {entries} entries")
+    shown["szn limit <size>"] = qf.szn("limit", qa.key, str(lim), json_out=False).strip()
+    q = use()
+    ok, line = shows("near", q)
+    ok = ok and q["level"] == "near" and q["measure"] == "blob_bytes" and q["limit"] == lim
+    parts.append(("near", ok, f"limit {lim}: {line!r}"))
+
+    # A fourth release takes the author over the limit.
+    r4 = publish(qa, "Quiet Hours 4", 2904)
+    wait_for("qf to hold the fourth release", lambda: held(r4), 300, every=3, on_retry=qf.sync)
+    q = use()
+    ok, line = shows("over", q)
+    ok = ok and q["level"] == "over" and q["measure"] == "blob_bytes"
+    parts.append(("over", ok, repr(line)))
+
+    # Over the limit: a fifth release, a retract of the first, and a second device of the author (a laptop) that is
+    # stolen: it signs a release, and the author revokes it with the root key, keeping nothing.
+    r5 = publish(qa, "Quiet Hours 5", 2905)
+    rt = qa.szn("retract", rel[0])["entry"]
+    rs = publish(qs, "Borrowed Keys", 2909)
+    rv = qa.szn("device", "revoke", qs.device, "--root-key", qa.root_key)["id"]
+
+    def control_in():
+        return held(rt) and entry_of(qf, rv) is not None
+
+    wait_for("qf to get the retract and the revoke", control_in, 300, every=3, on_retry=qf.sync)
+    rounds = [qf.szn("sync") for _ in range(3)]
+    stored = [r["stored"] for r in rounds]
+    retracted = record_of(qf, rel[0])[0]["retracted"]
+    r5_none, rs_none = entry_of(qf, r5) is None, entry_of(qf, rs) is None
+    ok = retracted and r5_none and rs_none and stored == [0, 0, 0]
+    parts.append(("control entries over the limit", ok,
+                  f"retract and revoke held, first release retracted {retracted}; fifth release not held {r5_none}, "
+                  f"the stolen device's release not held {rs_none}; stored in the next rounds {stored}"))
+
+    # Doubled: the fifth release arrives without a restart; the stolen device's release never does.
+    shown["szn limit double"] = qf.szn("limit", qa.key, "double", json_out=False).strip()
+    q = use()
+    doubled = q["limit"] == 2 * lim and q["level"] == "ok"
+    wait_for("qf to get the fifth release", lambda: held(r5), 300, every=3, on_retry=qf.sync)
+    for _ in range(2):
+        qf.sync()
+    rs_status = status_of(qf, rs)
+    after = qf.szn("sync", json_out=False)
+    quiet = "quota" not in after.lower()
+    ok = doubled and rs_status in (None, "revoked") and quiet
+    parts.append(("double", ok, f"limit {q['limit']} ({q['level']}); fifth release held; the stolen device's "
+                  f"release: {rs_status or 'not held'}; no warning in szn sync {quiet}"))
+
+    # Back to the default (1 GB).
+    shown["szn limit default"] = qf.szn("limit", qa.key, "default", json_out=False).strip()
+    shown["szn limit"] = qf.szn("limit", qa.key, json_out=False).strip()
+    q = use()
+    ok = not q["custom"] and q["limit"] == 1_000_000_000 and q["level"] == "ok" and "(default)" in shown["szn limit"]
+    parts.append(("default", ok, f"limit {q['limit']}, custom {q['custom']}"))
+
+    for n in (qa, qs, qf):
+        n.stop()
+    for k, t in shown.items():
+        log(f"check 29 output, {k}:\n{t}")
+    result(29, all(x[1] for x in parts),
+           "; ".join(f"{x[0]}: {'ok' if x[1] else 'FAILED'}" + (f" ({x[2]})" if x[2] else "") for x in parts))
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -2057,7 +2210,7 @@ def main():
             phase_b(c, i)
         for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
                      (10, check_10), (12, check_12), (13, check_13), (14, check_14), (15, check_15), (16, check_16),
-                     (17, check_17)]:
+                     (17, check_17), (29, check_29)]:
             # 4 needs 3; 16 needs 15, which needs the group's release of 14.
             if wanted(n) or (n == 3 and wanted(4)) or (n in (14, 15) and wanted(16)) or (n == 14 and wanted(15)):
                 guarded(n, f, c, i)

@@ -164,6 +164,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/downloads/{id}/cancel", post(cancel))
         .route("/api/follows", get(follows))
         .route("/api/follow", post(follow))
+        .route("/api/limit", post(limit))
         .route("/api/unfollow", post(unfollow))
         .route("/api/follows/order", post(order))
         .route("/api/profile", get(profile).post(profile_set))
@@ -258,13 +259,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
         let (blobs, blob_bytes) = node.store.stored_blobs()?;
         let (cache_entries, cache_bytes) = node.store.cache_usage()?;
         let roots = node.store.roots()?;
-        let over: Vec<Value> = node
-            .store
-            .replicated()?
-            .iter()
-            .filter(|q| q.full())
-            .map(|q| json!({ "key": crate::views::root_text(&q.author), "entries": q.entries, "blob_bytes": q.blob_bytes }))
-            .collect();
+        let warnings = actions::quota_warnings(&node, &node.store.replicated()?)?;
         Ok(json!({
             "identity": node.identity_text(),
             "fp": node.identity_fp(),
@@ -281,7 +276,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "own_entries": node.store.entries_of(&node.identity, None)?.len(),
             "stored_blobs": blobs, "stored_blob_bytes": blob_bytes,
             "cache_entries": cache_entries, "cache_bytes": cache_bytes,
-            "over_quota": over,
+            "quota_warnings": warnings,
         }))
     })
     .await?;
@@ -701,13 +696,31 @@ struct KeyBody {
     as_: Option<String>,
 }
 
-async fn follow(State(app): State<Arc<App>>, Json(b): Json<KeyBody>) -> R {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LimitBody {
+    key: String,
+    /// Bytes, a size text, `double` or `default`.
+    limit: Option<Value>,
+}
+
+async fn follow(State(app): State<Arc<App>>, Json(b): Json<LimitBody>) -> R {
     let node = app.node.clone();
-    let k = blocking(move || actions::follow(&node, &b.key)).await?;
+    let k = blocking(move || actions::follow(&node, &b.key, b.limit.as_ref())).await?;
     if let Some(n) = &app.net {
         n.changed();
     }
     Ok(Json(json!({ "following": crate::views::root_text(&k) })))
+}
+
+async fn limit(State(app): State<Arc<App>>, Json(b): Json<LimitBody>) -> R {
+    let node = app.node.clone();
+    let Some(l) = b.limit else { return Err(ApiError(StatusCode::BAD_REQUEST, "no limit given".into())) };
+    let v = blocking(move || actions::set_limit(&node, &b.key, &l)).await?;
+    if let Some(n) = &app.net {
+        n.changed();
+    }
+    Ok(Json(v))
 }
 
 async fn unfollow(State(app): State<Arc<App>>, Json(b): Json<KeyBody>) -> R {

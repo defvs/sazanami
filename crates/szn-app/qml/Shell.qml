@@ -74,10 +74,15 @@ Item {
 
     Ask { id: ask; objectName: "ask" }
 
-    Shortcut { sequences: [StandardKey.Find, "Ctrl+L"]; onActivated: { side.search.forceActiveFocus(); side.search.selectAll(); } }
-    Shortcut { sequences: [StandardKey.Back, "Alt+Left"]; onActivated: App.goBack() }
-    Shortcut { sequences: [StandardKey.Forward, "Alt+Right"]; onActivated: App.goForward() }
-    Shortcut { sequences: [StandardKey.Refresh, "Ctrl+R"]; onActivated: App.refresh() }
+    // The platform's keys and the usual ones; where they are the same key, Qt calls it ambiguous.
+    Shortcut {
+        sequences: [StandardKey.Find, "Ctrl+L"]
+        onActivated: { side.search.forceActiveFocus(); side.search.selectAll(); }
+        onActivatedAmbiguously: activated()
+    }
+    Shortcut { sequences: [StandardKey.Back, "Alt+Left"]; onActivated: App.goBack(); onActivatedAmbiguously: activated() }
+    Shortcut { sequences: [StandardKey.Forward, "Alt+Right"]; onActivated: App.goForward(); onActivatedAmbiguously: activated() }
+    Shortcut { sequences: [StandardKey.Refresh, "Ctrl+R"]; onActivated: App.refresh(); onActivatedAmbiguously: activated() }
     Shortcut { sequence: "Ctrl+1"; onActivated: App.go("/") }
     Shortcut { sequence: "Ctrl+2"; onActivated: App.go("/files") }
     Shortcut { sequence: "Ctrl+3"; onActivated: App.go("/downloads") }

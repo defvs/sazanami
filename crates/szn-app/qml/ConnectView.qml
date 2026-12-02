@@ -78,20 +78,20 @@ Flickable {
                 text: "Run szn ui for a new login link."
             }
             RowLayout {
-                visible: !App.loggedOut && (v.st === "not-running" || v.st === "failed" || v.st === "starting")
+                visible: !App.loggedOut && v.st !== "unknown"
                 spacing: 8
                 Btn {
                     objectName: "start"
                     text: "Start"
                     primary: true
-                    visible: v.st !== "failed" || Backend.remote === ""
+                    visible: v.st === "not-running" || v.st === "starting"
                     busy: v.st === "starting"
                     onClicked: Backend.startDaemon()
                 }
                 Btn {
                     objectName: "retry"
                     text: "Try again"
-                    visible: v.st === "failed" || v.st === "not-running"
+                    visible: v.st === "failed" || v.st === "not-running" || v.st === "no-node"
                     enabled: v.st !== "starting"
                     onClicked: Backend.connectLocal()
                 }

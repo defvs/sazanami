@@ -146,7 +146,7 @@ class App:
     def quit(self):
         try:
             self.cmd({"cmd": "quit"}, timeout=10)
-        except Fail:
+        except (Fail, OSError):
             pass
         try:
             self.p.wait(20)

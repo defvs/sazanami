@@ -23,9 +23,9 @@ pub mod qobject {
         #[qml_singleton]
         #[qproperty(QString, state)]
         #[qproperty(QString, problem)]
-        #[qproperty(QString, data_dir)]
+        #[qproperty(QString, data_dir, cxx_name = "dataDir")]
         #[qproperty(QString, remote)]
-        #[qproperty(bool, started_here)]
+        #[qproperty(bool, started_here, cxx_name = "startedHere")]
         #[qproperty(bool, control)]
         type Backend = super::BackendRust;
 

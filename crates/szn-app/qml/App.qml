@@ -104,11 +104,12 @@ QtObject {
 
     function show(r) {
         const x = parse(r);
-        gen++;
         title = "";
         route = r;
         query = x.query;
         path = x.path;
+        // Last: the shell shows the page on this change.
+        gen++;
     }
 
     // Shows a page; `replace` replaces the current one in the history.

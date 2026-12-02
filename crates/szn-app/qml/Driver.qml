@@ -8,9 +8,16 @@ import net.sazanami.app
 Item {
     id: d
     readonly property var win: Window.window
+    readonly property Item overlay: Overlay.overlay
 
     TestEvent { id: ev }
 
+    // The window's top item (above the content and the popups' overlay).
+    function root() {
+        let r = win.contentItem;
+        while (r.parent) r = r.parent;
+        return r;
+    }
     // Every item of the window, popups included.
     function all(from) {
         const out = [];
@@ -19,7 +26,7 @@ Item {
             out.push(it);
             for (const c of it.children) walk(c);
         };
-        walk(from || win.contentItem.parent);
+        walk(from || root());
         return out;
     }
     function shown(it) {
@@ -36,6 +43,20 @@ Item {
         const list = all().filter((it) => it.text === text && shown(it));
         const acting = list.filter((it) => typeof it.clicked === "function");
         return (acting.length ? acting : list)[index || 0] || null;
+    }
+    // The shown item named `name` inside `it`.
+    function within(it, name, index) {
+        return all(it).filter((x) => x.objectName === name && shown(x))[index || 0] || null;
+    }
+    // Closes every open popup and dialog (Escape, as the user would).
+    function closePopups() {
+        for (let i = 0; i < 6 && openPopups() > 0; i++) ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1);
+        return openPopups();
+    }
+    function openPopups() {
+        let n = 0;
+        if (overlay) for (const c of overlay.children) if (c.visible) n++;
+        return n;
     }
     function reveal(it) {
         for (let p = it.parent; p; p = p.parent) if (typeof p.reveal === "function") { p.reveal(it); break; }
@@ -76,7 +97,12 @@ Item {
             return true;
         }
         case "type":
-            for (const ch of Array.from(c.text)) ev.keyClickChar(ch, Qt.NoModifier, -1);
+            // Key events for ASCII; other characters go in as an input method would put them.
+            for (const ch of Array.from(c.text)) {
+                const f = win.activeFocusItem;
+                if (/^[ -~]$/.test(ch) || !f || typeof f.insert !== "function") ev.keyClickChar(ch, Qt.NoModifier, -1);
+                else f.insert(f.cursorPosition, ch);
+            }
             return true;
         case "key":
             ev.keyClick(Qt["Key_" + c.key], c.mods || Qt.NoModifier, -1);

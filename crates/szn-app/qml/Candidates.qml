@@ -16,6 +16,10 @@ ColumnLayout {
         App.get("/api/import/candidates", (v) => { c.list = v.candidates; }, (m) => { c.error = m; });
     }
     Component.onCompleted: load()
+    Connections {
+        target: App
+        function onRefreshed() { c.load(); }
+    }
 
     function lookupAll() {
         const rows = [];

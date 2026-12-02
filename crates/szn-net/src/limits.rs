@@ -34,6 +34,10 @@ pub const INBOUND_PER_PEER: usize = 8;
 pub const FRAME_SIZE_LIMIT: u64 = 60_000;
 /// Authors per feed session (§9).
 pub const AUTHORS_PER_SESSION: usize = 1_000;
+/// `types` of a typed feed session, and the length of each (§9).
+pub const TYPES_PER_SESSION: usize = 16;
+/// Longest `type` in a typed feed session, bytes (§9).
+pub const TYPE_NAME_MAX: usize = 64;
 /// Feed sessions a responder keeps per peer (§9).
 pub const SESSIONS_PER_PEER: usize = 8;
 /// A feed session ends this long after its last message (§9).

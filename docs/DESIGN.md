@@ -220,8 +220,12 @@ Default order, with the reasons shown to the user:
   cue, playlist, tags snapshot, record, and a 15 KB thumbnail). Blobs are stored compressed with zstd (logs shrink
   about 6×), so 100k releases come to about 2 GB on disk, about 0.6 GB without thumbnails (a setting).
 - **Spam** stays small: only followed and trusted feeds are replicated, each with a quota on entries and blob bytes
-  (lower for keys trusted by a curator than for keys the user follows). Records from unknown keys arrive only when
-  the user looks up a track they own, and are shown as unknown.
+  (lower for keys trusted by a curator than for keys the user follows). The node warns at 80 % of a quota, and the
+  user can set an author's limit (any size, twice the current one, or back to the default) when a busy feed they
+  want outgrows it. Over its quota an author's other entries wait, but its control entries (devices, revokes,
+  retracts, trusts, blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on
+  every node that replicates the author. Records from unknown keys arrive only when the user looks up a track they
+  own, and are shown as unknown.
 
 ## Bootstrap and reachability
 

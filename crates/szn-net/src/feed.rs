@@ -1,9 +1,14 @@
 //! `/szn/feed/1` (SPEC §9): the responder's sessions and the initiator's sync.
 //!
 //! A session is a sealed Negentropy set of the entries by its authors, built on its first message and kept for 60 s
-//! after its last one, at most 8 per peer. Each message carries the session's authors; a message with other authors
-//! rebuilds the session's set (the initiator reuses its session IDs this way, so that it never holds more than 8
-//! sessions at a responder), and so does a message arriving when the set is over 10 s old.
+//! after its last one, at most 8 per peer. Each message carries the session's authors, and for a typed session the
+//! entry types it covers; a message with other authors or types rebuilds the session's set (the initiator reuses its
+//! session IDs this way, so that it never holds more than 8 sessions at a responder), and so does a message arriving
+//! when the set is over 10 s old.
+//!
+//! A typed session reconciles only the authors' entries of the listed types: a node syncs the control entries of an
+//! author over its quota this way (SPEC §6) without learning the IDs of the author's other entries. An initiator
+//! drops a responder that answers a typed session with an entry of another type.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -15,19 +20,33 @@ use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use szn_model::{BlobStore, EntryId, EntryState, EntryStore, InsertOutcome, PublicKey, SyncItem};
 
 use crate::limits::{
-    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX,
+    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX, TYPE_NAME_MAX,
+    TYPES_PER_SESSION,
 };
 use crate::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, Refusal, WireEntry, blob_wire_len, entry_wire_len};
 
 /// Entry IDs per `Get` request.
 pub const GET_BATCH: usize = 1_000;
 
-fn authors_digest(authors: &[H32]) -> [u8; 32] {
+/// What a session's set is built from: its authors and, for a typed session, its types.
+fn session_digest(authors: &[H32], types: Option<&[String]>) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     for a in authors {
         h.update(&a.0);
     }
+    if let Some(types) = types {
+        h.update(b"types");
+        for t in types {
+            h.update(&(t.len() as u64).to_le_bytes());
+            h.update(t.as_bytes());
+        }
+    }
     *h.finalize().as_bytes()
+}
+
+/// Whether a typed session's `types` are within the limits (§9).
+pub fn types_ok(types: &[String]) -> bool {
+    types.len() <= TYPES_PER_SESSION && types.iter().all(|t| t.len() <= TYPE_NAME_MAX)
 }
 
 /// Builds a sealed Negentropy set.
@@ -69,7 +88,7 @@ impl FeedSessions {
             .map_or(0, |m| m.values().filter(|s| now.duration_since(s.lock().unwrap().last) < SESSION_TTL).count())
     }
 
-    /// Answers one `reconcile` message at `now`. Blocks (builds the set from the store).
+    /// Answers one `reconcile` message of an untyped session at `now`. Blocks (builds the set from the store).
     pub fn reconcile(
         &self,
         store: &dyn EntryStore,
@@ -79,13 +98,32 @@ impl FeedSessions {
         msg: &[u8],
         now: Instant,
     ) -> FeedResponse {
+        self.reconcile_typed(store, peer, session, authors, None, msg, now)
+    }
+
+    /// Answers one `reconcile` message at `now`; `types` makes it a typed session. Blocks (builds the set from the
+    /// store).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_typed(
+        &self,
+        store: &dyn EntryStore,
+        peer: PeerId,
+        session: u64,
+        authors: &[H32],
+        types: Option<&[String]>,
+        msg: &[u8],
+        now: Instant,
+    ) -> FeedResponse {
         if authors.len() > AUTHORS_PER_SESSION {
             return FeedResponse::Refused(Refusal::AuthorsLimit);
         }
         if msg.len() as u64 > FRAME_SIZE_LIMIT {
             return FeedResponse::Refused(Refusal::FrameLimit);
         }
-        let digest = authors_digest(authors);
+        if types.is_some_and(|t| !types_ok(t)) {
+            return FeedResponse::Refused(Refusal::BadRequest);
+        }
+        let digest = session_digest(authors, types);
         let slot = {
             let mut t = self.table.lock().unwrap();
             let mine = t.entry(peer).or_default();
@@ -106,7 +144,11 @@ impl FeedSessions {
         s.last = now;
         if s.neg.is_none() || s.digest != digest || now.saturating_duration_since(s.built) >= SET_MAX_AGE {
             let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
-            let items = match store.sync_items(&authors) {
+            let items = match types {
+                Some(t) => store.sync_items_typed(&authors, t),
+                None => store.sync_items(&authors),
+            };
+            let items = match items {
                 Ok(i) => i,
                 Err(e) => {
                     tracing::warn!("feed: sync_items: {e}");
@@ -263,6 +305,23 @@ pub async fn sync<F, Fut>(
     blobs: Arc<dyn BlobStore>,
     authors: Vec<PublicKey>,
     session: u64,
+    request: F,
+) -> Result<SyncReport, SyncError>
+where
+    F: FnMut(FeedRequest) -> Fut,
+    Fut: Future<Output = Result<FeedResponse, String>>,
+{
+    sync_typed(entries, blobs, authors, None, session, request).await
+}
+
+/// [`sync`], as a typed session when `types` is given: only the authors' entries of those types are reconciled and
+/// fetched, and a responder that sends an entry of another type is dropped.
+pub async fn sync_typed<F, Fut>(
+    entries: Arc<dyn EntryStore>,
+    blobs: Arc<dyn BlobStore>,
+    authors: Vec<PublicKey>,
+    types: Option<Vec<String>>,
+    session: u64,
     mut request: F,
 ) -> Result<SyncReport, SyncError>
 where
@@ -272,10 +331,19 @@ where
     if authors.len() > AUTHORS_PER_SESSION {
         return Err(SyncError::Refused(Refusal::AuthorsLimit));
     }
+    if types.as_deref().is_some_and(|t| !types_ok(t)) {
+        return Err(SyncError::Refused(Refusal::BadRequest));
+    }
     let mut report = SyncReport::default();
     let store = entries.clone();
     let list = authors.clone();
-    let items = blocking(move || store.sync_items(&list)).await?.map_err(|e| SyncError::Store(e.to_string()))?;
+    let typed = types.clone();
+    let items = blocking(move || match typed {
+        Some(t) => store.sync_items_typed(&list, &t),
+        None => store.sync_items(&list),
+    })
+    .await?
+    .map_err(|e| SyncError::Store(e.to_string()))?;
     let set = storage(&items).map_err(|e| SyncError::Store(e.to_string()))?;
     let mut neg = Negentropy::owned(set, FRAME_SIZE_LIMIT).map_err(|e| SyncError::Store(e.to_string()))?;
     let wire_authors: Vec<H32> = authors.iter().map(|a| Fixed(a.0)).collect();
@@ -283,9 +351,14 @@ where
     let (mut have, mut need) = (Vec::new(), Vec::new());
     loop {
         report.max_sent = report.max_sent.max(msg.len());
-        let resp = request(FeedRequest::Reconcile { session, authors: wire_authors.clone(), msg: Bytes(msg) })
-            .await
-            .map_err(SyncError::Request)?;
+        let resp = request(FeedRequest::Reconcile {
+            session,
+            authors: wire_authors.clone(),
+            msg: Bytes(msg),
+            types: types.clone(),
+        })
+        .await
+        .map_err(SyncError::Request)?;
         report.rounds += 1;
         let reply = match resp {
             FeedResponse::Reconcile { session: s, msg } if s == session => msg.0,
@@ -326,6 +399,11 @@ where
             other => return Err(SyncError::Dropped(format!("unexpected response {other:?}"))),
         };
         let asked: HashSet<EntryId> = batch.iter().copied().collect();
+        if let Some(t) = &types
+            && let Some(why) = other_type(&got, &asked, t)
+        {
+            return Err(SyncError::Dropped(why));
+        }
         let store = entries.clone();
         let blob_store = blobs.clone();
         let (outcome, received) =
@@ -347,6 +425,24 @@ where
         pending.retain(|id| !received.contains(id));
     }
     Ok(report)
+}
+
+/// In a typed session: the first asked-for entry whose `type` is not one of `types` (or that does not decode), as a
+/// reason to drop the responder.
+fn other_type(got: &[WireEntry], asked: &HashSet<EntryId>, types: &[String]) -> Option<String> {
+    got.iter().find_map(|e| {
+        let id = EntryId(*blake3::hash(&e.0.entry_bytes).as_bytes());
+        if !asked.contains(&id) {
+            return None;
+        }
+        match szn_model::codec::decode_envelope(&e.0.entry_bytes) {
+            Ok(env) if types.contains(&env.type_name) => None,
+            Ok(env) => {
+                Some(format!("entry {} of type {:?} in a session for other types", hex(&id.0[..8]), env.type_name))
+            }
+            Err(err) => Some(format!("entry {} rejected: {err}", hex(&id.0[..8]))),
+        }
+    })
 }
 
 /// What inserting one response did.
@@ -495,24 +591,118 @@ mod tests {
         b: &Arc<MemEntryStore>,
         authors: Vec<PublicKey>,
     ) -> Result<SyncReport, SyncError> {
+        run_sync_typed(a, b, authors, None, false)
+    }
+
+    /// Syncs `a` from `b`, in a typed session when `types` is given; a responder that `ignores_types` answers with
+    /// the full set (as one that does not know the field).
+    fn run_sync_typed(
+        a: &Arc<MemEntryStore>,
+        b: &Arc<MemEntryStore>,
+        authors: Vec<PublicKey>,
+        types: Option<Vec<String>>,
+        ignores_types: bool,
+    ) -> Result<SyncReport, SyncError> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let sessions = Arc::new(FeedSessions::default());
         let server: Arc<MemEntryStore> = b.clone();
         let blobs = Arc::new(MemBlobStore::new());
         let peer = PeerId::random();
-        rt.block_on(sync(a.clone(), blobs.clone(), authors, 42, move |req| {
+        rt.block_on(sync_typed(a.clone(), blobs.clone(), authors, types, 42, move |req| {
             let sessions = sessions.clone();
             let server = server.clone();
             let blobs = Arc::new(MemBlobStore::new());
             async move {
                 Ok(match req {
-                    FeedRequest::Reconcile { session, authors, msg } => {
-                        sessions.reconcile(&*server, peer, session, &authors, &msg.0, Instant::now())
-                    }
+                    FeedRequest::Reconcile { session, authors, msg, types } => sessions.reconcile_typed(
+                        &*server,
+                        peer,
+                        session,
+                        &authors,
+                        if ignores_types { None } else { types.as_deref() },
+                        &msg.0,
+                        Instant::now(),
+                    ),
                     FeedRequest::Get { ids } => get(&*server, &*blobs, &ids),
                 })
             }
         }))
+    }
+
+    /// Typed sessions (SPEC §9): only the entries of the types asked for are reconciled and fetched, a second
+    /// session has nothing to do, a full session then brings the rest, and a responder that answers with other
+    /// types is dropped before anything of it is stored.
+    #[test]
+    fn typed_sessions() {
+        use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
+        use szn_model::mem::entry_meta;
+        use szn_model::validity::CONTROL_TYPES;
+        use szn_model::{EntryBody, Profile, Retract, Trust};
+
+        let author = TestIdentity::new(10);
+        let other = TestIdentity::new(11);
+        let rel = author
+            .sign(T0 + 1, EntryBody::Release(Box::new(test_release("Typed", &[szn_model::PcmId([1; 32])], None, &[]))));
+        let control = [
+            author.device_entry(T0),
+            author.sign(T0 + 2, EntryBody::Profile(Profile { name: "a".into(), about: None, avatar: None })),
+            author.sign(T0 + 3, EntryBody::Trust(Trust { key: other.key(), note: None })),
+            author.sign(T0 + 4, EntryBody::Retract(Retract { entry: id_of(&rel) })),
+        ];
+        let b = Arc::new(MemEntryStore::new(entry_meta));
+        for e in control.iter().chain([&rel]) {
+            b.insert(e).unwrap();
+        }
+        let types: Vec<String> = CONTROL_TYPES.iter().map(|t| t.to_string()).collect();
+        let authors = vec![author.key()];
+
+        let a = Arc::new(MemEntryStore::new(entry_meta));
+        let r = run_sync_typed(&a, &b, authors.clone(), Some(types.clone()), false).unwrap();
+        assert_eq!((r.wanted, r.stored), (4, 4), "{r:?}");
+        for e in &control {
+            assert_eq!(a.state(&id_of(e)).unwrap(), EntryState::Held);
+        }
+        assert_eq!(a.state(&id_of(&rel)).unwrap(), EntryState::Unknown, "the release ID is not even learned");
+        let again = run_sync_typed(&a, &b, authors.clone(), Some(types.clone()), false).unwrap();
+        assert_eq!((again.need, again.wanted, again.gets), (0, 0, 0), "{again:?}");
+        // A full session brings the release.
+        let full = run_sync(&a, &b, authors.clone()).unwrap();
+        assert_eq!((full.wanted, full.stored), (1, 1));
+        assert_eq!(a.state(&id_of(&rel)).unwrap(), EntryState::Held);
+
+        // A responder that ignores the types: the release comes in the answer, the responder is dropped and the
+        // release is not stored.
+        let a = Arc::new(MemEntryStore::new(entry_meta));
+        let err = run_sync_typed(&a, &b, authors.clone(), Some(types.clone()), true).unwrap_err();
+        assert!(matches!(err, SyncError::Dropped(_)), "{err}");
+        assert_eq!(a.state(&id_of(&rel)).unwrap(), EntryState::Unknown);
+
+        // Limits: 16 types of at most 64 bytes.
+        assert!(types_ok(&types) && types_ok(&vec!["x".repeat(64); 16]));
+        assert!(!types_ok(&vec!["x".into(); 17]) && !types_ok(&["x".repeat(65)]));
+        let err = run_sync_typed(&a, &b, authors.clone(), Some(vec!["x".into(); 17]), false).unwrap_err();
+        assert!(matches!(err, SyncError::Refused(Refusal::BadRequest)), "{err}");
+        let sessions = FeedSessions::default();
+        let mut c = Negentropy::owned(storage(&[]).unwrap(), FRAME_SIZE_LIMIT).unwrap();
+        let init = c.initiate().unwrap();
+        let keys = vec![Fixed(author.key().0)];
+        assert_eq!(
+            sessions.reconcile_typed(
+                &*b,
+                PeerId::random(),
+                1,
+                &keys,
+                Some(&["x".repeat(65)][..]),
+                &init,
+                Instant::now()
+            ),
+            FeedResponse::Refused(Refusal::BadRequest)
+        );
+        // The types are part of what a session is.
+        assert_ne!(session_digest(&keys, None), session_digest(&keys, Some(types.as_slice())));
+        assert_ne!(session_digest(&keys, Some(&types[..1])), session_digest(&keys, Some(&types[..2])));
+        let (ab, a_b) = (["ab".to_string()], ["a".to_string(), "b".to_string()]);
+        assert_ne!(session_digest(&keys, Some(&ab[..])), session_digest(&keys, Some(&a_b[..])));
     }
 
     #[test]

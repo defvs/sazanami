@@ -11,7 +11,7 @@ use szn_model::Result;
 use crate::Db;
 
 /// Schema version in `PRAGMA user_version`.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -123,7 +123,6 @@ CREATE TABLE blob_pieces (
 
 -- Keys the user follows, in priority order (0 first).
 CREATE TABLE follows (key BLOB PRIMARY KEY, priority INTEGER NOT NULL) WITHOUT ROWID;
-
 -- Ranking inputs (SPEC §7): what a record's log and AccurateRip give, from the rip crate; what the user's own audio
 -- gives once held.
 CREATE TABLE record_facts (entry BLOB PRIMARY KEY, accurate INTEGER NOT NULL, log_score INTEGER) WITHOUT ROWID;
@@ -165,7 +164,16 @@ CREATE TABLE track_locations (
 CREATE INDEX track_locations_pcm ON track_locations (pcm_id);
 "#;
 
-/// Sets the connection up and creates the schema in a new database.
+/// The schema version [`SCHEMA`] makes.
+const BASE_VERSION: i64 = 2;
+
+/// The changes from each version to the next, from [`BASE_VERSION`] on.
+const MIGRATIONS: [&str; 1] = [
+    // 3: the per-author limits the user sets (SPEC §6), in bytes of small blobs.
+    "CREATE TABLE author_limits (key BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;",
+];
+
+/// Sets the connection up, creates the schema in a new database and brings an older one up to date.
 pub(crate) fn init(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -175,14 +183,22 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     )
     .db()?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).db()?;
-    match version {
-        0 => {
-            let tx = conn.unchecked_transaction().db()?;
-            tx.execute_batch(SCHEMA).db()?;
-            tx.pragma_update(None, "user_version", VERSION).db()?;
-            tx.commit().db()
-        }
-        VERSION => Ok(()),
-        v => Err(szn_model::Error::Unsupported(format!("database schema version {v}"))),
+    if version == VERSION {
+        return Ok(());
     }
+    if version != 0 && !(BASE_VERSION..VERSION).contains(&version) {
+        return Err(szn_model::Error::Unsupported(format!("database schema version {version}")));
+    }
+    let tx = conn.unchecked_transaction().db()?;
+    let from = if version == 0 {
+        tx.execute_batch(SCHEMA).db()?;
+        BASE_VERSION
+    } else {
+        version
+    };
+    for step in &MIGRATIONS[(from - BASE_VERSION) as usize..] {
+        tx.execute_batch(step).db()?;
+    }
+    tx.pragma_update(None, "user_version", VERSION).db()?;
+    tx.commit().db()
 }

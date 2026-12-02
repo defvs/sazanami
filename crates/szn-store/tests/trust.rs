@@ -6,9 +6,10 @@ mod common;
 use common::*;
 use szn_model::conformance::{T0, TestIdentity, id_of};
 use szn_model::store::{Announce, AnnounceSource, FeedClass};
+use szn_model::validity::{CONTROL_TYPES, KEY_TYPES};
 use szn_model::*;
-use szn_store::trust::{FOLLOWED_QUOTA, TRUSTED_QUOTA};
-use szn_store::{AuthorClass, Quota, QuotaUse};
+use szn_store::trust::{FOLLOWED_QUOTA, MAX_LIMIT, TRUSTED_QUOTA};
+use szn_store::{AuthorClass, Quota, QuotaLevel, QuotaMeasure, QuotaUse, Store, SyncScope};
 
 fn trust(by: &TestIdentity, ts: u64, key: &TestIdentity) -> SignedEntry {
     by.sign(ts, EntryBody::Trust(Trust { key: key.key(), note: None }))
@@ -199,7 +200,10 @@ fn quotas() {
         entries,
         blob_bytes,
         busiest_day,
+        key_entries: 0,
         quota,
+        default: quota,
+        limit: None,
     };
     let lim = Quota { entries: 10, blob_bytes: 100, per_day: 5 };
     assert!(!q(9, 99, 4, Some(lim)).full());
@@ -335,4 +339,180 @@ fn device_states() {
     assert_eq!(s.device_status(&g.key(), &other.device.public()).unwrap(), szn_store::DeviceState::Unknown);
     s.add(&g.sign(T0 + 1, EntryBody::Revoke(Revoke { key: g.device.public(), keep: Some(vec![]), keep_blob: None })));
     assert_eq!(s.device_status(&g.key(), &g.device.public()).unwrap(), szn_store::DeviceState::Revoked);
+}
+
+/// Limits set by the user (SPEC §6): a size that scales the entry and per-day limits, raised, lowered and put back to
+/// the default; kept with the author whatever its class; no effect on the node's identities.
+#[test]
+fn limits_set_by_the_user() {
+    assert_eq!(Quota::of_bytes(FOLLOWED_QUOTA.blob_bytes), FOLLOWED_QUOTA);
+    assert_eq!(Quota::of_bytes(TRUSTED_QUOTA.blob_bytes), TRUSTED_QUOTA);
+    assert_eq!(Quota::of_bytes(1), Quota { entries: 1, blob_bytes: 1, per_day: 1 });
+    assert_eq!(Quota::of_bytes(2_000_000_000), Quota { entries: 400_000, blob_bytes: 2_000_000_000, per_day: 40_000 });
+
+    let s = TestStore::new();
+    let me = user();
+    let (f, t, stranger) = (ident(30), ident(31), ident(32));
+    setup(&s, &[&me, &f, &t, &stranger]);
+    s.set_identity(&me.key()).unwrap();
+    s.follow(&f.key()).unwrap();
+    s.add(&trust(&f, T0 + 1, &t));
+    let one = |k: PublicKey| s.quota_use(&k).unwrap().expect("replicated");
+    let all = |k: PublicKey| s.replicated().unwrap().into_iter().find(|q| q.author == k).unwrap();
+    assert_eq!(
+        (one(f.key()).quota, one(f.key()).default, one(f.key()).limit),
+        (Some(FOLLOWED_QUOTA), Some(FOLLOWED_QUOTA), None)
+    );
+    assert_eq!(s.quota_use(&stranger.key()).unwrap(), None, "not replicated");
+
+    // Raised: the store keeps it and every view uses it.
+    s.set_limit(&f.key(), Some(2_000_000_000)).unwrap();
+    assert_eq!(s.limit(&f.key()).unwrap(), Some(2_000_000_000));
+    let qf = one(f.key());
+    assert_eq!(
+        (qf.quota, qf.default, qf.limit),
+        (Some(Quota::of_bytes(2_000_000_000)), Some(FOLLOWED_QUOTA), Some(2_000_000_000))
+    );
+    assert_eq!(all(f.key()), qf);
+    // Set again (doubled): replaced.
+    s.set_limit(&f.key(), Some(4_000_000_000)).unwrap();
+    assert_eq!(one(f.key()).quota.unwrap().blob_bytes, 4_000_000_000);
+    // Back to the default.
+    s.set_limit(&f.key(), None).unwrap();
+    assert_eq!((s.limit(&f.key()).unwrap(), one(f.key()).quota), (None, Some(FOLLOWED_QUOTA)));
+    // Capped at MAX_LIMIT.
+    s.set_limit(&f.key(), Some(u64::MAX)).unwrap();
+    assert_eq!(s.limit(&f.key()).unwrap(), Some(MAX_LIMIT));
+
+    // A trusted key with a tiny limit (2 entries, 1 a day): its device and profile entries reach it.
+    s.add(&t.sign(T0 + 2, EntryBody::Profile(Profile { name: "t".into(), about: None, avatar: None })));
+    s.set_limit(&t.key(), Some(10_000)).unwrap();
+    let qt = one(t.key());
+    assert_eq!(qt.quota, Some(Quota { entries: 2, blob_bytes: 10_000, per_day: 1 }));
+    assert_eq!(
+        (qt.level(), qt.measure(), qt.scope()),
+        (QuotaLevel::Over, Some((QuotaMeasure::Entries, 2, 2)), SyncScope::Control)
+    );
+    assert!(!s.sync_authors().unwrap().contains(&t.key()));
+    // Followed now: the limit set stays (it replaces either class's default).
+    s.follow(&t.key()).unwrap();
+    assert_eq!((one(t.key()).class, one(t.key()).quota.unwrap().blob_bytes), (AuthorClass::Followed, 10_000));
+    // Raised far enough: under the quota, synced again.
+    s.set_limit(&t.key(), Some(1_000_000)).unwrap();
+    assert_eq!((one(t.key()).level(), one(t.key()).scope()), (QuotaLevel::Ok, SyncScope::All));
+    assert!(s.sync_authors().unwrap().contains(&t.key()));
+
+    // The node's identities have no limit, even with one stored.
+    s.set_limit(&me.key(), Some(1)).unwrap();
+    let qm = one(me.key());
+    assert_eq!((qm.quota, qm.default, qm.limit, qm.level()), (None, None, None, QuotaLevel::Ok));
+    assert_eq!(qm.measure(), None);
+}
+
+/// The 80 % warning, the measure shown and what is synced over a quota (SPEC §6).
+#[test]
+fn warnings_and_scope() {
+    let me = user();
+    let lim = Quota::of_bytes(1_000_000_000);
+    let q = |entries, blob_bytes, busiest_day| QuotaUse {
+        author: me.key(),
+        class: AuthorClass::Followed,
+        entries,
+        blob_bytes,
+        busiest_day,
+        key_entries: 0,
+        quota: Some(lim),
+        default: Some(FOLLOWED_QUOTA),
+        limit: None,
+    };
+    use QuotaLevel::*;
+    use QuotaMeasure::*;
+    let cases = [
+        // entries, blob bytes, busiest day -> level, measure, used, of
+        ((0, 0, 0), Ok, BlobBytes, 0, 1_000_000_000),
+        ((159_999, 799_999_999, 19_999), Ok, BlobBytes, 799_999_999, 1_000_000_000),
+        ((160_000, 0, 0), Near, Entries, 160_000, 200_000),
+        ((0, 812_000_000, 0), Near, BlobBytes, 812_000_000, 1_000_000_000),
+        ((170_000, 812_000_000, 0), Near, Entries, 170_000, 200_000),
+        ((10, 812_000_000, 19_999), Near, BlobBytes, 812_000_000, 1_000_000_000),
+        ((20_000, 0, 20_000), Over, PerDay, 20_000, 20_000),
+        ((190_000, 0, 20_000), Over, PerDay, 20_000, 20_000),
+        ((200_000, 0, 20_000), Over, Entries, 200_000, 200_000),
+        ((100, 1_000_000_000, 0), Over, BlobBytes, 1_000_000_000, 1_000_000_000),
+        ((250_000, 1_100_000_000, 0), Over, Entries, 250_000, 200_000),
+    ];
+    for ((e, b, d), level, measure, used, of) in cases {
+        let u = q(e, b, d);
+        assert_eq!((u.level(), u.measure()), (level, Some((measure, used, of))), "{e} {b} {d}");
+        assert_eq!(u.full(), level == Over);
+    }
+    assert_eq!(q(199_999, 999_999_999, 19_999).scope(), SyncScope::All);
+    assert_eq!(q(200_000, 0, 0).scope(), SyncScope::Control);
+    assert_eq!(q(0, 0, 20_000).scope(), SyncScope::Control);
+    assert_eq!(q(399_999, 1_999_999_999, 0).scope(), SyncScope::Control);
+    assert_eq!(q(400_000, 0, 0).scope(), SyncScope::Keys);
+    assert_eq!(q(0, 2_000_000_000, 0).scope(), SyncScope::Keys);
+    let none = QuotaUse { quota: None, default: None, ..q(u64::MAX, u64::MAX, u64::MAX) };
+    assert_eq!((none.level(), none.measure(), none.scope()), (Ok, None, SyncScope::All));
+}
+
+/// The set of a typed session (SPEC §9): the store's own query gives what reading each entry back gives.
+#[test]
+fn typed_sync_items() {
+    let s = TestStore::new();
+    let me = user();
+    let other = ident(33);
+    setup(&s, &[&me, &other]);
+    s.set_identity(&me.key()).unwrap();
+    let rec = s.add(&other.sign(T0 + 1, release(digital("Typed", &[50]))));
+    s.add(&other.sign(T0 + 2, EntryBody::Profile(Profile { name: "o".into(), about: None, avatar: None })));
+    s.add(&other.sign(T0 + 3, EntryBody::Trust(Trust { key: me.key(), note: None })));
+    s.add(&other.sign(T0 + 4, EntryBody::Retract(Retract { entry: rec })));
+    s.add(&me.sign(T0 + 5, EntryBody::Block(Block { key: other.key(), reason: None })));
+    let strings = |t: &[&str]| t.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let by_reading = |authors: &[PublicKey], types: &[String]| -> Vec<SyncItem> {
+        s.sync_items(authors)
+            .unwrap()
+            .into_iter()
+            .filter(|i| {
+                let e = szn_model::store::EntryStore::get(&s.store, &i.id).unwrap().unwrap();
+                types.contains(&szn_model::codec::decode_envelope(&e.entry_bytes).unwrap().type_name)
+            })
+            .collect()
+    };
+    let authors = [me.key(), other.key()];
+    for types in [strings(&CONTROL_TYPES), strings(&KEY_TYPES), strings(&["release"]), strings(&["nothing"])] {
+        let got = s.sync_items_typed(&authors, &types).unwrap();
+        assert_eq!(got, by_reading(&authors, &types), "{types:?}");
+    }
+    assert_eq!(
+        s.sync_items_typed(&[other.key()], &strings(&CONTROL_TYPES)).unwrap().len(),
+        4,
+        "device, profile, trust, retract"
+    );
+    assert_eq!(s.sync_items_typed(&authors, &strings(&KEY_TYPES)).unwrap().len(), 2);
+    assert_eq!(s.sync_items_typed(&authors, &[]).unwrap(), []);
+}
+
+/// A version 2 database (before per-author limits) is brought up to date when opened.
+#[test]
+fn schema_2_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("szn.sqlite");
+    let k = ident(34).key();
+    drop(Store::open(&path).unwrap());
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch("DROP TABLE author_limits; PRAGMA user_version = 2;").unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    s.set_limit(&k, Some(5)).unwrap();
+    assert_eq!(s.limit(&k).unwrap(), Some(5));
+    drop(s);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    // Newer than this build: refused.
+    c.execute_batch("PRAGMA user_version = 4;").unwrap();
+    drop(c);
+    assert!(Store::open(&path).is_err());
 }

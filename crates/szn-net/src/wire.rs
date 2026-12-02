@@ -188,6 +188,10 @@ pub enum FeedRequest {
         authors: Vec<H32>,
         /// The Negentropy message, at most `frame_size_limit` bytes.
         msg: Bytes,
+        /// A typed session: only the authors' entries of these `type`s are reconciled (at most 16, each at most 64
+        /// bytes). Absent: every entry.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        types: Option<Vec<String>>,
     },
     /// The entries with these IDs.
     Get {
@@ -575,6 +579,25 @@ mod tests {
         // A refusal this node does not know still decodes.
         let unknown = encode(&std::collections::BTreeMap::from([("refused", "new_reason")]));
         assert_eq!(decode::<BlobResponse>(&unknown).unwrap(), BlobResponse::Refused(Refusal::Other));
+        // A reconcile message: `types` only in a typed session.
+        let fields = |m: &FeedRequest| -> Vec<String> {
+            let value: ciborium::Value = ciborium::de::from_reader(encode(m).as_slice()).unwrap();
+            let inner = value.as_map().unwrap()[0].1.as_map().unwrap().clone();
+            let mut keys: Vec<String> = inner.iter().map(|(k, _)| k.as_text().unwrap().to_owned()).collect();
+            keys.sort();
+            keys
+        };
+        let plain =
+            FeedRequest::Reconcile { session: 1, authors: vec![Fixed([2; 32])], msg: Bytes(vec![0x61]), types: None };
+        assert_eq!(fields(&plain), ["authors", "msg", "session"]);
+        let typed = FeedRequest::Reconcile {
+            session: 1,
+            authors: vec![Fixed([2; 32])],
+            msg: Bytes(vec![0x61]),
+            types: Some(vec!["revoke".into(), "retract".into()]),
+        };
+        assert_eq!(fields(&typed), ["authors", "msg", "session", "types"]);
+        assert_eq!(decode::<FeedRequest>(&encode(&typed)).unwrap(), typed);
     }
 
     #[test]

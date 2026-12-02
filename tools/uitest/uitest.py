@@ -18,6 +18,7 @@ page without a rebuild). Every node is stopped at the end, also on failure.
 import argparse
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,6 +26,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import zlib
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -440,6 +442,97 @@ def check_follow(ui):
     return "follow: alice and carol by link; priority order moved down and back (checked in /api/follows)"
 
 
+def noise_png(w, h, seed):
+    """A PNG of noise (it does not compress)."""
+    rng = random.Random(seed)
+    raw = b"".join(b"\x00" + rng.randbytes(w * 3) for _ in range(h))
+
+    def chunk(kind, data):
+        return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
+
+    ihdr = w.to_bytes(4, "big") + h.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def quota_text(q):
+    """What the page shows of a quota (quotaText in app.js)."""
+    def size(n):
+        units, x, k = ["B", "KB", "MB", "GB", "TB"], n, 0
+        while x >= 1000 and k < len(units) - 1:
+            x /= 1000
+            k += 1
+        return f"{n} B" if k == 0 else f"{x:.{1 if x < 10 else 0}f} {units[k]}".replace(".0 ", " ")
+
+    if q["measure"] == "entries":
+        return f"{q['used']:,} of {q['of']:,} entries"
+    if q["measure"] == "per_day":
+        return f"{q['used']:,} of {q['of']:,} entries in one day"
+    return f"{size(q['used'])} of {size(q['of'])}"
+
+
+def check_quota(ui):
+    """Feed quotas: alice (followed) over a limit of half her small blobs, dave (trusted through carol) near a limit
+    his blobs fill to 90 % (after he sets a 236 KB avatar): the warnings with what is used and the limit, and the
+    Double the limit buttons, on Following and on dave's page; each button doubles the limit; then the defaults."""
+    st = ui.st
+    alice, dave = st["nodes"]["alice"], st["nodes"]["dave"]
+    avatar = Path(ui.a.scratch) / "quota-avatar.png"
+    avatar.write_bytes(noise_png(280, 280, 77))
+    Api(dave)("/api/profile", {"avatar": str(avatar)})
+
+    def quota_of(key):
+        f = ui.api("/api/follows")
+        return next((a.get("quota") for a in f["following"] + f["trusted"] if a["key"] == key), None)
+
+    def dave_in():
+        ui.api("/api/sync", {})
+        q = quota_of(dave["key"])
+        return q and q["blob_bytes"] > avatar.stat().st_size and q
+
+    q = wait_for("dave's new profile on bob", dave_in, 90, 1)
+    lim = max(-(-q["blob_bytes"] * 10 // 9), 50_000 * q["busiest_day"] + 1)
+    need(q["blob_bytes"] * 5 >= lim * 4, f"dave's small blobs ({q['blob_bytes']} bytes) cannot be near a limit")
+    ui.api("/api/limit", {"key": dave["key"], "limit": lim})
+    qa = quota_of(alice["key"])
+    ui.api("/api/limit", {"key": alice["key"], "limit": qa["blob_bytes"] // 2})
+    qa, qd = quota_of(alice["key"]), quota_of(dave["key"])
+    need(qa["level"] == "over" and qd["level"] == "near" and qd["measure"] == "blob_bytes", f"levels {qa} {qd}")
+
+    def warning(scope):
+        row = scope.locator(".row.quota")
+        return row.locator(".badge").first.text_content(), row.locator("span.small").first.text_content()
+
+    ui.go("/following", "main .row.quota")
+    fp = next(a["fp"] for a in ui.api("/api/follows")["following"] if a["key"] == alice["key"])
+    item = ui.pg.locator("main li.item", has_text=fp)
+    need(warning(item) == ("over quota", quota_text(qa)), f"alice's warning {warning(item)}")
+    trusted = ui.pg.locator("main section li:not(.item)").filter(has=ui.pg.locator(".row.quota"))
+    need(trusted.count() == 1 and warning(trusted) == ("near quota", quota_text(qd)),
+         f"dave's warning: {trusted.count()} rows")
+    ui.guard()
+    ui.shoot("following-quota")
+    before = qa["limit"]
+    item.locator("button:has-text('Double the limit')").click()
+    wait_for("alice's limit doubled", lambda: quota_of(alice["key"])["limit"] == 2 * before, 10)
+    qa = quota_of(alice["key"])
+    wait_for("the page with the new limit", lambda: warning(item) == ("over quota", quota_text(qa)), 10)
+
+    ui.go(f"/key/{dave['key']}", "main .facts .row.quota")
+    need(warning(ui.pg.locator("main .facts")) == ("near quota", quota_text(qd)), "dave's page")
+    ui.guard()
+    ui.shoot("key-quota", views=[("light", "desktop"), ("dark", "narrow")])
+    ui.click("main .facts button:has-text('Double the limit')")
+    wait_for("dave's limit doubled", lambda: quota_of(dave["key"])["limit"] == 2 * lim, 10)
+    ui.pg.wait_for_selector("main .facts .row.quota", state="detached")
+    for k in (alice["key"], dave["key"]):
+        ui.api("/api/limit", {"key": k, "limit": "default"})
+    ui.go("/following", "main li.item")
+    need(ui.pg.locator("main .row.quota").count() == 0, "a warning after the defaults")
+    need(not any(q["custom"] for q in (quota_of(alice["key"]), quota_of(dave["key"]))), "limits not back")
+    return (f"quota: alice over ({quota_text(qa)} after Double the limit), dave near ({quota_text(qd)}), each "
+            f"button doubled the limit (checked in /api/follows); defaults back, no warning")
+
+
 def check_library(ui):
     ui.go("/", "main .grid .card")
     titles = ui.texts("main .grid .card .t")
@@ -717,6 +810,7 @@ def run(a):
                 lambda: check_import_outside(ui),
                 lambda: check_import_hostile(ui),
                 lambda: check_follow(ui),
+                lambda: check_quota(ui),
                 lambda: check_library(ui),
                 lambda: check_search(ui),
                 lambda: check_release(ui),

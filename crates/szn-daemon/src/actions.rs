@@ -11,6 +11,9 @@ use szn_model::{
     follow_link,
 };
 
+use szn_store::trust::MAX_LIMIT;
+use szn_store::{QuotaLevel, QuotaMeasure, QuotaUse};
+
 use crate::resolve;
 use crate::show::{author, name_of};
 use crate::state::Node;
@@ -29,7 +32,7 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
         if let Some(q) = q {
             v["entries"] = json!(q.entries);
             v["blob_bytes"] = json!(q.blob_bytes);
-            v["over_quota"] = json!(q.full());
+            v["quota"] = quota_json(q);
         }
         v["trusts"] = json!(node.store.active_registers(&k, false)?.iter().map(root_text).collect::<Vec<_>>());
         v["blocks"] = json!(node.store.active_registers(&k, true)?.iter().map(root_text).collect::<Vec<_>>());
@@ -42,7 +45,8 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
             let mut v = author(node, &q.author, &t);
             v["by"] = json!(t.trusted_by.get(&q.author).map(|b| b.iter().map(root_text).collect::<Vec<_>>()));
             v["entries"] = json!(q.entries);
-            v["over_quota"] = json!(q.full());
+            v["blob_bytes"] = json!(q.blob_bytes);
+            v["quota"] = quota_json(q);
             v
         })
         .collect();
@@ -87,17 +91,128 @@ pub fn key_info(node: &Node, key: &str, as_: Option<&str>) -> Result<Value> {
     v["trusted_by"] = json!(list(t.trusted_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
     v["blocked_by"] = json!(list(t.blocked_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
     v["records"] = json!(node.store.records_by(&k)?.len());
+    v["quota"] = node.store.quota_use(&k)?.as_ref().map(quota_json).unwrap_or(Value::Null);
     Ok(v)
 }
 
-/// Follows a key (last in the priority order).
-pub fn follow(node: &Node, key: &str) -> Result<PublicKey> {
+/// What an author uses of its quota (SPEC §6, §10 `quota`): `null` without a quota (the node's identities).
+pub fn quota_json(q: &QuotaUse) -> Value {
+    let (Some(quota), Some(default), Some((measure, used, of))) = (q.quota, q.default, q.measure()) else {
+        return Value::Null;
+    };
+    json!({
+        "level": match q.level() {
+            QuotaLevel::Ok => "ok",
+            QuotaLevel::Near => "near",
+            QuotaLevel::Over => "over",
+        },
+        "measure": match measure {
+            QuotaMeasure::Entries => "entries",
+            QuotaMeasure::BlobBytes => "blob_bytes",
+            QuotaMeasure::PerDay => "per_day",
+        },
+        "used": used,
+        "of": of,
+        "entries": q.entries,
+        "blob_bytes": q.blob_bytes,
+        "busiest_day": q.busiest_day,
+        "limit": quota.blob_bytes,
+        "limit_entries": quota.entries,
+        "limit_per_day": quota.per_day,
+        "default_limit": default.blob_bytes,
+        "custom": q.limit.is_some(),
+    })
+}
+
+/// The authors among `uses` near or at their quotas, each as an author with its `quota`.
+pub fn quota_warnings(node: &Node, uses: &[QuotaUse]) -> Result<Vec<Value>> {
+    let t = node.store.trust_sets()?;
+    Ok(uses
+        .iter()
+        .filter(|q| q.level() != QuotaLevel::Ok)
+        .map(|q| {
+            let mut v = author(node, &q.author, &t);
+            v["quota"] = quota_json(q);
+            v
+        })
+        .collect())
+}
+
+/// A size in bytes: digits with an optional fraction, then an optional unit, `B`, `K`, `M`, `G` or `T` (powers of
+/// 1000, with or without a `B`) or `KiB`, `MiB`, `GiB`, `TiB` (powers of 1024), in any case.
+pub fn parse_size(text: &str) -> Result<u64> {
+    let t = text.trim();
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let unit = unit.trim().to_ascii_lowercase();
+    let scale: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "m" | "mb" => 1_000_000,
+        "g" | "gb" => 1_000_000_000,
+        "t" | "tb" => 1_000_000_000_000,
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        "tib" => 1 << 40,
+        _ => bail!("{t} is not a size (for example 500M, 2G or 1.5GB)"),
+    };
+    let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
+    if (whole.is_empty() && frac.is_empty()) || frac.contains('.') || frac.len() > 12 {
+        bail!("{t} is not a size (for example 500M, 2G or 1.5GB)");
+    }
+    let whole: u128 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| anyhow!("{t} is too large"))? };
+    let frac_num: u128 = if frac.is_empty() { 0 } else { frac.parse()? };
+    let bytes = whole.checked_mul(u128::from(scale)).ok_or_else(|| anyhow!("{t} is too large"))?
+        + frac_num * u128::from(scale) / 10u128.pow(frac.len() as u32);
+    u64::try_from(bytes).ok().filter(|n| *n <= MAX_LIMIT).ok_or_else(|| anyhow!("{t} is too large"))
+}
+
+/// The limit a `limit` value asks for, given the limit in force (`None`: the default).
+fn limit_bytes(limit: &Value, current: u64) -> Result<Option<u64>> {
+    let bytes = match limit {
+        Value::Number(n) => n.as_u64().filter(|n| *n <= MAX_LIMIT).ok_or_else(|| anyhow!("{n} is not a size"))?,
+        Value::String(s) if s.trim().eq_ignore_ascii_case("double") => current.saturating_mul(2).min(MAX_LIMIT),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("default") => return Ok(None),
+        Value::String(s) => parse_size(s)?,
+        _ => bail!("the limit is a number of bytes, a size, \"double\" or \"default\""),
+    };
+    if bytes == 0 {
+        bail!("the limit is at least 1 byte");
+    }
+    Ok(Some(bytes))
+}
+
+/// Sets the user's limit for a followed or trusted author (SPEC §6): a number of bytes, a size text
+/// ([`parse_size`]), `double` (twice the limit in force) or `default`. Answers the author with its `quota`.
+pub fn set_limit(node: &Node, key: &str, limit: &Value) -> Result<Value> {
     let k = resolve::identity_key(key)?;
-    if k == node.identity {
+    let Some(q) = node.store.quota_use(&k)? else {
+        bail!("{} is neither followed nor trusted", root_text(&k));
+    };
+    let Some(quota) = q.quota else { bail!("your identities have no limit") };
+    node.store.set_limit(&k, limit_bytes(limit, quota.blob_bytes)?)?;
+    node.store.forget_refused(&k)?;
+    let t = node.store.trust_sets()?;
+    let mut v = author(node, &k, &t);
+    v["quota"] = node.store.quota_use(&k)?.as_ref().map(quota_json).unwrap_or(Value::Null);
+    Ok(v)
+}
+
+/// Follows a key (last in the priority order), with a limit when given (as [`set_limit`] takes it).
+pub fn follow(node: &Node, key: &str, limit: Option<&Value>) -> Result<PublicKey> {
+    let k = resolve::identity_key(key)?;
+    if k == node.identity || node.locals().iter().any(|l| l.identity == k) {
         bail!("that is your own identity");
+    }
+    if let Some(l) = limit {
+        limit_bytes(l, 1)?;
     }
     node.store.follow(&k)?;
     node.store.forget_refused(&k)?;
+    if let Some(l) = limit {
+        set_limit(node, key, l)?;
+    }
     Ok(k)
 }
 

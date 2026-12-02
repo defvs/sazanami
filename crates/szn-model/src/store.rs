@@ -132,6 +132,19 @@ pub trait EntryStore: Send + Sync {
     /// checked yet.
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>>;
 
+    /// The reconciliation set of a typed session (SPEC §9): the items of [`EntryStore::sync_items`] whose entry's
+    /// `type` is one of `types`. The default reads each entry back; stores with an index on the type override it.
+    fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
+        let mut out = Vec::new();
+        for item in self.sync_items(authors)? {
+            let Some(e) = self.get(&item.id)? else { continue };
+            if crate::codec::decode_envelope(&e.entry_bytes).is_ok_and(|env| types.contains(&env.type_name)) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    }
+
     /// The held entries among `ids`, with their key entries and small blobs (a `Get` response).
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle>;
 

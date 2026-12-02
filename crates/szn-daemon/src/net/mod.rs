@@ -200,17 +200,17 @@ impl Net {
         }
     }
 
-    /// One sync round: the replicated authors under their quotas, with every connected peer and the providers of
-    /// their feeds.
+    /// One sync round: the replicated authors (all their entries under their quotas, only their control or key
+    /// entries over them), with every connected peer and the providers of their feeds.
     async fn sync_round(&self) -> Result<Value> {
         let _g = self.sync_lock.lock().await;
         let p2p = self.p2p()?;
         let quota = self.quota.clone();
-        let authors = tokio::task::spawn_blocking(move || quota.refresh()).await??;
+        let plan = tokio::task::spawn_blocking(move || quota.refresh()).await??;
         let me = p2p.peer_id();
         let mut peers: Vec<PeerId> = p2p.connected().await?.into_iter().map(|p| p.peer).collect();
         let mut lookups = tokio::task::JoinSet::new();
-        for a in authors.iter().take(FEED_LOOKUPS) {
+        for a in plan.all.iter().chain(&plan.control).chain(&plan.keys).take(FEED_LOOKUPS) {
             let p2p = p2p.clone();
             let key = DhtKey::feed(a);
             lookups.spawn(async move { p2p.find_providers(key, PROVIDER_WAIT).await });
@@ -222,15 +222,16 @@ impl Net {
                 }
             }
         }
+        let sessions = plan.sessions();
         let mut syncs = tokio::task::JoinSet::new();
-        if !authors.is_empty() {
+        if !sessions.is_empty() {
             for peer in peers.iter().copied() {
                 let p2p = p2p.clone();
-                let authors = authors.clone();
+                let sessions = sessions.clone();
                 syncs.spawn(async move {
                     let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-                    for chunk in authors.chunks(szn_net::limits::AUTHORS_PER_SESSION) {
-                        match p2p.sync_feed(peer, chunk.to_vec()).await {
+                    for (authors, types) in sessions {
+                        match p2p.sync_feed_typed(peer, authors, types).await {
                             Ok(r) => {
                                 for (k, n) in
                                     [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)]
@@ -260,14 +261,15 @@ impl Net {
             p2p.announce_now();
             tracing::info!("feed sync: {stored} new entries from {} peers", results.len());
         }
-        let full: Vec<Value> = self
-            .quota
-            .full()
-            .iter()
-            .map(|u| json!({ "author": crate::views::root_text(&u.author), "entries": u.entries }))
-            .collect();
+        // What the authors use after the round.
+        let (quota, node) = (self.quota.clone(), self.node.clone());
+        let warnings = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+            quota.refresh()?;
+            crate::actions::quota_warnings(&node, &quota.warnings())
+        })
+        .await??;
         let v = json!({
-            "at_ms": now_ms(), "authors": authors.len(), "peers": results, "stored": stored, "over_quota": full,
+            "at_ms": now_ms(), "authors": plan.len(), "peers": results, "stored": stored, "quota_warnings": warnings,
         });
         *self.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
         Ok(v)

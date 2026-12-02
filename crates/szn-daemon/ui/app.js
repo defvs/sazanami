@@ -410,12 +410,13 @@
   async function firstRun() {
     const me = S.status.identity;
     const [own, lib] = await Promise.all([api(url('/api/releases', { by: me, limit: 500 })), api('/api/library')]);
+    redrawAfterScans(lib.folders);
     return h('div', null,
       h('h1', null, 'Library'),
       h('p', { class: 'lead' }, 'Your own library, before you follow anyone.'),
       followForm(),
       own.releases.length ? [h('h2', null, 'Your releases'), cards(own.releases)] : null,
-      lib.folders.length ? await candidates() : h('section', null, h('h2', null, 'In your folders'), addFolderForm()));
+      lib.folders.length ? await candidates(true) : h('section', null, h('h2', null, 'In your folders'), addFolderForm()));
   }
 
   function followForm() {
@@ -436,6 +437,17 @@
     }, input, h('button', { type: 'submit', class: 'primary' }, 'Follow'));
   }
 
+  // A library folder is scanned in the background after it is added: while one is being scanned (or waits for its
+  // first scan), check every 1.5 s and redraw the page once none is, so the releases found show up.
+  function redrawAfterScans(folders) {
+    const pending = (fs) => fs.some((f) => f.scanning || !f.last_scan_ms);
+    if (!pending(folders)) return;
+    every(1500, async () => {
+      const l = await api('/api/library').catch(() => null);
+      if (l && !pending(l.folders)) refresh();
+    });
+  }
+
   function addFolderForm() {
     const path = h('input', { type: 'text', placeholder: 'Folder path', 'aria-label': 'Folder path', spellcheck: 'false' });
     const shared = h('input', { type: 'checkbox', checked: true });
@@ -452,11 +464,13 @@
     h('div', { class: 'row' }, path, h('label', { class: 'check' }, shared, 'Shared'), h('button', { type: 'submit', class: 'primary' }, 'Add')));
   }
 
-  // The releases found in the library folders: import them, or look up records others signed of them.
-  async function candidates() {
+  // The releases found in the library folders: import them, or look up records others signed of them. `offerAdd`:
+  // with no audio found, the form to add a folder follows (the first-run view; every node already has its download
+  // folder, so "no folders" never happens there).
+  async function candidates(offerAdd) {
     const c = (await api('/api/import/candidates')).candidates;
     const head = h('div', { class: 'toolbar' }, h('h2', null, 'In your folders'));
-    if (!c.length) return h('section', null, head, h('p', { class: 'empty' }, 'No audio in your library folders.'));
+    if (!c.length) return h('section', null, head, h('p', { class: 'empty' }, 'No audio in your library folders.'), offerAdd ? addFolderForm() : null);
     const rows = c.map((x) => candidateRow(x));
     const orphans = rows.filter((r) => r.lookup);
     if (orphans.length > 1) {
@@ -898,6 +912,7 @@
 
   async function pageFiles() {
     const [lib, imports] = await Promise.all([api('/api/library'), api('/api/import')]);
+    redrawAfterScans(lib.folders);
     const page = h('div', null, h('h1', null, 'Files'));
     // Library folders.
     const folders = lib.folders.map((f) => {

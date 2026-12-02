@@ -123,7 +123,27 @@ make one CD sector. A track's `frames` = (length of `S` − 16) / `fs`.
 
 - **Root key**: the identity. Signs only `device` and `revoke` entries. The key file is mode 0600 and may be encrypted
   with a passphrase (age v1, scrypt recipient).
-- **Device key**: one per computer; signs every other entry.
+- **Device key**: one per computer and identity; signs every other entry. A node holding several identities has one
+  device key for each (§10).
+
+### Recovery phrase
+
+A root key can be written down as 24 words and restored from them. Device keys have no phrase.
+
+- Encoding: the root key's 32-byte ed25519 seed (the RFC 8032 secret key) is the BIP-39 entropy, used as it is. The
+  256 bits of the seed, then an 8-bit checksum, the first byte of SHA-256 of the seed, make 264 bits; read most
+  significant bit first, they are 24 indices of 11 bits into the BIP-39 English word list (2048 words, SHA-256
+  `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`; the copy in
+  `crates/szn-model/src/bip39_english.txt`). This is BIP-39's mnemonic for 256 bits of entropy; there is no PBKDF2
+  seed step, no extra passphrase and no BIP-32 derivation. The phrase is printed as the 24 words in lower case,
+  joined by single spaces.
+- Parsing: the text is split on runs of Unicode White_Space (leading and trailing whitespace ignored), and each token
+  is lowered in ASCII. Only whole words of the list are accepted: no 4-letter prefixes, no numbering. Checks, in this
+  order: 24 words (else the number found); each word in the list (else the first that is not, with its position
+  from 1); the checksum.
+- The phrase encodes the seed, not the key file: it restores the root key exactly (the same seed, hence the same
+  `szn1…` key), whether its file was encrypted or not. The passphrase of an age-encrypted root key file is not part of
+  the phrase.
 
 ### Encoding
 
@@ -307,13 +327,16 @@ releases supersede one record and are themselves not superseded, all of them are
 - One level only: trusts made by trusted-but-not-followed keys are not applied.
 - Notes (`preferred`, `bad_rip`, `metadata`) count only from followed keys. Conflicting notes: the higher key in the
   priority order wins. Notes from other keys are shown, never applied.
-- Replicated feeds = `followed` ∪ `trusted`, with per-author quotas. Quotas count the entries in the reconciliation
-  set (§9) and the small blobs they reference. Over a quota, the node stops syncing that author, keeps what it holds
-  and shows a warning.
+- These sets are the main identity's (§10): its own entries and the keys it follows. The node's other identities
+  count only as the main identity treats them (a key like any other: followed, trusted or not).
+- Replicated feeds = `followed` ∪ `trusted` ∪ the node's identities, with per-author quotas. Quotas count the
+  entries in the reconciliation set (§9) and the small blobs they reference. Over a quota, the node stops syncing that
+  author, keeps what it holds and shows a warning. The node's identities are never pruned from the unknown-author
+  cache.
 
 | Author | Entries | Small blobs | New entries per UTC day |
 |---|---|---|---|
-| the user | no limit | no limit | no limit |
+| the user (every identity the node holds) | no limit | no limit | no limit |
 | followed | 200,000 | 1 GB | 20,000 |
 | trusted, not followed | 20,000 | 100 MB | 2,000 |
 
@@ -364,8 +387,8 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 
 | Namespace | id | Announced by |
 |---|---|---|
-| `szn/v1/version` | version_id | nodes holding at least one verified piece of a track of that version (library or download store), for versions of records by the user or a trusted author |
-| `szn/v1/toc` | toc_id | authors of records with that TOC, for their own records |
+| `szn/v1/version` | version_id | nodes holding at least one verified piece of a track of that version (library or download store), for versions of records by one of the node's identities or a trusted author |
+| `szn/v1/toc` | toc_id | authors of records with that TOC, for their own records (every identity the node holds) |
 | `szn/v1/feed` | author key | nodes holding that author's feed (the author included) |
 | `szn/v1/mirror` | none (the key is `BLAKE3("szn/v1/mirror")`) | nodes in mirror mode |
 
@@ -469,20 +492,32 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 ## 10. Local files, downloads and API
 
-- Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device key, blobs,
+- Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device keys, blobs,
   outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
   local nodes; with it, the config is `config.toml` in that folder (or `--config <file>`).
 - The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
   NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
 - `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
-  §5), and authorises a first device key with no label. Key files are mode 0600.
+  §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are mode 0600.
+  `szn init --recover` writes the root key file back from the words and sets the node up with it; `szn init
+  --root-key <file>` sets it up as one more device of an existing identity.
+- **Identities**: the identity `szn init` set up is the node's main identity (`meta` key `identity` in the store); it
+  cannot be changed. More identities are added with `szn identity new` (a new root key, its words, and a device key)
+  or `szn identity join` (an identity made elsewhere: the node makes a device key for it; with `--root-key` or
+  `--recover` the CLI also signs its `device` entry, otherwise the root key holder adds it with `szn device add`).
+  Each identity has its own device key in `identities/`, listed in the store's `identities` table. The main
+  identity's follows drive browsing, search, ranking and downloads (§6); every identity's feed is replicated without a
+  quota, announced (`szn/v1/feed`, and `szn/v1/toc` and `szn/v1/version` for its records) and kept. A node signs as an
+  identity only while its device key for it has a valid `device` entry and no `revoke`; otherwise it refuses with a
+  message saying it waits for the root key holder, or that the key was revoked.
 
 ### Data folder and settings
 
 | File | What |
 |---|---|
 | `store.sqlite` | entries, blobs, library index, follows, trust, notes, the unknown-author cache |
-| `device.key`, `api.token` | this computer's device key and the API token (mode 0600) |
+| `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (mode 0600) |
+| `api.token` | the API token (mode 0600) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
 | `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
 | `downloads.json` | download jobs (below) |
@@ -690,8 +725,19 @@ Details:
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
+- `as` (a body field, or `?as=` on a GET) picks the identity a request acts as, on the routes marked below: an
+  identity of the node given by its `szn1…` key or follow link, the start of its fingerprint (4 characters or more,
+  `szn1` optional), or its profile name (any case). Without it, the main identity. A name that picks no identity or
+  more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
-  (`rescan_minutes`) or `library scan`. An import refuses a `set` it cannot apply before it starts.
+  (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
+  scan). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  a `set` it cannot apply before it starts.
+- An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
+  holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
+  not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder
+  (`others` 0), or the folder holding the ZIP, and `others` the files and folders directly in it besides the release
+  (names starting with `.` left out).
 
 | Endpoint | Body or query | `szn` |
 |---|---|---|
@@ -703,7 +749,7 @@ Details:
 | `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
 | `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
 | `GET /api/import/candidates` | | `import --candidates` |
-| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}` | `import --review\|--sign\|--discard <id>` |
+| `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>`, `import --as` |
 | `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
 | `GET /api/search` | `?q=&limit=` | `search <text>` |
 | `GET /api/show/{id}` | | `show <id>` |
@@ -713,18 +759,32 @@ Details:
 | `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
 | `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
 | `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
-| `GET /api/profile`, `POST /api/profile` | `{name, about, avatar}` | `profile [set]` |
-| `GET /api/link` | | `link` |
-| `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text}` | `trust`, `untrust`, `block`, `unblock` |
-| `POST /api/note` | `{target, kind, text, fields, other}` | `note` |
-| `POST /api/retract` | `{entry}` | `retract` |
+| `GET /api/profile`, `POST /api/profile` | `?as=`; `{name, about, avatar, as}` | `profile [set] [--as]` |
+| `GET /api/link` | `?as=` | `link [--as]` |
+| `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text, as}` | `trust`, `untrust`, `block`, `unblock` |
+| `POST /api/note` | `{target, kind, text, fields, other, as}` | `note` |
+| `POST /api/retract` | `{entry, as}` | `retract` |
 | `POST /api/mirror` | `{on}` | `mirror on\|off` |
-| `GET /api/devices`, `GET /api/devices/{key}/entries` | | `device list`, `device entries` |
+| `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
+| `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
 
-`szn init` and the root-key parts of `szn device add|revoke` run in the CLI, without the daemon (the root key never
-reaches it). `szn import` reviews before signing (§12): it prints every file with its role and the findings, and
-signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. Every
-command takes `--json` to print the daemon's answers as they are.
+`GET /api/identities` gives `{identities: [{key, fp, name, main, device, device_fp, state}]}`, the main identity
+first; `state` is `active`, `waiting` (no `device` entry for this node's device key yet) or `revoked`. `POST
+/api/identities` adds an identity with a new device key for it (or answers with the one it holds) and gives the same
+fields with `new`; the daemon then syncs its feed. `GET /api/status` gives the main identity, its device key and
+`identities`, how many the node holds.
+
+`szn init`, `szn identity words` and the root-key parts of `szn identity new|join` and `szn device add|revoke` run in
+the CLI (the root key never reaches the daemon): it signs `device` and `revoke` entries and hands them over with
+`POST /api/entries`, only for identities the node holds. `szn device add` shows the device key's fingerprint (in
+groups of four characters, as `szn identity join` prints it) and asks before adding it at a terminal; `--yes` skips
+the question. `szn import` reviews before signing (§12): it prints every file with its role and the findings, and
+signs with `--yes`, at the prompt, or later with `--sign <id>`; it exits with 3 when signing is blocked. When the
+import's `sharing` is not `null`, signing first shares `folder` with `--share` (`library add` with `shared`, which
+adds and scans a folder that is not a library folder), signs without it with `--no-share`, asks `[y/N]` naming
+`folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
+default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
+takes `--json` to print the daemon's answers as they are.
 
 ## 11. Search normalisation
 
@@ -801,6 +861,7 @@ spec in the same commit. Each file has a `description` of its fields.
 | `entries.json` | the three test keys; every entry type (`device` with and without label, `profile`, `release` cd and digital, `trust`, `untrust`, `block`, `unblock`, `note` metadata and same_release, `retract`, `revoke` with `keep` and with `keep_blob`): diagnostic notation, `entry_bytes`, `entry_id`, the signature and the wire array; the blobs they name (log, cue, playlist, pictures, thumb, tags snapshot, keep list) |
 | `cbor_reject.json` | 21 encodings receivers must reject (unsorted keys, also nested; duplicate key; indefinite map, array, text and bytes; non-shortest integer and length; tag; half and double floats; `null`; `undefined`; other simple value; integer and byte-string keys; invalid UTF-8; trailing bytes; truncated; depth 17), each validly signed; 3 the check must pass (base entry, unknown key, depth 16) |
 | `keys.json` | seed, public key, `szn`/`szd` text and both fingerprints for RFC 8032 test keys 1–3; 2 keys in all upper case a decoder accepts; 12 strings a decoder must reject, with the reason |
+| `phrase.json` | the BIP-39 English list's SHA-256; BIP-39's eight 256-bit English vectors (entropy, words); the recovery phrase, seed, public key, `szn` text and fingerprint of RFC 8032 test keys 1–3; 6 texts a decoder accepts (all upper case, capitalised, mixed case; tabs, newlines and extra spaces; Windows line ends; no-break and ideographic spaces); 9 it must refuse, with the reason (23, 25 and 48 words, empty, only whitespace, an unknown word, a 4-letter prefix, a changed last word, two words swapped) |
 | `dht.json` | each DHT key in §8 for fixed IDs |
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |

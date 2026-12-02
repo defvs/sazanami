@@ -25,7 +25,7 @@ impl Client {
     /// Connects to the daemon running on a data dir.
     pub fn for_data_dir(data: &Path) -> Result<Self> {
         let paths = Paths::new(data);
-        if !paths.device_key().exists() {
+        if !paths.holds_node() {
             bail!("{} holds no node; run `szn init` first", data.display());
         }
         let api = std::fs::read(paths.api()).map_err(|_| {

@@ -126,6 +126,21 @@ the files are as downloaded), and corroboration by trusted buyers.
 - A lost or stolen computer: the root key revokes that device key, listing which of its entries stay valid.
   Revocation is permanent. A device can never retract a revocation or authorise another device. Losing the root key
   loses the identity (followers must follow a new one).
+- The root key can be written down as 24 words (the BIP-39 English list) and restored from them. `szn init` shows
+  them once; `szn identity words <file>` shows them again from the key file. Device and node keys need no backup: a
+  lost device key is revoked and replaced with the root key, and a lost node key is made again.
+- **Several identities on one node** (a person and a group they run, say): the node holds a device key for each, in
+  the same data folder and on the same ports. Commands that sign take `--as <identity>` (its key, the start of its
+  fingerprint, or its profile name). The identity `szn init` set up is the main one: browsing, search, ranking and
+  downloads use its follows. The node announces every identity's feed, which shows they share a node; accepted. One
+  identity can still run on several nodes.
+- **Joining an identity without its root key** (group admins): the founder keeps the group's root key. An admin's
+  node joins with the group's `szn1…` key (`szn identity join`), makes a new device key for it and prints it with its
+  fingerprint; the founder's `szn device add` shows the same fingerprint before adding it, and the two compare it
+  another way (phone, in person). The admin's node picks the `device` entry up at its next sync and can then sign as
+  the group; before that, signing as the group is refused with a message saying it waits for the founder. Removing
+  an admin: the founder revokes that device key, and every node rejects the entries it signs after that. The admin
+  never held the root key, so they cannot come back on their own.
 - Keys are written in bech32m (`szn1…`), so a typo is caught by the checksum.
 - The **username** is a label in the profile, not unique. The app always shows it with something that pins the key:
   an 80-bit fingerprint (16 characters; shorter ones can be matched by grinding keys), or "followed by N you follow".

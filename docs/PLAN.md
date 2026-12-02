@@ -114,16 +114,24 @@ Every third-party dependency is pinned to an exact version in the root `Cargo.to
 ## CLI (target)
 
 ```
-szn init [--passphrase]            create root key (to move offline), its recovery phrase and this device's key
-szn init --recover                 restore a root key from its 24 words                       (Phase B2)
-szn identity join <key>            add an identity whose root key is elsewhere; prints the new device key (Phase B2)
---as <identity>                    on commands that sign: act as another identity of this node (Phase B2)
-szn device add|revoke|list         (add and revoke need the root key file; revoke --keep <entries…>)
+szn init [--passphrase] [--root-key-out <file>]   create the root key (to move offline), show its 24 recovery words
+                                   once, and make this computer's device key
+szn init --root-key <file> | --recover             set the node up with an existing identity: its root key file, or
+                                   its 24 words (the root key file is written back)
+szn identity list                  this node's identities (the main one first) and whether each can sign
+szn identity new [--passphrase] [--root-key-out <file>]   another identity on this node (a group): root key, words
+szn identity join <key> [--root-key <file> | --recover]   an identity made elsewhere: a new device key for it; without
+                                   its root key, prints the device key and fingerprint for the founder's device add
+szn identity words <root key file> the 24 recovery words of a root key
+--as <identity>                    on commands that sign (and link, profile, device list|entries): act as another
+                                   identity of this node, by key, start of its fingerprint, or profile name
+szn device add|revoke|list|entries (add and revoke need the root key file; add shows the device's fingerprint and
+                                   asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
 szn ui                             print a one-time login link for the web UI
-szn library add <dir> --share|--no-share | list | remove | scan | status
+szn library add <dir> --share|--no-share | list | remove | scan | status   (add on a library folder sets its sharing)
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
-                                   (Phase B2: warns and asks y/n to share the folder when it is not shared)
+           [--share|--no-share]    share its folder when it is not shared, or not (else asks y/n, or warns)
 szn import --candidates            rip folders, ZIPs and store downloads found in the library
 szn whois <file>                   records for a file (or a file inside a ZIP), log check results
 szn search <text>
@@ -346,12 +354,12 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 `szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
-`tools/e2e/e2e.py` runs acceptance checks 1–12 below with local daemons driven through `szn` (its header gives the
-command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
+`tools/e2e/e2e.py` runs acceptance checks 1–17 below (13–17 from Phase B2) with local daemons driven through `szn`
+(its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
 
 ### Phase B2: identities (after Phase B merges)
 
-Command names above are a sketch; this phase settles them.
+The command names above are settled by this phase.
 
 - **Recovery phrase.** Every root key can be written down as 24 words (BIP-39 English list) and restored from them.
   `szn init` shows the words once. Device and node keys need no backup: a lost device key is revoked and replaced
@@ -427,6 +435,18 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
     as they are; a fixed folder gets no extras; `--extras`, `--no-extras` and `--skip` pick the extras;
     `--embed-cover` puts the cover in a track without one; a template giving two tracks one path is refused before
     anything is fetched.
+13. **Recovery words**: the 24 words `szn init` shows restore a byte-identical root key file on another node (typed
+    at a terminal, or read from standard input for a group's key); an encrypted root key file shows the same words;
+    a wrong word is refused.
+14. **Two identities on one node**: a node publishes a release as its main identity and one as a group (`--as`); a
+    follower of both sees each under its own author.
+15. **Joining a group**: an admin's node joins the group without its root key and refuses to sign as it; the
+    founder's `szn device add` shows the fingerprint the admin's node printed; after its next sync the admin's node
+    publishes as the group and a follower of the group sees it.
+16. **Removing an admin**: the founder revokes the admin's device key; an entry the admin signs afterwards is revoked
+    at the follower, what was kept stays valid, and the admin's node refuses to sign as the group.
+17. **Import from a folder that is not shared**: without a terminal `szn import` warns and does not share; `--share`
+    shares; at a terminal `y` shares, `n` and Enter do not; `--no-share` does not ask.
 
 ## Open questions for the owner (not blocking Phase A)
 

@@ -47,6 +47,15 @@ pub struct ImportArgs {
     /// Sign without asking when nothing blocks.
     #[arg(long, short)]
     yes: bool,
+    /// Sign as this identity of the node (its key, the start of its fingerprint, or its profile name).
+    #[arg(long = "as", value_name = "IDENTITY")]
+    as_: Option<String>,
+    /// When others cannot download the release (its folder is not shared), share that folder before signing.
+    #[arg(long, conflicts_with = "no_share")]
+    share: bool,
+    /// Sign without sharing the release's folder, and without asking.
+    #[arg(long)]
+    no_share: bool,
     /// Print the whole text of logs, cues and playlists, and the tags.
     #[arg(long)]
     full: bool,
@@ -84,9 +93,21 @@ fn fields(a: &ImportArgs) -> Result<std::collections::BTreeMap<String, String>> 
     Ok(set)
 }
 
+/// Whether `szn import` can ask questions: stdin and stdout are terminals, and the output is not JSON.
+fn interactive(ctx: &Ctx) -> bool {
+    !ctx.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Runs `szn import`.
 pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
     let c = ctx.client()?;
+    let choice = if a.share {
+        Some(true)
+    } else if a.no_share {
+        Some(false)
+    } else {
+        None
+    };
     if a.candidates {
         let v = c.get("/api/import/candidates")?;
         ctx.print(&v, out::candidates);
@@ -112,7 +133,7 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         return Ok(());
     }
     if let Some(id) = a.sign {
-        return sign(ctx, &c, id);
+        return sign(ctx, &c, id, choice, a.as_.as_deref(), false);
     }
     let id = if let Some(id) = a.review {
         let set = fields(&a)?;
@@ -131,7 +152,7 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         bail!("{}", v["error"].as_str().unwrap_or("the import failed"));
     }
     ctx.print(&v, |v| out::review(v, a.full));
-    let interactive = !ctx.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let interactive = interactive(ctx);
     if v["blocked"] == true {
         if !ctx.json {
             println!();
@@ -145,7 +166,7 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         }
     }
     if a.yes {
-        return sign(ctx, &c, id);
+        return sign(ctx, &c, id, choice, a.as_.as_deref(), !ctx.json);
     }
     if !interactive {
         if !ctx.json {
@@ -154,7 +175,7 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         }
         return Ok(());
     }
-    review_loop(ctx, &c, id, a.full)
+    review_loop(ctx, &c, id, a.full, choice, a.as_.as_deref())
 }
 
 /// Waits for the importer.
@@ -173,8 +194,114 @@ fn wait(c: &Client, id: u64, quiet: bool) -> Result<Value> {
     }
 }
 
-fn sign(ctx: &Ctx, c: &Client, id: u64) -> Result<()> {
-    let v = c.post(&format!("/api/import/{id}/sign"), &json!({}))?;
+/// What signing does about a release that others cannot download (its folder is not shared).
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Sign: the folder is shared, `--no-share`, or the import cannot be signed (the sign call says why).
+    Sign,
+    /// Share the folder, then sign (`--share`, or the user said yes).
+    Share,
+    /// Ask at the terminal.
+    Ask,
+    /// Without a terminal: warn, do not share, sign.
+    Warn,
+}
+
+/// The plan for an import's view, the `--share`/`--no-share` choice and whether the command can ask.
+fn plan(v: &Value, choice: Option<bool>, interactive: bool) -> Plan {
+    if v["sharing"].is_null() || v["state"] != "ready" || v["blocked"] == true {
+        return Plan::Sign;
+    }
+    match choice {
+        Some(true) => Plan::Share,
+        Some(false) => Plan::Sign,
+        None if interactive => Plan::Ask,
+        None => Plan::Warn,
+    }
+}
+
+/// The question asked at the terminal, from the `sharing` of an import's view.
+fn question(sharing: &Value) -> String {
+    let folder = sharing["folder"].as_str().unwrap_or_default();
+    if sharing["library"] == true {
+        return format!("Share the library folder {folder}? [y/N] ");
+    }
+    match sharing["others"].as_u64().unwrap_or(0) {
+        0 => format!("Share {folder} as a new library folder? [y/N] "),
+        1 => format!("Share {folder} as a new library folder, with the 1 other file or folder in it? [y/N] "),
+        n => format!("Share {folder} as a new library folder, with the {n} other files and folders in it? [y/N] "),
+    }
+}
+
+/// The warning printed without a terminal, from the `sharing` of an import's view.
+fn warning(sharing: &Value) -> Option<String> {
+    let line = out::not_shared(sharing)?;
+    let folder = sharing["folder"].as_str().unwrap_or_default();
+    let mut w = String::from("warning: ");
+    let mut chars = line.chars();
+    w.extend(chars.next().map(|c| c.to_ascii_lowercase()));
+    w.extend(chars);
+    w.push_str(&format!(" To share it: szn import --share, or szn library add {} --share", shell_word(folder)));
+    Some(w)
+}
+
+/// A word for a shell command line: as it is when it is safe, else in single quotes.
+fn shell_word(s: &str) -> String {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&b)) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// Whether an answer to a `[y/N]` question is yes (anything else, an empty line included, is no).
+fn yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Asks a `[y/N]` question at the terminal; anything but `y` or `yes` (a plain Enter or the end of input included) is
+/// no.
+pub(crate) fn ask(q: &str) -> Result<bool> {
+    print!("{q}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        println!();
+        return Ok(false);
+    }
+    Ok(yes(&line))
+}
+
+/// Signs an import. When others could not download the release, first shares its folder (`choice` true), or asks at
+/// the terminal (`choice` none), or warns without one; `shown` says whether the review screen, which says so too,
+/// was printed.
+fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, as_: Option<&str>, shown: bool) -> Result<()> {
+    let view = c.get(&format!("/api/import/{id}"))?;
+    let sharing = &view["sharing"];
+    let share = match plan(&view, choice, interactive(ctx)) {
+        Plan::Sign => false,
+        Plan::Share => true,
+        Plan::Ask => {
+            if !shown && let Some(line) = out::not_shared(sharing) {
+                println!("{line}");
+            }
+            ask(&question(sharing))?
+        }
+        Plan::Warn => {
+            if let Some(w) = warning(sharing) {
+                eprintln!("{w}");
+            }
+            false
+        }
+    };
+    if share {
+        let folder = sharing["folder"].as_str().ok_or_else(|| anyhow::anyhow!("no folder to share"))?;
+        let r = c.post("/api/library/add", &json!({ "path": folder, "shared": true, "scan": true }))?;
+        if !ctx.json {
+            out::library_added(&r);
+        }
+    }
+    let v = c.post(&format!("/api/import/{id}/sign"), &json!({ "as": as_ }))?;
     ctx.print(&v, |v| {
         println!("Signed: record {}", v["entry"].as_str().unwrap_or_default());
         println!("        version {}", v["version"].as_str().unwrap_or_default());
@@ -185,7 +312,7 @@ fn sign(ctx: &Ctx, c: &Client, id: u64) -> Result<()> {
     Ok(())
 }
 
-fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool) -> Result<()> {
+fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bool>, as_: Option<&str>) -> Result<()> {
     let stdin = std::io::stdin();
     loop {
         println!();
@@ -205,7 +332,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool) -> Result<()> {
             Ok(())
         };
         let r = match cmd {
-            "s" | "sign" => return sign(ctx, c, id),
+            "s" | "sign" => return sign(ctx, c, id, choice, as_, true),
             "l" | "later" | "q" | "quit" => {
                 println!("Kept for later: szn import --review {id}");
                 return Ok(());
@@ -233,5 +360,86 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool) -> Result<()> {
         if let Err(e) = r {
             println!("{e:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(sharing: Value) -> Value {
+        json!({ "id": 1, "state": "ready", "blocked": false, "sharing": sharing })
+    }
+
+    #[test]
+    fn plans() {
+        let lib = json!({ "folder": "/music/private", "library": true });
+        for (choice, interactive, want) in [
+            (None, true, Plan::Ask),
+            (None, false, Plan::Warn),
+            (Some(true), true, Plan::Share),
+            (Some(true), false, Plan::Share),
+            (Some(false), true, Plan::Sign),
+            (Some(false), false, Plan::Sign),
+        ] {
+            assert_eq!(plan(&view(lib.clone()), choice, interactive), want, "{choice:?} {interactive}");
+            assert_eq!(plan(&view(Value::Null), choice, interactive), Plan::Sign, "shared: {choice:?} {interactive}");
+        }
+        // An import that cannot be signed: no question (the sign call says why).
+        let mut blocked = view(lib.clone());
+        blocked["blocked"] = json!(true);
+        assert_eq!(plan(&blocked, None, true), Plan::Sign);
+        assert_eq!(plan(&blocked, Some(true), true), Plan::Sign);
+        let mut running = view(lib);
+        running["state"] = json!("running");
+        assert_eq!(plan(&running, None, false), Plan::Sign);
+    }
+
+    #[test]
+    fn questions_and_warnings() {
+        let lib = json!({ "folder": "/music/private", "library": true });
+        let rip = json!({ "folder": "/home/u/rips/Tidewater Glass", "library": false, "others": 0 });
+        let one = json!({ "folder": "/home/u/in", "library": false, "others": 1 });
+        let zip = json!({ "folder": "/home/u/Downloads", "library": false, "others": 37 });
+        assert_eq!(question(&lib), "Share the library folder /music/private? [y/N] ");
+        assert_eq!(question(&rip), "Share /home/u/rips/Tidewater Glass as a new library folder? [y/N] ");
+        assert_eq!(
+            question(&one),
+            "Share /home/u/in as a new library folder, with the 1 other file or folder in it? [y/N] "
+        );
+        assert_eq!(
+            question(&zip),
+            "Share /home/u/Downloads as a new library folder, with the 37 other files and folders in it? [y/N] "
+        );
+        assert_eq!(
+            out::not_shared(&lib).unwrap(),
+            "The library folder /music/private is not shared: others cannot download this release."
+        );
+        assert_eq!(
+            warning(&lib).unwrap(),
+            "warning: the library folder /music/private is not shared: others cannot download this release. To share \
+             it: szn import --share, or szn library add /music/private --share"
+        );
+        assert_eq!(
+            warning(&rip).unwrap(),
+            "warning: /home/u/rips/Tidewater Glass is not in a library folder: others cannot download this release. \
+             To share it: szn import --share, or szn library add '/home/u/rips/Tidewater Glass' --share"
+        );
+        assert_eq!(out::not_shared(&Value::Null), None);
+        assert_eq!(warning(&Value::Null), None);
+    }
+
+    #[test]
+    fn answers_and_shell_words() {
+        for a in ["y", "Y", "yes", " YES \n", "y\n"] {
+            assert!(yes(a), "{a:?}");
+        }
+        for a in ["", "\n", "n", "N\n", "no", "maybe", "yy", "ye s"] {
+            assert!(!yes(a), "{a:?}");
+        }
+        assert_eq!(shell_word("/music/a_b-c.d"), "/music/a_b-c.d");
+        assert_eq!(shell_word("/music/It's Here"), r"'/music/It'\''s Here'");
+        assert_eq!(shell_word("/music/音楽"), "'/music/音楽'");
+        assert_eq!(shell_word(""), "''");
     }
 }

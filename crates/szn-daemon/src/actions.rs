@@ -103,11 +103,15 @@ pub struct ProfileRequest {
     pub about: Option<String>,
     /// A JPEG or PNG file of at most 256 KiB; empty removes it.
     pub avatar: Option<String>,
+    /// The identity to act as (`--as`); the main one when absent.
+    #[serde(default, rename = "as")]
+    pub as_: Option<String>,
 }
 
 /// Publishes a new profile from the current one and the changes.
 pub fn set_profile(node: &Node, req: &ProfileRequest) -> Result<EntryId> {
-    let cur = node.store.profile(&node.identity)?.map(|(_, p)| p);
+    let identity = node.signer(req.as_.as_deref())?;
+    let cur = node.store.profile(&identity)?.map(|(_, p)| p);
     let name = match (&req.name, &cur) {
         (Some(n), _) if !n.trim().is_empty() => n.trim().to_owned(),
         (None, Some(c)) => c.name.clone(),
@@ -132,23 +136,25 @@ pub fn set_profile(node: &Node, req: &ProfileRequest) -> Result<EntryId> {
         }
         None => cur.as_ref().and_then(|c| c.avatar),
     };
-    node.publish(EntryBody::Profile(Profile { name, about, avatar }))
+    node.publish_as(&identity, EntryBody::Profile(Profile { name, about, avatar }))
 }
 
-/// The user's follow link, key and fingerprint.
-pub fn link(node: &Node) -> Value {
-    json!({
-        "link": follow_link(&node.identity),
-        "key": root_text(&node.identity),
-        "fp": fingerprint(&node.identity, KeyRole::Identity),
-        "name": name_of(node, &node.identity),
-    })
+/// The follow link, key and fingerprint of the main identity or another identity of the node.
+pub fn link(node: &Node, as_: Option<&str>) -> Result<Value> {
+    let identity = node.resolve_as(as_)?;
+    Ok(json!({
+        "link": follow_link(&identity),
+        "key": root_text(&identity),
+        "fp": fingerprint(&identity, KeyRole::Identity),
+        "name": name_of(node, &identity),
+    }))
 }
 
 /// `trust`, `untrust`, `block` or `unblock` of a key.
-pub fn register(node: &Node, what: &str, key: &str, text: Option<String>) -> Result<EntryId> {
+pub fn register(node: &Node, what: &str, key: &str, text: Option<String>, as_: Option<&str>) -> Result<EntryId> {
+    let identity = node.signer(as_)?;
     let k = resolve::identity_key(key)?;
-    if k == node.identity {
+    if k == identity {
         bail!("that is your own identity");
     }
     let body = match what {
@@ -158,7 +164,7 @@ pub fn register(node: &Node, what: &str, key: &str, text: Option<String>) -> Res
         "unblock" => EntryBody::Unblock(KeyTarget { key: k }),
         _ => bail!("unknown action {what}"),
     };
-    let id = node.publish(body)?;
+    let id = node.publish_as(&identity, body)?;
     node.store.forget_refused(&k)?;
     Ok(id)
 }
@@ -178,10 +184,14 @@ pub struct NoteRequest {
     pub fields: BTreeMap<String, String>,
     /// The other release (`same_release`).
     pub other: Option<String>,
+    /// The identity to act as (`--as`); the main one when absent.
+    #[serde(default, rename = "as")]
+    pub as_: Option<String>,
 }
 
 /// Publishes a note.
 pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
+    let identity = node.signer(req.as_.as_deref())?;
     let kind = views::note_kind(&req.kind).ok_or_else(|| anyhow!("unknown note kind {}", req.kind))?;
     let target = resolve::note_target(node, &req.target)?;
     let other = req.other.as_deref().map(|o| resolve::note_target(node, o)).transpose()?;
@@ -192,37 +202,43 @@ pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
     }
     let fields =
         (!req.fields.is_empty()).then(|| req.fields.iter().map(|(k, v)| (k.to_ascii_uppercase(), v.clone())).collect());
-    node.publish(EntryBody::Note(Note { target, kind, text: req.text.clone(), fields, other }))
+    node.publish_as(&identity, EntryBody::Note(Note { target, kind, text: req.text.clone(), fields, other }))
 }
 
-/// Retracts one of the user's entries.
-pub fn retract(node: &Node, entry: &str) -> Result<EntryId> {
+/// Retracts one of the entries of the identity acted as.
+pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<EntryId> {
+    let identity = node.signer(as_)?;
     let id = resolve::entry(node, entry)?;
     let e = crate::show::valid_entry(node, &id)?.ok_or_else(|| anyhow!("{entry} is not a valid entry"))?;
-    if e.author != node.identity {
+    if e.author != identity {
+        if node.device_of(&e.author).is_some() {
+            bail!("{entry} is by {}: retract it with --as {}", node.label(&e.author), root_text(&e.author));
+        }
         bail!("{entry} is not yours");
     }
     if matches!(e.body, EntryBody::Device(_) | EntryBody::Revoke(_) | EntryBody::Retract(_)) {
         bail!("device, revoke and retract entries cannot be retracted");
     }
-    node.publish(EntryBody::Retract(Retract { entry: id }))
+    node.publish_as(&identity, EntryBody::Retract(Retract { entry: id }))
 }
 
-/// The identity's devices: key, fingerprint, label, revoked, this computer.
-pub fn devices(node: &Node) -> Result<Value> {
+/// An identity's devices: key, fingerprint, label, revoked, this computer.
+pub fn devices(node: &Node, as_: Option<&str>) -> Result<Value> {
+    let identity = node.resolve_as(as_)?;
+    let this = node.device_of(&identity);
     let mut devs: BTreeMap<PublicKey, Value> = BTreeMap::new();
-    for (ts, id, _) in node.store.entries_of(&node.identity, Some("device"))? {
+    for (ts, id, _) in node.store.entries_of(&identity, Some("device"))? {
         let Some(e) = node.store.entry(&id)? else { continue };
         let EntryBody::Device(d) = e.body else { continue };
         let v = devs.entry(d.key).or_insert_with(|| {
             json!({ "key": device_text(&d.key), "fp": fingerprint(&d.key, KeyRole::Device), "added": ts,
-                    "this": d.key == node.device.public(), "revoked": false })
+                    "this": Some(d.key) == this, "revoked": false })
         });
         if d.label.is_some() {
             v["label"] = json!(d.label);
         }
     }
-    for (_, id, _) in node.store.entries_of(&node.identity, Some("revoke"))? {
+    for (_, id, _) in node.store.entries_of(&identity, Some("revoke"))? {
         let Some(e) = node.store.entry(&id)? else { continue };
         if let EntryBody::Revoke(r) = e.body
             && let Some(v) = devs.get_mut(&r.key)
@@ -231,14 +247,46 @@ pub fn devices(node: &Node) -> Result<Value> {
             v["revoke_entry"] = json!(id.to_hex());
         }
     }
-    Ok(json!({ "identity": root_text(&node.identity), "devices": devs.into_values().collect::<Vec<_>>() }))
+    Ok(json!({ "identity": root_text(&identity), "devices": devs.into_values().collect::<Vec<_>>() }))
 }
 
-/// The entries a device signed (for a keep list).
-pub fn device_entries(node: &Node, key: &str) -> Result<Value> {
+/// The node's identities, the main one first, with this node's device key for each and whether it can sign.
+pub fn identities(node: &Node) -> Result<Value> {
+    let mut out = Vec::new();
+    for l in node.locals() {
+        out.push(identity_json(node, &l)?);
+    }
+    Ok(json!({ "identities": out }))
+}
+
+fn identity_json(node: &Node, l: &crate::state::Local) -> Result<Value> {
+    let device = l.device.public();
+    Ok(json!({
+        "key": root_text(&l.identity),
+        "fp": fingerprint(&l.identity, KeyRole::Identity),
+        "name": name_of(node, &l.identity),
+        "main": l.identity == node.identity,
+        "device": device_text(&device),
+        "device_fp": fingerprint(&device, KeyRole::Device),
+        "state": node.standing(l)?.name(),
+    }))
+}
+
+/// Adds an identity to the node with a new device key for it (`szn identity new|join`), or shows the one it holds.
+pub fn add_identity(node: &Node, key: &str) -> Result<Value> {
+    let k = resolve::identity_key(key)?;
+    let (l, new) = node.add_identity(&k)?;
+    let mut v = identity_json(node, &l)?;
+    v["new"] = json!(new);
+    Ok(v)
+}
+
+/// The entries a device of an identity signed (for a keep list).
+pub fn device_entries(node: &Node, key: &str, as_: Option<&str>) -> Result<Value> {
+    let identity = node.resolve_as(as_)?;
     let k = resolve::device_key(key)?;
     let mut out = Vec::new();
-    for (ts, id, t) in node.store.entries_of(&node.identity, None)? {
+    for (ts, id, t) in node.store.entries_of(&identity, None)? {
         let Some(info) = node.store.entry_info(&id)? else { continue };
         if info.signer == k {
             out.push(json!({ "id": id.to_hex(), "ts": ts, "type": t }));

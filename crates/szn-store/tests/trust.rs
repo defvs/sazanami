@@ -5,6 +5,7 @@ mod common;
 
 use common::*;
 use szn_model::conformance::{T0, TestIdentity, id_of};
+use szn_model::store::{Announce, AnnounceSource, FeedClass};
 use szn_model::*;
 use szn_store::trust::{FOLLOWED_QUOTA, TRUSTED_QUOTA};
 use szn_store::{AuthorClass, Quota, QuotaUse};
@@ -208,4 +209,62 @@ fn quotas() {
     assert!(!q(u64::MAX, u64::MAX, u64::MAX, None).full());
     assert_eq!(TRUSTED_QUOTA, Quota { entries: 20_000, blob_bytes: 100_000_000, per_day: 2_000 });
     assert_eq!(FOLLOWED_QUOTA, Quota { entries: 200_000, blob_bytes: 1_000_000_000, per_day: 20_000 });
+}
+
+/// The node's other identities (SPEC §6, Phase B2): replicated without a quota, announced as the user's own feeds and
+/// never pruned from the cache, while trust and ranking still follow the main identity's follows only.
+#[test]
+fn other_identities_of_the_node() {
+    let s = TestStore::new();
+    let me = user();
+    let group = ident(40);
+    setup(&s, &[&me, &group]);
+    s.set_identity(&me.key()).unwrap();
+    s.add_identity(&group.key()).unwrap();
+    s.add_identity(&group.key()).unwrap();
+    s.add_identity(&me.key()).unwrap();
+    assert_eq!(s.identities().unwrap(), [me.key(), group.key()]);
+
+    let t = s.trust_sets().unwrap();
+    assert_eq!(t.local, [me.key(), group.key()]);
+    assert!(t.is_local(&group.key()));
+    assert_eq!(t.class(&group.key()), AuthorClass::Unknown, "not followed by the main identity");
+    assert!(!t.is_trusted(&group.key()));
+    let q = s.replicated().unwrap();
+    let qg = q.iter().find(|q| q.author == group.key()).expect("replicated");
+    assert_eq!(qg.quota, None);
+    assert!(s.sync_authors().unwrap().contains(&group.key()));
+
+    let got = s.announces().unwrap();
+    assert!(got.contains(&Announce::Feed { author: group.key(), class: FeedClass::Own }), "{got:?}");
+
+    // A record by the group stays held with a zero cache limit.
+    let rec = s.add(&group.sign(T0 + 5, release(digital("Harbour Lights", &[41]))));
+    s.set_cache_limit(0).unwrap();
+    s.prune_cache().unwrap();
+    assert_eq!(s.state(&rec).unwrap(), szn_model::store::EntryState::Held);
+    let got = s.announces().unwrap();
+    assert!(got.iter().any(|a| matches!(a, Announce::Feed { author, .. } if *author == group.key())));
+
+    // Followed by the main identity: a followed key, still without a quota.
+    s.follow(&group.key()).unwrap();
+    let t = s.trust_sets().unwrap();
+    assert_eq!(t.class(&group.key()), AuthorClass::Followed);
+    let q = s.replicated().unwrap();
+    assert_eq!(q.iter().filter(|q| q.author == group.key()).count(), 1);
+    assert_eq!(q.iter().find(|q| q.author == group.key()).unwrap().quota, None);
+}
+
+/// Where a device key stands: unknown, authorised, revoked.
+#[test]
+fn device_states() {
+    let s = TestStore::new();
+    let g = ident(41);
+    let other = ident(42);
+    assert_eq!(s.device_status(&g.key(), &g.device.public()).unwrap(), szn_store::DeviceState::Unknown);
+    s.add(&g.device_entry(T0));
+    assert_eq!(s.device_status(&g.key(), &g.device.public()).unwrap(), szn_store::DeviceState::Authorised);
+    assert_eq!(s.device_status(&g.key(), &other.device.public()).unwrap(), szn_store::DeviceState::Unknown);
+    s.add(&g.sign(T0 + 1, EntryBody::Revoke(Revoke { key: g.device.public(), keep: Some(vec![]), keep_blob: None })));
+    assert_eq!(s.device_status(&g.key(), &g.device.public()).unwrap(), szn_store::DeviceState::Revoked);
 }

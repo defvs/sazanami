@@ -167,6 +167,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/retract", post(retract))
         .route("/api/mirror", post(mirror))
         .route("/api/devices", get(devices))
+        .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
@@ -266,7 +267,8 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "identity": node.identity_text(),
             "fp": node.identity_fp(),
             "name": show::name_of(&node, &node.identity),
-            "device": crate::views::device_text(&node.device.public()),
+            "device": node.device_of(&node.identity).map(|d| crate::views::device_text(&d)),
+            "identities": node.locals().len(),
             "data_dir": node.paths.data,
             "download_dir": node.config.download_dir(&node.paths.data),
             "mirror": node.store.mirror()?,
@@ -327,7 +329,15 @@ fn yes() -> bool {
 
 async fn library_add(State(app): State<Arc<App>>, Json(b): Json<LibraryAdd>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || crate::librarian::add(&node, &b.path, b.shared, b.scan)).await?))
+    let v = blocking(move || crate::librarian::add(&node, &b.path, b.shared, b.scan)).await?;
+    // A folder whose sharing changed has its files indexed already: announce them (or stop) soon.
+    if v["added"] == false
+        && v["changed"] == true
+        && let Some(n) = &app.net
+    {
+        n.changed();
+    }
+    Ok(Json(v))
 }
 
 #[derive(Deserialize)]
@@ -363,7 +373,8 @@ async fn import_candidates(State(app): State<Arc<App>>) -> R {
 }
 
 async fn import_view(State(app): State<Arc<App>>, Path(id): Path<u64>) -> R {
-    Ok(Json(app.node.imports.view(id)?))
+    let node = app.node.clone();
+    Ok(Json(blocking(move || node.imports.view(&node, id)).await?))
 }
 
 async fn import_edit(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(e): Json<imports::Edit>) -> R {
@@ -371,9 +382,16 @@ async fn import_edit(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(e): 
     Ok(Json(blocking(move || node.imports.edit(&node, id, &e)).await?))
 }
 
-async fn import_sign(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(_): Json<Value>) -> R {
+/// The identity a request acts as (`--as`); the main one when absent.
+#[derive(Debug, Default, Deserialize)]
+struct AsBody {
+    #[serde(default, rename = "as")]
+    as_: Option<String>,
+}
+
+async fn import_sign(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(b): Json<AsBody>) -> R {
     let node = app.node.clone();
-    let v = blocking(move || imports::Imports::sign(&node, id)).await?;
+    let v = blocking(move || imports::Imports::sign(&node, id, b.as_.as_deref())).await?;
     if let Some(n) = &app.net {
         n.changed();
     }
@@ -528,6 +546,8 @@ async fn follows(State(app): State<Arc<App>>) -> R {
 struct KeyBody {
     key: String,
     text: Option<String>,
+    #[serde(default, rename = "as")]
+    as_: Option<String>,
 }
 
 async fn follow(State(app): State<Arc<App>>, Json(b): Json<KeyBody>) -> R {
@@ -556,11 +576,12 @@ async fn order(State(app): State<Arc<App>>, Json(b): Json<KeysBody>) -> R {
     follows(State(app)).await
 }
 
-async fn profile(State(app): State<Arc<App>>) -> R {
+async fn profile(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
     Ok(Json(
         blocking(move || {
-            Ok(match node.store.profile(&node.identity)? {
+            let identity = node.resolve_as(q.as_.as_deref())?;
+            Ok(match node.store.profile(&identity)? {
                 Some((id, p)) => json!({ "entry": id.to_hex(), "name": p.name, "about": p.about,
                                          "avatar": p.avatar.map(|a| a.to_hex()) }),
                 None => Value::Null,
@@ -583,14 +604,14 @@ fn published(app: &App, id: szn_model::EntryId) -> R {
     Ok(Json(json!({ "entry": id.to_hex() })))
 }
 
-async fn link(State(app): State<Arc<App>>) -> R {
+async fn link(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || Ok(actions::link(&node))).await?))
+    Ok(Json(blocking(move || actions::link(&node, q.as_.as_deref())).await?))
 }
 
 async fn register(app: Arc<App>, what: &'static str, b: KeyBody) -> R {
     let node = app.node.clone();
-    let id = blocking(move || actions::register(&node, what, &b.key, b.text)).await?;
+    let id = blocking(move || actions::register(&node, what, &b.key, b.text, b.as_.as_deref())).await?;
     published(&app, id)
 }
 
@@ -619,11 +640,13 @@ async fn note(State(app): State<Arc<App>>, Json(b): Json<actions::NoteRequest>) 
 #[derive(Deserialize)]
 struct EntryBody {
     entry: String,
+    #[serde(default, rename = "as")]
+    as_: Option<String>,
 }
 
 async fn retract(State(app): State<Arc<App>>, Json(b): Json<EntryBody>) -> R {
     let node = app.node.clone();
-    let id = blocking(move || actions::retract(&node, &b.entry)).await?;
+    let id = blocking(move || actions::retract(&node, &b.entry, b.as_.as_deref())).await?;
     published(&app, id)
 }
 
@@ -642,12 +665,32 @@ async fn mirror(State(app): State<Arc<App>>, Json(b): Json<OnBody>) -> R {
     Ok(Json(json!({ "mirror": on })))
 }
 
-async fn devices(State(app): State<Arc<App>>) -> R {
+async fn devices(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || actions::devices(&node)).await?))
+    Ok(Json(blocking(move || actions::devices(&node, q.as_.as_deref())).await?))
 }
 
-async fn device_entries(State(app): State<Arc<App>>, Path(key): Path<String>) -> R {
+async fn device_entries(State(app): State<Arc<App>>, Path(key): Path<String>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || actions::device_entries(&node, &key)).await?))
+    Ok(Json(blocking(move || actions::device_entries(&node, &key, q.as_.as_deref())).await?))
+}
+
+async fn identities(State(app): State<Arc<App>>) -> R {
+    let node = app.node.clone();
+    Ok(Json(blocking(move || actions::identities(&node)).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentityAdd {
+    key: String,
+}
+
+async fn identity_add(State(app): State<Arc<App>>, Json(b): Json<IdentityAdd>) -> R {
+    let node = app.node.clone();
+    let v = blocking(move || actions::add_identity(&node, &b.key)).await?;
+    if let Some(n) = &app.net {
+        n.changed();
+    }
+    Ok(Json(v))
 }

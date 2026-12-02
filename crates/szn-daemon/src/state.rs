@@ -5,7 +5,7 @@
 //! | Path | What |
 //! |---|---|
 //! | `store.sqlite` | entries, blobs, library index, follows, caches (szn-store) |
-//! | `device.key` | this computer's device key (0600) |
+//! | `identities/<szn1…>.key` | this node's device key for each identity it holds (0600) |
 //! | `api.token` | the local API token (0600) |
 //! | `api.json` | the running daemon's API address and PID, for the CLI |
 //! | `daemon.lock` | held while a daemon runs |
@@ -16,7 +16,7 @@
 //! | `tmp/` | temporary audio (ffmpeg output) |
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use szn_audio::{Analyzer, AudioConfig};
@@ -47,9 +47,17 @@ impl Paths {
     pub fn store(&self) -> PathBuf {
         self.data.join("store.sqlite")
     }
-    /// `device.key`.
-    pub fn device_key(&self) -> PathBuf {
-        self.data.join("device.key")
+    /// `identities/`.
+    pub fn identities(&self) -> PathBuf {
+        self.data.join("identities")
+    }
+    /// `identities/<szn1…>.key`: this node's device key for an identity.
+    pub fn device_key(&self, identity: &PublicKey) -> PathBuf {
+        self.identities().join(format!("{}.key", key_to_text(identity, KeyRole::Identity)))
+    }
+    /// Whether the data dir holds a node (`szn init` ran).
+    pub fn holds_node(&self) -> bool {
+        self.identities().is_dir()
     }
     /// `api.token`.
     pub fn token(&self) -> PathBuf {
@@ -98,6 +106,8 @@ pub struct InitReport {
     pub device: PublicKey,
     /// The root key file written, for a new identity.
     pub root_file: Option<PathBuf>,
+    /// The recovery words of a new identity's root key (SPEC §5), shown once.
+    pub words: Option<String>,
 }
 
 /// Unix time in ms.
@@ -135,8 +145,8 @@ pub fn sign_root(root: &SecretKey, body: EntryBody) -> Result<SignedEntry> {
 pub fn init(paths: &Paths, root: RootSource, label: Option<String>) -> Result<InitReport> {
     make_dir_private(&paths.data)?;
     crate::fsck::check_local(&paths.data)?;
-    if paths.device_key().exists() {
-        bail!("{} already holds a node (device.key exists)", paths.data.display());
+    if paths.holds_node() {
+        bail!("{} already holds a node", paths.data.display());
     }
     let (root_key, root_file) = match root {
         RootSource::New { out, passphrase } => {
@@ -146,8 +156,10 @@ pub fn init(paths: &Paths, root: RootSource, label: Option<String>) -> Result<In
         }
         RootSource::Existing(k) => (k, None),
     };
+    let words = root_file.as_ref().map(|_| szn_model::phrase::to_words(&root_key.seed()));
     let device = SecretKey::generate()?;
-    keys::save_device(&paths.device_key(), &device)?;
+    make_dir_private(&paths.identities())?;
+    keys::save_device(&paths.device_key(&root_key.public()), &device)?;
     if !paths.token().exists() {
         keys::write_private(&paths.token(), random_hex(32)?.as_bytes())?;
     }
@@ -159,7 +171,37 @@ pub fn init(paths: &Paths, root: RootSource, label: Option<String>) -> Result<In
         other => bail!("the device entry was not stored: {other:?}"),
     }
     store.keep(&entry_id(&entry.entry_bytes))?;
-    Ok(InitReport { identity: root_key.public(), device: device.public(), root_file })
+    Ok(InitReport { identity: root_key.public(), device: device.public(), root_file, words })
+}
+
+/// One identity the node holds, with this node's device key for it.
+pub struct Local {
+    /// The identity (root key).
+    pub identity: PublicKey,
+    /// This node's device key for it.
+    pub device: SecretKey,
+}
+
+/// What a node can do as one of its identities, from its device key's `device` and `revoke` entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// The device key is authorised: the node signs as the identity.
+    Active,
+    /// No `device` entry for the device key is held yet (a joined identity whose root key holder has not added it).
+    Waiting,
+    /// The device key was revoked.
+    Revoked,
+}
+
+impl Standing {
+    /// `active`, `waiting` or `revoked`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Standing::Active => "active",
+            Standing::Waiting => "waiting",
+            Standing::Revoked => "revoked",
+        }
+    }
 }
 
 /// The running node's state shared by the API and background tasks.
@@ -172,10 +214,11 @@ pub struct Node {
     pub store: Arc<Store>,
     /// Audio decoding.
     pub analyzer: Analyzer,
-    /// This computer's device key.
-    pub device: SecretKey,
-    /// The identity.
+    /// The main identity: its follows drive browsing, search, ranking and downloads, and commands act as it unless
+    /// told otherwise (`as`).
     pub identity: PublicKey,
+    /// Every identity the node holds, the main one first.
+    locals: RwLock<Vec<Arc<Local>>>,
     /// The library.
     pub library: Arc<Library>,
     /// Blobs: the store, then library files.
@@ -192,12 +235,19 @@ impl Node {
     /// Opens a node's data dir (after `szn init`).
     pub fn open(paths: Paths, config: Config) -> Result<Arc<Self>> {
         crate::fsck::check_local(&paths.data)?;
-        if !paths.device_key().exists() {
+        if !paths.holds_node() {
+            if paths.data.join("device.key").exists() {
+                bail!("{} was made by an older szn; make a new node with `szn init`", paths.data.display());
+            }
             bail!("{} holds no node; run `szn init` first", paths.data.display());
         }
-        let device = keys::load_device(&paths.device_key())?;
         let store = Arc::new(Store::open(&paths.store())?);
         let identity = store.identity()?.ok_or_else(|| anyhow!("the store has no identity; run `szn init`"))?;
+        let mut locals = Vec::new();
+        for id in store.identities()? {
+            let device = keys::load_device(&paths.device_key(&id))?;
+            locals.push(Arc::new(Local { identity: id, device }));
+        }
         store.set_cache_limit(config.entry_cache_bytes)?;
         for d in [paths.tmp(), paths.cache(), paths.net()] {
             make_dir_private(&d)?;
@@ -223,14 +273,23 @@ impl Node {
             config,
             store,
             analyzer,
-            device,
             identity,
+            locals: RwLock::new(locals),
             library,
             blobs,
             ar: Default::default(),
             imports: Default::default(),
             sign: Mutex::new(()),
         }))
+    }
+
+    /// An identity's profile name and fingerprint, or its fingerprint, for messages.
+    pub fn label(&self, identity: &PublicKey) -> String {
+        let fp = fingerprint(identity, KeyRole::Identity);
+        match crate::show::name_of(self, identity) {
+            Some(n) => format!("{n} ({fp})"),
+            None => fp,
+        }
     }
 
     /// The identity as text (`szn1…`).
@@ -243,16 +302,138 @@ impl Node {
         fingerprint(&self.identity, KeyRole::Identity)
     }
 
-    /// Signs an entry with the device key (`ts` by the register rule of SPEC §5 Clocks), stores it and keeps it.
+    /// The identities the node holds, the main one first.
+    pub fn locals(&self) -> Vec<Arc<Local>> {
+        self.locals.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// One of the node's identities.
+    pub fn local(&self, identity: &PublicKey) -> Result<Arc<Local>> {
+        self.locals().into_iter().find(|l| l.identity == *identity).ok_or_else(|| {
+            anyhow!("{} is not an identity of this node (szn identity list)", key_to_text(identity, KeyRole::Identity))
+        })
+    }
+
+    /// This node's device key for one of its identities.
+    pub fn device_of(&self, identity: &PublicKey) -> Option<PublicKey> {
+        self.locals().iter().find(|l| l.identity == *identity).map(|l| l.device.public())
+    }
+
+    /// Whether the node can sign as one of its identities.
+    pub fn standing(&self, local: &Local) -> Result<Standing> {
+        Ok(match self.store.device_status(&local.identity, &local.device.public())? {
+            szn_store::DeviceState::Authorised => Standing::Active,
+            szn_store::DeviceState::Unknown => Standing::Waiting,
+            szn_store::DeviceState::Revoked => Standing::Revoked,
+        })
+    }
+
+    /// Adds an identity to the node with a new device key for it, or returns the one it holds. The device key still
+    /// needs a `device` entry signed with the identity's root key before the node can sign as it.
+    pub fn add_identity(&self, identity: &PublicKey) -> Result<(Arc<Local>, bool)> {
+        let _g = self.sign.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(l) = self.local(identity) {
+            return Ok((l, false));
+        }
+        let device = SecretKey::generate()?;
+        make_dir_private(&self.paths.identities())?;
+        keys::save_device(&self.paths.device_key(identity), &device)?;
+        self.store.add_identity(identity)?;
+        let l = Arc::new(Local { identity: *identity, device });
+        self.locals.write().unwrap_or_else(|e| e.into_inner()).push(l.clone());
+        Ok((l, true))
+    }
+
+    /// The identity named by `name` (`--as`): its `szn1…` key or follow link, the start of its fingerprint (4
+    /// characters or more, `szn1` optional), or its profile name (any case); the main identity when `None` or
+    /// empty. It must be one of the node's identities and the name must pick exactly one.
+    pub fn resolve_as(&self, name: Option<&str>) -> Result<PublicKey> {
+        let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(self.identity) };
+        let locals = self.locals();
+        let list = || {
+            locals
+                .iter()
+                .map(|l| {
+                    let fp = fingerprint(&l.identity, KeyRole::Identity);
+                    match crate::show::name_of(self, &l.identity) {
+                        Some(n) => format!("{fp} ({n})"),
+                        None => fp,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if let Ok(k) = crate::resolve::identity_key(name) {
+            return match locals.iter().find(|l| l.identity == k) {
+                Some(l) => Ok(l.identity),
+                None => bail!("{name} is not an identity of this node; it holds {}", list()),
+            };
+        }
+        let lower = name.to_lowercase();
+        let prefix = lower.strip_prefix("szn1").unwrap_or(&lower);
+        let found: Vec<PublicKey> = locals
+            .iter()
+            .filter(|l| {
+                (prefix.len() >= 4 && fingerprint(&l.identity, KeyRole::Identity).starts_with(prefix))
+                    || crate::show::name_of(self, &l.identity).is_some_and(|n| n.to_lowercase() == lower)
+            })
+            .map(|l| l.identity)
+            .collect();
+        match found.as_slice() {
+            [k] => Ok(*k),
+            [] => bail!("no identity of this node is called {name}; it holds {}", list()),
+            _ => bail!("{name} names more than one identity of this node; use a longer fingerprint: {}", list()),
+        }
+    }
+
+    /// The identity a signing request acts as ([`Node::resolve_as`]), refused before anything else when the node
+    /// cannot sign as it (see [`Node::can_sign`]).
+    pub fn signer(&self, as_: Option<&str>) -> Result<PublicKey> {
+        let identity = self.resolve_as(as_)?;
+        self.can_sign(&identity)?;
+        Ok(identity)
+    }
+
+    /// The node's keys for an identity it can sign as: refused while the device key has no `device` entry (a joined
+    /// identity waiting for its root key holder) and once it is revoked.
+    pub fn can_sign(&self, identity: &PublicKey) -> Result<Arc<Local>> {
+        let local = self.local(identity)?;
+        let device = local.device.public();
+        match self.standing(&local)? {
+            Standing::Active => Ok(local),
+            Standing::Waiting => bail!(
+                "cannot sign as {} yet: waiting for the founder to add this node's device key {} \
+                 (szn device add, with the root key)",
+                self.label(identity),
+                crate::views::device_text(&device)
+            ),
+            Standing::Revoked => bail!(
+                "cannot sign as {}: this node's device key {} was revoked",
+                self.label(identity),
+                crate::views::device_text(&device)
+            ),
+        }
+    }
+
+    /// Signs an entry as the main identity; see [`Node::publish_as`].
     pub fn publish(&self, body: EntryBody) -> Result<EntryId> {
+        self.publish_as(&self.identity, body)
+    }
+
+    /// Signs an entry as one of the node's identities with the node's device key for it (`ts` by the register rule
+    /// of SPEC §5 Clocks), stores it and keeps it. Refused while the device key has no `device` entry (a joined
+    /// identity waiting for its root key holder) and once it is revoked.
+    pub fn publish_as(&self, identity: &PublicKey, body: EntryBody) -> Result<EntryId> {
+        let local = self.can_sign(identity)?;
+        let device = local.device.public();
         let _g = self.sign.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
         let ts = match Register::of(&body) {
-            Some(r) => signing_ts(now, self.store.register_ts(&self.identity, &r)?),
+            Some(r) => signing_ts(now, self.store.register_ts(identity, &r)?),
             None => now,
         };
-        let e = Entry { v: 1, author: self.identity, signer: self.device.public(), ts, body };
-        let signed = self.device.sign_entry(&e).ok_or_else(|| anyhow!("the entry cannot be encoded"))?;
+        let e = Entry { v: 1, author: *identity, signer: device, ts, body };
+        let signed = local.device.sign_entry(&e).ok_or_else(|| anyhow!("the entry cannot be encoded"))?;
         let id = entry_id(&signed.entry_bytes);
         match self.store.insert(&signed)? {
             InsertOutcome::Stored | InsertOutcome::Known => {}

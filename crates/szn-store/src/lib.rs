@@ -38,6 +38,17 @@ pub use search::SearchHit;
 pub use trust::{AuthorClass, Quota, QuotaUse, TrustSets};
 pub use views::{NoteRef, Resolved};
 
+/// Where a device key stands for an author (SPEC §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceState {
+    /// No valid `device` entry for it is held (yet).
+    Unknown,
+    /// A valid `device` entry and no `revoke`.
+    Authorised,
+    /// A valid `revoke`: entries it signs from now on are invalid.
+    Revoked,
+}
+
 /// The local clock in Unix milliseconds.
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
 
@@ -95,15 +106,44 @@ impl Store {
         (self.clock)()
     }
 
-    /// The user's own identity key, once set.
+    /// The user's main identity key, once set: the one whose follows drive browsing, search, ranking and downloads.
     pub fn identity(&self) -> Result<Option<PublicKey>> {
         let db = self.lock();
         get_meta(&db.conn, "identity")?.map(|v| b32(&v).map(PublicKey)).transpose()
     }
 
-    /// Sets the user's own identity key.
+    /// Sets the user's main identity key (and adds it to [`Store::identities`]).
     pub fn set_identity(&self, key: &PublicKey) -> Result<()> {
-        set_meta(&self.lock().conn, "identity", &key.0)
+        let g = self.lock();
+        let tx = g.conn.unchecked_transaction().db()?;
+        set_meta(&tx, "identity", &key.0)?;
+        add_identity(&tx, key)?;
+        tx.commit().db()
+    }
+
+    /// The identities this node holds a device key for, in the order added (the main one first, as `szn init` adds
+    /// it). Their feeds are replicated without a quota, announced and never pruned, like the main identity's.
+    pub fn identities(&self) -> Result<Vec<PublicKey>> {
+        trust::local(&self.lock().conn)
+    }
+
+    /// Adds an identity this node holds a device key for; no change if it is there already.
+    pub fn add_identity(&self, key: &PublicKey) -> Result<()> {
+        add_identity(&self.lock().conn, key)
+    }
+
+    /// Where a device key stands for an author: no valid `device` entry yet, authorised, or revoked.
+    pub fn device_status(&self, author: &PublicKey, device: &PublicKey) -> Result<DeviceState> {
+        let mut g = self.fresh()?;
+        let Inner { conn, keys } = &mut *g;
+        let ks = entries::key_state(conn, keys, author)?;
+        Ok(if ks.is_revoked(device) {
+            DeviceState::Revoked
+        } else if ks.is_authorised(device) {
+            DeviceState::Authorised
+        } else {
+            DeviceState::Unknown
+        })
     }
 
     /// Whether the node is in mirror mode (it then announces `szn/v1/mirror`).
@@ -115,6 +155,15 @@ impl Store {
     pub fn set_mirror(&self, on: bool) -> Result<()> {
         set_meta(&self.lock().conn, "mirror", &[on as u8])
     }
+}
+
+fn add_identity(conn: &Connection, key: &PublicKey) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO identities (key, added) VALUES (?1, (SELECT coalesce(max(added), -1) + 1 FROM identities))",
+        [key.0],
+    )
+    .db()?;
+    Ok(())
 }
 
 pub(crate) fn get_meta(conn: &Connection, key: &str) -> Result<Option<Vec<u8>>> {

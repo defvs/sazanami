@@ -11,10 +11,11 @@ use crate::{Db, Store, b32, get_meta};
 
 impl AnnounceSource for Store {
     /// - `mirror` in mirror mode;
-    /// - `feed` for the user and each replicated author (followed, or trusted) with entries held;
-    /// - `toc` for the TOCs of the user's own visible records;
-    /// - `version` for each version of a visible record by the user or a trusted author with a track held in a
-    ///   shared library folder or in the download store.
+    /// - `feed` for each of this node's identities and each replicated author (followed, or trusted) with entries
+    ///   held;
+    /// - `toc` for the TOCs of the visible records of this node's identities;
+    /// - `version` for each version of a visible record by one of this node's identities or a trusted author with a
+    ///   track held in a shared library folder or in the download store.
     fn announces(&self) -> Result<Vec<Announce>> {
         let g = self.fresh()?;
         let conn = &g.conn;
@@ -25,13 +26,14 @@ impl AnnounceSource for Store {
         }
         let mut holds =
             conn.prepare_cached(&format!("SELECT 1 FROM entries WHERE author = ?1 AND {IN_SYNC_SET} LIMIT 1")).db()?;
-        let mut replicated: Vec<&PublicKey> = trust.trusted.iter().collect();
+        let mut replicated: Vec<&PublicKey> = trust.trusted.iter().chain(&trust.local).collect();
         replicated.sort();
+        replicated.dedup();
         for a in replicated {
             if !holds.exists([a.0]).db()? {
                 continue;
             }
-            let class = if trust.own == Some(*a) {
+            let class = if trust.is_local(a) {
                 FeedClass::Own
             } else if trust.followed.contains(a) {
                 FeedClass::Followed
@@ -40,7 +42,8 @@ impl AnnounceSource for Store {
             };
             out.push(Announce::Feed { author: *a, class });
         }
-        if let Some(own) = trust.own {
+        let mut tocs = std::collections::BTreeSet::new();
+        for own in &trust.local {
             let mut st = conn
                 .prepare_cached(
                     "SELECT DISTINCT t.toc FROM record_tocs t JOIN visible_records v ON v.entry = t.entry
@@ -49,9 +52,10 @@ impl AnnounceSource for Store {
                 .db()?;
             let rows = st.query_map([own.0], |r| r.get::<_, Vec<u8>>(0)).db()?;
             for t in rows {
-                out.push(Announce::Toc(TocId(b32(&t.db()?)?)));
+                tocs.insert(TocId(b32(&t.db()?)?));
             }
         }
+        out.extend(tocs.into_iter().map(Announce::Toc));
         let mut st = conn
             .prepare_cached(
                 "SELECT DISTINCT v.version, v.author, coalesce(u.last_used, 0) FROM visible_records v
@@ -67,7 +71,8 @@ impl AnnounceSource for Store {
         let mut versions = BTreeMap::new();
         for row in rows {
             let (v, author, used) = row.db()?;
-            if trust.is_trusted(&PublicKey(b32(&author)?)) {
+            let author = PublicKey(b32(&author)?);
+            if trust.is_trusted(&author) || trust.is_local(&author) {
                 versions.insert(VersionId(b32(&v)?), u(used));
             }
         }

@@ -74,19 +74,23 @@ fn root_of(node: &Node, path: &Path) -> Result<i64> {
 }
 
 /// `szn library add`: adds a folder; the library watcher scans it in the background unless `scan` is false (then the
-/// next full scan does).
+/// next full scan does). On a library folder already, only whether it is shared changes (it is not scanned). The
+/// answer says whether the folder was `added`, and whether anything `changed` (a new folder, or its sharing).
 pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> {
     let p = folder(path)?;
+    if let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == p) {
+        let changed = r.shared != shared;
+        if changed {
+            node.store.add_root(&p, shared)?;
+        }
+        return Ok(json!({ "id": r.id, "path": p, "shared": shared, "scanning": false, "added": false,
+                          "changed": changed }));
+    }
     if p.starts_with(&node.paths.data) || node.paths.data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
-    for r in node.store.roots()? {
-        if r.path == p {
-            bail!("{} is a library folder already", p.display());
-        }
-    }
     let id = node.library.add_with(&p, shared, scan)?;
-    Ok(json!({ "id": id, "path": p, "shared": shared, "scanning": scan }))
+    Ok(json!({ "id": id, "path": p, "shared": shared, "scanning": scan, "added": true, "changed": true }))
 }
 
 /// `szn library remove`.

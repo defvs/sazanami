@@ -24,6 +24,23 @@ pub enum Resolved {
     Blob(BlobHash),
 }
 
+/// A visible record (valid, not retracted, not superseded), for browsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordRow {
+    /// The record.
+    pub entry: EntryId,
+    /// Its author.
+    pub author: PublicKey,
+    /// Its version.
+    pub version: VersionId,
+    /// `title`.
+    pub title: String,
+    /// `artist`.
+    pub artist: String,
+    /// Its `ts`.
+    pub ts: u64,
+}
+
 /// A note on a target, as the notes table holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoteRef {
@@ -203,6 +220,48 @@ impl Store {
         }
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// Every visible record; with `held`, only those with a track in a library folder.
+    pub fn visible_records(&self, held: bool) -> Result<Vec<RecordRow>> {
+        let g = self.fresh()?;
+        let held = if held {
+            "AND EXISTS (SELECT 1 FROM record_tracks t JOIN track_locations l ON l.pcm_id = t.pcm_id
+                         WHERE t.entry = v.entry)"
+        } else {
+            ""
+        };
+        let mut st = g
+            .conn
+            .prepare_cached(&format!(
+                "SELECT v.id, v.author, v.version, v.title, v.artist, e.ts FROM visible_records v
+                 JOIN entries e ON e.rowid = v.entry WHERE e.status = 0 {held}"
+            ))
+            .db()?;
+        let rows = st
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .db()?;
+        rows.map(|r| {
+            let (id, author, version, title, artist, ts) = r.db()?;
+            Ok(RecordRow {
+                entry: EntryId(b32(&id)?),
+                author: PublicKey(b32(&author)?),
+                version: VersionId(b32(&version)?),
+                title,
+                artist,
+                ts: u(ts),
+            })
+        })
+        .collect()
     }
 
     /// The valid release records of a version.

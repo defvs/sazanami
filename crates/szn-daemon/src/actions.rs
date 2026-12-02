@@ -16,8 +16,10 @@ use crate::show::{author, name_of};
 use crate::state::Node;
 use crate::views::{self, class_name, device_text, root_text};
 
-/// The keys followed, in priority order, with their quota use (SPEC §6).
-pub fn following(node: &Node) -> Result<Value> {
+/// The keys followed, in priority order, with their quota use (SPEC §6), and the active trusts and blocks of the
+/// identity acted as (`own`).
+pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
+    let me = node.resolve_as(as_)?;
     let t = node.store.trust_sets()?;
     let quotas = node.store.replicated()?;
     let mut out = Vec::new();
@@ -53,7 +55,39 @@ pub fn following(node: &Node) -> Result<Value> {
             v
         })
         .collect();
-    Ok(json!({ "following": out, "trusted": trusted, "blocked": blocked }))
+    let own = json!({
+        "key": root_text(&me),
+        "trusts": node.store.active_registers(&me, false)?.iter().map(|k| author(node, k, &t)).collect::<Vec<_>>(),
+        "blocks": node.store.active_registers(&me, true)?.iter().map(|k| author(node, k, &t)).collect::<Vec<_>>(),
+    });
+    Ok(json!({ "following": out, "trusted": trusted, "blocked": blocked, "own": own }))
+}
+
+/// What the node knows of an identity (`GET /api/key/{key}`): its class, profile and follow link; whether the user
+/// follows it and whether the identity acted as trusts or blocks it; its own active trusts and blocks; the followed
+/// keys that trust or block it; how many visible records it has.
+pub fn key_info(node: &Node, key: &str, as_: Option<&str>) -> Result<Value> {
+    let k = resolve::identity_key(key)?;
+    let me = node.resolve_as(as_)?;
+    let t = node.store.trust_sets()?;
+    let mut v = author(node, &k, &t);
+    if let Some((id, p)) = node.store.profile(&k)? {
+        v["profile"] = json!(id.to_hex());
+        v["about"] = json!(p.about);
+        v["avatar"] = json!(p.avatar.map(|a| a.to_hex()));
+    }
+    let list = |keys: &[PublicKey]| keys.iter().map(|x| author(node, x, &t)).collect::<Vec<_>>();
+    v["link"] = json!(follow_link(&k));
+    v["local"] = json!(node.locals().iter().any(|l| l.identity == k));
+    v["followed"] = json!(node.store.follows()?.contains(&k));
+    v["you_trust"] = json!(node.store.active_registers(&me, false)?.contains(&k));
+    v["you_block"] = json!(node.store.active_registers(&me, true)?.contains(&k));
+    v["trusts"] = json!(list(&node.store.active_registers(&k, false)?));
+    v["blocks"] = json!(list(&node.store.active_registers(&k, true)?));
+    v["trusted_by"] = json!(list(t.trusted_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
+    v["blocked_by"] = json!(list(t.blocked_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
+    v["records"] = json!(node.store.records_by(&k)?.len());
+    Ok(v)
 }
 
 /// Follows a key (last in the priority order).
@@ -302,10 +336,15 @@ pub fn search(node: &Node, q: &str, limit: usize) -> Result<Value> {
     Ok(json!(
         hits.iter()
             .filter(|h| h.class != szn_store::AuthorClass::Blocked)
-            .map(|h| json!({
-                "entry": h.entry.to_hex(), "version": h.version.to_hex(), "title": h.title, "artist": h.artist,
-                "author": author(node, &h.author, &t), "class": class_name(h.class),
-            }))
+            .map(|h| {
+                let r = crate::show::release(node, &h.entry).ok().flatten().map(|(_, _, r)| r);
+                json!({
+                    "entry": h.entry.to_hex(), "version": h.version.to_hex(), "title": h.title, "artist": h.artist,
+                    "author": author(node, &h.author, &t), "class": class_name(h.class),
+                    "kind": r.as_ref().map(|r| r.kind.name()), "date": r.as_ref().and_then(|r| r.date.clone()),
+                    "thumb": r.as_ref().and_then(|r| crate::browse::thumb(node, r)),
+                })
+            })
             .collect::<Vec<_>>()
     ))
 }

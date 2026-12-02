@@ -748,7 +748,8 @@ name.
 
 - HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
   unencrypted.
-- Every request needs the token from the data folder, either in an `Authorization` header or in a session cookie.
+- Every request needs the token from the data folder, either in an `Authorization` header or in a session cookie
+  (`/login` and reads of the page's own files under `/ui/` excepted).
 - `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
   session cookie.
 - Requests that change state must have a JSON content type.
@@ -763,7 +764,8 @@ Details:
 - Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
   `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
   an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
-  `{"error": "<message>"}`. Every other answer is JSON too (the login page and `/` excepted).
+  `{"error": "<message>"}`. Every other answer is JSON too (`/`, the login pages, `/ui/…`, `/api/image` and
+  `/api/blobs` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
@@ -780,6 +782,20 @@ Details:
   not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder
   (`others` 0), or the folder holding the ZIP, and `others` the files and folders directly in it besides the release
   (names starting with `.` left out).
+
+The web page (`szn ui`):
+- `GET /` is the page; it loads `/ui/app.js`, `/ui/style.css` and `/ui/icon.png`. The page and these files are built
+  into the binary; no other name is served under `/ui/` (404). The files under `/ui/` need no session (the login
+  pages use the style sheet); `/` without a session is a page saying to run `szn ui` (401), and a used or expired
+  login code gets a page saying so (403). The files go out with `Cache-Control: no-cache`.
+- Every answer carries `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src
+  'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+  `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control:
+  no-store` unless the route sets its own. No inline script or style, no `eval`.
+- The page puts everything that comes from peers (names, titles, file names, logs, cues, playlists, notes, profiles)
+  in as text, never as markup; links in notes and profiles stay plain text. It shows pictures only through
+  `/api/image`.
 
 | Endpoint | Body or query | `szn` |
 |---|---|---|
@@ -800,7 +816,7 @@ Details:
 | `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
 | `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
 | `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
-| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
+| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `?as=`; `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
 | `GET /api/profile`, `POST /api/profile` | `?as=`; `{name, about, avatar, as}` | `profile [set] [--as]` |
 | `GET /api/link` | `?as=` | `link [--as]` |
 | `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text, as}` | `trust`, `untrust`, `block`, `unblock` |
@@ -809,12 +825,47 @@ Details:
 | `POST /api/mirror` | `{on}` | `mirror on\|off` |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
+| `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | (web page) |
+| `GET /api/key/{key}` | `?as=` | (web page) |
+| `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (web page) |
+| `POST /api/files/fetch` | `{record, paths}` | (web page) |
+| `POST /api/lookup` | `{pcm_ids}` | (web page) |
 
 `GET /api/identities` gives `{identities: [{key, fp, name, main, device, device_fp, state}]}`, the main identity
 first; `state` is `active`, `waiting` (no `device` entry for this node's device key yet) or `revoked`. `POST
 /api/identities` adds an identity with a new device key for it (or answers with the one it holds) and gives the same
 fields with `new`; the daemon then syncs its feed. `GET /api/status` gives the main identity, its device key and
 `identities`, how many the node holds.
+
+For the web page:
+- `GET /api/releases` lists releases one per version: versions with a visible record by an author who is not
+  blocked, each with the record `get` rebuilds from (own, then followed in priority order, then trusted, then the
+  rest; the newest; the lowest entry ID): `{releases: [{version, record, title, artist, kind, date, ts, author,
+  records, tracks, held_tracks, thumb}], total, next}`. `title`, `artist` and `date` have the followed keys'
+  corrections applied; `records` counts the version's visible records; `tracks` counts every track, HTOA included,
+  and `held_tracks` those in a library folder; `thumb` is the thumbnail blob when the node holds it, else null.
+  `held=true` keeps releases with a track in a library folder; `by` (a key or follow link) keeps records by that
+  identity; `sort` is `name` (artist, then title; the default) or `new` (newest record of the version first);
+  `limit` is 1 to 500 (60); `next` is the offset of the next page, or null.
+- `GET /api/key/{key}` gives what the node knows of an identity: its author fields (`key`, `fp`, `class`, `name`,
+  `priority`), `profile`, `about` and `avatar` when it has a profile, `link`, `local` (an identity of this node),
+  `followed`, `you_trust` and `you_block` (by the identity acted as), its own active `trusts` and `blocks`, the
+  followed keys in `trusted_by` and `blocked_by`, and `records`, how many records by it the node holds.
+- `GET /api/image/{hash}` sends a blob the node holds (stored, or a file of a library folder, shared or not) when it
+  is a JPEG or PNG by its first bytes, with that content type and `Cache-Control: private, max-age=31536000,
+  immutable`; any other blob gets 415, SVG included, and one the node does not hold 404. `GET /api/text/{hash}`
+  gives `{text, size, lossy}` for a blob of at most 2 MiB the node holds, decoded from its BOM, else as UTF-8, else
+  as Shift_JIS when it decodes and has a double-byte character, else in the detected encoding; `lossy` says some
+  bytes did not decode. `GET /api/blobs/{hash}` sends a JPEG or PNG with its type and anything else as
+  `application/octet-stream` with `Content-Disposition: attachment`.
+- `POST /api/files/fetch` fetches files of a record that the node does not hold from connected peers (the covers and
+  scans, or the release paths in `paths`), waits up to 30 s, and answers `{files: [{path, blob, held}]}`.
+- `POST /api/lookup` runs an orphan lookup (§8) of the tracks given by `pcm_id` and answers `{lookup, records}`:
+  `lookup` as `whois` gives it, `records` the visible records holding any of the tracks, blocked authors left out,
+  as `{entry, version, title, artist, author, thumb}`.
+- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`. `GET
+  /api/status` adds `download_name`, `download_extras` and `download_embed_cover` from the config. Search hits add
+  `kind`, `date` and `thumb`; `show` adds `held` to each file (the node holds the blob) and `thumb` to each record.
 
 `szn init`, `szn identity words` and the root-key parts of `szn identity new|join` and `szn device add|revoke` run in
 the CLI (the root key never reaches the daemon): it signs `device` and `revoke` entries and hands them over with

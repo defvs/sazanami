@@ -286,6 +286,20 @@ Default order, with the reasons shown to the user:
 - The node's own data (SQLite, keys, caches) must be on a local disk; the daemon refuses a network file system there,
   because SQLite's locking does not work over it.
 
+## Web page
+
+- `szn daemon` serves one local page at `/` (`szn ui` prints a login link): library, search, release pages, import
+  review, downloads, follows and curators, and the node's identities. Its HTML, CSS and JavaScript are written by
+  hand and built into the binary: no build step, no third-party code, nothing loaded from elsewhere. It uses only the
+  local API, so everything it does can also be done from the CLI.
+- The library shows one card per version, with the record `get` would use; the release page shows that version
+  beside the group's other versions, their records and the ranking reasons.
+- Someone who follows nobody sees their own releases first, then the rips in their library folders that are not
+  signed yet, each of which can be looked up (an orphan lookup of its tracks) or imported.
+- A "Sign as" menu, shown when the node holds more than one identity, picks the identity actions sign as (the CLI's
+  `--as`).
+- Light and dark themes (the system's by default, with a switch); the layout works down to phone widths.
+
 ## Security
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
@@ -295,6 +309,10 @@ Default order, with the reasons shown to the user:
 - The local API listens on 127.0.0.1 by default, needs a token (in a header, or in a cookie set through a one-time
   login link, so the web UI can load images), checks the Host header (DNS rebinding) and sends no CORS headers, so web
   pages in the user's browser cannot call it. A LAN option exists for headless machines such as a NAS.
+- The web page treats everything from peers (names, titles, file names, logs, cues, notes, profiles, pictures) as
+  hostile. It puts peer data in as text, never as markup; links in notes stay plain text; logs and cues are shown as
+  text. Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a strict
+  Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
@@ -345,7 +363,8 @@ Default order, with the reasons shown to the user:
 - **ed25519-dalek** for signatures, **ciborium** for CBOR (with our own canonical check), **bech32** for key text,
   **age** for the root key passphrase.
 - **SQLite** (rusqlite, bundled, FTS5 with trigram) for the library, entries and search.
-- **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon.
+- **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon (plain HTML, CSS and
+  JavaScript, no framework).
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
 
 ## Prior art

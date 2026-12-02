@@ -36,7 +36,7 @@ pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVe
 pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
 pub use search::SearchHit;
 pub use trust::{AuthorClass, Quota, QuotaUse, TrustSets};
-pub use views::{NoteRef, Resolved};
+pub use views::{NoteRef, RecordRow, Resolved};
 
 /// Where a device key stands for an author (SPEC §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

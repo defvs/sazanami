@@ -104,10 +104,16 @@ pub async fn check(State(app): State<std::sync::Arc<App>>, req: Request, next: N
     if !app.auth.host_ok(host) {
         return refuse(StatusCode::MISDIRECTED_REQUEST, "the Host header does not name this node's API");
     }
-    if req.uri().path() == "/login" {
+    let path = req.uri().path();
+    let read = matches!(*req.method(), Method::GET | Method::HEAD);
+    // The login link, and the page's script, style sheet and icon (the same for everyone).
+    if path == "/login" || (read && path.starts_with("/ui/")) {
         return next.run(req).await;
     }
     if !app.auth.authorised(req.headers()) {
+        if path == "/" && read {
+            return super::ui::login_needed();
+        }
         return refuse(StatusCode::UNAUTHORIZED, "a token or session is needed");
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {

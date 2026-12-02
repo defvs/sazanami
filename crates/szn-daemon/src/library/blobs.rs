@@ -57,9 +57,13 @@ impl LibraryBlobs {
     }
 
     fn files(&self, hash: &BlobHash) -> Result<Vec<(FileRef, LibraryFile)>> {
+        self.files_in(hash, true)
+    }
+
+    fn files_in(&self, hash: &BlobHash, shared_only: bool) -> Result<Vec<(FileRef, LibraryFile)>> {
         Ok(self
             .store
-            .files_by_blake3(hash, true)?
+            .files_by_blake3(hash, shared_only)?
             .into_iter()
             .map(|(root, _, f)| {
                 let path: PathBuf = root.path.join(&f.path);
@@ -70,6 +74,31 @@ impl LibraryBlobs {
                 (file, f)
             })
             .collect())
+    }
+}
+
+impl LibraryBlobs {
+    /// The size of a blob the user's own node can read: stored, or a file of any library folder, shared or not, as
+    /// indexed (for the local API only; peers get only shared folders).
+    pub fn local_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        if let Some(s) = self.store.stored_blob_size(hash)? {
+            return Ok(Some(s));
+        }
+        Ok(self.files_in(hash, false)?.into_iter().find(|(f, row)| fresh(f, row)).map(|(_, row)| row.size))
+    }
+
+    /// A whole blob from the store or any library folder, shared or not, its BLAKE3 checked (for the local API only).
+    pub fn local_get(&self, hash: &BlobHash) -> Result<Option<Vec<u8>>> {
+        if let Some(b) = self.store.read_stored_blob(hash, 0, u64::MAX)? {
+            return Ok(Some(b));
+        }
+        for (file, row) in self.files_in(hash, false)? {
+            let Ok(data) = read_range(&file, 0, row.size.saturating_add(1)) else { continue };
+            if data.len() as u64 == row.size && blake3::hash(&data).as_bytes() == hash.as_bytes() {
+                return Ok(Some(data));
+            }
+        }
+        Ok(None)
     }
 }
 

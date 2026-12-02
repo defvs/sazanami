@@ -2,12 +2,13 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+pub mod ui;
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -43,6 +44,8 @@ pub trait NetApi: Send + Sync {
     fn sync(&self) -> anyhow::Result<Value>;
     /// Looks up records of tracks: connected peers, then mirrors, then TOC providers (SPEC §8 orphan lookups).
     fn lookup(&self, pcm_ids: &[szn_model::PcmId]) -> Value;
+    /// Fetches release files (covers, scans) from connected peers into the node's store, waiting at most `wait`.
+    fn fetch(&self, release: &szn_model::Release, blobs: Vec<(szn_model::BlobHash, u64)>, wait: std::time::Duration);
     /// Starts a download.
     fn get(&self, req: GetRequest) -> anyhow::Result<Value>;
     /// Downloads with progress.
@@ -124,7 +127,8 @@ fn net(app: &App) -> Result<Arc<dyn NetApi>, ApiError> {
 /// The router with every route and the access checks.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/", get(index))
+        .route("/", get(ui::index))
+        .route("/ui/{file}", get(ui::asset))
         .route("/login", get(login))
         .route("/api/status", get(status))
         .route("/api/ui/login", post(login_code))
@@ -150,6 +154,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/entries/{id}", get(entry))
         .route("/api/blobs", post(blob_put))
         .route("/api/blobs/{hash}", get(blob_get))
+        .route("/api/image/{hash}", get(image_get))
+        .route("/api/text/{hash}", get(text_get))
+        .route("/api/releases", get(releases))
+        .route("/api/files/fetch", post(files_fetch))
+        .route("/api/lookup", post(lookup))
         .route("/api/get", post(get_route))
         .route("/api/downloads", get(downloads))
         .route("/api/downloads/{id}/cancel", post(cancel))
@@ -159,6 +168,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/follows/order", post(order))
         .route("/api/profile", get(profile).post(profile_set))
         .route("/api/link", get(link))
+        .route("/api/key/{key}", get(key_info))
         .route("/api/trust", post(trust))
         .route("/api/untrust", post(untrust))
         .route("/api/block", post(block))
@@ -171,6 +181,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/devices/{key}/entries", get(device_entries))
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
+        .layer(axum::middleware::from_fn(ui::headers))
         .with_state(app)
 }
 
@@ -209,14 +220,6 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
     out
 }
 
-async fn index(State(app): State<Arc<App>>) -> Html<String> {
-    Html(format!(
-        "<!doctype html><meta charset=utf-8><title>Sazanami</title><h1>Sazanami</h1><p>Node {}</p>\
-         <p>The web interface is not built yet. Use the <code>szn</code> command.</p>",
-        app.node.identity_fp()
-    ))
-}
-
 #[derive(Deserialize)]
 struct LoginQuery {
     t: String,
@@ -229,8 +232,7 @@ async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginQuery>) -> Resp
             Redirect::to("/"),
         )
             .into_response(),
-        None => (StatusCode::FORBIDDEN, "This login link was used already or has expired. Run szn ui for a new one.")
-            .into_response(),
+        None => ui::login_failed(),
     }
 }
 
@@ -271,6 +273,9 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "identities": node.locals().len(),
             "data_dir": node.paths.data,
             "download_dir": node.config.download_dir(&node.paths.data),
+            "download_name": node.config.download_name,
+            "download_extras": node.config.download_extras,
+            "download_embed_cover": node.config.download_embed_cover,
             "mirror": node.store.mirror()?,
             "library_folders": roots.len(),
             "own_entries": node.store.entries_of(&node.identity, None)?.len(),
@@ -511,14 +516,160 @@ async fn blob_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Resu
         node.blobs.get(&h)?.ok_or_else(|| anyhow::anyhow!("blob not held"))
     })
     .await?;
-    let mime = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"\x89PNG") {
-        "image/png"
-    } else {
-        "application/octet-stream"
-    };
-    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+    Ok(match ui::image_type(&bytes) {
+        Some(mime) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        None => {
+            ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment")], bytes)
+                .into_response()
+        }
+    })
+}
+
+fn blob_hash(node: &Node, text: &str) -> anyhow::Result<szn_model::BlobHash> {
+    match resolve::resolve(node, &format!("blob:{text}"))? {
+        szn_store::Resolved::Blob(h) => Ok(h),
+        _ => anyhow::bail!("not a blob"),
+    }
+}
+
+/// A release picture for the page: a JPEG or PNG the node holds (stored, or in a library folder, shared or not),
+/// with its type; anything else is refused (415), SVG included.
+async fn image_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Result<Response, ApiError> {
+    let node = app.node.clone();
+    let bytes = blocking(move || {
+        let h = blob_hash(&node, &hash)?;
+        Ok(node.blobs.local_get(&h)?)
+    })
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not held".into()))?;
+    let mime = ui::image_type(&bytes)
+        .ok_or_else(|| ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "not a JPEG or PNG".into()))?;
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes)
+        .into_response())
+}
+
+/// Text files the page shows (cues, playlists, notes files): decoded as imports decode them, at most 2 MiB.
+async fn text_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> R {
+    let node = app.node.clone();
+    Ok(Json(
+        blocking(move || {
+            let h = blob_hash(&node, &hash)?;
+            let size = node.blobs.local_size(&h)?.ok_or_else(|| anyhow::anyhow!("not held"))?;
+            if size > TEXT_MAX {
+                anyhow::bail!("{size} bytes: too large to show");
+            }
+            let bytes = node.blobs.local_get(&h)?.ok_or_else(|| anyhow::anyhow!("not held"))?;
+            let d = szn_rip::text::decode_prefer_sjis(&bytes);
+            Ok(json!({ "text": d.text, "size": size, "lossy": d.lossy }))
+        })
+        .await?,
+    ))
+}
+
+/// The largest text file `GET /api/text` shows.
+const TEXT_MAX: u64 = 2 << 20;
+
+async fn releases(State(app): State<Arc<App>>, Query(q): Query<crate::browse::ReleasesQuery>) -> R {
+    let node = app.node.clone();
+    Ok(Json(blocking(move || crate::browse::releases(&node, &q)).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FetchBody {
+    record: String,
+    /// Release paths; default: the covers and scans.
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+/// How long `POST /api/files/fetch` waits for the files.
+const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Fetches release files the node does not hold (covers and scans, or the paths given) from connected peers, waiting
+/// up to 30 s; answers which are held then.
+async fn files_fetch(State(app): State<Arc<App>>, Json(b): Json<FetchBody>) -> R {
+    let n = net(&app)?;
+    let node = app.node.clone();
+    Ok(Json(
+        blocking(move || {
+            let id = show::record_for(&node, &b.record)?;
+            let (_, _, r) =
+                show::release(&node, &id)?.ok_or_else(|| anyhow::anyhow!("{} is not a release", b.record))?;
+            let wanted = |f: &&szn_model::ReleaseFile| match &f.path {
+                Some(p) if !b.paths.is_empty() => b.paths.contains(p),
+                Some(_) => matches!(f.role, szn_model::FileRole::Cover | szn_model::FileRole::Scan),
+                None => false,
+            };
+            let missing: Vec<_> = r
+                .files
+                .iter()
+                .filter(wanted)
+                .filter(|f| !crate::browse::held(&node, &f.blob))
+                .map(|f| (f.blob, f.size))
+                .collect();
+            if !missing.is_empty() {
+                n.fetch(&r, missing, FETCH_WAIT);
+            }
+            let files: Vec<Value> = r
+                .files
+                .iter()
+                .filter(wanted)
+                .map(
+                    |f| json!({ "path": f.path, "blob": f.blob.to_hex(), "held": crate::browse::held(&node, &f.blob) }),
+                )
+                .collect();
+            Ok(json!({ "files": files }))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookupBody {
+    pcm_ids: Vec<String>,
+}
+
+/// An orphan lookup (SPEC §8) of tracks, then the visible records holding any of them.
+async fn lookup(State(app): State<Arc<App>>, Json(b): Json<LookupBody>) -> R {
+    let n = net(&app)?;
+    let node = app.node.clone();
+    Ok(Json(
+        blocking(move || {
+            let ids = b
+                .pcm_ids
+                .iter()
+                .map(|p| {
+                    let a: [u8; 32] = hex::decode(p).ok().and_then(|v| v.try_into().ok()).ok_or_else(|| {
+                        anyhow::anyhow!("{p}: a track ID is 64 hex characters")
+                    })?;
+                    Ok(szn_model::PcmId(a))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            let looked = n.lookup(&ids);
+            let t = node.store.trust_sets()?;
+            let mut seen = std::collections::HashSet::new();
+            let mut records = Vec::new();
+            for p in &ids {
+                for id in node.store.records_with_track(p)? {
+                    if !seen.insert(id) || !node.store.is_visible(&id)? {
+                        continue;
+                    }
+                    let Some((a, _, r)) = show::release(&node, &id)? else { continue };
+                    if t.class(&a) == szn_store::AuthorClass::Blocked {
+                        continue;
+                    }
+                    records.push(json!({
+                        "entry": id.to_hex(), "version": szn_model::version_id(&r).to_hex(), "title": r.title,
+                        "artist": r.artist, "author": show::author(&node, &a, &t), "thumb": crate::browse::thumb(&node, &r),
+                    }));
+                }
+            }
+            Ok(json!({ "lookup": looked, "records": records }))
+        })
+        .await?,
+    ))
 }
 
 async fn get_route(State(app): State<Arc<App>>, Json(b): Json<GetRequest>) -> R {
@@ -536,9 +687,9 @@ async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>, Json(_): Js
     Ok(Json(blocking(move || n.cancel(&id)).await?))
 }
 
-async fn follows(State(app): State<Arc<App>>) -> R {
+async fn follows(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || actions::following(&node)).await?))
+    Ok(Json(blocking(move || actions::following(&node, q.as_.as_deref())).await?))
 }
 
 #[derive(Deserialize)]
@@ -573,7 +724,7 @@ struct KeysBody {
 async fn order(State(app): State<Arc<App>>, Json(b): Json<KeysBody>) -> R {
     let node = app.node.clone();
     blocking(move || actions::order(&node, &b.keys)).await?;
-    follows(State(app)).await
+    follows(State(app), Query(AsBody::default())).await
 }
 
 async fn profile(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
@@ -602,6 +753,11 @@ fn published(app: &App, id: szn_model::EntryId) -> R {
         n.changed();
     }
     Ok(Json(json!({ "entry": id.to_hex() })))
+}
+
+async fn key_info(State(app): State<Arc<App>>, Path(key): Path<String>, Query(q): Query<AsBody>) -> R {
+    let node = app.node.clone();
+    Ok(Json(blocking(move || actions::key_info(&node, &key, q.as_.as_deref())).await?))
 }
 
 async fn link(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {

@@ -643,6 +643,10 @@ impl NetApi for Net {
         }
     }
 
+    fn fetch(&self, release: &Release, blobs: Vec<(szn_model::BlobHash, u64)>, wait: Duration) {
+        self.prefetch(release, blobs.into_iter().map(|(hash, size)| BlobSpec { hash, size }).collect(), wait);
+    }
+
     fn get(&self, req: GetRequest) -> Result<Value> {
         let (job, release) = jobs::prepare(&self.node, &req)?;
         // The tags snapshot usually comes with the record (feed sync); without it the names come from the record's

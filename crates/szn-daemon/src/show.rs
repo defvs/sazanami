@@ -146,6 +146,12 @@ pub fn record_json(
 ) -> Result<Value> {
     let (c, _) = corrections(node, id, r, t)?;
     let mut v = views::release_json(r);
+    if let Some(files) = v["files"].as_array_mut() {
+        for (f, rf) in files.iter_mut().zip(&r.files) {
+            f["held"] = json!(crate::browse::held(node, &rf.blob));
+        }
+    }
+    v["thumb"] = json!(crate::browse::thumb(node, r));
     v["entry"] = json!(id.to_hex());
     v["ts"] = json!(ts);
     v["author"] = self::author(node, author, t);

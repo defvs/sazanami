@@ -128,7 +128,7 @@ szn identity words <root key file> the 24 recovery words of a root key
 szn device add|revoke|list|entries (add and revoke need the root key file; add shows the device's fingerprint and
                                    asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
-szn ui                             print a one-time login link for the web UI
+szn ui                             print a one-time login link for the web page the daemon serves at /
 szn library add <dir> --share|--no-share | list | remove | scan | status   (add on a library folder sets its sharing)
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
            [--share|--no-share]    share its folder when it is not shared, or not (else asks y/n, or warns)
@@ -400,6 +400,14 @@ scans, log viewer with check results, ranking reasons, suggested corrections, "a
 import review, downloads (progress, cancel), follows and curators, identity (follow link, devices). Short explanations
 of "version", "record", "trusted" and "unknown" where they appear. A first-run view for a user who follows nobody yet:
 their own library and orphan lookups first.
+
+Built into the binary: `szn daemon` serves the page at `/`, plain HTML, CSS and JavaScript from
+`crates/szn-daemon/ui/` with no build step, over the local API plus a few routes for the page (SPEC §10). The import
+review asks the share question, the download dialog offers the choices of `szn get`, and a "Sign as" menu picks the
+identity for actions that sign (`--as`). `crates/szn-daemon/tests/ui.rs` tests the headers, the login and the
+picture and text routes; `tools/uitest/uitest.py` drives the page in a headless Chromium against local nodes seeded
+by `tools/uitest/seed.py` (made-up releases, some with markup and odd Unicode in every peer field), through every
+page and the main actions, and saves screenshots in both themes at desktop and phone widths.
 
 ### Phase E: private groups (right after the MVP)
 

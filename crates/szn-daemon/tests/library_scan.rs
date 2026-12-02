@@ -10,7 +10,7 @@ use std::process::Command;
 
 use common::*;
 use szn_audio::track::TrackLocator;
-use szn_daemon::library::{CandidateKind, LibraryBlobs, LibraryConfig, StoreLocator, Via};
+use szn_daemon::library::{CandidateKind, LibraryBlobs, LibraryConfig, StoreLocator, Via, held};
 use szn_fixtures::{Codec, RipSpec, sample_disc, zip_dir};
 use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
 use szn_model::store::{EntryStore, InsertOutcome};
@@ -208,6 +208,19 @@ fn locator() {
     assert_eq!(all.len(), 3);
     assert!(matches!(&all[2].file, FileRef::ZipMember { .. }), "the deflated member last");
     assert!(all.iter().all(|l| l.frames == r.tracks[1].frames && l.start == 0 && l.format == PcmFormat::CD));
+
+    // Files deleted while their index is kept (as for a folder that is now empty) are left out, and a track whose
+    // files are all gone is not held.
+    std::fs::remove_file(b.join("Rip").join(&r.audio[1])).unwrap();
+    std::fs::remove_file(a.join("deflated.zip")).unwrap();
+    assert_eq!(store.locations(&pcm, false).unwrap().len(), 3, "the index is unchanged");
+    let left = StoreLocator::new(store.clone(), false).locate(&pcm).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].file, FileRef::Path(std::fs::canonicalize(&track).unwrap()));
+    assert!(held(&store, &pcm).unwrap());
+    std::fs::remove_file(&track).unwrap();
+    assert!(StoreLocator::new(store.clone(), false).locate(&pcm).unwrap().is_empty());
+    assert!(!held(&store, &pcm).unwrap());
 }
 
 /// Logs and scans are served by BLAKE3 from a ZIP file and from a plain folder, only from shared folders, and not

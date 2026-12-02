@@ -56,7 +56,7 @@ use szn_model::{EntryId, Error, PcmFormat, PcmId, Result};
 use szn_store::{LibraryRoot, Store};
 
 pub use blobs::LibraryBlobs;
-pub use locate::StoreLocator;
+pub use locate::{StoreLocator, held, on_disk};
 pub use watch::Watcher;
 
 use walk::Scope;

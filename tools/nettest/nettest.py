@@ -571,9 +571,8 @@ class Node:
             self.stop()
             self.wipe()
         h, d, dl = q(self.home), q(self.data), q(self.dl)
-        self.must(f"mkdir -p {h} {d} {dl} {h}/rips {h}/scratch && touch {h}/.nettest-home {d}/.nettest-home\n"
-                  f"[ -f {dl}/nettest-keep.txt ] || echo 'Keeps this library folder from ever being empty "
-                  f"(tools/nettest/README.md).' > {dl}/nettest-keep.txt", 60, "making the folders")
+        self.must(f"mkdir -p {h} {d} {dl} {h}/rips {h}/scratch && touch {h}/.nettest-home {d}/.nettest-home", 60,
+                  "making the folders")
         self.run.upload(self)
         self.load_state()
         rc, out, _ = self.sh(f"ls {d}/identities 2>/dev/null | head -n 1", 60)

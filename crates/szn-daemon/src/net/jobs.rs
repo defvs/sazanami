@@ -377,9 +377,9 @@ fn same_file(path: &Path, hash: &BlobHash) -> bool {
     std::io::copy(&mut f, &mut h).is_ok() && *h.finalize().as_bytes() == hash.0
 }
 
-/// Works out what `get` fetches for a prepared job (see [`prepare`]): the chosen tracks the library does not hold,
-/// and the files the node does not hold (extras not already at the destination with the same bytes, the tags
-/// snapshot, pictures to embed). The paths are checked here, before anything starts.
+/// Works out what `get` fetches for a prepared job (see [`prepare`]): the chosen tracks the library does not hold in a
+/// file still on disk, and the files the node does not hold (extras not already at the destination with the same
+/// bytes, the tags snapshot, pictures to embed). The paths are checked here, before anything starts.
 pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnapshot>) -> Result<Plan> {
     let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
     let opts = options(node, &job, &record, release)?;
@@ -406,7 +406,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         for id in &f.tracks {
             if seen.insert(*id) {
                 n_tracks += 1;
-                if !node.store.in_library(id)? {
+                if !crate::library::held(&node.store, id)? {
                     let t = tracks_by_id[id];
                     tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
                 }

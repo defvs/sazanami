@@ -22,7 +22,7 @@ struct ZipInfo {
 
 /// Finds library tracks by `pcm_id` in the index, best first: FLAC files and stored FLAC members of ZIP files
 /// (seekable: a piece is decoded from the nearest frame), then other plain files and stored members, then deflated
-/// members (unpacked from their start).
+/// members (unpacked from their start). Files no longer on disk are left out ([`on_disk`]).
 pub struct StoreLocator {
     store: Arc<Store>,
     shared_only: bool,
@@ -79,12 +79,28 @@ impl StoreLocator {
     }
 }
 
+/// Whether an indexed file (the ZIP for a member) may still be on disk: anything but "not found". The index outlives
+/// files deleted from a folder that is now empty, or on a drive that is not mounted (the scan keeps it then).
+pub fn on_disk(file: &FileRef) -> bool {
+    let path = match file {
+        FileRef::Path(p) => p,
+        FileRef::ZipMember { zip, .. } => zip,
+    };
+    !matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether the library holds a track in a file that is still there.
+pub fn held(store: &Store, pcm_id: &PcmId) -> Result<bool> {
+    Ok(store.locations(pcm_id, false)?.iter().any(|(file, _)| on_disk(file)))
+}
+
 impl TrackLocator for StoreLocator {
     fn locate(&self, pcm_id: &PcmId) -> Result<Vec<TrackLocation>> {
         let mut found: Vec<(u8, TrackLocation)> = self
             .store
             .locations(pcm_id, self.shared_only)?
             .into_iter()
+            .filter(|(file, _)| on_disk(file))
             .map(|(file, t)| {
                 let rank = self.rank(&file);
                 (rank, TrackLocation { file, start: t.start, frames: t.frames, format: t.format })

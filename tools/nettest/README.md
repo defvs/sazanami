@@ -100,9 +100,6 @@ Order: 18, 19, 20, 24, 21, 22, 23, 25, 26, 27, 28. A check whose nodes are missi
 Options for the checks: `--both-ways`, `--toc-pair`, `--resume-pair`, `--upnp-node`, `--upnp-peer`, `--throughput`,
 `--throughput-mb`, `--reach-timeout`, `--sync-timeout`, `--dl-timeout` (see `--help`).
 
-Each node's download folder holds `nettest-keep.txt`: szn keeps a library folder's index when the folder is
-empty, so a deleted download would still look present, and fetching it again would fail.
-
 ## igd.py
 
 `python3 -I tools/nettest/igd.py list` lists the UPnP gateways on the LAN and their port mappings (read only).

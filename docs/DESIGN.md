@@ -132,8 +132,10 @@ the files are as downloaded), and corroboration by trusted buyers.
 - **Several identities on one node** (a person and a group they run, say): the node holds a device key for each, in
   the same data folder and on the same ports. Commands that sign take `--as <identity>` (its key, the start of its
   fingerprint, or its profile name). The identity `szn init` set up is the main one: browsing, search, ranking and
-  downloads use its follows. The node announces every identity's feed, which shows they share a node; accepted. One
-  identity can still run on several nodes.
+  downloads use its follows. Every identity of the node counts as followed, like the main one, even before it can
+  sign or after its device key is revoked: on the founder's and the admins' nodes, the group's records, trust lists
+  and notes count without a follow. The node announces every identity's feed, which shows they share a node;
+  accepted. One identity can still run on several nodes.
 - **Joining an identity without its root key** (group admins): the founder keeps the group's root key. An admin's
   node joins with the group's `szn1…` key (`szn identity join`), makes a new device key for it and prints it with its
   fingerprint; the founder's `szn device add` shows the same fingerprint before adding it, and the two compare it
@@ -154,8 +156,9 @@ the files are as downloaded), and corroboration by trusted buyers.
   its trust lists and notes.
 - Curator entries: `trust`, `untrust`, `block`, `unblock`, and notes: `preferred`, `bad_rip`, `metadata`
   (corrections), `same_release`, `comment`.
-- **Trusted set** = keys I follow + keys trusted by keys I follow (one level), minus blocked keys. A block from a
-  followed curator wins over another curator's trust; my own direct follow wins over any curator's block.
+- **Trusted set** = keys I follow + keys trusted by keys I follow (one level), minus blocked keys. My own identities
+  (every one my node holds) count as keys I follow. A block from a followed curator wins over another curator's
+  trust; my own direct follow wins over any curator's block.
 - The user orders the keys they follow; when two disagree (metadata corrections, preferred versions), the higher one
   wins. Ranking notes and corrections count only from followed keys; `same_release` notes from any trusted key link
   albums.

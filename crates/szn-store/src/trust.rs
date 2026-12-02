@@ -1,7 +1,8 @@
 //! Trust computation (SPEC §6): follows in priority order, the trusted and blocked sets, and quotas.
 //!
-//! The user's own identity counts as followed, first in priority: their own `trust` and `block` entries apply, their
-//! notes win over every followed key's, and their own records are trusted.
+//! Every identity the node holds counts as followed, first in priority (the main one, then the others in the order
+//! added): their `trust` and `block` entries apply, their notes win over every other followed key's, and their records
+//! are trusted. Only the main identity's follow list adds more followed keys.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,9 +15,9 @@ use crate::{Db, Store, b32, get_meta};
 /// How the user's node treats an author.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AuthorClass {
-    /// The user.
+    /// The user's main identity.
     Own,
-    /// A key the user follows.
+    /// A key the user follows, or another identity of the node.
     Followed,
     /// Trusted by a followed key, not followed.
     Trusted,
@@ -31,10 +32,11 @@ pub enum AuthorClass {
 pub struct TrustSets {
     /// The user's main identity, when set.
     pub own: Option<PublicKey>,
-    /// Every identity this node holds a device key for, the main one first. Their feeds are replicated without a
-    /// quota, announced and never pruned; trust, ranking and search still follow the main identity's follows only.
+    /// Every identity this node holds a device key for, the main one first, whether it can sign or not. They all count
+    /// as followed; their feeds are replicated without a quota, announced and never pruned.
     pub local: Vec<PublicKey>,
-    /// Followed keys in priority order, the user's own identity first.
+    /// Followed keys in priority order: the node's identities first (`local`), then the keys the main identity
+    /// follows.
     pub followed: Vec<PublicKey>,
     /// `followed` ∪ keys with an active `trust` from a followed key, minus `blocked`.
     pub trusted: HashSet<PublicKey>,
@@ -72,7 +74,7 @@ impl TrustSets {
         self.trusted.contains(key)
     }
 
-    /// The position of a followed key in the priority order (0 is the user).
+    /// The position of a followed key in the priority order (0 is the main identity).
     pub fn priority(&self, key: &PublicKey) -> Option<usize> {
         self.followed.iter().position(|k| k == key)
     }
@@ -144,10 +146,11 @@ pub(crate) fn local(conn: &Connection) -> Result<Vec<PublicKey>> {
     Ok(out)
 }
 
-/// The trust sets from the follows and the active `trust` and `block` entries.
+/// The trust sets from the node's identities, the follows and the active `trust` and `block` entries.
 pub(crate) fn sets(conn: &Connection) -> Result<TrustSets> {
     let own = own(conn)?;
-    let mut followed: Vec<PublicKey> = own.into_iter().collect();
+    let local = local(conn)?;
+    let mut followed = local.clone();
     for k in follows(conn)? {
         if !followed.contains(&k) {
             followed.push(k);
@@ -171,7 +174,7 @@ pub(crate) fn sets(conn: &Connection) -> Result<TrustSets> {
     let blocked: HashSet<PublicKey> = blocked_by.keys().copied().collect();
     trusted_by.retain(|k, _| !blocked.contains(k));
     let trusted = followed_set.iter().chain(trusted_by.keys()).copied().collect();
-    Ok(TrustSets { own, local: local(conn)?, followed, trusted, blocked, trusted_by, blocked_by })
+    Ok(TrustSets { own, local, followed, trusted, blocked, trusted_by, blocked_by })
 }
 
 /// A replicated author's quota (SPEC §6).
@@ -256,7 +259,8 @@ fn quota_use(conn: &Connection, author: &PublicKey, class: AuthorClass, local: b
 }
 
 impl Store {
-    /// The followed keys in priority order (the user's own identity is not listed; it always comes first).
+    /// The keys the main identity follows, in priority order (the node's identities are not listed; they always come
+    /// first).
     pub fn follows(&self) -> Result<Vec<PublicKey>> {
         follows(&self.lock().conn)
     }
@@ -297,20 +301,14 @@ impl Store {
         sets(&g.conn)
     }
 
-    /// The replicated authors (the user, followed keys in priority order, other trusted keys by key, then this
-    /// node's other identities) with what they use of their quotas.
+    /// The replicated authors (followed keys in priority order, the node's identities first, then other trusted keys
+    /// by key) with what they use of their quotas.
     pub fn replicated(&self) -> Result<Vec<QuotaUse>> {
         let g = self.fresh()?;
         let t = sets(&g.conn)?;
         let mut others: Vec<PublicKey> = t.trusted.iter().filter(|k| !t.followed.contains(k)).copied().collect();
         others.sort();
-        let local = t.local.iter().filter(|k| !t.trusted.contains(k));
-        t.followed
-            .iter()
-            .chain(&others)
-            .chain(local)
-            .map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k)))
-            .collect()
+        t.followed.iter().chain(&others).map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k))).collect()
     }
 
     /// The authors to sync now: the replicated authors that are not at or over a quota.

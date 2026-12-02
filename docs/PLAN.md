@@ -366,8 +366,8 @@ The command names above are settled by this phase.
   with the root key, and a lost node key is made again.
 - **Several identities per node.** One node holds a device key for each of its identities, in the same data folder
   and on the same ports. Commands that sign take `--as <identity>`. Browsing, search, ranking and downloads use the
-  main identity's follows. The node announces every identity's feed, which shows they share a node (accepted). One
-  identity can still run on several nodes.
+  main identity's follows, and every identity of the node counts as followed. The node announces every identity's
+  feed, which shows they share a node (accepted). One identity can still run on several nodes.
 - **Joining an identity without its root key** (group admins):
   1. The founder creates the group identity and keeps its root key private.
   2. An admin's node joins with the group's `szn1…` key. It makes a new device key for it and prints the public
@@ -439,7 +439,8 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
     at a terminal, or read from standard input for a group's key); an encrypted root key file shows the same words;
     a wrong word is refused.
 14. **Two identities on one node**: a node publishes a release as its main identity and one as a group (`--as`); a
-    follower of both sees each under its own author.
+    follower of both sees each under its own author; the node itself counts the group as followed (a release only the
+    group signed shows its record followed, with one trusted author).
 15. **Joining a group**: an admin's node joins the group without its root key and refuses to sign as it; the
     founder's `szn device add` shows the fingerprint the admin's node printed; after its next sync the admin's node
     publishes as the group and a follower of the group sees it.

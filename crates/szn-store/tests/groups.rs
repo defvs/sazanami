@@ -266,6 +266,47 @@ fn ranking_order_and_reasons() {
     assert_eq!(order(&w.group(v1_me))[1..3], [v[3], v[2]], "both verified, one author each: the log score decides");
 }
 
+/// Another identity of the node counts as followed in groups and ranking (SPEC §6, §7), right after the main one:
+/// its records are trusted authors, its `same_release` notes join groups, and its notes apply over every followed
+/// key's but the main identity's.
+#[test]
+fn other_identity_of_the_node() {
+    let w = World::new();
+    let group = ident(54);
+    w.s.add(&group.device_entry(T0));
+    w.s.add_identity(&group.key()).unwrap();
+    let r = |n: u8| cd(&format!("V{n}"), &[n * 2 + 10, n * 2 + 11], LBAS);
+    let v: Vec<VersionId> = (0..3).map(|n| ver(&r(n))).collect();
+    let v0 = w.rec(&group, r(0));
+    let _v1 = w.rec(&w.f1, r(1));
+    let _v2 = w.rec(&w.f1, r(2));
+    let g = w.group(v0);
+    assert_eq!(g.members.iter().find(|m| m.entry == v0).unwrap().class, AuthorClass::Followed);
+    assert!(!g.members.iter().any(|m| m.attached));
+    let reasons = |g: &Group, n: usize| g.ranking.iter().find(|x| x.version == v[n]).unwrap().reasons.clone();
+    assert_eq!(reasons(&g, 0), [RankReason::TrustedAuthors(1)]);
+
+    // A `same_release` note by the group joins another album.
+    let other = w.rec(&w.t, digital("Album web", &[40, 41]));
+    let sr = w.note(&group, NoteTarget::Version(v[0]), NoteKind::SameRelease, Some(NoteTarget::Entry(other)));
+    let g = w.group(v0);
+    assert!(members(&g).contains(&other));
+    assert!(g.edges.iter().any(|e| e.reason == EdgeReason::SameRelease { note: sr, by: group.key() }));
+
+    // The group's notes beat f1's, the main identity's beat the group's.
+    w.note(&w.f1, NoteTarget::Version(v[1]), NoteKind::Preferred, None);
+    let bad = w.note(&group, NoteTarget::Version(v[1]), NoteKind::BadRip, None);
+    let pref = w.note(&group, NoteTarget::Version(v[2]), NoteKind::Preferred, None);
+    let g = w.group(v0);
+    assert_eq!(g.ranking[0].version, v[2]);
+    assert_eq!(reasons(&g, 2)[0], RankReason::Preferred { by: group.key(), note: pref });
+    assert_eq!(g.ranking.last().unwrap().version, v[1]);
+    assert_eq!(reasons(&g, 1)[0], RankReason::BadRip { by: group.key(), note: bad });
+    let mine = w.note(&w.me, NoteTarget::Version(v[1]), NoteKind::Preferred, None);
+    let g = w.group(v0);
+    assert_eq!(reasons(&g, 1)[0], RankReason::Preferred { by: w.me.key(), note: mine });
+}
+
 #[test]
 fn note_decisions_and_views() {
     let w = World::new();

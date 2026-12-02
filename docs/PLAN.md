@@ -385,8 +385,13 @@ The command names above are settled by this phase.
 
 ### Phase C: real network
 
-1. VM and the owner's desktop on the LAN.
-2. Over the internet, through a publicly reachable node.
+1. VM and the owner's desktop on the LAN: mDNS discovery with no bootstrap, follow and sync, downloads both ways and
+   a swarm to a third node, resume after a kill, throughput against the link.
+2. Over the internet, through a publicly reachable node (a rented box with a public address, bootstrap and data
+   relay) and a rented box behind NAT: AutoNAT verdicts, relays and hole punching between each home machine and the
+   box behind NAT, DHT lookups of version, TOC and feed keys, follow, sync and downloads both ways with synthetic
+   rips only, the path of each transfer, a path that breaks during a download, and UPnP on the owner's router.
+3. `tools/nettest/` runs checks 18 to 28 below on any set of machines (ssh or local) from a hosts file.
 
 ### Phase D: UI (after the owner confirms Phase C)
 
@@ -448,7 +453,26 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 17. **Import from a folder that is not shared**: without a terminal `szn import` warns and does not share; `--share`
     shares; at a terminal `y` shares, `n` and Enter do not; `--no-share` does not ask.
 
+18. **Bootstrap**: a new node given only the public node's address connects to it and fills its routing table.
+19. **Reachability**: the public node, and a home machine whose UPnP mapping peers on the internet can dial, are
+    public; a node behind NAT, and a home machine whose firewall drops what the router forwards, are private (the
+    mapping is withdrawn); peers on the same LAN never confirm a public address.
+20. **Relay**: a private node holds a reservation on a public node and its circuit address goes out with identify.
+21. **Feeds over the DHT**: nodes that follow each other (and nothing else connects them) find each other's feeds
+    through the DHT and sync.
+22. **Paths**: two NATed nodes on different sites connect through a relay, then directly by hole punching; no
+    connection across sites uses a private address.
+23. **Downloads over the internet**: downloads complete both ways between a home machine and the node behind NAT,
+    direct, hole punched, and relayed only (hole punching off, through a data relay), each with its path and speed.
+24. **TOC lookup**: `szn whois` on a copy of a release finds the record of a node it does not follow.
+25. **Resume**: a download survives a kill of the downloader, a stopped source, and a direct path that breaks (it
+    moves to a relay).
+26. **LAN**: nodes on two machines of one LAN find each other by mDNS with no bootstrap, sync and download both ways,
+    and a third downloads from both at once.
+27. **UPnP**: a node maps its port on the router, a node on the internet connects to the mapped address, and the
+    mapping is gone once the daemon stops.
+28. **Throughput**: downloads against a plain TCP transfer on the same path.
+
 ## Open questions for the owner (not blocking Phase A)
 
-- Publicly reachable node for Phase C: a small VPS, or a port forward to the VM.
 - Licence for the repository.

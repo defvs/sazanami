@@ -103,7 +103,17 @@ class App:
             self.wait(f"{route}: {ready}", ready, timeout)
         self.idle(timeout)
 
+    def frame(self, timeout=5):
+        """Waits until the window has rendered a frame from now (layouts polished)."""
+        n = self.cmd({"cmd": "frame"})
+        end = time.time() + timeout
+        while self.cmd({"cmd": "frames"}) <= n:
+            if time.time() > end:
+                raise Fail("no frame rendered")
+            time.sleep(0.005)
+
     def click(self, name=None, text=None, index=0):
+        self.frame()
         c = {"cmd": "click", "index": index}
         if name:
             c["name"] = name

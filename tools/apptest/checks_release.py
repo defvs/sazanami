@@ -43,6 +43,7 @@ def texts_in(app, name):
 
 def click_in(app, outer, match_js, inner):
     """Clicks the `inner` item inside the shown `outer` item for which `match_js` (with `x` the outer item) holds."""
+    app.frame()
     ok = app.js(f"""
         const x = d.findAll({js_str(outer)}).find((x) => {match_js});
         if (!x) return false;

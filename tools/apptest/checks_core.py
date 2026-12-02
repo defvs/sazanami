@@ -34,6 +34,7 @@ def titles(app, grid):
 
 def click_in(app, outer_name, match_js, inner_name):
     """Clicks the `inner_name` item inside the `outer_name` item for which `match_js` (with `x` the outer item) is true."""
+    app.frame()
     ok = app.js(f"""
         const x = d.findAll({js_str(outer_name)}).find((x) => {match_js});
         if (!x) return false;

@@ -12,6 +12,14 @@ Item {
 
     TestEvent { id: ev }
 
+    // Frames rendered so far: a click waits for one more, so that layouts have been polished and an item that has
+    // just appeared is where it will be drawn (before that, items of a row can still sit at x = 0, one over another).
+    property int frames: 0
+    Connections {
+        target: d.win
+        function onFrameSwapped() { d.frames++; }
+    }
+
     // The window's top item (above the content and the popups' overlay).
     function root() {
         let r = win.contentItem;
@@ -83,6 +91,11 @@ Item {
         switch (c.cmd) {
         case "eval":
             return new Function("d", "App", "Theme", "Backend", c.js)(d, App, Theme, Backend);
+        case "frame":
+            win.update();
+            return frames;
+        case "frames":
+            return frames;
         case "click": {
             const it = c.name ? find(c.name, c.index) : byText(c.text, c.index);
             if (!it) throw new Error("not shown: " + (c.name || c.text));

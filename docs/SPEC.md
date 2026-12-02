@@ -608,12 +608,12 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
   partial files.
 - A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
-  `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States:
-  `running` (fetching; tracks and files already in the library are not fetched), `rebuilding` (everything is here;
-  writing), then `done` (with the output path, the files written, those left as they were, what is missing and
-  notes), `failed` (with the error) or `cancelled`. A restarted daemon picks up `running` jobs where they were and
-  starts `rebuilding` ones again. When the rebuild is done, the folders written to (or the ZIP) are scanned into the
-  library and the download's pieces are deleted.
+  `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States: `running`
+  (fetching; tracks and files already in the library, in files still on disk, are not fetched), `rebuilding`
+  (everything is here; writing), then `done` (with the output path, the files written, those left as they were, what
+  is missing and notes), `failed` (with the error) or `cancelled`. A restarted daemon picks up `running` jobs where
+  they were and starts `rebuilding` ones again. When the rebuild is done, the folders written to (or the ZIP) are
+  scanned into the library and the download's pieces are deleted.
 - The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
   fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
   fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the

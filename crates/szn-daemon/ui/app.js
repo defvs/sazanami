@@ -1168,8 +1168,9 @@
     };
     add(page, h('section', null, h('h2', null, 'Followed'), f.following.length ? h('ul', { class: 'plain' }, f.following.map((a, i) => h('li', { class: 'item' },
       h('div', { class: 'body' },
-        h('div', null, authorEl(a), a.over_quota ? [' ', h('span', { class: 'badge blocked' }, 'over quota')] : null),
+        h('div', null, authorEl(a)),
         h('div', { class: 'small muted mono' }, a.fp),
+        quotaWarning(a),
         a.trusts && a.trusts.length ? h('div', { class: 'small' }, 'Trusts ', keyList(a.trusts)) : null,
         a.blocks && a.blocks.length ? h('div', { class: 'small' }, 'Blocks ', keyList(a.blocks)) : null),
       h('div', { class: 'acts' },
@@ -1185,7 +1186,7 @@
 
     if (f.trusted.length) {
       add(page, h('section', null, h('h2', null, term('trusted', 'Trusted')), h('ul', { class: 'plain' }, f.trusted.map((a) => h('li', null,
-        authorEl(a, false), a.by && a.by.length ? h('span', { class: 'small muted' }, ' · by ', keyList(a.by)) : null)))));
+        authorEl(a, false), a.by && a.by.length ? h('span', { class: 'small muted' }, ' · by ', keyList(a.by)) : null, quotaWarning(a))))));
     }
     if (f.blocked.length) {
       add(page, h('section', null, h('h2', null, 'Blocked'), h('ul', { class: 'plain' }, f.blocked.map((a) => h('li', null,
@@ -1210,6 +1211,28 @@
         h('button', { type: 'button', onclick: reg('trust') }, signing('Trust')),
         h('button', { type: 'button', class: 'danger', onclick: reg('block') }, signing('Block')))));
     return page;
+  }
+
+  // What a followed or trusted key uses of its quota, on the measure closest to the limit: 812 MB of 1 GB.
+  function quotaText(q) {
+    const n = (x) => Number(x).toLocaleString('en-US');
+    if (q.measure === 'entries') return n(q.used) + ' of ' + n(q.of) + ' entries';
+    if (q.measure === 'per_day') return n(q.used) + ' of ' + n(q.of) + ' entries in one day';
+    return size(q.used).replace('.0 ', ' ') + ' of ' + size(q.of).replace('.0 ', ' ');
+  }
+
+  // The warning of a key near or over its quota, with the button that doubles its limit.
+  function quotaWarning(a) {
+    const q = a.quota;
+    if (!q || q.level === 'ok') return null;
+    const over = q.level === 'over';
+    return h('div', { class: 'row quota' },
+      h('span', { class: 'badge ' + (over ? 'blocking' : 'warning') }, over ? 'over quota' : 'near quota'),
+      h('span', { class: 'small' }, quotaText(q)),
+      h('button', {
+        type: 'button', class: 'small',
+        onclick: (e) => act(e.currentTarget, async () => { await api('/api/limit', { key: a.key, limit: 'double' }); refresh(); }),
+      }, 'Double the limit'));
   }
 
   function keyList(list) {
@@ -1250,6 +1273,7 @@
         ['Blocked by', k.blocked_by.length ? keyList(k.blocked_by) : null],
         ['Trusts', k.trusts.length ? keyList(k.trusts) : null],
         ['Blocks', k.blocks.length ? keyList(k.blocks) : null],
+        ['Quota', quotaWarning(k)],
       ]),
       h('div', { class: 'row' }, follow, trust, block),
       h('h2', null, 'Releases'),

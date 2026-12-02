@@ -39,6 +39,18 @@ pub fn root_signed(type_name: &str) -> bool {
     EntryType::from_name(type_name).is_some_and(EntryType::signed_by_root)
 }
 
+/// The control types (SPEC §6): the entries a node takes from an author over its quota. They say who signs for the
+/// author and what the author trusts, blocks, retracts and is called.
+pub const CONTROL_TYPES: [&str; 8] = ["device", "revoke", "retract", "trust", "untrust", "block", "unblock", "profile"];
+
+/// The key types (`device`, `revoke`): the only entries a node takes from an author at twice its quota (SPEC §6).
+pub const KEY_TYPES: [&str; 2] = ["device", "revoke"];
+
+/// Whether entries of this `type` are control entries (SPEC §6).
+pub fn control(type_name: &str) -> bool {
+    CONTROL_TYPES.contains(&type_name)
+}
+
 /// The `type` text of an entry.
 pub fn type_name(entry: &Entry) -> &str {
     match &entry.body {

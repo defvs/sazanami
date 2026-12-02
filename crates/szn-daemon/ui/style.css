@@ -207,6 +207,8 @@ button.icon { padding: 4px 8px; line-height: 1; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
 .row > input { flex: 1 1 16em; }
+.row.quota { margin-top: 4px; gap: 6px; }
+.facts .row.quota { margin-top: 0; }
 .grow { flex: 1 1 auto; }
 .spacer { flex: 1; }
 

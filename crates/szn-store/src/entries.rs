@@ -825,6 +825,29 @@ impl EntryStore for Store {
         Ok(items)
     }
 
+    fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
+        let g = self.fresh()?;
+        let marks = (0..types.len()).map(|n| format!("?{}", n + 2)).collect::<Vec<_>>().join(", ");
+        let mut st = g
+            .conn
+            .prepare(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND type IN ({marks})"))
+            .db()?;
+        let mut items = Vec::new();
+        for a in authors.iter().collect::<HashSet<_>>() {
+            let args = std::iter::once(rusqlite::types::Value::Blob(a.0.to_vec()))
+                .chain(types.iter().map(|t| rusqlite::types::Value::Text(t.clone())));
+            let rows = st
+                .query_map(rusqlite::params_from_iter(args), |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .db()?;
+            for row in rows {
+                let (ts, id) = row.db()?;
+                items.push(SyncItem { ts: u(ts), id: EntryId(b32(&id)?) });
+            }
+        }
+        items.sort();
+        Ok(items)
+    }
+
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
         let g = self.fresh()?;
         bundle_of(&g.conn, ids.iter().copied())

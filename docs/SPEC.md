@@ -333,15 +333,39 @@ releases supersede one record and are themselves not superseded, all of them are
   follows are stored or published for them. Like the main identity, each of them counts as followed: its `trust`
   and `block` entries apply (one level), its notes count, and its records are trusted.
 - Replicated feeds = `followed` ∪ `trusted` (the node's identities included), with per-author quotas. Quotas count the
-  entries in the reconciliation set (§9) and the small blobs they reference. Over a quota, the node stops syncing that
-  author, keeps what it holds and shows a warning. The node's identities are never pruned from the unknown-author
-  cache.
+  entries in the reconciliation set (§9), the small blobs they reference, and the entries on the busiest UTC day by
+  `ts` among those held. The node's identities are never pruned from the unknown-author cache.
 
-| Author | Entries | Small blobs | New entries per UTC day |
+| Author | Entries | Small blobs | Entries per UTC day |
 |---|---|---|---|
 | the user (every identity the node holds) | no limit | no limit | no limit |
 | followed | 200,000 | 1 GB | 20,000 |
 | trusted, not followed | 20,000 | 100 MB | 2,000 |
+| with a limit `S` set by the user | ⌈S / 5,000⌉ | `S` | ⌈S / 50,000⌉ |
+
+- **Limits set by the user.** The user can set a limit for a followed or trusted author, as a size `S` of small
+  blobs (1 byte to 2^63 − 1; sizes are decimal, 1 GB = 10^9 bytes). The entry and per-day limits scale with it as in
+  the defaults, which the formulas give back for 1 GB and 100 MB. The node keeps it with the author (`store.sqlite`,
+  §10) while the author is followed or trusted, whichever its class; doubling sets twice the limit in force, and
+  `default` removes it. The node's identities have no limit. A new limit applies from the next sync round.
+- **Warnings.** At 80 % of the entry or small-blob limit the author is `near` its quota; at or over any of the three
+  limits it is `over`. The node shows both, with the measure closest to its limit, what is used and the limit
+  (`812 MB of 1 GB`); the per-day limit is shown only when it is the one reached. As the busiest day counts every day
+  held, a per-day limit once reached stays reached until the limit is raised.
+- **Over a quota**, the node keeps what it holds and takes only the author's control entries: `device`, `revoke`,
+  `retract`, `trust`, `untrust`, `block`, `unblock` and `profile`. They say who signs for the author and what it
+  takes back, trusts, blocks and is called: a stolen device key is still revoked, and a retract, trust or block
+  still applies, on every node that replicates the author. `profile` is one of them because it names the author
+  everywhere the node shows it, the warning included, and a thief's renaming must be undone like the rest; it is a
+  register (only the active one counts) with one avatar blob of at most 1 MiB.
+- **Bounded cost.** Control entries are taken while the author holds fewer than twice its entry limit and twice its
+  small-blob limit; past that, only `device` and `revoke`. A node takes at most 1,000 `device` and `revoke`
+  entries of an author with a quota (held or recorded as invalid). Root-signed entries otherwise go in whatever the
+  quota (other entries depend on them).
+- **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
+  past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
+  again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
+  past the room left are not stored or recorded (they read as already known), so they are fetched once they fit.
 
 ## 7. Album groups and ranking (local)
 
@@ -474,10 +498,16 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   - A node fetches only entry IDs it neither holds nor has recorded as invalid. Entries failing the signature or
     encoding checks are never stored, and the peer that sent them is dropped for the session.
   - Each message carries `session: u64` and the authors (at most 1,000 per session). The responder keeps at most 8
-    sessions per peer, each for 60 s after its last message. A message whose authors differ from its session's starts
-    that session over, so an initiator can reuse its session IDs. The responder may answer from a copy of its set up
-    to 10 s old, so an initiator starting a reconciliation takes the session ID it used least recently.
+    sessions per peer, each for 60 s after its last message. A message whose authors (or `types`) differ from its
+    session's starts that session over, so an initiator can reuse its session IDs. The responder may answer from a
+    copy of its set up to 10 s old, so an initiator starting a reconciliation takes the session ID it used least
+    recently.
     `frame_size_limit` = 60,000.
+  - A typed session: a message may also carry `types`, at most 16 entry `type` names of at most 64 bytes each
+    (more is a bad request). The set is then only the authors' entries of those types. Nodes use it for authors over
+    their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an
+    asked-for entry of another type. A responder that does not know the field ignores it and answers with the full
+    set, so a typed session with it ends that way.
   - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
     blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
@@ -555,7 +585,7 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 | File | What |
 |---|---|
-| `store.sqlite` | entries, blobs, library index, follows, trust, notes, the unknown-author cache |
+| `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache |
 | `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (mode 0600) |
 | `api.token` | the API token (mode 0600) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
@@ -816,7 +846,8 @@ The web page (`szn ui`):
 | `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
 | `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
 | `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
-| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `?as=`; `{key}`, `{keys}` | `follow`, `unfollow`, `following [--order]` |
+| `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `?as=`; `{key, limit}`, `{key}`, `{keys}` | `follow [--limit <size>]`, `unfollow`, `following [--order]` |
+| `POST /api/limit` | `{key, limit}` | `limit <key> [<size>\|double\|default]` |
 | `GET /api/profile`, `POST /api/profile` | `?as=`; `{name, about, avatar, as}` | `profile [set] [--as]` |
 | `GET /api/link` | `?as=` | `link [--as]` |
 | `POST /api/trust`, `/untrust`, `/block`, `/unblock` | `{key, text, as}` | `trust`, `untrust`, `block`, `unblock` |
@@ -830,6 +861,22 @@ The web page (`szn ui`):
 | `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (web page) |
 | `POST /api/files/fetch` | `{record, paths}` | (web page) |
 | `POST /api/lookup` | `{pcm_ids}` | (web page) |
+
+Feed quotas (§6):
+- `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
+  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom}`. `level` is `ok`, `near` or `over`;
+  `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`. `entries`,
+  `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
+  `limit_per_day` the quota in force; `default_limit` the class's default in bytes; `custom` whether the user set
+  the limit. It is `null` for the node's identities and for authors the node does not replicate.
+- `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key; `GET
+  /api/key/{key}` gives `quota`. `GET /api/status` and `POST /api/sync` give `quota_warnings`: the authors `near`
+  or `over`, each with its author fields and `quota`.
+- `POST /api/limit` sets the limit of a followed or trusted author: `limit` is a number of bytes, a size text
+  (digits with an optional fraction, then `B`, `K`, `M`, `G`, `T`, with or without a `B`, decimal; or `KiB`, `MiB`,
+  `GiB`, `TiB`; any case), `"double"` (twice the limit in force) or `"default"`. It answers the author's fields with
+  its `quota` and wakes the sync loop. A key that is neither followed nor trusted, one of the node's identities, or
+  a limit of 0 is refused (400). `POST /api/follow` takes the same optional `limit`, checked before it follows.
 
 `GET /api/identities` gives `{identities: [{key, fp, name, main, device, device_fp, state}]}`, the main identity
 first; `state` is `active`, `waiting` (no `device` entry for this node's device key yet) or `revoked`. `POST

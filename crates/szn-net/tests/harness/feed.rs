@@ -69,7 +69,7 @@ async fn feed_sync(net: Net) {
 }
 
 fn reconcile(session: u64, authors: Vec<H32>, msg: Vec<u8>) -> Request {
-    Request::Feed(FeedRequest::Reconcile { session, authors, msg: Bytes(msg) })
+    Request::Feed(FeedRequest::Reconcile { session, authors, msg: Bytes(msg), types: None })
 }
 
 async fn feed_answer(n: &TestNode, to: &TestNode, req: Request) -> FeedResponse {

@@ -1,0 +1,27 @@
+{
+  "_": "Four nodes on one machine (the dev VM), as run while building the harness. On loopback szn's verdict stays unknown (only a global address is public), hence expect unknown. c does not assume it is reachable, so it takes relays on the others. Check 26's LAN instances run in a private network namespace (lan_netns), so their mDNS does not meet real nodes on the LAN.",
+  "defaults": {
+    "bin": "/workspace/sazanami/scratch/c/bin",
+    "home": "/workspace/sazanami/scratch/c/nettest/nodes/{name}",
+    "data": "/home/dev/.cache/sazanami/c/nettest/{name}",
+    "wrap": ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0", "--"],
+    "site": "vm",
+    "expect": "unknown",
+    "config": {"upnp": false, "mdns": false, "assume_reachable": true},
+    "album": {"tracks": 3, "seconds": 60},
+    "lan": 1,
+    "lan_netns": true,
+    "resume_album": {"tracks": 3, "seconds": 60},
+    "resume_rate": 2000000,
+    "resume_pause": 20,
+    "throughput_mb": 200
+  },
+  "nodes": [
+    {"name": "boot", "bootstrap": true, "album": false, "lan": 0,
+     "config": {"p2p_listen": ["/ip4/127.0.0.1/tcp/47101"]}},
+    {"name": "a", "config": {"p2p_listen": ["/ip4/127.0.0.1/tcp/47102"]}},
+    {"name": "b", "config": {"p2p_listen": ["/ip4/127.0.0.1/tcp/47103"]}},
+    {"name": "c", "expect_relay": true,
+     "config": {"p2p_listen": ["/ip4/127.0.0.1/tcp/47104"], "assume_reachable": false}}
+  ]
+}

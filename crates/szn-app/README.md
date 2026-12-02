@@ -1,0 +1,27 @@
+# sazanami: the desktop app
+
+A native app (Qt 6, QML) for the node `szn daemon` runs. It needs Qt 6.5 or later, linked from the system.
+
+## Packages
+
+| | Arch | Debian 13, Ubuntu 25.04 and later |
+|---|---|---|
+| Build | `qt6-base qt6-declarative`, `base-devel` | `qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools qmake6 g++` |
+| Run | `qt6-base qt6-declarative` | `qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtcore` |
+| Wayland (niri, Sway, GNOME, KDE) | `qt6-wayland` | `qt6-wayland` |
+| Tests (`tools/apptest`) | `python-pillow` | `qml6-module-qttest python3-pil` |
+
+Without `qt6-wayland` the app runs through XWayland, if the compositor has it (niri needs `xwayland-satellite`).
+
+## Build and run
+
+```
+cargo build --release -p szn-app -p szn-cli
+target/release/sazanami [--data-dir DIR] [--config FILE]
+```
+
+It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that node is not running it
+offers to start it, with the `szn` beside it or on `PATH`, and stops it on quit. A login link from `szn ui` on
+another machine connects to that node instead.
+
+Qt's environment variables apply: `QT_SCALE_FACTOR`, `QT_QPA_PLATFORM` (`wayland` or `xcb`).

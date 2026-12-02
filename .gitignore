@@ -4,3 +4,5 @@
 *.db
 /scratch/
 __pycache__/
+# Written by cxx-qt-build for the QML language server (local build paths)
+.qmlls.ini

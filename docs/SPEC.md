@@ -590,6 +590,7 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | `api.token` | the API token (mode 0600) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
 | `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
+| `daemon.log` | the output of a daemon the desktop app started (appended) |
 | `downloads.json` | download jobs (below) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
 | `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
@@ -826,6 +827,18 @@ The web page (`szn ui`):
 - The page puts everything that comes from peers (names, titles, file names, logs, cues, playlists, notes, profiles)
   in as text, never as markup; links in notes and profiles stay plain text. It shows pictures only through
   `/api/image`.
+
+The desktop app (`sazanami`):
+- A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
+  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`. With a login link instead (any host), it gets the
+  link itself, without following redirects, and sends the `szn_session` cookie the answer sets; a 401 later means
+  the session is gone (the daemon restarted). Its User-Agent is `sazanami-app`.
+- Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
+  [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
+  `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
+  /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
+- Pictures only through `/api/image`; the app decodes only JPEG and PNG (by their first bytes), refuses pictures over
+  64 MB, over 12000 pixels on a side or over 400 MB decoded, and treats a 415 as no picture.
 
 | Endpoint | Body or query | `szn` |
 |---|---|---|

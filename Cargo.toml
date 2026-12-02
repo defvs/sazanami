@@ -90,6 +90,12 @@ clap = { version = "=4.6.10", features = ["derive", "env"] }
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 
+# The native app (szn-app): Qt 6 from the system, through cxx-qt
+cxx = "=1.0.205"
+cxx-qt = "=0.10.0"
+cxx-qt-lib = { version = "=0.10.0", default-features = false }
+cxx-qt-build = "=0.10.0"
+
 # Tests
 tempfile = "=3.27.0"
 proptest = "=1.12.0"

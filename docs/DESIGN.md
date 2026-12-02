@@ -304,6 +304,16 @@ Default order, with the reasons shown to the user:
   `--as`).
 - Light and dark themes (the system's by default, with a switch); the layout works down to phone widths.
 
+## Desktop app
+
+- `sazanami` is a native desktop app with the web page's pages and actions: Qt 6 with QML and Qt Quick Controls,
+  from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API only
+  and never opens the store, so the two cannot disagree; its requests run off the GUI thread.
+- It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
+  node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
+  only a daemon it started. A `szn ui` login link reaches a node on another machine instead.
+- Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
+
 ## Security
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
@@ -317,6 +327,10 @@ Default order, with the reasons shown to the user:
   hostile. It puts peer data in as text, never as markup; links in notes stay plain text; logs and cues are shown as
   text. Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a strict
   Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
+- The desktop app shows peer data only as plain text: every text element is one of its own components that force
+  Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
+  never opens a URL, loads QML only from its own resources, gets pictures only from `/api/image`, and decodes them
+  in Rust with the JPEG and PNG decoders only and size limits.
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
@@ -369,6 +383,8 @@ Default order, with the reasons shown to the user:
 - **SQLite** (rusqlite, bundled, FTS5 with trigram) for the library, entries and search.
 - **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon (plain HTML, CSS and
   JavaScript, no framework).
+- **Qt 6** (QML, Qt Quick Controls) through **cxx-qt** for the desktop app, linked dynamically against the system's
+  Qt so that it follows the desktop's fonts, scaling and Wayland or X11.
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
 
 ## Prior art

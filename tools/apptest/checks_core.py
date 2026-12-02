@@ -140,23 +140,6 @@ def check_first_run(t):
     return "first run: own release and candidates listed; Look up found erin's Quiet Harbour for the renamed copy"
 
 
-def check_follow(t):
-    """Stand-in until the following page's check exists: bob follows alice and carol through the API."""
-    st = t.st
-    for who in ("alice", "carol"):
-        t.api("/api/follow", {"key": st["nodes"][who]["link"]})
-    t.api("/api/sync", {})
-    harbor = st["records"]["harbor_alice"]
-    deadline = time.time() + 90
-    while time.time() < deadline:
-        if any(r["version"] == harbor["version"] for r in t.api("/api/releases?limit=500")["releases"]):
-            break
-        time.sleep(1)
-    else:
-        raise Fail("alice's records did not arrive")
-    return "followed alice and carol through the API"
-
-
 def check_library(t):
     st, app = t.st, t.app
     app.go("/", "return !!d.find('library-grid');")

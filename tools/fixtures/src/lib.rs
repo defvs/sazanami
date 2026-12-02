@@ -702,6 +702,22 @@ pub fn sample_disc() -> RipSpec {
     spec
 }
 
+/// A larger CD rip for transfer tests: `tracks` noise tracks of about `seconds` each (whole sectors), with its own
+/// artist, album and audio for each `seed`, written by this workspace's FLAC encoder (no external tool) with a cue and
+/// an EAC log. Noise does not compress: about 10 MB per minute.
+pub fn album(seed: u32, tracks: usize, seconds: u64) -> RipSpec {
+    let frames = (seconds * 44100).div_ceil(SECTOR).max(1) * SECTOR;
+    let list = (0..tracks)
+        .map(|i| {
+            let s = seed.wrapping_mul(1000).wrapping_add(i as u32 + 1);
+            TrackSpec::new(&format!("Noise {}", i + 1), frames, Signal::Noise { seed: s })
+        })
+        .collect();
+    let mut spec = RipSpec::cd(&format!("Synthetic Artist {seed}"), &format!("Synthetic Album {seed}"), list);
+    spec.codec = Codec::FlacInternal;
+    spec
+}
+
 /// Named rips covering the generator's options: the sample disc as tracks and as an image with EAC and XLD logs, in
 /// each codec, a disc not in AccurateRip with null samples left out of CRCs, and the 20-bit FLAC and WavPack hybrid
 /// files v1 refuses.

@@ -233,6 +233,16 @@ Default order, with the reasons shown to the user:
   volunteers can turn on a data relay mode with higher limits.
 - Nodes listen on IPv6 as well as IPv4: many Japanese connections reach the internet natively over IPv6 and share
   IPv4 behind the ISP's NAT.
+- A node learns whether it is reachable rather than assuming it: peers on the internet dial back the addresses it is
+  seen at, its UPnP mappings and its configured ones (AutoNAT). Two things on a real home network shape this. A
+  router maps a port by UPnP even when a firewall on the machine drops what it forwards, so a mapping counts only
+  once a peer on the internet reaches it. And a router loops connections to its own public address back into the
+  LAN (hairpin NAT), so a peer on the same LAN would reach a public address the internet cannot: only peers on the
+  internet test public addresses.
+- Measured on a home fibre line with rented boxes in Sweden (public) and Oregon (behind NAT): hole punching between
+  the home NAT and the box's NAT worked in under a second whenever the path was open; a download from Oregon ran at
+  8 to 9 MB/s direct and about 4 MB/s through a data relay in Sweden; a download whose direct path broke moved to the
+  relay and finished. Unreachable nodes take one relay reservation within about 20 s of starting.
 
 ## Transfer
 

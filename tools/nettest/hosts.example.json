@@ -1,0 +1,66 @@
+{
+  "_": "The dev VM and the desktop on one home LAN, a public box (bootstrap and relay) and a box behind NAT. Replace the 192.0.2.x, 198.51.100.x and 203.0.113.x addresses, the ports, the user names and the key file with real ones.",
+  "defaults": {
+    "wrap": ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0", "--"],
+    "config": {"upnp": false},
+    "album": {"tracks": 3, "seconds": 60},
+    "resume_album": {"tracks": 3, "seconds": 60},
+    "resume_rate": 2000000,
+    "toc_album": {"tracks": 1, "seconds": 20},
+    "lan_album": {"tracks": 2, "seconds": 60},
+    "throughput_mb": 200
+  },
+  "nodes": [
+    {
+      "name": "pub",
+      "_": "A rented box with a public address; the host maps its inside port 4001 to 41001 outside.",
+      "ssh": ["ssh", "-p", "41022", "-i", "~/.ssh/id_box", "-o", "StrictHostKeyChecking=accept-new", "root@203.0.113.7"],
+      "wrap": [],
+      "upload": "/workspace/sazanami/scratch/c/bin/box",
+      "bin": "/root/nettest/bin",
+      "home": "/root/nettest/pub",
+      "bootstrap": true,
+      "bootstrap_addrs": ["/ip4/203.0.113.7/tcp/41001"],
+      "expect": "public",
+      "site": "box-pub",
+      "config": {"p2p_listen": ["/ip4/0.0.0.0/tcp/4001"], "p2p_external": ["/ip4/203.0.113.7/tcp/41001"],
+                 "relay_server": true},
+      "tcp": {"listen": "0.0.0.0:4002", "addr": "203.0.113.7:41002"}
+    },
+    {
+      "name": "vm",
+      "ssh": null,
+      "bin": "/workspace/sazanami/scratch/c/bin",
+      "home": "/workspace/sazanami/scratch/c/nettest/nodes/vm",
+      "data": "/home/dev/.cache/sazanami/c/nettest/vm",
+      "expect": "private",
+      "site": "home",
+      "lan": 1,
+      "tcp": {"listen": "0.0.0.0:47199", "addr": "192.0.2.3:47199"}
+    },
+    {
+      "name": "desktop",
+      "ssh": ["ssh", "user@192.0.2.4"],
+      "wrap": ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=6G", "-p", "MemorySwapMax=0",
+               "-p", "CPUQuota=800%", "--", "env", "-u", "WAYLAND_DISPLAY", "-u", "DISPLAY"],
+      "bin": "/workspace/sazanami/scratch/c/bin",
+      "home": "~/sazanami-nettest/desktop",
+      "expect": "private",
+      "site": "home",
+      "lan": 2,
+      "stop_if_exists": "/workspace/sazanami/scratch/milestones/c-desktop-off",
+      "tcp": {"listen": "0.0.0.0:47199", "addr": "192.0.2.4:47199"}
+    },
+    {
+      "name": "nat",
+      "_": "A rented box with no inbound ports: it should hold a relay on pub and hole punch to the others.",
+      "ssh": ["ssh", "-p", "52022", "-i", "~/.ssh/id_box", "-o", "StrictHostKeyChecking=accept-new", "root@198.51.100.20"],
+      "wrap": [],
+      "upload": "/workspace/sazanami/scratch/c/bin/box",
+      "bin": "/root/nettest/bin",
+      "home": "/root/nettest/nat",
+      "expect": "private",
+      "site": "box-nat"
+    }
+  ]
+}

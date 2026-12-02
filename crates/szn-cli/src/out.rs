@@ -129,6 +129,22 @@ pub fn status(v: &Value) {
             if relayed > 0 { format!(" ({relayed} through a relay only)") } else { String::new() },
             n["routing_peers"]
         );
+        let r = &n["reach"];
+        if r.is_object() {
+            let mut parts = vec![format!("{}, DHT {}", s(&r["reachability"]), s(&r["kad_mode"]))];
+            if r["relay_server"] == true {
+                parts.push("relaying for others".into());
+            }
+            let relays = r["relays"].as_array().map_or(0, |l| l.iter().filter(|x| x["reserved"] == true).count());
+            if relays > 0 {
+                parts.push(format!("reachable through {relays} relays"));
+            }
+            parts.push(format!("UPnP {}", s(&r["upnp"])));
+            println!("Reach     {}", parts.join(", "));
+            for a in r["external_addrs"].as_array().into_iter().flatten() {
+                println!("External  {}", s(a));
+            }
+        }
         let a = &n["announce"];
         if a.is_object() {
             println!(
@@ -165,12 +181,18 @@ pub fn peers(v: &Value) {
         println!("No peers connected.");
     }
     for p in list {
-        println!(
-            "{}  {}{}",
-            s(&p["peer"]),
-            p["addrs"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
-            if p["relayed_only"] == true { "  (relayed)" } else { "" }
-        );
+        let addrs = p["addrs"].as_array().cloned().unwrap_or_default();
+        let paths = p["paths"].as_array().cloned().unwrap_or_default();
+        let conns: Vec<String> = addrs
+            .iter()
+            .enumerate()
+            .map(|(i, a)| match paths.get(i).and_then(|k| k.as_str()) {
+                Some("relayed") => format!("{} (relayed)", s(a)),
+                Some("hole_punched") => format!("{} (hole punched)", s(a)),
+                _ => s(a).to_string(),
+            })
+            .collect();
+        println!("{}  {}", s(&p["peer"]), conns.join("  "));
     }
 }
 

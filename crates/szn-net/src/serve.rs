@@ -108,7 +108,7 @@ impl Response {
     }
 
     /// Bytes of payload, for the upload rate.
-    fn payload_len(&self) -> u64 {
+    pub(crate) fn payload_len(&self) -> u64 {
         match self {
             Self::Audio(AudioResponse::Outboard { data, .. })
             | Self::Audio(AudioResponse::PieceBlob { data })

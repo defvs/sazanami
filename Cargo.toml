@@ -67,6 +67,8 @@ libp2p = { version = "=0.57.1", features = [
   "dcutr", "autonat", "upnp", "request-response", "cbor",
 ] }
 negentropy = "=0.5.3"
+# The handler type of behaviours that wrap libp2p ones. Already in the lock through libp2p.
+either = "=1.19.0"
 tokio = "=1.54.1"
 futures = "=0.3.34"
 bytes = "=1.12.2"

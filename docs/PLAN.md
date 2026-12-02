@@ -52,7 +52,12 @@ Later:
 - seek checkpoints for deflated ZIP members;
 - Windows and macOS builds;
 - log signature checks (may slip in if cheap);
-- announcing single orphan tracks, tit-for-tat.
+- announcing single orphan tracks, tit-for-tat;
+- HTTP seeds: a version fetched from a URL of FLAC or WAV files (loose or in a ZIP) on a plain web server or bucket,
+  checked by decoding to the canonical PCM (any file with the same audio works, tags aside), then served to peers.
+  The URL goes in its own signed, replaceable entry, never in the record (links die). Taken only from followed or
+  trusted keys; https only, no private or loopback addresses, size caps; pure-Rust decoders only. Without a peer
+  holding the outboard, a track is checked whole against its `pcm_id` once fetched.
 
 ## Owner's samples
 

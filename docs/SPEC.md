@@ -455,7 +455,9 @@ never. Relay circuits do not go into the Kademlia routing table. Provider record
 count against the IP address of the relay (the per-IP cap above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
-relay.
+relay. Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
+that opens while a relayed or hole-punched connection to it is open, or within 10 s of a hole punch with it or of the
+close of a relayed connection to it, counts as hole punched.
 
 ## 9. Peer protocols
 

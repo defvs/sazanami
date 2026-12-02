@@ -131,6 +131,27 @@ impl PathKind {
     }
 }
 
+/// How long after a hole punch with a peer, or the close of a relayed connection to it, a direct connection to its
+/// public address still counts as hole punched.
+pub const PUNCH_TWIN_SECS: u64 = 10;
+
+/// The kind of path of a new connection. `relayed`: it goes through a relay; `punched`: hole punching made it;
+/// `through_hole`: a relayed or hole-punched connection to the peer is open; `hole_lately`: a hole punch with the
+/// peer succeeded, or a relayed connection to it closed, in the last [`PUNCH_TWIN_SECS`]. A peer reached through a
+/// relay cannot be dialled from the internet, so a direct connection to its public address that comes then went
+/// through the hole: both ends dial at once, and both dials may succeed (the other end's comes in as a second
+/// connection, or goes out to an address the hole lets through), and the end whose dial won may close the relayed
+/// connection before this end hears of the hole punch. LAN connections stay direct.
+pub fn path_kind(relayed: bool, remote: &Multiaddr, punched: bool, through_hole: bool, hole_lately: bool) -> PathKind {
+    if relayed {
+        PathKind::Relayed
+    } else if punched || ((through_hole || hole_lately) && scope(remote) == Scope::Global) {
+        PathKind::HolePunched
+    } else {
+        PathKind::Direct
+    }
+}
+
 /// What the node knows about its reachability from the internet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -244,5 +265,19 @@ mod tests {
         assert!(!directly_reachable([&circuit]));
         assert_eq!(relay_of(&circuit).unwrap().to_string(), "12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn");
         assert_eq!(relay_of(&wan), None);
+    }
+
+    #[test]
+    fn path_kinds() {
+        let wan = m("/ip4/82.1.2.3/udp/4001/quic-v1");
+        let lan = m("/ip4/192.168.1.4/udp/4001/quic-v1");
+        assert_eq!(path_kind(true, &wan, false, true, true), PathKind::Relayed);
+        assert_eq!(path_kind(false, &wan, true, false, false), PathKind::HolePunched);
+        // The other end's dial of a hole punch, before or after this end's, or after the relayed connection closed.
+        assert_eq!(path_kind(false, &wan, false, true, false), PathKind::HolePunched);
+        assert_eq!(path_kind(false, &wan, false, false, true), PathKind::HolePunched);
+        assert_eq!(path_kind(false, &wan, false, false, false), PathKind::Direct);
+        // A peer found on the LAN while a relayed connection is open.
+        assert_eq!(path_kind(false, &lan, false, true, true), PathKind::Direct);
     }
 }

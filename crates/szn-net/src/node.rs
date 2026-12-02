@@ -634,6 +634,9 @@ struct ReachState {
     relay_listeners: HashMap<ListenerId, RelayListener>,
     relay_cooldown: HashMap<PeerId, Instant>,
     hole_punched: HashSet<ConnectionId>,
+    /// When a hole punch with each peer last succeeded, or a relayed connection to it last closed (the last
+    /// [`reach::PUNCH_TWIN_SECS`]).
+    hole_at: HashMap<PeerId, Instant>,
     hp_ok: u64,
     hp_failed: u64,
     hp_errors: VecDeque<String>,
@@ -660,6 +663,7 @@ impl ReachState {
             relay_listeners: HashMap::new(),
             relay_cooldown: HashMap::new(),
             hole_punched: HashSet::new(),
+            hole_at: HashMap::new(),
             hp_ok: 0,
             hp_failed: 0,
             hp_errors: VecDeque::new(),
@@ -670,6 +674,13 @@ impl ReachState {
             traffic: HashMap::new(),
             listeners: Vec::new(),
         }
+    }
+
+    /// A hole punch with `peer` succeeded, or a relayed connection to it closed.
+    fn hole_seen(&mut self, peer: PeerId) {
+        let window = Duration::from_secs(reach::PUNCH_TWIN_SECS);
+        self.hole_at.retain(|_, t| t.elapsed() < window);
+        self.hole_at.insert(peer, Instant::now());
     }
 }
 
@@ -1070,13 +1081,22 @@ impl Task {
                 }
                 // On the listening end of a circuit the remote address is only `/p2p/<peer>`: the circuit shows in
                 // the local address.
-                let kind = if endpoint.is_relayed() {
-                    PathKind::Relayed
-                } else if self.reach.hole_punched.contains(&connection_id) {
-                    PathKind::HolePunched
-                } else {
-                    PathKind::Direct
-                };
+                let through_hole = self
+                    .conns
+                    .get(&peer_id)
+                    .is_some_and(|c| c.values().any(|c| matches!(c.kind, PathKind::Relayed | PathKind::HolePunched)));
+                let hole_lately = self
+                    .reach
+                    .hole_at
+                    .get(&peer_id)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(reach::PUNCH_TWIN_SECS));
+                let kind = reach::path_kind(
+                    endpoint.is_relayed(),
+                    &addr,
+                    self.reach.hole_punched.contains(&connection_id),
+                    through_hole,
+                    hole_lately,
+                );
                 tracing::debug!(%peer_id, "connected ({}) {addr}", kind.name());
                 self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer });
                 // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
@@ -1094,7 +1114,10 @@ impl Task {
             SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
                 self.reach.hole_punched.remove(&connection_id);
                 if let Some(c) = self.conns.get_mut(&peer_id) {
-                    c.remove(&connection_id);
+                    // The other end may close a relayed connection for a hole-punched one before that reaches here.
+                    if c.remove(&connection_id).is_some_and(|c| c.kind == PathKind::Relayed) {
+                        self.reach.hole_seen(peer_id);
+                    }
                     if c.is_empty() {
                         self.conns.remove(&peer_id);
                         self.reach.relay_peers.remove(&peer_id);
@@ -1256,6 +1279,7 @@ impl Task {
                 tracing::info!(%peer, "hole punch: direct connection");
                 self.reach.hp_ok += 1;
                 self.reach.hole_punched.insert(id);
+                self.reach.hole_seen(peer);
                 if let Some(c) = self.conns.get_mut(&peer).and_then(|c| c.get_mut(&id)) {
                     c.kind = PathKind::HolePunched;
                 }

@@ -440,8 +440,9 @@ reachable nodes:
   relay whose reservation failed or closed is left alone for 2 minutes. It stops once it is public. Its circuit
   addresses go out with identify and in its provider records.
 - DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
-  direct connection to a peer is open, its relayed connections are closed, and a request whose connection closed is
-  sent again once over the other (not `/szn/feed/1` rounds, which have state: the whole sync starts again once).
+  direct connection to a peer opens, its relayed connections are closed (one that comes while a direct one is open
+  stays: the peer could not use the direct one), and a request whose connection closed is sent again once over the
+  other (not `/szn/feed/1` rounds, which have state: the whole sync starts again once).
 - Relays with the default limits (2 minutes, 128 KiB per circuit) carry DHT, identify and feed traffic but not audio;
   a data relay (`data_relay`: 1 hour, 4 GiB per circuit) relays downloads.
 - UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container

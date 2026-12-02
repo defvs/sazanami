@@ -1079,7 +1079,11 @@ impl Task {
                 };
                 tracing::debug!(%peer_id, "connected ({}) {addr}", kind.name());
                 self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer });
-                self.drop_relayed(peer_id);
+                // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
+                // one (a path that broke, which this end has not noticed yet).
+                if kind != PathKind::Relayed {
+                    self.drop_relayed(peer_id);
+                }
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Ok(peer_id));
                 }
@@ -1140,7 +1144,7 @@ impl Task {
         }
     }
 
-    /// Closes the relayed connections to `peer` once a direct one is open: requests go round-robin over a peer's
+    /// Closes the relayed connections to `peer` when a direct one opens: requests go round-robin over a peer's
     /// connections, and a relay is slow and limited.
     fn drop_relayed(&mut self, peer: PeerId) {
         let Some(c) = self.conns.get(&peer) else { return };

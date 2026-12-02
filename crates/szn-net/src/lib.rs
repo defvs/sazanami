@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 pub mod announce;
+mod autonat;
 pub mod download;
 pub mod dstore;
 pub mod feed;

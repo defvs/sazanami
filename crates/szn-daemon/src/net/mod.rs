@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
@@ -573,7 +574,11 @@ impl NetApi for Net {
                 p2p.net_status().await.ok(),
             )
         });
-        let listen: Vec<String> = listen.iter().map(|a| format!("{a}/p2p/{me}")).collect();
+        // A relay circuit listen address already ends with this node's ID.
+        let listen: Vec<String> = listen
+            .iter()
+            .map(|a| if a.iter().last() == Some(Protocol::P2p(me)) { a.to_string() } else { format!("{a}/p2p/{me}") })
+            .collect();
         let ann = p2p.announce_status().map(|a| {
             json!({
                 "kept": a.plan.kept.len(), "dropped": a.plan.dropped.len(), "provided": a.provided.len(),

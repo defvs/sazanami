@@ -29,7 +29,7 @@ use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{
     ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, SwarmEvent, THandler, THandlerInEvent,
-    THandlerOutEvent, ToSwarm, dummy,
+    THandlerOutEvent, ToSwarm,
 };
 use libp2p::{
     Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, dcutr, identify, mdns, noise, ping, relay, tcp,
@@ -84,8 +84,12 @@ const RELAY_RETRY: Duration = Duration::from_secs(120);
 const REACH_TICK: Duration = Duration::from_secs(10);
 /// AutoNAT results and address candidates kept for the status.
 const REACH_HISTORY: usize = 32;
-/// How long a stopping node keeps running its swarm so that UPnP mappings are removed from the router.
-const UPNP_CLEANUP: Duration = Duration::from_secs(3);
+/// How long a stopping node at most keeps running its swarm so that UPnP mappings are removed from the router.
+const UPNP_CLEANUP: Duration = Duration::from_secs(10);
+/// How long it waits for the router once every listener is closed.
+const UPNP_GRACE: Duration = Duration::from_secs(4);
+/// How long a dial (connection, encryption and multiplexing) may take.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -402,64 +406,6 @@ impl NetworkBehaviour for Upnp {
     }
 }
 
-/// Emits address candidates for AutoNAT to test (the configured external addresses).
-#[derive(Default)]
-struct Candidates {
-    queue: VecDeque<Multiaddr>,
-    waker: Option<std::task::Waker>,
-}
-
-impl Candidates {
-    fn push(&mut self, a: Multiaddr) {
-        self.queue.push_back(a);
-        if let Some(w) = self.waker.take() {
-            w.wake();
-        }
-    }
-}
-
-impl NetworkBehaviour for Candidates {
-    type ConnectionHandler = dummy::ConnectionHandler;
-    type ToSwarm = std::convert::Infallible;
-
-    fn handle_established_inbound_connection(
-        &mut self,
-        _: ConnectionId,
-        _: PeerId,
-        _: &CoreAddr,
-        _: &CoreAddr,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(dummy::ConnectionHandler)
-    }
-
-    fn handle_established_outbound_connection(
-        &mut self,
-        _: ConnectionId,
-        _: PeerId,
-        _: &CoreAddr,
-        _: Endpoint,
-        _: PortUse,
-    ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(dummy::ConnectionHandler)
-    }
-
-    fn on_swarm_event(&mut self, _: FromSwarm) {}
-
-    fn on_connection_handler_event(&mut self, _: PeerId, _: ConnectionId, e: THandlerOutEvent<Self>) {
-        match e {}
-    }
-
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        match self.queue.pop_front() {
-            Some(a) => Poll::Ready(ToSwarm::NewExternalAddrCandidate(a)),
-            None => {
-                self.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
-    }
-}
-
 /// What the announcer keeps and drops, and when it last provided each key.
 #[derive(Clone, Debug, Default)]
 pub struct AnnounceStatus {
@@ -510,10 +456,9 @@ struct Behaviour {
     ping: ping::Behaviour,
     mdns: Toggle<mdns::tokio::Behaviour>,
     dcutr: Toggle<dcutr::Behaviour>,
-    autonat_client: autonat::v2::client::Behaviour<StdRng>,
+    autonat_client: crate::autonat::Autonat,
     autonat_server: autonat::v2::server::Behaviour<StdRng>,
     upnp: Toggle<Upnp>,
-    candidates: Candidates,
     kad: kad::Behaviour<ProviderStore>,
     feed: rr::Behaviour<Codec<FeedRequest, FeedResponse>>,
     recs: rr::Behaviour<Codec<RecsRequest, RecsResponse>>,
@@ -632,7 +577,8 @@ struct Task {
     inbound: HashMap<PeerId, usize>,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
-    queries: HashMap<kad::QueryId, mpsc::UnboundedSender<PeerId>>,
+    /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
+    queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
     providing: HashSet<kad::QueryId>,
     provide_queue: VecDeque<DhtKey>,
     announcer: Announcer,
@@ -679,6 +625,8 @@ struct ReachState {
     auto_relay: bool,
     /// Public addresses AutoNAT found unreachable.
     public_failed: HashSet<Multiaddr>,
+    /// External addresses from the `p2p_external` setting: kept even when AutoNAT finds them unreachable.
+    configured: HashSet<Multiaddr>,
     autonat: VecDeque<AutonatTest>,
     candidates: VecDeque<Multiaddr>,
     /// Connected peers offering a relay, with an address to reach them directly.
@@ -705,6 +653,7 @@ impl ReachState {
             relay_server: cfg.relay_server,
             auto_relay: cfg.auto_relay,
             public_failed: HashSet::new(),
+            configured: cfg.external.iter().cloned().collect(),
             autonat: VecDeque::new(),
             candidates: VecDeque::new(),
             relay_peers: HashMap::new(),
@@ -786,22 +735,30 @@ impl Task {
         }
     }
 
-    /// Closes every listener and keeps the swarm running a moment, so that UPnP mappings are removed from the
-    /// router (they would otherwise stay until their lease ends).
+    /// Closes every listener and keeps the swarm running until they are closed and a moment more, so that UPnP
+    /// mappings are removed from the router (they would otherwise stay until their lease ends). Listeners close one
+    /// by one (a QUIC endpoint takes a few seconds), and each closing removes its mapping.
     async fn close_listeners(&mut self) {
         if self.reach.upnp_mapped.is_empty() {
             return;
         }
-        for id in std::mem::take(&mut self.reach.listeners) {
+        let t0 = tokio::time::Instant::now();
+        for id in self.reach.listeners.clone() {
             self.swarm.remove_listener(id);
         }
-        let end = tokio::time::Instant::now() + UPNP_CLEANUP;
+        let mut end = t0 + UPNP_CLEANUP;
+        let mut closed = false;
         loop {
             tokio::select! {
                 ev = self.swarm.select_next_some() => self.on_swarm(ev),
                 _ = tokio::time::sleep_until(end) => break,
             }
+            if !closed && self.reach.listeners.is_empty() {
+                closed = true;
+                end = end.min(tokio::time::Instant::now() + UPNP_GRACE);
+            }
         }
+        tracing::debug!("listeners closed in {:?} (all: {closed})", t0.elapsed());
     }
 
     /// Kademlia mode and relay server from what is known of the node's reachability: a node reachable directly
@@ -984,7 +941,9 @@ impl Task {
             }
             Command::GetProviders { key, reply } => {
                 let id = self.kad().get_providers(key.record_key());
-                self.queries.insert(id, reply);
+                let short: String = key.0[..6].iter().map(|b| format!("{b:02x}")).collect();
+                tracing::debug!("lookup {id:?}: providers of {short}");
+                self.queries.insert(id, (reply, Instant::now(), 0));
             }
             Command::AnnounceNow => self.start_announce(),
             Command::AnnouncePlan(plan) => self.on_plan(plan),
@@ -1109,7 +1068,9 @@ impl Task {
                 if dialer {
                     self.book.lock().unwrap().add(peer_id, addr.clone());
                 }
-                let kind = if is_relayed(&addr) {
+                // On the listening end of a circuit the remote address is only `/p2p/<peer>`: the circuit shows in
+                // the local address.
+                let kind = if endpoint.is_relayed() {
                     PathKind::Relayed
                 } else if self.reach.hole_punched.contains(&connection_id) {
                     PathKind::HolePunched
@@ -1154,6 +1115,7 @@ impl Task {
                 self.swarm.remove_external_address(&address);
             }
             SwarmEvent::ListenerClosed { listener_id, reason, .. } => {
+                tracing::debug!("listener closed: {reason:?}");
                 self.reach.listeners.retain(|l| *l != listener_id);
                 if let Some(l) = self.reach.relay_listeners.remove(&listener_id) {
                     match reason {
@@ -1261,6 +1223,15 @@ impl Task {
                 self.reach.public_failed.insert(e.tested_addr.clone());
             }
         }
+        // An address confirmed without a test (a UPnP mapping) that peers cannot reach, for example because a
+        // firewall on this machine drops what the router forwards, is withdrawn: the node is not reachable there.
+        if !reachable
+            && !self.reach.configured.contains(&e.tested_addr)
+            && self.swarm.external_addresses().any(|a| *a == e.tested_addr)
+        {
+            tracing::info!("AutoNAT: withdrawing {}, which peers cannot reach", e.tested_addr);
+            self.swarm.remove_external_address(&e.tested_addr);
+        }
         push_recent(
             &mut self.reach.autonat,
             AutonatTest {
@@ -1302,7 +1273,8 @@ impl Task {
                 tracing::info!("UPnP: {local_addr} mapped to {external_addr}");
                 self.reach.upnp_state = "mapped";
                 self.reach.upnp_mapped.retain(|(l, _)| *l != local_addr);
-                self.reach.upnp_mapped.push((local_addr, external_addr));
+                self.reach.upnp_mapped.push((local_addr, external_addr.clone()));
+                // The mapping confirms the address; AutoNAT checks that peers really reach it (`crate::autonat`).
             }
             upnp::Event::ExpiredExternalAddr { local_addr, external_addr } => {
                 tracing::info!("UPnP: mapping of {local_addr} to {external_addr} expired");
@@ -1334,6 +1306,7 @@ impl Task {
             }
             BehaviourEvent::Mdns(mdns::Event::Discovered(list)) => {
                 for (p, a) in list {
+                    tracing::debug!("mDNS: {p} at {a}");
                     self.book.lock().unwrap().add(p, a.clone());
                     self.kad().add_address(&p, a);
                 }
@@ -1401,13 +1374,19 @@ impl Task {
                             .extend_addresses_through_behaviour()
                             .build();
                         let _ = self.swarm.dial(opts);
-                        if let Some(tx) = self.queries.get(&id) {
+                        if let Some((tx, t0, n)) = self.queries.get_mut(&id) {
+                            if *n == 0 {
+                                tracing::debug!("lookup {id:?}: first provider after {:?}", t0.elapsed());
+                            }
+                            *n += 1;
                             let _ = tx.send(p);
                         }
                     }
                 }
-                if step.last {
-                    self.queries.remove(&id);
+                if step.last
+                    && let Some((_, t0, n)) = self.queries.remove(&id)
+                {
+                    tracing::debug!("lookup {id:?}: {n} providers in {:?}", t0.elapsed());
                 }
             }
             kad::Event::OutboundQueryProgressed { id, result: QueryResult::StartProviding(r), stats, .. } => {
@@ -1669,13 +1648,9 @@ fn build_swarm(
                 ping: ping::Behaviour::default(),
                 mdns: mdns.into(),
                 dcutr: dcutr_on.then(|| dcutr::Behaviour::new(id)).into(),
-                autonat_client: autonat::v2::client::Behaviour::new(
-                    rand::make_rng::<StdRng>(),
-                    autonat::v2::client::Config::default(),
-                ),
+                autonat_client: crate::autonat::Autonat::new(),
                 autonat_server: autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()),
                 upnp: upnp_on.then(Upnp::default).into(),
-                candidates: Candidates::default(),
                 kad,
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
@@ -1689,6 +1664,9 @@ fn build_swarm(
             c.with_idle_connection_timeout(Duration::from_secs(60))
                 .with_per_connection_event_buffer_size(CONN_EVENT_BUFFER)
         })
+        // Under the 10 s an AutoNAT server gives a request: a dial back to a port a firewall drops then fails in
+        // time to be reported as "not reachable", rather than timing out the request, which the client retries.
+        .with_connection_timeout(DIAL_TIMEOUT)
         .build();
     Ok(swarm)
 }
@@ -1809,10 +1787,9 @@ impl Node {
             }
         }
         // Configured external addresses (a port forwarded by hand, or mapped by a host): confirmed, and tested by
-        // AutoNAT like any candidate so that the status shows whether peers can really reach them.
+        // AutoNAT (`crate::autonat`) so that the status shows whether peers can really reach them.
         for a in &cfg.external {
             swarm.add_external_address(a.clone());
-            swarm.behaviour_mut().candidates.push(a.clone());
         }
         let book = Arc::new(Mutex::new(AddressBook::default()));
         for (p, addrs) in &cached {
@@ -1956,22 +1933,44 @@ impl Node {
     /// Reconciles the feeds of `authors` with a peer and fetches the entries this node lacks (SPEC §9
     /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused.
     pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncError> {
-        let guard = self.inner.sessions.take(peer).await;
-        let req = self.req.clone();
-        let r =
-            feed::sync(self.inner.stores.entries.clone(), self.inner.stores.blobs.clone(), authors, guard.id, |m| {
-                let req = req.clone();
-                async move {
-                    match req.request(peer, Request::Feed(m)).await {
-                        Ok(Response::Feed(r)) => Ok(r),
-                        Ok(_) => Err("answer of another protocol".into()),
-                        Err(e) => Err(e.to_string()),
+        // A round whose connection closed is not sent again (rounds have state), but the whole sync starts again
+        // once, over the peer's other connection: hole punching closes the relayed one a sync often began on.
+        let mut again = true;
+        loop {
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let guard = self.inner.sessions.take(peer).await;
+            let req = self.req.clone();
+            let r = feed::sync(
+                self.inner.stores.entries.clone(),
+                self.inner.stores.blobs.clone(),
+                authors.clone(),
+                guard.id,
+                |m| {
+                    let req = req.clone();
+                    let closed = closed.clone();
+                    async move {
+                        match req.request(peer, Request::Feed(m)).await {
+                            Ok(Response::Feed(r)) => Ok(r),
+                            Ok(_) => Err("answer of another protocol".into()),
+                            Err(e) => {
+                                if e == RequestError::ConnectionClosed {
+                                    closed.store(true, Ordering::Relaxed);
+                                }
+                                Err(e.to_string())
+                            }
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
-        drop(guard);
-        r
+            drop(guard);
+            if again && matches!(r, Err(SyncError::Request(_))) && closed.load(Ordering::Relaxed) {
+                tracing::debug!(%peer, "feed sync: connection closed, starting again");
+                again = false;
+                continue;
+            }
+            return r;
+        }
     }
 
     /// One `Find` page from a peer (SPEC §9 `/szn/recs/1`).

@@ -423,8 +423,14 @@ reachable nodes:
 
 **Reachability**:
 - A node has the addresses peers see it at (identify) tested by AutoNAT v2; an address a peer dialled back is
-  confirmed. UPnP mappings and the `p2p_external` setting confirm addresses too; configured ones are also tested, for
-  the status.
+  confirmed. UPnP mappings and the `p2p_external` setting confirm addresses too and are tested the same way: a mapped
+  address peers cannot reach (a firewall on the machine drops what the router forwards) is withdrawn; a configured one
+  stays, with the failed test in the status.
+- Public addresses are tested only through peers connected over a public address that is not a public IP of the node
+  itself; private and loopback ones only through peers on a private network or this machine; none through relays. A
+  peer behind the same router reaches the router's public address through hairpin NAT whatever the internet can.
+- A dial (connection, encryption, multiplexing) times out after 7 s, under the 10 s an AutoNAT server gives a request,
+  so that an address behind a firewall that drops packets is found unreachable rather than left untested.
 - A node is *public* when a public IP address or a DNS name of it is confirmed, *private* when AutoNAT found a public
   address of it unreachable and none is confirmed, else *unknown*.
 - Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
@@ -435,7 +441,7 @@ reachable nodes:
   addresses go out with identify and in its provider records.
 - DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
   direct connection to a peer is open, its relayed connections are closed, and a request whose connection closed is
-  sent again once over the other (not `/szn/feed/1` rounds, which have state).
+  sent again once over the other (not `/szn/feed/1` rounds, which have state: the whole sync starts again once).
 - Relays with the default limits (2 minutes, 128 KiB per circuit) carry DHT, identify and feed traffic but not audio;
   a data relay (`data_relay`: 1 hour, 4 GiB per circuit) relays downloads.
 - UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container

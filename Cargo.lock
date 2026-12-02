@@ -4954,6 +4954,7 @@ dependencies = [
  "blake3",
  "bytes",
  "ciborium",
+ "either",
  "futures",
  "libp2p",
  "negentropy",

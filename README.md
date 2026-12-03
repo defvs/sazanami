@@ -1,9 +1,30 @@
 # Sazanami
 
-Share your music library peer to peer. Tracks are recognised by their audio, so renamed, moved, retagged or
-re-encoded files still match, and each release keeps its rip log, cue and scans.
+Peer-to-peer music sharing. Sazanami knows a track by its sound, not by its file, so renamed, retagged or converted
+files are still shared.
 
-Not ready for use yet. How it works: [docs/GUIDE.md](docs/GUIDE.md). Design: [docs/DESIGN.md](docs/DESIGN.md).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/overview-dark.svg">
+  <img src="docs/readme/overview-light.svg" width="880" alt="Top: Nao, Kael, Pia and Jun hold the same track as four different files: downloaded, renamed and retagged, converted to WavPack, kept in a ZIP. It is the same sound, so your download takes pieces from all four. Right: you follow Mika and Odile, Mika trusts Sami and Odile trusts Tove. You see the releases all four of them sign, and the one you are downloading is Sami's.">
+</picture>
+
+- File names, folders, tags and formats don't matter: arrange your library as you like, or keep releases in their
+  ZIPs.
+- A download takes pieces from everyone who has the same music, whatever their files look like.
+- A release comes with its rip log, cue, cover and scans, as its ripper published it.
+- You see the releases signed by the people you follow, and by the people they trust.
+- No server, no tracker, no account.
+
+## How it works
+
+1. Add your music folders and choose which ones to share.
+2. Follow people whose rips you rely on: a ripper, a label, a circle of friends.
+3. Search and download. What you download is shared on as it arrives.
+4. Sign what you rip or buy, so the people who follow you see it.
+
+More in [the guide](docs/GUIDE.md). Design: [docs/DESIGN.md](docs/DESIGN.md).
+
+## Get it
 
 Downloads: [releases](https://github.com/defvs/sazanami/releases) from `main`, and a nightly build of `dev`, for
 Linux x86_64 (built on Arch Linux, with the system's Qt 6).

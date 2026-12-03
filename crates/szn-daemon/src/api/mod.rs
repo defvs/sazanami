@@ -2,6 +2,7 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod review;
 pub mod ui;
 
 use std::sync::Arc;
@@ -146,6 +147,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/import/{id}/edit", post(import_edit))
         .route("/api/import/{id}/sign", post(import_sign))
         .route("/api/import/{id}/discard", post(import_discard))
+        .route("/api/import/{id}/tags", get(review::tags).post(review::set_tags))
         .route("/api/whois", post(whois_route))
         .route("/api/search", get(search))
         .route("/api/show/{id}", get(show_route))

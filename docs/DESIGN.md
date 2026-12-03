@@ -111,7 +111,16 @@ the files are as downloaded), and corroboration by trusted buyers.
 - **Import review**: before signing, the importer sees every file of the release, the log and the tags snapshot, with
   anything that looks like a file path, user name, e-mail address or URL highlighted. Logs often hold the ripper's
   Windows paths and cannot be edited without breaking their checksum; store ZIPs may hold buyer-specific files. The
-  user can drop a file before signing.
+  user can drop a file before signing, fix the release's details, and fix the tags of any audio file or set one tag
+  on all of them.
+- **Tag fixes** go into the record's tags snapshot, so everyone who downloads the release gets them. A setting, on by
+  default, writes them into the user's own files too: only the changed tags, through a copy beside the file that is
+  decoded and checked to hold the same audio (same `pcm_id`) before it replaces the original; a ZIP is rewritten
+  with its other members copied as they were. With it off the files are never touched. Either way a store download
+  whose tags were fixed is no longer "as downloaded". A format whose tags cannot be written safely keeps its file and
+  takes the fix in the record only.
+- Editing a published release opens the same review on its folder or ZIP, filled from its record; signing it signs a
+  record superseding the old one. The tracks' audio hashes do not change with tags, so the library keeps one entry.
 - Files are never byte-identical to the original (the audio is re-encoded); the audio, tags, pictures and every
   other file are. Byte-exact rebuilds (re-encoding with the same libFLAC version and settings, checked against the
   original file hash) come later; they would also allow cross-seeding the scene's torrents.

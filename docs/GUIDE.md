@@ -21,7 +21,7 @@ you go by.
 - **Share**: let others download the music in one of your folders.
 - **Follow**: see the releases someone signs, and go by their trusts, blocks and notes.
 - **Trust**: vouch for someone. The people who follow you then see what that person signs too.
-- **Block**: hide someone's records.
+- **Block**: hide someone, even when a person you follow trusts them.
 - **Curator**: anyone people follow. There is no special account: every identity can be one.
 - **Note**: a signed remark on a release: a comment, "preferred version", "bad rip", corrections to its tags, or
   "same release as" another one.
@@ -75,8 +75,9 @@ Signatures from strangers count for nothing in this order, since anyone can make
 **Corrections.** Curators can sign corrections to a release's tags. Downloads keep the tags as they were signed
 unless you choose to apply the corrections.
 
-**Blocking.** Block anyone whose records you don't want to see. A block from someone you follow does the same for
-you, unless you follow the blocked person yourself.
+**Blocking.** A block overrides a trust. If someone you follow trusts a person you don't want, block that person. A
+block from someone you follow overrides the other curators' trusts in the same way, unless you follow the blocked
+person yourself.
 
 **What others can see.** Your profile is public. Peers see your node's IP address and what it downloads and serves,
 as with BitTorrent. Your follows are not published, but your node announces whose records it keeps, so they can be

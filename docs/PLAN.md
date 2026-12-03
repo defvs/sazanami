@@ -36,7 +36,7 @@ In:
   decoding of peer data with panic isolation and size caps, fuzzed parsers.
 - Daemon with a local HTTP API; CLI on top; web UI on top of the same API (last).
 
-Right after the MVP: private groups and friend-to-friend.
+v2: private groups (DESIGN, Privacy and private groups). No friend-to-friend mode.
 
 Later:
 - curator topics; the domain check; the fake-lossless warning; mainline DHT bootstrap (with a daily-rotating key);
@@ -464,7 +464,9 @@ with the share question, start and cancel a download, act as a second identity),
 element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in light and dark
 at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
-### Phase E: private groups (right after the MVP)
+### Phase E: private groups (v2)
+
+As DESIGN, Privacy and private groups, says.
 
 ## Acceptance checks (owner's view)
 

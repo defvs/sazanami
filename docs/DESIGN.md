@@ -345,13 +345,23 @@ Default order, with the reasons shown to the user:
   would decode wrongly without saying so.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
-## Privacy and private groups (right after the MVP)
+## Privacy and private groups (v2)
 
 - The public network is the default. On it, anyone holding the records can derive the DHT keys and list the IPs
   serving a release, as with BitTorrent. Lookups also tell other nodes which tracks a user holds.
-- Next after the MVP: private groups with a group secret, member certificates, hidden DHT keys (`HMAC(secret, id)`),
-  encrypted records, one node key per group, and a friend-to-friend mode. Sharing is per library folder and per
-  group, so a track fetched in a private group is never announced publicly.
+- v2 adds private groups (no friend-to-friend mode):
+  - A group is a secret. An invite carries it; the founder signs a member certificate for each member's key, and
+    group peers talk only to holders of a valid certificate.
+  - The group's records (releases, trusts, notes) are encrypted with a key derived from the secret, the signature
+    inside, so outsiders see neither the content nor the signer.
+  - DHT keys are `HMAC(secret, id)`: without the secret nobody can derive them or tell which release one stands for.
+  - One node key per group, so a member's public node and group nodes cannot be linked by key.
+  - Sharing is per library folder and per group: a folder is shared publicly, with chosen groups, or nowhere. A track
+    fetched in a group lands in a folder shared only with that group, so it is never announced publicly.
+  - Removing a member: the founder revokes the certificate and makes a new secret, sent encrypted to each remaining
+    member. The removed member keeps what they already have.
+  - Limits: members can pass on what they get, members see each other's IPs, and someone watching the DHT can tell
+    that a node takes part in a group, not what it shares.
 - Later: rotating the public node key so announces cannot be linked over time, and lookups that do not reveal the
   exact track.
 

@@ -16,6 +16,7 @@
 
 pub mod analyzer;
 pub mod cd;
+pub mod comments;
 pub mod config;
 pub mod decode;
 pub mod dircache;

@@ -76,6 +76,8 @@ pub struct Config {
     pub entry_cache_bytes: u64,
     /// Ask the AccurateRip database about CD records when checking logs.
     pub accuraterip: bool,
+    /// Write tag fixes made in the import review into the files too (SPEC §12).
+    pub write_tag_fixes: bool,
     /// The ffmpeg and ffprobe programs (TAK, APE, WavPack, TTA).
     pub ffmpeg: PathBuf,
     /// See `ffmpeg`.
@@ -114,6 +116,7 @@ impl Default for Config {
             outboard_cache_bytes: 1 << 30,
             entry_cache_bytes: 256 << 20,
             accuraterip: true,
+            write_tag_fixes: true,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
         }

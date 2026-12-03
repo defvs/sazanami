@@ -1,6 +1,6 @@
 # Builds szn and the desktop app for Linux x86_64, Windows x86_64 and macOS arm64, and uploads them as the artifacts
-# "linux", "windows" and "macos". Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the
-# packages).
+# "linux", "windows" and "macos". The Windows and macOS packages are unpacked and run once (tools/smoke/smoke.py).
+# Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the packages).
 name: build
 on:
   workflow_call:
@@ -93,6 +93,16 @@ jobs:
           if (-not $crt) { throw "no Visual C++ runtime found under $vs" }
           Copy-Item "$($crt.FullName)\*.dll" $dir
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+      - name: Run the package
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "sazanami-$env:VERSION-x86_64-windows"
+          Expand-Archive "dist/$name.zip" "$env:RUNNER_TEMP\unpacked"
+          python -I tools/smoke/smoke.py "$env:RUNNER_TEMP\unpacked\$name" "$env:RUNNER_TEMP\smoke"
+          if ($LASTEXITCODE -ne 0) { throw "the package does not run" }
       - uses: actions/upload-artifact@v7
         with:
           name: windows
@@ -145,10 +155,21 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           # Qt's frameworks, plugins and the QML modules the app imports.
           macdeployqt "$app" -qmldir=crates/szn-app/qml -verbose=1
+          # SQL drivers come with QtQuick.LocalStorage, which the app does not use; some load libraries from
+          # outside the bundle (ODBC, PostgreSQL).
+          rm -rf "$app/Contents/PlugIns/sqldrivers"
           # Not signed with a developer ID: an ad-hoc signature, which Apple silicon needs to run the code at all.
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+      - name: Run the package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name="sazanami-$VERSION-arm64-macos"
+          ditto -x -k "dist/$name.zip" "$RUNNER_TEMP/unpacked"
+          python3 -I tools/smoke/smoke.py "$RUNNER_TEMP/unpacked/$name/Sazanami.app/Contents/MacOS" "$RUNNER_TEMP/smoke"
       - uses: actions/upload-artifact@v7
         with:
           name: macos

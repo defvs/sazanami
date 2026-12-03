@@ -105,13 +105,14 @@ crates/szn-cli        the `szn` binary
 crates/szn-app        the `sazanami` binary: the desktop app (Qt 6 and QML through cxx-qt); README.md lists the
                       packages it needs and how to build and run it on Linux, Windows and macOS
 crates/szn-sys        what differs by operating system (Linux, macOS, Windows): private files, free space, network
-                      file systems, file names as bytes, terminal input and colours
+                      file systems, file names as bytes, terminal input and colours, background programs
 crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); its tests cross-check every vector
                       against third-party crates
 crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
 tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
 tools/apptest         tests of the desktop app (the real app, offscreen)
+tools/smoke           one run of a built package's programs (CI, on Windows and macOS)
 tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
 tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)

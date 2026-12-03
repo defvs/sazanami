@@ -86,7 +86,9 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
         return Ok(json!({ "id": r.id, "path": p, "shared": shared, "scanning": false, "added": false,
                           "changed": changed }));
     }
-    if p.starts_with(&node.paths.data) || node.paths.data.starts_with(&p) {
+    // `p` is canonical: so is the data folder it is compared with.
+    let data = szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
+    if p.starts_with(&data) || data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
     let id = node.library.add_with(&p, shared, scan)?;

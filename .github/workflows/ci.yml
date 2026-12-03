@@ -24,7 +24,9 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install the build tools
-        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative
+        # flac, WavPack and ffmpeg: the tests that make or decode rips with them skip without them.
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative flac wavpack ffmpeg
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:
@@ -39,7 +41,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
   windows:
     runs-on: windows-latest
@@ -54,8 +56,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
+      - name: Install flac, WavPack and ffmpeg
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $t = "$env:RUNNER_TEMP\tools"
+          New-Item -ItemType Directory -Force $t | Out-Null
+          $files = @(
+            @('xiph/flac', '1.5.0', 'flac-1.5.0-win.zip', '53f1500f0d6e7c61379d7fee50d4a9f7f504c650009506d9ba015530d76c0dde'),
+            @('dbry/WavPack', '5.9.0', 'wavpack-5.9.0-x64.zip', 'ad5e94bcde6f4edfc859210d98f144f225805a391c633c68f6dbb15a9e52570e'),
+            @('GyanD/codexffmpeg', '9.1', 'ffmpeg-9.1-essentials_build.7z', '835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c')
+          )
+          foreach ($f in $files) {
+            gh release download $f[1] -R $f[0] -p $f[2] -D $t
+            if ($LASTEXITCODE -ne 0) { throw "downloading $($f[2]) failed" }
+            $sum = (Get-FileHash "$t\$($f[2])" -Algorithm SHA256).Hash.ToLower()
+            if ($sum -ne $f[3]) { throw "$($f[2]): SHA-256 $sum" }
+          }
+          Expand-Archive "$t\flac-1.5.0-win.zip" "$t\flac"
+          Expand-Archive "$t\wavpack-5.9.0-x64.zip" "$t\wavpack"
+          7z x "-o$t" "$t\ffmpeg-9.1-essentials_build.7z" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "unpacking ffmpeg failed" }
+          "$t\flac\flac-1.5.0-win\Win64", "$t\wavpack", "$t\ffmpeg-9.1-essentials_build\bin" | Add-Content $env:GITHUB_PATH
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
   macos:
     runs-on: macos-15
@@ -69,8 +95,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test
+      - name: Install flac, WavPack and ffmpeg
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install flac wavpack ffmpeg
       - name: Tests
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
   package:
     if: github.event_name == 'push' && github.ref != 'refs/heads/dev'

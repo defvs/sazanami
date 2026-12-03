@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 470" role="img" aria-label="You follow Mika and Odile. Mika trusts Ren and Sami, Odile trusts Tove. Each of them signs releases, and you see all of those. Ren trusts Ugo, who is two steps away: Ugo's release is not shown.">
+<style>
+text { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 13px; }
+.small { font-size: 12px; } .ini { font-size: 12px; font-weight: 600; text-anchor: middle; }
+.node { stroke-width: 1.5; } .out { stroke-dasharray: 4 3; }
+.e { fill: none; stroke-width: 1.5; } .ef { fill: none; stroke-width: 2; }
+.sig { fill: none; stroke-width: 1.5; stroke-dasharray: 2 3; } .dash { stroke-dasharray: 5 4; }
+.faded { opacity: 0.35; } .rim { fill: none; stroke-width: 1; }
+text { fill: #1f2328; } .muted { fill: #656d76; } .node { fill: #eef1f4; stroke: #8c959f; } .you { fill: #0969da; stroke: #0969da; } .you-t { fill: #ffffff; } .e, .sig { stroke: #57606a; } .ef { stroke: #0969da; } .ah { fill: #57606a; } .ahf { fill: #0969da; } .rim { stroke: #8c959f; }
+@media (prefers-color-scheme: dark) { text { fill: #e6edf3; } .muted { fill: #9198a1; } .node { fill: #262c36; stroke: #6e7681; } .you { fill: #4493f8; stroke: #4493f8; } .you-t { fill: #0d1117; } .e, .sig { stroke: #9198a1; } .ef { stroke: #4493f8; } .ah { fill: #9198a1; } .ahf { fill: #4493f8; } .rim { stroke: #6e7681; } }
+</style>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0,0 L10,5 L0,10 z"/></marker>
+<marker id="af" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="ahf" d="M0,0 L10,5 L0,10 z"/></marker>
+</defs>
+<line class="ef" x1="352.8" y1="63.7" x2="239.5" y2="154.4" marker-end="url(#af)"/>
+<line class="ef" x1="387.2" y1="63.7" x2="500.5" y2="154.4" marker-end="url(#af)"/>
+<line class="e" x1="205.8" y1="186.8" x2="126.1" y2="280.9" marker-end="url(#a)"/>
+<line class="e" x1="231.5" y1="188.7" x2="286.9" y2="278.7" marker-end="url(#a)"/>
+<line class="e" x1="520.0" y1="192.0" x2="520.0" y2="275.0" marker-end="url(#a)"/>
+<g class="faded"><line class="e dash" x1="110.0" y1="322.0" x2="110.0" y2="395.0" marker-end="url(#a)"/></g>
+<text class="small muted" x="458" y="100">follows</text>
+<text class="small muted" x="530" y="240">trusts</text>
+<circle class="node you" cx="370" cy="50" r="22"/><text class="ini you-t" x="370" y="54">You</text>
+<circle class="node" cx="220" cy="170" r="22"/><text class="ini" x="220" y="174">MI</text>
+<text x="190" y="174" text-anchor="end">Mika</text>
+<circle class="node" cx="520" cy="170" r="22"/><text class="ini" x="520" y="174">OD</text>
+<text x="490" y="174" text-anchor="end">Odile</text>
+<circle class="node" cx="110" cy="300" r="22"/><text class="ini" x="110" y="304">RE</text>
+<text x="80" y="304" text-anchor="end">Ren</text>
+<circle class="node" cx="300" cy="300" r="22"/><text class="ini" x="300" y="304">SA</text>
+<text x="270" y="304" text-anchor="end">Sami</text>
+<circle class="node" cx="520" cy="300" r="22"/><text class="ini" x="520" y="304">TO</text>
+<text x="490" y="304" text-anchor="end">Tove</text>
+<g class="faded"><circle class="node out" cx="110" cy="420" r="22"/><text class="ini" x="110" y="424">UG</text><text x="80" y="424" text-anchor="end">Ugo</text></g>
+<line class="sig" x1="244" y1="170" x2="264" y2="170"/><g><rect x="266" y="156" width="28" height="28" fill="#7d65a8"/><circle cx="280.0" cy="170.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="280.0" cy="170.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g><g><rect x="300" y="156" width="28" height="28" fill="#7d65a8"/><circle cx="314.0" cy="170.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="314.0" cy="170.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g>
+<line class="sig" x1="544" y1="170" x2="564" y2="170"/><g><rect x="566" y="156" width="28" height="28" fill="#3f8f7a"/><circle cx="580.0" cy="170.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="580.0" cy="170.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g>
+<line class="sig" x1="134" y1="300" x2="154" y2="300"/><g><rect x="156" y="286" width="28" height="28" fill="#b5654a"/><circle cx="170.0" cy="300.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="170.0" cy="300.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g>
+<line class="sig" x1="324" y1="300" x2="344" y2="300"/><g><rect x="346" y="286" width="28" height="28" fill="#d9932b"/><circle cx="360.0" cy="300.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="360.0" cy="300.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g>
+<line class="sig" x1="544" y1="300" x2="564" y2="300"/><g><rect x="566" y="286" width="28" height="28" fill="#5b7fb8"/><circle cx="580.0" cy="300.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="580.0" cy="300.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g><g><rect x="600" y="286" width="28" height="28" fill="#5b7fb8"/><circle cx="614.0" cy="300.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="614.0" cy="300.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g>
+<g class="faded"><line class="sig" x1="134" y1="420" x2="154" y2="420"/><g><rect x="156" y="406" width="28" height="28" fill="#8c959f"/><circle cx="170.0" cy="420.0" r="8.4" fill="#ffffff" fill-opacity="0.35"/><circle cx="170.0" cy="420.0" r="2.0" fill="#000000" fill-opacity="0.35"/></g></g>
+<text class="small muted" x="543" y="150">signs</text>
+<text class="muted" x="750" y="174" text-anchor="end">Followed</text>
+<text class="muted" x="750" y="304" text-anchor="end">Trusted by them</text>
+<text class="muted" x="750" y="424" text-anchor="end">Not shown</text>
+</svg>

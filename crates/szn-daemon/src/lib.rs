@@ -17,6 +17,7 @@ pub mod library;
 pub mod net;
 pub mod resolve;
 pub mod run;
+pub mod settings;
 pub mod show;
 pub mod state;
 pub mod views;

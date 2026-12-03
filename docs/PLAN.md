@@ -160,6 +160,7 @@ szn note <target> <kind> [--text] [--field K=v] [--other <target>]
 szn retract <entry>
 szn import <dir|zip> --supersedes <entry>
 szn mirror on|off                  serve orphan lookups for every feed held, and announce the mirror key
+szn download-dir [<folder>]        the download folder; with a folder, change it (written to the settings file)
 szn status | peers
 ```
 

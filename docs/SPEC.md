@@ -612,7 +612,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
@@ -867,6 +867,7 @@ The desktop app (`sazanami`):
 | `POST /api/note` | `{target, kind, text, fields, other, as}` | `note` |
 | `POST /api/retract` | `{entry, as}` | `retract` |
 | `POST /api/mirror` | `{on}` | `mirror on\|off` |
+| `POST /api/settings` | `{download_dir}` | `download-dir [<folder>]` |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
 | `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | (web page) |
@@ -890,6 +891,14 @@ Feed quotas (§6):
   `GiB`, `TiB`; any case), `"double"` (twice the limit in force) or `"default"`. It answers the author's fields with
   its `quota` and wakes the sync loop. A key that is neither followed nor trusted, one of the node's identities, or
   a limit of 0 is refused (400). `POST /api/follow` takes the same optional `limit`, checked before it follows.
+
+`POST /api/settings` changes settings while the daemon runs; `download_dir` is the only one so far. The folder (an
+absolute path) is made if missing; it may not hold the data folder or be inside it (`<data dir>/downloads` excepted).
+The key is written to the settings file the daemon was started with (made if missing; the file's other lines are kept
+as they are, and nothing is written unless the file then reads back as the same settings with the new value), and
+the folder is used at once: downloads go there, it becomes a library folder (shared by `download_dir_shared`), and
+the previous download folder stops being a library folder when it holds no files (it stays on disk). It answers
+`{download_dir, download_dir_shared}`; an unknown key is refused (400).
 
 `GET /api/identities` gives `{identities: [{key, fp, name, main, device, device_fp, state}]}`, the main identity
 first; `state` is `active`, `waiting` (no `device` entry for this node's device key yet) or `revoked`. `POST

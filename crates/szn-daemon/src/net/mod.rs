@@ -96,7 +96,9 @@ fn node_config(node: &Node) -> Result<NodeConfig> {
     cfg.announce_tick = Duration::from_secs(c.announce_tick_secs.max(1));
     cfg.upload_slots = c.upload_slots as usize;
     cfg.upload_rate = (c.upload_rate > 0).then_some(c.upload_rate);
-    cfg.download_dir = Some(c.download_dir(&node.paths.data));
+    // The output folder of a download is checked before it starts (`jobs::check_space`), and the download folder can
+    // change while the daemon runs: `szn-net` checks only the data folder.
+    cfg.download_dir = None;
     cfg.resume = true;
     Ok(cfg)
 }

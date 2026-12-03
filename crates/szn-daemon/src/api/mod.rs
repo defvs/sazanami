@@ -177,6 +177,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/note", post(note))
         .route("/api/retract", post(retract))
         .route("/api/mirror", post(mirror))
+        .route("/api/settings", post(settings))
         .route("/api/devices", get(devices))
         .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
@@ -267,7 +268,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "device": node.device_of(&node.identity).map(|d| crate::views::device_text(&d)),
             "identities": node.locals().len(),
             "data_dir": node.paths.data,
-            "download_dir": node.config.download_dir(&node.paths.data),
+            "download_dir": node.download_dir(),
             "download_name": node.config.download_name,
             "download_extras": node.config.download_extras,
             "download_embed_cover": node.config.download_embed_cover,
@@ -832,6 +833,18 @@ async fn mirror(State(app): State<Arc<App>>, Json(b): Json<OnBody>) -> R {
         n.mirror_changed(on);
     }
     Ok(Json(json!({ "mirror": on })))
+}
+
+/// `POST /api/settings`: settings changed while the daemon runs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsBody {
+    download_dir: std::path::PathBuf,
+}
+
+async fn settings(State(app): State<Arc<App>>, Json(b): Json<SettingsBody>) -> R {
+    let node = app.node.clone();
+    Ok(Json(blocking(move || crate::settings::set_download_dir(&node, &b.download_dir)).await?))
 }
 
 async fn devices(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {

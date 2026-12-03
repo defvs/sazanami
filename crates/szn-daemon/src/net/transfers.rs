@@ -117,6 +117,8 @@ impl Net {
         let ds = p2p.download_store();
         let Some(spec) = ds.spec(did)? else { return Ok(Vec::new()) };
         let fetched = matches!(j.state.as_str(), "rebuilding" | "done");
+        // A paused download asks for nothing: pieces it was asking for when paused are missing.
+        let asking = j.state == "running";
         let stats = p2p.download_stats(did);
         let live: HashMap<[u8; 32], &ContentProgress> =
             stats.iter().flat_map(|s| &s.contents).map(|c| (c.id, c)).collect();
@@ -137,7 +139,7 @@ impl Net {
                         let done = c.done.get(k).copied().unwrap_or(whole && c.done[0]);
                         if done {
                             b'H'
-                        } else if c.in_flight.contains(&(k as u32)) {
+                        } else if asking && c.in_flight.contains(&(k as u32)) {
                             b'A'
                         } else {
                             b'M'

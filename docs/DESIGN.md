@@ -268,7 +268,12 @@ Default order, with the reasons shown to the user:
 - Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
   limits and upload slots are settings; requests per peer are capped.
 - Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
-  and can be listed and cancelled.
+  and can be listed, paused (they stay paused across restarts), resumed and cancelled. The node counts what it
+  receives and sends per peer, so the app can show rates, who sends what, and what others fetch from this node.
+- A track can be listened to before it is downloaded: a **preview** fetches it from its start, in order, into the
+  download store, and the node serves it as a WAV file by byte ranges while it arrives (a library track the same
+  way, whatever its format). Previews are small and short-lived: dropped when no one reads them for two minutes,
+  and at start.
 - Each written file is decoded and checked against its `pcm_id` before a download is reported done.
 
 ## Library

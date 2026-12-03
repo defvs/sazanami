@@ -5,6 +5,11 @@ mod import;
 mod keycmd;
 mod out;
 
+/// The static Linux build (musl) allocates with mimalloc: musl's own allocator is slow with many threads.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -18,11 +23,12 @@ use szn_daemon::client::{Client, query};
 #[command(name = "szn", version)]
 struct Cli {
     /// The node's data folder [default: $XDG_DATA_HOME/sazanami; macOS: ~/Library/Application Support/sazanami;
-    /// Windows: %LOCALAPPDATA%\sazanami].
+    /// Windows: %LOCALAPPDATA%\sazanami; with a file named `portable` beside szn: the `data` folder beside it].
     #[arg(long, global = true, env = "SZN_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// The settings file [default: config.toml in --data-dir, else $XDG_CONFIG_HOME/sazanami/config.toml; macOS:
-    /// ~/Library/Application Support/sazanami/config.toml; Windows: %APPDATA%\sazanami\config.toml].
+    /// The settings file [default: config.toml in --data-dir or a portable install's data folder, else
+    /// $XDG_CONFIG_HOME/sazanami/config.toml; macOS: ~/Library/Application Support/sazanami/config.toml; Windows:
+    /// %APPDATA%\sazanami\config.toml].
     #[arg(long, global = true, env = "SZN_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
     /// Print the daemon's answers as JSON.

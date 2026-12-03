@@ -45,7 +45,8 @@ pub fn load_root(path: &Path) -> Result<SecretKey> {
 }
 
 fn default_root_out() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join("sazanami-root.key"))
 }
 
@@ -112,9 +113,10 @@ fn root_out(given: Option<PathBuf>, default: impl FnOnce() -> Result<PathBuf>) -
     }
 }
 
-/// `~/sazanami-<fingerprint>.key`, for identities other than the first.
+/// `~/sazanami-<fingerprint>.key` (a portable install: in its folder), for identities other than the first.
 fn default_identity_out(identity: &szn_model::PublicKey) -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join(format!("sazanami-{}.key", fingerprint(identity, KeyRole::Identity))))
 }
 

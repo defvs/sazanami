@@ -112,7 +112,8 @@ crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
 tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
 tools/apptest         tests of the desktop app (the real app, offscreen)
-tools/smoke           one run of a built package's programs (CI, on Windows and macOS)
+tools/smoke           one run of a built package's programs (CI: the AppImage, the Windows packages, the .dmg)
+packaging             the Linux AppImage and the Windows installer (Inno Setup); built by .github/workflows/build.yml
 tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
 tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)

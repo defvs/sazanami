@@ -42,7 +42,12 @@ jobs:
     needs: [check, build]
     runs-on: ubuntu-latest
     steps:
-      # The three packages: linux, windows and macos.
+      # The release notes list the downloads.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+          sparse-checkout: packaging
+      # The downloads, from the artifacts linux, windows and macos.
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -53,6 +58,8 @@ jobs:
           SHA: ${{ needs.check.outputs.sha }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          ls -l dist
+          { echo "Built from dev at $SHA."; echo; cat packaging/release-notes.md; } > "$RUNNER_TEMP/notes.md"
           gh release delete nightly --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
-          gh release create nightly dist/*.tar.gz dist/*.zip --repo "$GITHUB_REPOSITORY" --prerelease --target "$SHA" \
-            --title "Nightly $VERSION" --notes "Built from dev at $SHA."
+          gh release create nightly dist/* --repo "$GITHUB_REPOSITORY" --prerelease --target "$SHA" \
+            --title "Nightly $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

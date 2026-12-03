@@ -26,9 +26,15 @@ More in [the guide](docs/GUIDE.md). Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Get it
 
-Downloads: [releases](https://github.com/defvs/sazanami/releases) from `main`, and a nightly build of `dev`, for
-Windows (x86_64), macOS (Apple silicon) and Linux (x86_64, built on Arch Linux, with the system's Qt 6). WavPack,
-APE, TAK and TTA files need ffmpeg. The Mac app is not notarised: the first time, allow it in System Settings,
-Privacy & Security. More in [the app's notes](crates/szn-app/README.md).
+From the [releases](https://github.com/defvs/sazanami/releases) (and a nightly build):
+
+- **Windows**: the installer (`…-windows-setup.exe`), or the portable zip, which keeps everything in its folder.
+  Windows SmartScreen warns because it is not signed: More info, Run anyway.
+- **macOS** (Apple silicon): the `.dmg`. macOS blocks it the first time because it is not signed: System Settings,
+  Privacy & Security, Open Anyway.
+- **Linux**: the AppImage, for most distributions.
+- **Command line only**: `szn` for Linux (any distribution) or Windows.
+
+WavPack, APE, TAK and TTA files need ffmpeg. More in [the app's notes](crates/szn-app/README.md).
 
 MIT licence.

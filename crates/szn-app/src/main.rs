@@ -6,6 +6,7 @@
 // The code cxx-qt generates for the bridges is unsafe (FFI); the code written here is not.
 #[allow(unsafe_code)]
 mod backend;
+mod cli_tool;
 mod conn;
 #[allow(unsafe_code)]
 mod images;
@@ -35,7 +36,8 @@ pub fn control_enabled() -> bool {
 const USAGE: &str = "Usage: sazanami [--data-dir DIR] [--config FILE]
 
   --data-dir DIR  the node's data folder [env SZN_DATA_DIR; default: $XDG_DATA_HOME/sazanami; macOS:
-                  ~/Library/Application Support/sazanami; Windows: %LOCALAPPDATA%\\sazanami]
+                  ~/Library/Application Support/sazanami; Windows: %LOCALAPPDATA%\\sazanami; with a file named
+                  `portable` beside the app: the `data` folder beside it]
   --config FILE   the settings file the daemon is started with [env SZN_CONFIG]
 ";
 
@@ -92,7 +94,10 @@ fn main() {
     let _ = CONTROL.set(opts.control);
 
     let mut app = QGuiApplication::new();
-    backend::qobject::setup();
+    // A portable install keeps the app's own settings beside it too.
+    let settings = szn_daemon::config::portable_dir().and_then(|_| szn_daemon::config::default_data_dir());
+    let settings = settings.map(|d| d.join("app")).unwrap_or_default();
+    backend::qobject::setup(&QString::from(&settings.display().to_string()));
     QQuickStyle::set_style(&QString::from("Fusion"));
     let mut engine = QQmlApplicationEngine::new();
     if let Some(engine) = engine.as_mut() {

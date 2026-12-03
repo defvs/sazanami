@@ -55,6 +55,12 @@ ApplicationWindow {
     }
 
     Loader {
+        // macOS: the system's menu bar, for the app menu's "Install Command Line Tool…".
+        active: Qt.platform.os === "osx" || Qt.platform.os === "macos"
+        source: active ? "MacMenu.qml" : ""
+    }
+
+    Loader {
         // Test mode only (--control): commands on stdin.
         active: Backend.control
         source: Backend.control ? "Driver.qml" : ""

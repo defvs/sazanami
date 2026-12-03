@@ -1,13 +1,13 @@
 # sazanami: the desktop app
 
-A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.5 or later: on
-Linux the system's, on Windows and macOS Qt's own packages, shipped inside the downloads.
+A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.5 or later: the
+downloads carry Qt's own build; built from source on Linux, it uses the system's.
 
 ## Run
 
 It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that folder has no node yet, it
-sets one up. When that node is not running it offers to start it, with the `szn` beside it or on `PATH`, and stops it
-on quit. A login link from `szn ui` on another machine connects to that node instead.
+sets one up. When that node is not running it offers to start it, with the `szn` beside it (from an AppImage, a copy
+of it: below) or on `PATH`, and stops it on quit. A login link from `szn ui` on another machine connects to that node instead.
 
 ```
 sazanami [--data-dir DIR] [--config FILE]
@@ -16,21 +16,61 @@ sazanami [--data-dir DIR] [--config FILE]
 WavPack, APE, TAK and TTA files need ffmpeg (`ffmpeg` and `ffprobe` on `PATH`, or the `ffmpeg` and `ffprobe`
 settings); FLAC, WAV, AIFF and ALAC do not.
 
+## Downloads
+
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Download | `sazanami-<version>-x86_64-linux.tar.gz`: `sazanami` and `szn` | `sazanami-<version>-x86_64-windows.zip`: `sazanami.exe`, `szn.exe`, Qt and the Visual C++ runtime | `sazanami-<version>-arm64-macos.zip`: `Sazanami.app`, with `szn` in `Sazanami.app/Contents/MacOS/` |
-| Needs | Qt (below) | nothing | macOS 12 or later on Apple silicon |
+| App | `sazanami-<version>-x86_64.AppImage`: the app, `szn` and Qt | `sazanami-<version>-x86_64-windows-setup.exe` (installer), or `…-windows-portable.zip`: `sazanami.exe`, `szn.exe`, Qt and the Visual C++ runtime | `sazanami-<version>-arm64-macos.dmg`: `Sazanami.app`, with `szn` in `Contents/MacOS/` |
+| `szn` alone | `szn-<version>-x86_64-linux`, static (musl): any distribution | `szn-<version>-x86_64-windows.exe`, the C runtime linked in | in the app (below) |
+| Needs | x86_64 with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and later), X11 or Wayland | Windows 10 or 11, 64-bit | macOS 12 or later on Apple silicon |
 | ffmpeg | the system's package | `winget install Gyan.FFmpeg` | `brew install ffmpeg` (the app finds Homebrew's) |
-| Data folder | `$XDG_DATA_HOME/sazanami` | `%LOCALAPPDATA%\sazanami` | `~/Library/Application Support/sazanami` |
-| Settings (`config.toml`) | `$XDG_CONFIG_HOME/sazanami` | `%APPDATA%\sazanami` | `~/Library/Application Support/sazanami` |
+| Data folder | `$XDG_DATA_HOME/sazanami` | `%LOCALAPPDATA%\sazanami` (portable: `data` beside the app) | `~/Library/Application Support/sazanami` |
+| Settings (`config.toml`) | `$XDG_CONFIG_HOME/sazanami` | `%APPDATA%\sazanami` (portable: `data`) | `~/Library/Application Support/sazanami` |
 
-- Windows: the programs are not signed. SmartScreen may warn about the download (More info, Run anyway), and Windows
-  Firewall asks whether `szn` may use the network the first time the node starts (allow at least private networks).
-  `szn.exe` runs in a terminal; the app starts it without a window.
-- macOS: the app is signed ad hoc, not by a registered developer, so macOS refuses it the first time: open it, then
-  allow it in System Settings, Privacy & Security (Open Anyway), or remove the download's quarantine with
-  `xattr -dr com.apple.quarantine Sazanami.app`. Run `szn` as `Sazanami.app/Contents/MacOS/szn`.
-- Linux: Qt's environment variables apply: `QT_SCALE_FACTOR`, `QT_QPA_PLATFORM` (`wayland` or `xcb`).
+Nothing is signed by a registered developer: Windows SmartScreen warns about the downloads (More info, Run anyway)
+and macOS blocks the app the first time (below).
+
+### Linux: the AppImage
+
+Make it executable (`chmod +x`) and open it. It carries Qt 6.8 with its X11 and Wayland plugins, and was built on
+Ubuntu 22.04 (`packaging/linux/appimage.sh`). Without FUSE (some containers), run it with
+`--appimage-extract-and-run`. Qt's environment variables apply: `QT_SCALE_FACTOR`, `QT_QPA_PLATFORM` (`wayland` or
+`xcb`).
+
+An AppImage is mounted (at `/tmp/.mount_…`) only while its program runs, and the node may outlive the window. So the
+app never starts the `szn` inside the image: before it starts the node it copies that `szn` to `bin/szn` in the data
+folder (only when the bytes differ, so a newer AppImage replaces it) and starts the copy (`outside_image` in
+`src/conn.rs`; SPEC §10). That copy, or the separate `szn` download, is also the one to run in a terminal.
+
+### Windows
+
+- The installer installs for the current user by default, without administrator rights
+  (`%LOCALAPPDATA%\Programs\Sazanami`), or for all users (`C:\Program Files\Sazanami`, with an administrator's
+  consent). It adds a Start menu shortcut, `szn` on the `PATH` (a ticked box: the user's `PATH`, or the system's for
+  all users) and, if ticked, a desktop shortcut; it uninstalls from Settings, Apps. Uninstalling leaves the node's
+  data and settings, which hold its keys.
+- Windows Firewall: an install for all users adds the inbound rule "Sazanami (szn)" for `szn.exe` (every network
+  profile), and its uninstaller removes it. An install for the current user cannot (that takes an administrator):
+  the first time the node listens, Windows asks whether `szn` may accept connections, and allowing it needs an
+  administrator's consent. Refused, the node still connects out and downloads, but peers cannot connect in, so it
+  shares less.
+- Portable: unpack the zip anywhere (a USB stick). The file named `portable` beside `sazanami.exe` keeps everything
+  in that folder: the node in `data`, its settings in `data\config.toml`, the app's settings in `data\app`, the
+  download folder in `data\downloads` by default, and the root key file written at setup beside the programs (move
+  it offline, as always). No shortcut, no `PATH`, no firewall rule. Delete `portable` to use the user's profile
+  instead (SPEC §10).
+- `szn.exe` runs in a terminal; the app starts it without a window.
+
+### macOS
+
+Open the `.dmg` and drag Sazanami into Applications. The app is signed ad hoc only, so macOS refuses it the first
+time: open it, then choose Open Anyway in System Settings, Privacy & Security (or remove the quarantine with
+`xattr -dr com.apple.quarantine /Applications/Sazanami.app`).
+
+`szn` in Terminal: in the app menu, Sazanami, choose Install Command Line Tool… It links
+`/usr/local/bin/szn` to the `szn` inside the app, asking for an administrator's password (`src/cli_tool.rs`). The
+app must run from where it stays (not from the disk image); after moving it, choose the item again. To remove it:
+`sudo rm /usr/local/bin/szn`.
 
 ## Build
 

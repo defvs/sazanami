@@ -16,7 +16,7 @@ pub mod qobject {
         #[cxx_name = "grabWindow"]
         fn grab_window(path: &QString) -> bool;
         #[namespace = "szn"]
-        fn setup();
+        fn setup(settings_dir: &QString);
     }
 
     extern "RustQt" {
@@ -92,6 +92,12 @@ pub mod qobject {
         #[cxx_name = "folderUrl"]
         fn folder_url(self: &Backend, path: &QString) -> QUrl;
 
+        /// macOS: links the app's `szn` onto the `PATH` (`/usr/local/bin`), asking for an administrator's password.
+        /// The answer comes as `toolInstalled`.
+        #[qinvokable]
+        #[cxx_name = "installCommandLineTool"]
+        fn install_command_line_tool(self: Pin<&mut Backend>);
+
         /// Answers a control command (test mode).
         #[qinvokable]
         #[cxx_name = "controlReply"]
@@ -109,6 +115,11 @@ pub mod qobject {
         /// for a new identity, its recovery words.
         #[qsignal]
         fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
+
+        /// The answer to `installCommandLineTool`: an error or what was done (both empty: the user cancelled).
+        #[qsignal]
+        #[cxx_name = "toolInstalled"]
+        fn tool_installed(self: Pin<&mut Backend>, error: QString, message: QString);
 
         /// A control command (test mode): JSON text.
         #[qsignal]
@@ -248,6 +259,17 @@ impl qobject::Backend {
 
     fn grab(&self, path: &QString) -> bool {
         qobject::grab_window(path)
+    }
+
+    fn install_command_line_tool(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let (error, message) = match crate::cli_tool::install() {
+                Ok(m) => (String::new(), m.unwrap_or_default()),
+                Err(e) => (format!("{e:#}"), String::new()),
+            };
+            let _ = thread.queue(move |b| b.tool_installed(QString::from(&error), QString::from(&message)));
+        });
     }
 
     fn control_reply(self: Pin<&mut Self>, text: &QString) {

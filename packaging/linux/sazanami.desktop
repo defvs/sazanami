@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sazanami
+GenericName=Music sharing
+Comment=Peer-to-peer music sharing
+Exec=sazanami
+Icon=sazanami
+Categories=AudioVideo;Audio;Network;FileTransfer;
+Terminal=false
+StartupWMClass=sazanami

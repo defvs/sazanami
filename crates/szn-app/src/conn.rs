@@ -159,6 +159,7 @@ impl Conn {
         }
         let szn = szn_binary().ok_or_else(|| anyhow!("no `szn` beside this app or on PATH"))?;
         let paths = Paths::new(&self.local.data_dir);
+        let szn = outside_image(szn, &paths.data)?;
         let log_path = paths.data.join("daemon.log");
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -261,6 +262,38 @@ pub fn szn_binary() -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| is_executable(p))
 }
 
+/// In an AppImage (its runtime sets `APPIMAGE` and `APPDIR`), `szn` is inside the image, which is mounted only while
+/// the app runs: a node started from there would lose its program when the app quits. So the node runs a copy in its
+/// data folder, `bin/szn`, made again whenever it differs from the image's (a newer AppImage). Elsewhere `szn` runs
+/// where it is.
+fn outside_image(szn: PathBuf, data: &Path) -> Result<PathBuf> {
+    let image = std::env::var_os("APPDIR").filter(|_| std::env::var_os("APPIMAGE").is_some());
+    match image {
+        Some(dir) if szn.starts_with(&dir) => copy_out(&szn, &data.join("bin").join("szn")),
+        _ => Ok(szn),
+    }
+}
+
+/// Copies `from` to `to` (executable) unless `to` holds the same bytes already. The copy replaces `to` in one step:
+/// a node still running the old one keeps it.
+fn copy_out(from: &Path, to: &Path) -> Result<PathBuf> {
+    let want = std::fs::read(from).with_context(|| format!("reading {}", from.display()))?;
+    if std::fs::read(to).is_ok_and(|have| have == want) {
+        return Ok(to.to_path_buf());
+    }
+    let dir = to.parent().ok_or_else(|| anyhow!("{}: no folder", to.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    let tmp = dir.join(format!(".szn-{}.new", std::process::id()));
+    std::fs::write(&tmp, &want).with_context(|| format!("writing {}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, to).with_context(|| format!("writing {}", to.display()))?;
+    Ok(to.to_path_buf())
+}
+
 #[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
@@ -310,6 +343,28 @@ fn tail(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_out_of_the_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let from = tmp.path().join("szn");
+        std::fs::write(&from, b"one").unwrap();
+        let to = tmp.path().join("data").join("bin").join("szn");
+        assert_eq!(copy_out(&from, &to).unwrap(), to);
+        assert_eq!(std::fs::read(&to).unwrap(), b"one");
+        assert!(is_executable(&to));
+        let same = std::fs::metadata(&to).unwrap().modified().unwrap();
+        copy_out(&from, &to).unwrap();
+        assert_eq!(std::fs::metadata(&to).unwrap().modified().unwrap(), same, "the same bytes are not written again");
+        std::fs::write(&from, b"two").unwrap();
+        copy_out(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"two");
+        assert_eq!(std::fs::read_dir(to.parent().unwrap()).unwrap().count(), 1, "no temporary file left");
+        // Outside an AppImage, szn runs where it is.
+        if std::env::var_os("APPIMAGE").is_none() {
+            assert_eq!(outside_image(from.clone(), tmp.path()).unwrap(), from);
+        }
+    }
 
     #[test]
     fn homebrew_on_path() {

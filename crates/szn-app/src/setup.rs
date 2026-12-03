@@ -94,7 +94,7 @@ pub struct Made {
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
 pub fn default_root_file() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_default();
+    let home = szn_daemon::config::default_root_key_dir().unwrap_or_default();
     (1..1000)
         .map(|n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
         .find(|p| !p.exists())

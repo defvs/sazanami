@@ -570,6 +570,12 @@ Upload slots (default 8 peers) and the upload rate are settings.
   `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). Every command
   takes `--data-dir` for tests and multiple local nodes; with it, the config is `config.toml` in that folder (or
   `--config <file>`).
+- **Portable**: when a file named `portable` is beside the running program (`szn` or `sazanami`, its folder as the
+  system reports the running executable), the default data folder is `data` in that folder, the config is
+  `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
+  that folder (not the home folder), and the desktop app keeps its own settings in `data/app/` (INI files, with Qt's
+  compiled QML cache in `data/app/qmlcache/`). `--data-dir`, `--config` and their variables still win. The Windows
+  portable zip has the file.
 - The data dir must be on a local file system. At start the daemon checks and refuses to run on a network file
   system: on Linux NFS, SMB/CIFS or a FUSE network file system (the type in `/proc/mounts`), on macOS a file system
   not marked local, on Windows a network drive (a mapped drive letter or a `\\server\share` path). Library folders
@@ -628,7 +634,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
@@ -865,7 +871,10 @@ The desktop app (`sazanami`):
   the session is gone (the daemon restarted). Its User-Agent is `sazanami-app`.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
-  `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
+  `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
+  AppImage (`APPIMAGE` and `APPDIR` set, and that `szn` inside `APPDIR`), it never runs the `szn` inside the image,
+  which goes away when the app quits: it copies it to `<data dir>/bin/szn` (written to a temporary name, then renamed;
+  not written when the bytes are the same) and runs that copy. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
   init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or

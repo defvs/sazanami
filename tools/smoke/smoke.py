@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Runs a built package's programs once, on the system it was built for (build.yml runs it after packaging, on
-Windows and macOS): `szn` makes a throwaway node; the desktop app starts offscreen in control mode (see
-crates/szn-app/qml/Driver.qml), with that node's data folder; its Start button starts `szn daemon` from beside the
-app; the app connects and shows its first page; it quits, and the daemon it started stops with it.
+"""Runs a built package's programs once, on the system it was built for (build.yml runs it after packaging): `szn`
+makes a throwaway node; the desktop app starts offscreen in control mode (see crates/szn-app/qml/Driver.qml) on that
+node's data folder; its Start button starts the node's daemon; the app connects and shows its first page; it quits,
+and the daemon it started stops with it.
 
-    python3 -I tools/smoke/smoke.py <folder of szn and sazanami> <empty scratch folder>
+    python3 -I tools/smoke/smoke.py --app <sazanami, or the AppImage> --szn <szn> --scratch <new folder>
+                                    [--portable] [--appimage]
+
+--portable: the app is a portable install (a file named `portable` beside it): the node, the app's settings and the
+root key file must stay in its folder, and nothing goes to the user's profile. --appimage: the app is an AppImage;
+the node must run a copy of szn in its data folder, not the one inside the image.
 
 Only the standard library, so that it runs with any Python 3.9 or later.
 """
 
+import argparse
 import json
 import os
 import queue
@@ -19,19 +25,21 @@ import threading
 import time
 from pathlib import Path
 
-EXE = ".exe" if os.name == "nt" else ""
-
 
 class Fail(Exception):
     pass
 
 
-def szn(bin_dir, *args, timeout=60):
-    """`szn --json …`: its JSON answer."""
-    r = subprocess.run([str(bin_dir / f"szn{EXE}"), "--json", *map(str, args)], capture_output=True,
-                       encoding="utf-8", timeout=timeout, stdin=subprocess.DEVNULL)
+def run(cmd, timeout=60):
+    return subprocess.run([str(c) for c in cmd], capture_output=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, stdin=subprocess.DEVNULL)
+
+
+def szn(binary, data, *args):
+    """`szn --json [--data-dir data] …`: its JSON answer."""
+    r = run([binary, "--json"] + (["--data-dir", data] if data else []) + list(args))
     if r.returncode != 0:
-        raise Fail(f"szn {args}: exit {r.returncode}: {r.stderr.strip()[-500:]}")
+        raise Fail(f"szn {' '.join(map(str, args))}: exit {r.returncode}: {r.stderr.strip()[-500:]}")
     return json.loads(r.stdout) if r.stdout.strip() else None
 
 
@@ -42,8 +50,8 @@ class App:
         env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QT_FORCE_STDERR_LOGGING="1")
         for k in ("SZN_DATA_DIR", "SZN_CONFIG"):
             env.pop(k, None)
-        self.p = subprocess.Popen([str(binary), "--control", "--data-dir", str(data_dir)], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, env=env)
+        args = [str(binary), "--control"] + (["--data-dir", str(data_dir)] if data_dir else [])
+        self.p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
         self.lines = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
         self.seq = 0
@@ -86,12 +94,37 @@ class App:
         raise Fail(f"timed out waiting for {what}; the app shows: {self.cmd({'cmd': 'texts'})}")
 
 
+def profile_dirs():
+    """Where a node and the app keep their files by default on this system (a portable run must not make them)."""
+    home = Path.home()
+    if os.name == "nt":
+        return [Path(os.environ["LOCALAPPDATA"]) / "sazanami", Path(os.environ["APPDATA"]) / "sazanami"]
+    if sys.platform == "darwin":
+        return [home / "Library/Application Support/sazanami", home / "Library/Caches/sazanami"]
+    return [Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "sazanami",
+            Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "sazanami",
+            Path(os.environ.get("XDG_CACHE_HOME") or home / ".cache") / "sazanami"]
+
+
 def main():
     # The programs write UTF-8; so does this script, whatever the system's code page (Windows).
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    bin_dir, scratch = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-    node = scratch / "node"
+    a = argparse.ArgumentParser()
+    a.add_argument("--app", required=True, type=Path)
+    a.add_argument("--szn", required=True, type=Path)
+    a.add_argument("--scratch", required=True, type=Path)
+    a.add_argument("--portable", action="store_true")
+    a.add_argument("--appimage", action="store_true")
+    o = a.parse_args()
+    app_bin, szn_bin, scratch = o.app.resolve(), o.szn.resolve(), o.scratch.resolve()
+    scratch.mkdir(parents=True)
+    before = {d: d.exists() for d in profile_dirs()}
+
+    # A portable install keeps its node in `data` beside the programs, and needs no --data-dir; otherwise the node
+    # goes in the scratch folder.
+    node = app_bin.parent / "data" if o.portable else scratch / "node"
+    given = None if o.portable else node
     node.mkdir(parents=True)
     # Local addresses only, nothing announced on the network; the download folder in the scratch folder, under a
     # name that is not ASCII.
@@ -102,26 +135,36 @@ def main():
     }
     (node / "config.toml").write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in conf.items()), encoding="utf-8")
 
-    r = subprocess.run([str(bin_dir / f"szn{EXE}"), "--version"], capture_output=True, encoding="utf-8", timeout=60)
-    print("szn --version:", r.stdout.strip())
-    # A throwaway identity, made for this run only; its words are not printed.
-    szn(bin_dir, "--data-dir", node, "init", "--root-key-out", scratch / "root.key")
+    print("szn --version:", run([szn_bin, "--version"]).stdout.strip())
+    # A throwaway identity, made for this run only; its words are not printed. A portable install writes the root
+    # key file beside the programs by default.
+    root_key = app_bin.parent / "sazanami-root.key" if o.portable else scratch / "root.key"
+    made = szn(szn_bin, given, "init", *([] if o.portable else ["--root-key-out", root_key]))
+    if Path(made["data_dir"]).resolve() != node.resolve():
+        raise Fail(f"the node was made in {made['data_dir']}, not {node}")
+    if not root_key.is_file():
+        raise Fail(f"no root key file at {root_key} (szn says {made.get('root_key_file')})")
     print("node made in", node)
 
     app = None
     try:
-        app = App(bin_dir / f"sazanami{EXE}", node)
+        app = App(app_bin, given)
         print("the app is ready")
         app.wait("the Start button", "return !!d.find('start');")
         app.cmd({"cmd": "click", "name": "start"})
         app.wait("the connection", "return App.inflight === 0 && App.ready && !!d.find('page');")
         print("connected; the app shows:", " | ".join(app.cmd({"cmd": "texts"})[:25]))
-        st = szn(bin_dir, "--data-dir", node, "status")
+        st = szn(szn_bin, given, "status")
         print("daemon:", {k: st.get(k) for k in ("fp", "data_dir", "download_dir", "library_folders")})
         if Path(st["download_dir"]).resolve() != downloads.resolve() or not downloads.is_dir():
             raise Fail(f"the download folder is {st['download_dir']}, not {downloads}")
         if st["library_folders"] != 1:
             raise Fail("the download folder is not a library folder")
+        if o.appimage:
+            copy = node / "bin" / "szn"
+            if not copy.is_file():
+                raise Fail(f"no copy of szn at {copy}: the node runs from inside the AppImage")
+            print("the node runs", copy, "--", run([copy, "--version"]).stdout.strip())
         app.cmd({"cmd": "quit"})
         code = app.p.wait(timeout=60)
         if code != 0:
@@ -131,14 +174,23 @@ def main():
             app.p.kill()
             app.p.wait()
     # The app stops the daemon it started.
-    r = subprocess.run([str(bin_dir / f"szn{EXE}"), "--data-dir", str(node), "status"], capture_output=True,
-                       encoding="utf-8", timeout=60, stdin=subprocess.DEVNULL)
+    r = run([szn_bin, "--json"] + (["--data-dir", given] if given else []) + ["status"])
     if r.returncode == 0:
         raise Fail(f"the daemon still answers after the app quit: {r.stdout[:300]}")
     print("the app quit and stopped the daemon")
     log = node / "daemon.log"
     if log.exists():
         print("daemon.log ends:", *log.read_text(encoding="utf-8", errors="replace").splitlines()[-5:], sep="\n  ")
+    if o.portable:
+        made = [str(d) for d, was in before.items() if d.exists() and not was]
+        if made:
+            raise Fail(f"a portable install wrote to the user's profile: {made}")
+        print("the portable folder holds:", sorted(p.name for p in app_bin.parent.iterdir()))
+        print("its data folder holds:", sorted(p.name for p in node.iterdir()))
+        if not (node / "app").is_dir():
+            print("(the app saved no settings of its own in this run)")
+        shutil.rmtree(node, ignore_errors=True)
+        root_key.unlink()
     shutil.rmtree(scratch, ignore_errors=True)
     print("OK")
 

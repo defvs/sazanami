@@ -198,6 +198,11 @@ enum Cmd {
         /// on or off.
         state: OnOff,
     },
+    /// The download folder; with a folder, makes it the download folder (written to the settings file).
+    DownloadDir {
+        /// The new download folder.
+        dir: Option<PathBuf>,
+    },
     /// The node's state.
     Status,
     /// Connected peers; `peers connect <multiaddr>` dials one.
@@ -635,6 +640,15 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Cmd::Mirror { state } => {
             let v = ctx.client()?.post("/api/mirror", &json!({ "on": matches!(state, OnOff::On) }))?;
             ctx.print(&v, |v| println!("Mirror mode {}", if v["mirror"] == true { "on" } else { "off" }));
+            Ok(())
+        }
+        Cmd::DownloadDir { dir } => {
+            let c = ctx.client()?;
+            let v = match dir {
+                Some(d) => c.post("/api/settings", &json!({ "download_dir": std::path::absolute(&d)? }))?,
+                None => json!({ "download_dir": c.get("/api/status")?["download_dir"] }),
+            };
+            ctx.print(&v, |v| println!("{}", v["download_dir"].as_str().unwrap_or_default()));
             Ok(())
         }
         Cmd::Status => {

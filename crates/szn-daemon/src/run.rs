@@ -51,7 +51,7 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         .open(paths.lock())
         .with_context(|| format!("{}", paths.lock().display()))?;
     lock.try_lock().map_err(|_| anyhow!("a daemon runs on {} already", paths.data.display()))?;
-    let node = Node::open(paths, config)?;
+    let node = Node::open(paths, config, config_path)?;
     let listen = opts.listen.unwrap_or(node.config.api_listen);
     if !listen.ip().is_loopback() {
         tracing::warn!(
@@ -60,30 +60,10 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
-    add_download_dir(&node)?;
+    crate::settings::add_download_dir(&node)?;
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
     rt.block_on(serve(node, listen, token.trim().to_string(), net))
-}
-
-/// The download dir is a library folder (shared unless the settings say not), so finished downloads are found and
-/// served like the rest of the library.
-fn add_download_dir(node: &Node) -> Result<()> {
-    let dir = node.config.download_dir(&node.paths.data);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
-    let dir = std::fs::canonicalize(&dir)?;
-    let shared = node.config.download_dir_shared;
-    match node.store.roots()?.into_iter().find(|r| r.path == dir) {
-        Some(r) if r.shared == shared => {}
-        Some(r) => {
-            node.library.remove(r.id)?;
-            node.library.add(&dir, shared)?;
-        }
-        None => {
-            node.library.add(&dir, shared)?;
-        }
-    }
-    Ok(())
 }
 
 async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<NetStarter>) -> Result<()> {

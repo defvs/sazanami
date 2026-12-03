@@ -196,6 +196,49 @@ fn access_checks() {
 
 /// A library folder, its scan and status; import candidates; an import reviewed, edited and signed; the record
 /// shown, searched, found by `whois` from one of its files, and its log checked.
+/// The download folder (SPEC §10, `POST /api/settings`): changed while the daemon runs, written to `config.toml`,
+/// made a library folder in place of the previous one when that holds nothing.
+#[test]
+fn download_folder_setting() {
+    let d = Daemon::start("");
+    let first = std::fs::canonicalize(d.tmp.path().join("downloads")).unwrap();
+    assert_eq!(d.get("/api/status")["download_dir"], json!(first));
+    assert_eq!(folder(&d, &first)["shared"], true);
+
+    let second = d.tmp.path().join("music").join("Sazanami");
+    let v = d.post("/api/settings", json!({ "download_dir": second }));
+    let second = std::fs::canonicalize(&second).unwrap();
+    assert_eq!(v, json!({ "download_dir": second, "download_dir_shared": true }));
+    assert_eq!(d.get("/api/status")["download_dir"], json!(second));
+    assert_eq!(folder(&d, &second)["shared"], true);
+    assert!(folder(&d, &first).is_null(), "the empty previous download folder is no library folder any more");
+    let config = std::fs::read_to_string(d.data.join("config.toml")).unwrap();
+    let c: szn_daemon::config::Config = toml::from_str(&config).unwrap();
+    assert_eq!(c.download_dir.as_deref(), Some(second.as_path()), "{config}");
+    assert!(!c.mdns && c.api_listen.port() == 0, "the other settings stay: {config}");
+    assert_eq!(config.matches("download_dir =").count(), 1, "{config}");
+
+    // A previous download folder that holds files stays a library folder.
+    std::fs::write(second.join("kept.txt"), b"x").unwrap();
+    d.post("/api/library/scan", json!({ "path": second }));
+    let third = d.dir("third");
+    d.post("/api/settings", json!({ "download_dir": third }));
+    assert!(!folder(&d, &second).is_null());
+    assert!(!folder(&d, &std::fs::canonicalize(&third).unwrap()).is_null());
+
+    for bad in [
+        json!({ "download_dir": "relative/folder" }),
+        json!({ "download_dir": d.data }),
+        json!({ "download_dir": d.data.join("cache") }),
+        json!({ "download_dir": d.tmp.path() }),
+        json!({ "download_dir": third, "download_name": "%title%" }),
+        json!({}),
+    ] {
+        assert!(d.client.post("/api/settings", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(d.get("/api/status")["download_dir"], json!(std::fs::canonicalize(&third).unwrap()));
+}
+
 #[test]
 fn library_import_and_record() {
     if !have("flac") {

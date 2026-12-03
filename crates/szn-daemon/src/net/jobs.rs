@@ -278,7 +278,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
     };
     let out_dir = match &req.to {
         Some(p) => std::path::absolute(p).unwrap_or_else(|_| p.clone()),
-        None => node.config.download_dir(&node.paths.data),
+        None => node.download_dir(),
     };
     // The settings give the defaults of a folder download; a ZIP is written whole, as published.
     let zip = req.zip.unwrap_or(false);

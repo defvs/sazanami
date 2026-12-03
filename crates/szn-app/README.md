@@ -20,8 +20,8 @@ cargo build --release -p szn-app -p szn-cli
 target/release/sazanami [--data-dir DIR] [--config FILE]
 ```
 
-It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that node is not running it
-offers to start it, with the `szn` beside it or on `PATH`, and stops it on quit. A login link from `szn ui` on
-another machine connects to that node instead.
+It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that folder has no node yet, it
+sets one up. When that node is not running it offers to start it, with the `szn` beside it or on `PATH`, and stops it
+on quit. A login link from `szn ui` on another machine connects to that node instead.
 
 Qt's environment variables apply: `QT_SCALE_FACTOR`, `QT_QPA_PLATFORM` (`wayland` or `xcb`).

@@ -40,12 +40,12 @@ SCALES = (1, 2)
 
 # The steps, in order; each is a function `check_<name>(t)` in one of the check modules, returning a line for the log.
 STEPS = [
-    "connect", "login_link", "first_run", "import", "import_outside", "import_hostile", "follow", "quota", "library",
-    "search", "release", "log", "hostile_release", "curator", "second_identity", "downloads", "files",
-    "keyboard", "theme", "pages",
+    "connect", "login_link", "setup", "setup_plain", "setup_words", "setup_file", "first_run", "import",
+    "import_outside", "import_hostile", "follow", "quota", "library", "search", "release", "log", "hostile_release",
+    "curator", "second_identity", "downloads", "files", "keyboard", "theme", "pages",
 ]
 # Earlier modules win when two define a step.
-MODULES = ["checks_people", "checks_release", "checks_quota", "checks_core"]
+MODULES = ["checks_people", "checks_release", "checks_quota", "checks_setup", "checks_core"]
 
 # QML warnings in the app's log that fail a step.
 LOG_BAD = re.compile(r"qrc:/qt/qml/net/sazanami|TypeError|ReferenceError|Binding loop|QML \w+: |Unable to assign")
@@ -110,10 +110,10 @@ class T:
         self.app2 = None
         self.log_at = {}
 
-    def open(self, data_dir, name, scale=1, size=(1440, 900)):
+    def open(self, data_dir, name, scale=1, size=(1440, 900), env=None):
         """Starts an app (closed at the end)."""
         cfg = self.data / "config" / name
-        app = App(self.bin / "sazanami", data_dir, cfg, self.scratch / f"{name}.log", scale=scale, size=size)
+        app = App(self.bin / "sazanami", data_dir, cfg, self.scratch / f"{name}.log", scale=scale, size=size, env=env)
         self.apps.append(app)
         return app
 

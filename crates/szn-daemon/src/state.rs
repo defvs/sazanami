@@ -208,8 +208,14 @@ impl Standing {
 pub struct Node {
     /// Data dir files.
     pub paths: Paths,
-    /// Settings.
+    /// Settings, as read at start (the download folder can change since: [`Node::download_dir`]).
     pub config: Config,
+    /// The settings file, which `POST /api/settings` writes.
+    pub config_file: PathBuf,
+    /// The download folder.
+    download_dir: RwLock<PathBuf>,
+    /// Serialises changes of the settings.
+    pub(crate) settings: Mutex<()>,
     /// The store.
     pub store: Arc<Store>,
     /// Audio decoding.
@@ -232,8 +238,8 @@ pub struct Node {
 }
 
 impl Node {
-    /// Opens a node's data dir (after `szn init`).
-    pub fn open(paths: Paths, config: Config) -> Result<Arc<Self>> {
+    /// Opens a node's data dir (after `szn init`), with the settings read from `config_file`.
+    pub fn open(paths: Paths, config: Config, config_file: PathBuf) -> Result<Arc<Self>> {
         crate::fsck::check_local(&paths.data)?;
         if !paths.holds_node() {
             if paths.data.join("device.key").exists() {
@@ -268,9 +274,13 @@ impl Node {
             },
         );
         let blobs = Arc::new(LibraryBlobs::new(store.clone()));
+        let download_dir = RwLock::new(config.download_dir(&paths.data));
         Ok(Arc::new(Self {
             paths,
             config,
+            config_file,
+            download_dir,
+            settings: Mutex::new(()),
             store,
             analyzer,
             identity,
@@ -281,6 +291,15 @@ impl Node {
             imports: Default::default(),
             sign: Mutex::new(()),
         }))
+    }
+
+    /// The download folder (the `download_dir` setting, or its default).
+    pub fn download_dir(&self) -> PathBuf {
+        self.download_dir.read().unwrap().clone()
+    }
+
+    pub(crate) fn set_download_dir(&self, dir: PathBuf) {
+        *self.download_dir.write().unwrap() = dir;
     }
 
     /// An identity's profile name and fingerprint, or its fingerprint, for messages.

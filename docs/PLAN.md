@@ -160,6 +160,7 @@ szn note <target> <kind> [--text] [--field K=v] [--other <target>]
 szn retract <entry>
 szn import <dir|zip> --supersedes <entry>
 szn mirror on|off                  serve orphan lookups for every feed held, and announce the mirror key
+szn download-dir [<folder>]        the download folder; with a folder, change it (written to the settings file)
 szn status | peers
 ```
 
@@ -441,14 +442,27 @@ and `src/qml_check.rs` (a unit test) fails on any QML text element without it, o
 or pictures loaded from anywhere but the app's resources. Pictures come only from `/api/image` and are decoded in
 Rust (JPEG and PNG decoders only, size and allocation limits).
 
+First start: a data folder without a node shows a setup instead of the pages. (1) The identity: a new one (the app
+runs `szn init`, shows the 24 recovery words once, and writes the root key file where the user picks, default
+`~/sazanami-root.key`, with an optional passphrase), or one the user has, from its words (`szn init --recover`) or its
+root key file (`szn init --root-key`); the app then starts the daemon. (2) The profile name and the download folder
+(a node setting, `POST /api/settings`, also on the Identity page). (3) Someone to follow, by follow link. (4) The music
+folder, added as a library folder after the share question. (5) The rips found there: each looked up; those signed
+by someone already are listed as known, the others are ticked, and Sign goes through the ticked ones one import
+review at a time (Sign, or Skip for one). Every step after the first can be skipped; the setup ends on the library.
+"Add an identity" on the Identity page runs the identity part again on the running node (`szn identity new|join`),
+then asks the new identity's name. The words and the passphrase reach `szn` only through its standard input and
+environment, and are kept in no log or file but the root key file.
+
 Tests: `tools/apptest/apptest.py` runs the real app offscreen (`QT_QPA_PLATFORM=offscreen`, Qt Quick's software
 renderer) against the world `tools/uitest/seed.py` seeds, driving it through a test-only control channel (`--control`:
-one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers
-every page and the main actions (connecting, starting and stopping the daemon, a login link, follow, the quota
-warnings and their buttons, import review and sign with the share question, start and cancel a download, act as a
-second identity), walks the live item tree for any text element not in plain text, fails on QML warnings in the
-app's log, and saves screenshots of every page in light and dark at 800×600 and 1440×900, at device pixel ratio 1
-and 2.
+one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers the
+first-start setup from an empty data folder (every way to the identity, every step done and skipped, the words compared
+with `szn identity words`, no word or passphrase in any log or file), every page and the main actions (connecting,
+starting and stopping the daemon, a login link, follow, the quota warnings and their buttons, import review and sign
+with the share question, start and cancel a download, act as a second identity), walks the live item tree for any text
+element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in light and dark
+at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
 ### Phase E: private groups (right after the MVP)
 

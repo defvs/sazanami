@@ -66,17 +66,24 @@ def tess_node(t):
 
 
 def check_connect(t):
-    """No node, then a node whose daemon is not running: the app offers to start it, and stops it on quit."""
+    """No node: the setup, and a login link from it (Disconnect comes back to the setup); then a node whose daemon is
+    not running: the app offers to start it, and stops it on quit."""
     d = t.data / "tess"
     d.mkdir(parents=True, exist_ok=True)
     app = t.open(d, "tess")
-    app.wait("no node", "return Backend.state === 'no-node';", 20)
-    texts = app.texts()
-    need("No node in this folder" in texts and str(d) in texts, f"no-node view: {texts}")
+    app.wait("the setup", "return Backend.state === 'no-node' && !!d.find('setup') && !!d.find('setup-new');", 20)
     t.guard(app)
-    t.shoot("connect-no-node", scales=(1,), app=app)
+    app.fill("login-link", t.api("/api/ui/login", {})["url"])
+    app.click("login")
+    t.connected(app, 30)
+    need(app.js("return Backend.remote;").startswith("127.0.0.1:"), "remote host")
+    app.click("disconnect")
+    app.wait("the setup again", "return Backend.state === 'no-node' && !!d.find('setup-new');", 20)
+    need(not (d / "identities").exists(), "a node was made")
+    t.guard(app)
+    t.close(app)
     tess_node(t)
-    app.click("retry")
+    app = t.open(d, "tess")
     app.wait("not running", "return Backend.state === 'not-running';", 20)
     need("The node is not running" in app.texts(), "not-running view")
     t.shoot("connect-not-running", scales=(1,), app=app)
@@ -93,7 +100,7 @@ def check_connect(t):
     while alive(pid) and time.time() < end:
         time.sleep(0.2)
     need(not alive(pid), f"the daemon the app started ({pid}) still runs after the app quit")
-    return f"no node, not running, Start (daemon {pid} up, then stopped when the app quit)"
+    return f"no node (the setup; a login link from it), not running, Start (daemon {pid} up, then stopped when the app quit)"
 
 
 def check_login_link(t):

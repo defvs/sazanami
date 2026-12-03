@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 // The identity acted as: the node's identities (and which one signing actions act as), its follow link, profile and
 // devices; and the node.
@@ -11,6 +12,7 @@ Page {
     property bool loaded: false
     property string error: ""
     property string profileError: ""
+    property string dirError: ""
     title: "Identity"
 
     function load() {
@@ -31,11 +33,23 @@ Page {
             nameField.text = profile && profile.name ? profile.name : "";
             aboutField.text = profile && profile.about ? profile.about : "";
             copyBtn.text = "Copy";
+            dirField.text = st.download_dir || "";
             p.loaded = true;
         }, (e) => { p.error = e.message; });
     }
 
-    Heading { text: "Identity" }
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: 12
+        Heading { text: "Identity"; Layout.fillWidth: true }
+        Btn {
+            // `szn identity` acts on the node of this computer's data folder.
+            objectName: "add-identity"
+            visible: !App.remote
+            text: "Add an identity"
+            onClicked: App.go("/identity/add")
+        }
+    }
     Msg { text: p.error }
 
     ColumnLayout {
@@ -233,16 +247,51 @@ Page {
         // The node.
         Heading { level: 2; text: "Node" }
         Panel {
+            Muted { text: "Download folder"; font.pixelSize: Theme.small }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Field {
+                    id: dirField
+                    objectName: "download-dir"
+                    Layout.fillWidth: true
+                    Accessible.name: "Download folder"
+                    onAccepted: if (dirBtn.enabled) dirBtn.clicked()
+                }
+                Btn {
+                    // The folder is on the node's machine: picking one here only makes sense for the local node.
+                    visible: !App.remote
+                    text: "Browse…"
+                    onClicked: dirDlg.open()
+                }
+                Btn {
+                    id: dirBtn
+                    objectName: "download-dir-save"
+                    text: "Save"
+                    enabled: !busy && !!p.st && dirField.text.trim() !== "" && dirField.text.trim() !== p.st.download_dir
+                    onClicked: {
+                        p.dirError = "";
+                        busy = true;
+                        App.post("/api/settings", { download_dir: dirField.text.trim() }, () => { busy = false; App.refresh(); },
+                            (m) => { busy = false; p.dirError = m; });
+                    }
+                }
+            }
+            Msg { objectName: "download-dir-error"; text: p.dirError }
             Facts {
                 objectName: "node-facts"
                 rows: p.st ? [
                     ["Data folder", p.st.data_dir],
-                    ["Download folder", p.st.download_dir],
                     ["Peers", p.st.net && p.st.net.running ? String(p.st.net.connected) : "network off"],
                     ["Library folders", String(p.st.library_folders)],
                     ["Version", p.st.version]
                 ] : []
             }
+        }
+        FolderDialog {
+            id: dirDlg
+            currentFolder: "file://" + dirField.text
+            onAccepted: dirField.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
         }
     }
 }

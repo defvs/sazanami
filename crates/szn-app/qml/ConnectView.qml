@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // Before the app is connected: the local node's state (with the offer to start its daemon), or a login link to a
-// node elsewhere.
+// node elsewhere. A data folder without a node shows the first-start setup instead (Setup.qml).
 Flickable {
     id: v
     contentHeight: Math.max(height, box.implicitHeight + 80)
@@ -52,7 +52,6 @@ Flickable {
                 level: 3
                 Layout.fillWidth: true
                 text: App.loggedOut ? "Logged out"
-                    : v.st === "no-node" ? "No node in this folder"
                     : v.st === "not-running" ? "The node is not running"
                     : v.st === "starting" ? "Starting the node"
                     : v.st === "failed" ? "Not connected"
@@ -64,12 +63,6 @@ Flickable {
             Facts {
                 visible: !App.loggedOut
                 rows: [["Data folder", Backend.dataDir]]
-            }
-            Muted {
-                visible: v.st === "no-node" && !App.loggedOut
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: "Create one with szn init."
             }
             Muted {
                 visible: App.loggedOut
@@ -91,7 +84,7 @@ Flickable {
                 Btn {
                     objectName: "retry"
                     text: "Try again"
-                    visible: v.st === "failed" || v.st === "not-running" || v.st === "no-node"
+                    visible: v.st === "failed" || v.st === "not-running"
                     enabled: v.st !== "starting" && !busy
                     onClicked: Backend.connectLocal()
                 }

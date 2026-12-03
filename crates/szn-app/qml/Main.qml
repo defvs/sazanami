@@ -35,8 +35,11 @@ ApplicationWindow {
 
     Loader {
         anchors.fill: parent
-        sourceComponent: App.connected && App.ready && !App.loggedOut ? shell : App.connected && !App.loggedOut ? booting : connect
+        sourceComponent: App.inSetup || (Backend.state === "no-node" && !App.loggedOut) ? setup
+            : App.connected && App.ready && !App.loggedOut ? shell
+            : App.connected && !App.loggedOut ? booting : connect
     }
+    Component { id: setup; Setup {} }
     Component { id: shell; Shell {} }
     Component { id: connect; ConnectView {} }
     Component {

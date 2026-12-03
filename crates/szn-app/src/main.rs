@@ -9,6 +9,7 @@ mod images;
 mod pool;
 #[cfg(test)]
 mod qml_check;
+mod setup;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

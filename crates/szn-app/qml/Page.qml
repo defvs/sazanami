@@ -14,6 +14,8 @@ Flickable {
     property var args: []
     property var query: ({})
     readonly property real margin: width < 700 ? 12 : 20
+    // The column's widest.
+    property real maxWidth: 1180
     function load() {}
 
     contentWidth: width
@@ -26,9 +28,9 @@ Flickable {
 
     ColumnLayout {
         id: col
-        x: Math.max(page.margin, (page.width - 1180) / 2)
+        x: Math.max(page.margin, (page.width - page.maxWidth) / 2)
         y: page.margin
-        width: Math.min(1180, page.width - 2 * page.margin - 10)
+        width: Math.min(page.maxWidth, page.width - 2 * page.margin - 10)
         spacing: Theme.gap * 1.5
     }
 

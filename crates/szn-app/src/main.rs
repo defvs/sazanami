@@ -1,6 +1,9 @@
 //! `sazanami`: the native desktop app, a client of the daemon's local API.
 
+mod audio;
 // The code cxx-qt generates for the bridges is unsafe (FFI); the code written here is not.
+#[allow(unsafe_code)]
+mod audio_qml;
 #[allow(unsafe_code)]
 mod backend;
 mod conn;

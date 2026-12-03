@@ -240,6 +240,20 @@ impl Conn {
         let client = self.client().ok_or_else(|| anyhow!("not connected"))?;
         client.call_bytes(path, limit)
     }
+
+    /// A byte range of a track's WAV file (`/api/play/{pcm_id}?offset=&len=`), with the status: 200 or 206 with the
+    /// bytes, 204 when none have arrived yet, 416 past the end, else an error answer.
+    pub fn play_range(&self, pcm_id: &str, offset: u64, len: u64) -> Result<(u16, Vec<u8>)> {
+        self.bytes(&format!("/api/play/{pcm_id}?offset={offset}&len={len}"), len.max(64 << 10))
+    }
+
+    /// A connection to a daemon at an address, for tests.
+    #[cfg(test)]
+    pub fn for_test(addr: std::net::SocketAddr, token: &str) -> Self {
+        let c = Self::new(Local { data_dir: PathBuf::new(), given: false, config: None });
+        c.set_client(Some(Arc::new(Client::new(addr, token))), None);
+        c
+    }
 }
 
 /// The message of an error answer.

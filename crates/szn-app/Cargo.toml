@@ -21,6 +21,12 @@ szn-daemon = { workspace = true }
 anyhow = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
+symphonia = { workspace = true }
+cpal = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
 
 [build-dependencies]
 cxx-qt-build = { workspace = true }

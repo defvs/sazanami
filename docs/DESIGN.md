@@ -320,6 +320,14 @@ Default order, with the reasons shown to the user:
   environment; the words are shown once, and no log or settings file holds them. The root key file is written
   where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
   setting, changed through the API, so a node on another machine keeps its own.
+- The player (the QML singleton `Audio`) is the app's own. It reads a track as a WAV file from the node's
+  `/api/play` through the app's connection, so a node on another machine plays the same; a fetching thread keeps
+  some seconds of bytes ahead of the decoder, so the output never waits on the network, and a track still arriving
+  buffers. symphonia decodes, cpal plays on the system's default output at the track's rate when the output takes
+  it (else a windowed-sinc resampler converts), and with no device a null sink takes the samples at real time.
+  `preload` decodes the next track right after the current one, so it starts without a gap; when it starts by
+  itself `ended` fires and opening it changes nothing. At the end of the last track the player stops at 0 with the
+  track kept (`play` plays it again); `stop` forgets the track. The volume slider's gain is its cube.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security
@@ -393,6 +401,7 @@ Default order, with the reasons shown to the user:
   JavaScript, no framework).
 - **Qt 6** (QML, Qt Quick Controls) through **cxx-qt** for the desktop app, linked dynamically against the system's
   Qt so that it follows the desktop's fonts, scaling and Wayland or X11.
+- **cpal** for the app's audio output (ALSA, which PipeWire serves, WASAPI, CoreAudio), not Qt Multimedia.
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
 
 ## Prior art

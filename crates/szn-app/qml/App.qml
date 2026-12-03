@@ -19,6 +19,8 @@ QtObject {
     // Status and identities are loaded: pages can be shown.
     property bool ready: false
     property bool loggedOut: false
+    // The first-start setup goes on after the node it made is connected (Setup.qml).
+    property bool inSetup: false
     property string bootError: ""
     property var status: null
     property var identities: []

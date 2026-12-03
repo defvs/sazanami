@@ -52,6 +52,29 @@ pub mod qobject {
         #[qinvokable]
         fn disconnect(self: Pin<&mut Backend>);
 
+        /// Makes the node (`identity` false: `szn init`) or another identity of the running node (`szn identity`):
+        /// `source` is `new`, `words` or `file`. The answer comes as `made`.
+        #[qinvokable]
+        #[cxx_name = "makeIdentity"]
+        fn make_identity(
+            self: Pin<&mut Backend>,
+            identity: bool,
+            source: &QString,
+            file: &QString,
+            passphrase: &QString,
+            words: &QString,
+        );
+
+        /// Where a new root key file goes by default.
+        #[qinvokable]
+        #[cxx_name = "defaultRootFile"]
+        fn default_root_file(self: &Backend) -> QString;
+
+        /// Whether a root key file has a passphrase.
+        #[qinvokable]
+        #[cxx_name = "rootFileLocked"]
+        fn root_file_locked(self: &Backend, file: &QString) -> bool;
+
         /// Answers a control command (test mode).
         #[qinvokable]
         #[cxx_name = "controlReply"]
@@ -64,6 +87,11 @@ pub mod qobject {
         /// The answer to `request`: the HTTP status (0: the node did not answer) and the JSON body.
         #[qsignal]
         fn reply(self: Pin<&mut Backend>, id: i32, status: i32, body: QString);
+
+        /// The answer to `makeIdentity`: the identity made (empty on failure, with the error), its root key file and,
+        /// for a new identity, its recovery words.
+        #[qsignal]
+        fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
 
         /// A control command (test mode): JSON text.
         #[qsignal]
@@ -82,6 +110,7 @@ use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
 use crate::conn::State;
+use crate::setup::{self, Secret};
 
 /// The Rust side of `Backend`.
 #[derive(Default)]
@@ -144,6 +173,44 @@ impl qobject::Backend {
     fn disconnect(self: Pin<&mut Self>) {
         crate::conn().disconnect();
         self.connect_local();
+    }
+
+    fn make_identity(
+        self: Pin<&mut Self>,
+        identity: bool,
+        source: &QString,
+        file: &QString,
+        passphrase: &QString,
+        words: &QString,
+    ) {
+        let thread = self.qt_thread();
+        let source = source.to_string();
+        let file = std::path::PathBuf::from(file.to_string());
+        let passphrase = Secret::new(passphrase.to_string());
+        let words = Secret::new(words.to_string());
+        std::thread::spawn(move || {
+            let r = setup::Source::parse(&source).and_then(|source| {
+                setup::make(&crate::conn().local, setup::Request { identity, source, file, passphrase, words })
+            });
+            let _ = thread.queue(move |b| match r {
+                Ok(m) => {
+                    let words = QString::from(m.words.as_str());
+                    drop(m.words);
+                    b.made(QString::default(), QString::from(&m.key), QString::from(&m.root_key_file), words)
+                }
+                Err(e) => {
+                    b.made(QString::from(&format!("{e:#}")), QString::default(), QString::default(), QString::default())
+                }
+            });
+        });
+    }
+
+    fn default_root_file(&self) -> QString {
+        QString::from(&setup::default_root_file().display().to_string())
+    }
+
+    fn root_file_locked(&self, file: &QString) -> bool {
+        setup::locked(std::path::Path::new(&file.to_string()))
     }
 
     fn grab(&self, path: &QString) -> bool {

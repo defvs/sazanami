@@ -19,7 +19,8 @@ Item {
         [/^\/downloads$/, "DownloadsPage.qml"],
         [/^\/following$/, "FollowingPage.qml"],
         [/^\/key\/(szn1[0-9a-z]+)$/, "KeyPage.qml"],
-        [/^\/identity$/, "IdentityPage.qml"]
+        [/^\/identity$/, "IdentityPage.qml"],
+        [/^\/identity\/add$/, "AddIdentityPage.qml"]
     ]
 
     function showPage() {

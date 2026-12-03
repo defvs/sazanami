@@ -837,6 +837,13 @@ The desktop app (`sazanami`):
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
+- First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
+  init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
+  `--root-key <file>`), then starts the daemon as above; "Add an identity" runs `szn --json … identity new|join` the
+  same way on the running node. The passphrase goes in `SZN_PASSPHRASE` (always set, empty for none, so `szn` never
+  asks at a terminal) and the words on `szn`'s standard input, never on its command line. The app reads `identity`
+  (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on failure it shows `szn`'s last line
+  on stderr. It refuses a root key file that exists for a new or restored identity.
 - Pictures only through `/api/image`; the app decodes only JPEG and PNG (by their first bytes), refuses pictures over
   64 MB, over 12000 pixels on a side or over 400 MB decoded, and treats a 415 as no picture.
 

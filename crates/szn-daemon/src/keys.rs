@@ -88,7 +88,16 @@ pub fn save_root(path: &Path, key: &SecretKey, passphrase: Option<&str>) -> Resu
 
 /// Whether a root key file is passphrase-encrypted.
 pub fn root_is_encrypted(path: &Path) -> Result<bool> {
-    Ok(read_private(path)?.starts_with(AGE_MAGIC))
+    // Only the start of the file is read: the key itself stays out of memory.
+    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
+    if meta.permissions().mode() & 0o077 != 0 {
+        bail!("{} can be read by other users; run chmod 600 on it", path.display());
+    }
+    let mut head = Vec::with_capacity(AGE_MAGIC.len());
+    std::fs::File::open(path)
+        .and_then(|f| f.take(AGE_MAGIC.len() as u64).read_to_end(&mut head))
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(head == AGE_MAGIC)
 }
 
 /// Loads the root key; `passphrase` is asked for only when the file is encrypted.

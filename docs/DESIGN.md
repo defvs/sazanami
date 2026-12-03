@@ -312,6 +312,14 @@ Default order, with the reasons shown to the user:
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
   only a daemon it started. A `szn ui` login link reaches a node on another machine instead.
+- A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
+  then the profile name and the download folder, someone to follow, the music folder with the share question, and
+  the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
+  after the identity can be skipped. The app makes the node and identities by running `szn` (never the store or the
+  keys itself), so the recovery words and the passphrase reach only `szn`, through its standard input and
+  environment; the words are shown once, and no log or settings file holds them. The root key file is written
+  where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
+  setting, changed through the API, so a node on another machine keeps its own.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security

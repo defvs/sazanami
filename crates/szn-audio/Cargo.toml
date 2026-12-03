@@ -19,6 +19,7 @@ symphonia = { workspace = true }
 flacenc = { workspace = true }
 lofty = { workspace = true }
 zip = { workspace = true }
+flate2 = { workspace = true }
 image = { workspace = true }
 encoding_rs = { workspace = true }
 chardetng = { workspace = true }

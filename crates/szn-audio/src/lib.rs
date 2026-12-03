@@ -32,10 +32,12 @@ pub mod rawkey;
 pub mod rebuild;
 pub mod source;
 pub mod tags;
+pub mod tagwrite;
 pub mod thumb;
 pub mod track;
 pub mod trackcache;
 pub mod zipread;
+pub mod ziprewrite;
 
 pub use analyzer::Analyzer;
 pub use config::AudioConfig;

@@ -7,7 +7,7 @@ vector (`tests/vectors/`, SPEC Appendix A) is a format change.
 
 ## Layout
 
-- Main repo: /workspace/sazanami/repo (branch `main`). Worktrees: /workspace/sazanami/wt/<name>.
+- Main repo: /workspace/sazanami/repo (branches `main` and `dev`). Worktrees: /workspace/sazanami/wt/<name>.
 - Owner's samples: /workspace/sazanami/samples (`cd/`, `digital/`), read-only. Copy what you need to mutate into
   your scratch folder. Never commit audio, logs, cues or scans from there (they are the owner's music).
 - Where data goes (/workspace is an NFS share; SQLite's locking does not work on it):
@@ -25,8 +25,9 @@ vector (`tests/vectors/`, SPEC Appendix A) is a format change.
 
 ## Git
 
-- Work in your own worktree on your own branch from `main`:
-  `git -C /workspace/sazanami/repo worktree add /workspace/sazanami/wt/<name> -b <branch> main`.
+- Branches: `main` holds releases (a tag `v*` on it builds a GitHub release); `dev` holds the work in progress (built
+  every night). Work in your own worktree on your own branch from `dev`:
+  `git -C /workspace/sazanami/repo worktree add /workspace/sazanami/wt/<name> -b <branch> dev`.
 - Commit under the owner's identity (already set in the repo config): `Daniel THIRION <defvs.daniel@gmail.com>`.
 - End every commit message with exactly: `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. No model names
   anywhere else (code, comments, docs, messages).

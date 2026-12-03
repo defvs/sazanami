@@ -4,6 +4,7 @@ description = "Sazanami: the node daemon and its local HTTP API"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

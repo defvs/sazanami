@@ -4,6 +4,7 @@ description = "Sazanami: IDs, keys, entries, record types, shared traits"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

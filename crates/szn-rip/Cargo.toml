@@ -4,6 +4,7 @@ description = "Sazanami: cue and log parsing, log scoring, AccurateRip client, i
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

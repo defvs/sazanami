@@ -4,6 +4,7 @@ description = "Sazanami: SQLite library index, entries, blobs, search, trust, gr
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [lints]
 workspace = true

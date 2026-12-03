@@ -1,0 +1,52 @@
+# Builds szn and the desktop app for Linux x86_64 and uploads them as the artifact "linux".
+# Called by release.yml (tags on main) and nightly.yml (dev).
+name: build
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to build.
+        required: true
+        type: string
+      version:
+        description: Goes into the archive's name.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # Arch Linux: the Qt the app is built against is the Qt it runs with (see crates/szn-app/README.md).
+    container: archlinux:latest
+    steps:
+      - name: Install the build tools
+        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arch-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-
+      - name: Build
+        run: cargo build --release --locked -p szn-cli -p szn-app
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          name="sazanami-$VERSION-x86_64-linux"
+          mkdir -p "dist/$name"
+          cp target/release/szn target/release/sazanami README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*.tar.gz
+          if-no-files-found: error

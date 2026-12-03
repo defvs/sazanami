@@ -16,7 +16,7 @@ use crate::state::Node;
 /// The file a path (and ZIP member name) names. A member is matched by its decoded path, with or without the ZIP's
 /// top folder.
 pub fn file_ref(path: &Path, member: Option<&str>) -> Result<FileRef> {
-    let path = path.canonicalize().map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    let path = szn_sys::path::canonical(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let Some(m) = member else { return Ok(FileRef::Path(path)) };
     let (_, listing) = szn_rip::source::Source::open(&path)?;
     let top = listing.zip.as_ref().and_then(|(_, root)| root.clone());

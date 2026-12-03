@@ -55,7 +55,7 @@ pub fn status(node: &Node) -> Result<Value> {
 
 /// A folder as given, made absolute and cleaned (symlinks resolved).
 fn folder(path: &Path) -> Result<PathBuf> {
-    let p = std::fs::canonicalize(path).with_context(|| format!("{}", path.display()))?;
+    let p = szn_sys::path::canonical(path).with_context(|| format!("{}", path.display()))?;
     if !p.is_dir() {
         bail!("{} is not a folder", p.display());
     }
@@ -64,7 +64,7 @@ fn folder(path: &Path) -> Result<PathBuf> {
 
 /// The root holding `path` exactly, or the root a path was given for.
 fn root_of(node: &Node, path: &Path) -> Result<i64> {
-    let want = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let want = szn_sys::path::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     node.store
         .roots()?
         .into_iter()

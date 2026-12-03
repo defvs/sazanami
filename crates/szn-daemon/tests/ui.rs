@@ -116,7 +116,7 @@ fn pictures_texts_and_releases() {
         codec: Codec::FlacInternal,
         ..sample_disc()
     };
-    let lib = std::fs::canonicalize(d.dir("lib")).unwrap();
+    let lib = szn_sys::path::canonical(d.dir("lib")).unwrap();
     let rip = write_rip(&lib.join("Rip"), &spec).unwrap();
     let dir = rip.dir.clone();
     let png = hex::decode(PNG).unwrap();

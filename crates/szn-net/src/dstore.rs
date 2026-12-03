@@ -95,8 +95,7 @@ impl DownloadSpec {
 
 /// Free bytes for unprivileged users on the file system of `path`.
 pub fn free_space(path: &Path) -> Result<u64> {
-    let st = rustix::fs::statvfs(path).map_err(|e| Error::Io(e.into()))?;
-    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+    szn_sys::disk::free_space(path).map_err(Error::Io)
 }
 
 #[derive(Serialize, Deserialize)]

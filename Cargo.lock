@@ -5083,9 +5083,11 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
+ "dirs",
  "image",
  "serde_json",
  "szn-daemon",
+ "szn-sys",
 ]
 
 [[package]]
@@ -5099,14 +5101,17 @@ dependencies = [
  "encoding_rs",
  "flacenc",
  "image",
+ "libm",
  "lofty",
  "md-5 0.11.0",
  "symphonia",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5120,6 +5125,7 @@ dependencies = [
  "serde_json",
  "szn-daemon",
  "szn-model",
+ "szn-sys",
  "tracing-subscriber",
 ]
 
@@ -5144,6 +5150,7 @@ dependencies = [
  "szn-net",
  "szn-rip",
  "szn-store",
+ "szn-sys",
  "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
@@ -5197,9 +5204,9 @@ dependencies = [
  "negentropy",
  "rand 0.10.4",
  "rusqlite",
- "rustix",
  "serde",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
@@ -5219,6 +5226,7 @@ dependencies = [
  "serde_json",
  "szn-audio",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
@@ -5235,10 +5243,21 @@ dependencies = [
  "icu_normalizer",
  "rusqlite",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
  "zstd",
+]
+
+[[package]]
+name = "szn-sys"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

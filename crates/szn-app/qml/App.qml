@@ -265,6 +265,8 @@ QtObject {
     // (Not `short`: Qt 6.8 still takes it for a reserved word.)
     function shortId(hex) { return (hex || "").slice(0, 12); }
     function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+    // The last name of a local path (on Windows, `\` separates names too).
+    function baseName(path) { return (path || "").split(Qt.platform.os === "windows" ? /[\/\\]/ : "/").filter((s) => s).pop() || path || ""; }
 
     readonly property var kinds: ({ cd: "CD", digital: "Digital", vinyl: "Vinyl", cassette: "Cassette" })
     readonly property var roles: ({ log: "Log", cue: "Cue", playlist: "Playlist", cover: "Cover", scan: "Scan", booklet: "Booklet", other: "Other", audio: "Audio", tags: "Tags", thumb: "Thumbnail" })

@@ -165,7 +165,7 @@ impl Conn {
             .append(true)
             .open(&log_path)
             .with_context(|| format!("opening {}", log_path.display()))?;
-        let mut cmd = Command::new(&szn);
+        let mut cmd = command(&szn);
         if self.local.given {
             cmd.arg("--data-dir").arg(&self.local.data_dir);
         }
@@ -247,22 +247,55 @@ pub fn error_text(status: u16, v: &Value) -> String {
     v.get("error").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| format!("the node answered {status}"))
 }
 
-/// `szn` beside this binary, else on `PATH`.
+/// `szn` beside this binary (in a macOS app bundle, in `Contents/MacOS`), else on `PATH`.
 pub fn szn_binary() -> Option<PathBuf> {
+    let name = format!("szn{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let p = dir.join("szn");
+        let p = dir.join(&name);
         if is_executable(&p) {
             return Some(p);
         }
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("szn")).find(|p| is_executable(p))
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| is_executable(p))
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// A command that runs `szn`. On Windows it gets no console window of its own (the app has none to share). On
+/// macOS, an app opened from the Finder has only the system's folders on `PATH`, so Homebrew's are added for ffmpeg.
+pub fn command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    szn_sys::process::no_window(&mut cmd);
+    #[cfg(target_os = "macos")]
+    if let Some(path) = with_homebrew(std::env::var_os("PATH").unwrap_or_default()) {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+/// `PATH` with Homebrew's folders (Apple silicon, then Intel) after it, when they are missing; `None` when nothing is
+/// added.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn with_homebrew(path: std::ffi::OsString) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let n = dirs.len();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if !dirs.iter().any(|p| p == Path::new(d)) {
+            dirs.push(d.into());
+        }
+    }
+    (dirs.len() > n).then(|| std::env::join_paths(dirs).ok()).flatten()
 }
 
 /// The last lines of a log file, for an error message.
@@ -272,4 +305,18 @@ fn tail(path: &Path) -> String {
     let from = lines.len().saturating_sub(3);
     let t = lines[from..].join(" / ");
     if t.is_empty() { format!("see {}", path.display()) } else { t }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn homebrew_on_path() {
+        let path = std::env::join_paths(["/usr/bin", "/bin"]).unwrap();
+        let more: Vec<PathBuf> = std::env::split_paths(&with_homebrew(path).unwrap()).collect();
+        assert_eq!(more, ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+        let full = std::env::join_paths(["/usr/local/bin", "/opt/homebrew/bin"]).unwrap();
+        assert_eq!(with_homebrew(full), None);
+    }
 }

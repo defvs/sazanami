@@ -1597,7 +1597,7 @@ fn load_peer_cache(store: &ProviderStore) -> Vec<(PeerId, Vec<Multiaddr>)> {
         .collect()
 }
 
-/// Loads `<data_dir>/node.key`, or creates it (mode 0600).
+/// Loads `<data_dir>/node.key`, or creates it (private: mode 0600, or an owner-only access list on Windows).
 fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
     let path = data_dir.join("node.key");
     match fs::read(&path) {
@@ -1606,12 +1606,10 @@ fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
             let k = Keypair::generate_ed25519();
             let bytes = k.to_protobuf_encoding().map_err(|e| NodeError::Libp2p(e.to_string()))?;
             let tmp = data_dir.join("node.key.tmp");
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
-            };
+            let mut f = szn_sys::private::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &path)?;
             Ok(k)
         }

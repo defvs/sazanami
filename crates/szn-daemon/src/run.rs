@@ -1,5 +1,5 @@
 //! `szn daemon`: opens the node, serves the local API, runs the library watcher and the background work, and stops
-//! on `POST /api/shutdown`, Ctrl-C or SIGTERM.
+//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows).
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -120,9 +120,18 @@ async fn sigterm() {
     }
 }
 
-#[cfg(not(unix))]
+/// Ctrl-Break, the console window closing, and the system shutting down (for a daemon run as a service).
+#[cfg(windows)]
 async fn sigterm() {
-    std::future::pending().await
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+    let (Ok(mut brk), Ok(mut close), Ok(mut shutdown)) = (ctrl_break(), ctrl_close(), ctrl_shutdown()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
+    }
 }
 
 fn write_api_file(path: &std::path::Path, f: &ApiFile) -> Result<()> {

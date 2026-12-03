@@ -1,4 +1,4 @@
-//! The node's settings (SPEC §10, Local API): `config.toml` in `$XDG_CONFIG_HOME/sazanami/`, or in the data dir when
+//! The node's settings (SPEC §10, Local API): `config.toml` in the system's config folder ([`config_path`]), or in the data dir when
 //! `--data-dir` is given, so that several local nodes keep apart.
 
 use std::net::SocketAddr;
@@ -162,13 +162,15 @@ fn is_custom_data_dir(data: &Path) -> bool {
     default_data_dir().is_none_or(|d| d != data)
 }
 
-/// `$XDG_DATA_HOME/sazanami`.
+/// `$XDG_DATA_HOME/sazanami` (macOS: `~/Library/Application Support/sazanami`; Windows: `%LOCALAPPDATA%\sazanami`,
+/// not the roaming profile, which a domain copies at every logon).
 pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("sazanami"))
+    dirs::data_local_dir().map(|d| d.join("sazanami"))
 }
 
 /// Where the config of a node is: `<data dir>/config.toml` when a data dir is given, else
-/// `$XDG_CONFIG_HOME/sazanami/config.toml`.
+/// `$XDG_CONFIG_HOME/sazanami/config.toml` (macOS: `~/Library/Application Support/sazanami/config.toml`; Windows:
+/// `%APPDATA%\sazanami\config.toml`).
 pub fn config_path(data_dir_given: Option<&Path>) -> Option<PathBuf> {
     match data_dir_given {
         Some(d) => Some(d.join("config.toml")),

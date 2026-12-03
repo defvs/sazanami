@@ -1,5 +1,8 @@
 //! `sazanami`: the native desktop app, a client of the daemon's local API.
 
+// On Windows, a window program: no console window opens with it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 // The code cxx-qt generates for the bridges is unsafe (FFI); the code written here is not.
 #[allow(unsafe_code)]
 mod backend;
@@ -31,7 +34,8 @@ pub fn control_enabled() -> bool {
 
 const USAGE: &str = "Usage: sazanami [--data-dir DIR] [--config FILE]
 
-  --data-dir DIR  the node's data folder [default: $XDG_DATA_HOME/sazanami; env SZN_DATA_DIR]
+  --data-dir DIR  the node's data folder [env SZN_DATA_DIR; default: $XDG_DATA_HOME/sazanami; macOS:
+                  ~/Library/Application Support/sazanami; Windows: %LOCALAPPDATA%\\sazanami]
   --config FILE   the settings file the daemon is started with [env SZN_CONFIG]
 ";
 
@@ -72,10 +76,12 @@ fn main() {
     let opts = match parse(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(e) if e.is_empty() => {
+            szn_sys::term::attach_parent_console();
             print!("{USAGE}");
             return;
         }
         Err(e) => {
+            szn_sys::term::attach_parent_console();
             eprint!("sazanami: {e}\n\n{USAGE}");
             std::process::exit(2);
         }

@@ -1009,7 +1009,7 @@ impl Writer<'_> {
         let result = (|| -> Result<Rebuilt> {
             let mut differ = Vec::new();
             for (i, item) in items.iter().enumerate() {
-                let dest = out_dir.join(&item.path);
+                let dest = szn_sys::path::join_rel(out_dir, &item.path);
                 match fs::symlink_metadata(&dest) {
                     Ok(m) if m.is_dir() => return Err(invalid(format!("{} is a folder", dest.display()))),
                     Ok(_) => {
@@ -1042,7 +1042,8 @@ impl Writer<'_> {
             verify(self.analyzer, &audio, self.threads)?;
             let mut place = Vec::new();
             for &i in &written {
-                let (tmp, dest) = (staged[i].as_deref().expect("staged"), out_dir.join(&items[i].path));
+                let (tmp, dest) =
+                    (staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path));
                 if dest.symlink_metadata().is_ok() {
                     if same_bytes(tmp, &dest)? {
                         fs::remove_file(tmp)?;
@@ -1059,7 +1060,7 @@ impl Writer<'_> {
                 return Err(differ_error(&differ));
             }
             for &i in &place {
-                fs::rename(staged[i].as_deref().expect("staged"), out_dir.join(&items[i].path))?;
+                fs::rename(staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path))?;
             }
             let mut written: Vec<String> = place.iter().map(|&i| items[i].path.clone()).collect();
             written.sort();

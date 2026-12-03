@@ -17,10 +17,12 @@ use szn_daemon::client::{Client, query};
 #[derive(Parser)]
 #[command(name = "szn", version)]
 struct Cli {
-    /// The node's data folder [default: $XDG_DATA_HOME/sazanami].
+    /// The node's data folder [default: $XDG_DATA_HOME/sazanami; macOS: ~/Library/Application Support/sazanami;
+    /// Windows: %LOCALAPPDATA%\sazanami].
     #[arg(long, global = true, env = "SZN_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
-    /// The settings file [default: config.toml in --data-dir, else $XDG_CONFIG_HOME/sazanami/config.toml].
+    /// The settings file [default: config.toml in --data-dir, else $XDG_CONFIG_HOME/sazanami/config.toml; macOS:
+    /// ~/Library/Application Support/sazanami/config.toml; Windows: %APPDATA%\sazanami\config.toml].
     #[arg(long, global = true, env = "SZN_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
     /// Print the daemon's answers as JSON.
@@ -702,7 +704,9 @@ fn split_zip_path(file: &Path, member: Option<String>) -> Result<(PathBuf, Optio
             if rest.as_os_str().is_empty() {
                 break;
             }
-            return Ok((absolute(&zip), Some(rest.to_string_lossy().into_owned())));
+            // Member names have `/` separators (on Windows too).
+            let member = szn_sys::path::rel_string(&rest).unwrap_or_else(|| rest.to_string_lossy().into_owned());
+            return Ok((absolute(&zip), Some(member)));
         }
     }
     bail!("{}: no such file", file.display())
@@ -719,7 +723,7 @@ fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        .with_ansi(szn_sys::term::stderr_colours())
         .init();
     let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen };
     szn_daemon::run::run(opts, szn_daemon::net::starter())
@@ -875,7 +879,7 @@ fn profile(ctx: &Ctx, cmd: Option<ProfileCmd>, as_: Option<String>) -> Result<()
                 Some(p) if p.as_os_str().is_empty() => Some(String::new()),
                 // The daemon reads the file itself (SPEC §10 `POST /api/profile`), so it gets the full path.
                 Some(p) => Some(
-                    std::fs::canonicalize(&p)
+                    szn_sys::path::canonical(&p)
                         .with_context(|| format!("{}", p.display()))?
                         .to_string_lossy()
                         .into_owned(),

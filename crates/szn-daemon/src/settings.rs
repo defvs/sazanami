@@ -14,7 +14,7 @@ use crate::state::Node;
 pub fn add_download_dir(node: &Node) -> Result<()> {
     let dir = node.download_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
-    let dir = std::fs::canonicalize(&dir)?;
+    let dir = szn_sys::path::canonical(&dir)?;
     let shared = node.config.download_dir_shared;
     match node.store.roots()?.into_iter().find(|r| r.path == dir) {
         Some(r) if r.shared == shared => {}
@@ -52,7 +52,7 @@ pub fn set_download_dir(node: &Node, path: &Path) -> Result<Value> {
     let old = node.download_dir();
     node.set_download_dir(dir.clone());
     add_download_dir(node)?;
-    if let Ok(old) = std::fs::canonicalize(&old)
+    if let Ok(old) = szn_sys::path::canonical(&old)
         && old != dir
         && let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == old)
         && node.store.files(r.id)?.is_empty()
@@ -75,7 +75,7 @@ fn resolve(path: &Path) -> Result<PathBuf> {
         rest.push(name);
         base = parent;
     }
-    let mut p = std::fs::canonicalize(base).with_context(|| format!("{}", base.display()))?;
+    let mut p = szn_sys::path::canonical(base).with_context(|| format!("{}", base.display()))?;
     p.extend(rest.iter().rev());
     Ok(p)
 }

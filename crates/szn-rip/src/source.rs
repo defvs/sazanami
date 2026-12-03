@@ -49,9 +49,9 @@ impl Source {
         if path.is_dir() {
             let mut files = Vec::new();
             walk(path, path, &mut files)?;
-            let raws: Vec<Vec<u8>> = files.iter().map(|(rel, _, _)| os_bytes(rel)).collect();
+            let raws: Vec<(Vec<u8>, bool)> = files.iter().map(|(rel, _, _)| folder_name(rel)).collect();
             let names =
-                zipname::decode_names(&raws.iter().map(|r| RawName { raw: r, utf8: false }).collect::<Vec<_>>());
+                zipname::decode_names(&raws.iter().map(|(raw, utf8)| RawName { raw, utf8: *utf8 }).collect::<Vec<_>>());
             let mut entries = Vec::new();
             let mut left_out = Vec::new();
             for ((_, abs, size), n) in files.into_iter().zip(names.names) {
@@ -184,13 +184,16 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf, u64)>) -> io::
     Ok(())
 }
 
-#[cfg(unix)]
-fn os_bytes(p: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(not(unix))]
-fn os_bytes(p: &Path) -> Vec<u8> {
-    p.to_string_lossy().into_owned().into_bytes()
+/// A folder file's relative path as a name for [`zipname::decode_names`], and whether it is known to be Unicode. On
+/// Unix, its bytes, whose encoding is detected like that of a ZIP's names without the UTF-8 flag (SPEC §10; on macOS
+/// they are UTF-8). On Windows, where names are UTF-16, its UTF-8 (an unpaired surrogate becomes U+FFFD).
+fn folder_name(p: &Path) -> (Vec<u8>, bool) {
+    #[cfg(windows)]
+    {
+        (p.to_string_lossy().into_owned().into_bytes(), true)
+    }
+    #[cfg(not(windows))]
+    {
+        (szn_sys::path::to_bytes(p.as_os_str()), false)
+    }
 }

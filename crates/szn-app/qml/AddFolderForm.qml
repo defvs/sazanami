@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import net.sazanami.app
 
 // Adds a library folder, shared or not.
 Panel {
@@ -52,6 +53,6 @@ Panel {
     Msg { text: f.error }
     FolderDialog {
         id: pick
-        onAccepted: path.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
+        onAccepted: path.text = Backend.localPath(selectedFolder)
     }
 }

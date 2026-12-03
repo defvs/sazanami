@@ -239,7 +239,7 @@ fn check_set(node: &Node, set: &BTreeMap<String, String>) -> Result<()> {
 impl Imports {
     /// Starts importing a folder or ZIP; the draft is ready when [`Imports::view`] says so.
     pub fn start(node: &Arc<Node>, req: ImportRequest) -> Result<u64> {
-        let path = req.path.canonicalize().with_context(|| format!("{}", req.path.display()))?;
+        let path = szn_sys::path::canonical(&req.path).with_context(|| format!("{}", req.path.display()))?;
         check_set(node, &req.set)?;
         let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;
         let pending = Edit { drop: req.drop, undrop: Vec::new(), set: req.set };

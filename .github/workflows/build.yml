@@ -1,5 +1,6 @@
-# Builds szn and the desktop app for Linux x86_64 and uploads them as the artifact "linux".
-# Called by release.yml (tags on main) and nightly.yml (dev).
+# Builds szn and the desktop app for Linux x86_64, Windows x86_64 and macOS arm64, and uploads them as the artifacts
+# "linux", "windows" and "macos". Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the
+# packages).
 name: build
 on:
   workflow_call:
@@ -15,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  # Qt for Windows and macOS, from Qt's own packages. Linux uses the system's (Arch Linux).
+  QT_VERSION: '6.8.3'
 
 jobs:
   linux:
@@ -49,4 +54,103 @@ jobs:
         with:
           name: linux
           path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: cargo build --release --locked -p szn-cli -p szn-app
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "sazanami-$env:VERSION-x86_64-windows"
+          $dir = "dist/$name"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/szn.exe, target/release/sazanami.exe, README.md, LICENSE $dir
+          # Qt's libraries, plugins and the QML modules the app imports.
+          windeployqt --release --qmldir crates/szn-app/qml --no-compiler-runtime "$dir/sazanami.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+          # The Visual C++ runtime beside the programs (Qt and both programs need it), so nothing has to be installed.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Where-Object { $_.Parent.Parent.Name -match '^\d' } | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "no Visual C++ runtime found under $vs" }
+          Copy-Item "$($crt.FullName)\*.dll" $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: cargo build --release --locked -p szn-cli -p szn-app
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          name="sazanami-$VERSION-arm64-macos"
+          app="dist/$name/Sazanami.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/sazanami target/release/szn "$app/Contents/MacOS/"
+          cp README.md LICENSE "dist/$name/"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>sazanami</string>
+            <key>CFBundleIdentifier</key><string>net.sazanami.app</string>
+            <key>CFBundleName</key><string>Sazanami</string>
+            <key>CFBundleDisplayName</key><string>Sazanami</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${VERSION#v}</string>
+            <key>CFBundleVersion</key><string>${VERSION#v}</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          # Qt's frameworks, plugins and the QML modules the app imports.
+          macdeployqt "$app" -qmldir=crates/szn-app/qml -verbose=1
+          # Not signed with a developer ID: an ad-hoc signature, which Apple silicon needs to run the code at all.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: dist/*.zip
           if-no-files-found: error

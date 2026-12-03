@@ -1,0 +1,80 @@
+# Checks of every push to dev and other work branches, and of pull requests: formatting and clippy on Linux, the
+# workspace's tests on Linux, Windows and macOS. Pushes to branches other than dev also build the three packages
+# (nightly.yml packages dev every night), kept for a week as the run's artifacts.
+name: ci
+on:
+  push:
+    branches: [dev, xplat]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: '6.8.3'
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # The same system as the dev VM and the Linux package: Arch Linux, its Rust and its Qt.
+    container: archlinux:latest
+    steps:
+      - name: Install the build tools
+        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: arch-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-test-
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+      - name: Tests
+        run: cargo test --locked --workspace
+
+  package:
+    if: github.event_name == 'push' && github.ref != 'refs/heads/dev'
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ github.sha }}
+      version: ci-${{ github.sha }}

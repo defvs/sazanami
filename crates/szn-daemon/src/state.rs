@@ -235,6 +235,12 @@ pub struct Node {
     pub imports: crate::imports::Imports,
     /// Serialises signing (register timestamps).
     sign: Mutex<()>,
+    /// The settings in use: `config` with the changes made since the start ([`crate::settings`]).
+    live: RwLock<Config>,
+    /// Materialised tracks, shared by serving, rebuilding and playing; opened on first use.
+    track_cache: Mutex<Option<Arc<szn_audio::trackcache::TrackCache>>>,
+    /// Playing tracks (`/api/play`).
+    pub player: crate::play::Player,
 }
 
 impl Node {
@@ -277,6 +283,9 @@ impl Node {
         let download_dir = RwLock::new(config.download_dir(&paths.data));
         Ok(Arc::new(Self {
             paths,
+            live: RwLock::new(config.clone()),
+            track_cache: Default::default(),
+            player: Default::default(),
             config,
             config_file,
             download_dir,
@@ -300,6 +309,26 @@ impl Node {
 
     pub(crate) fn set_download_dir(&self, dir: PathBuf) {
         *self.download_dir.write().unwrap() = dir;
+    }
+
+    /// The settings in use: as read at the start, with the changes made since that apply at once (those that wait
+    /// for a restart too, as written).
+    pub fn settings(&self) -> Config {
+        self.live.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set_settings(&self, c: Config) {
+        *self.live.write().unwrap_or_else(|e| e.into_inner()) = c;
+    }
+
+    /// The materialised track cache (`cache/tracks`).
+    pub fn track_cache(&self) -> Result<Arc<szn_audio::trackcache::TrackCache>> {
+        let mut c = self.track_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            let dir = self.paths.cache().join("tracks");
+            *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, self.config.track_cache_bytes)?));
+        }
+        Ok(c.clone().expect("opened"))
     }
 
     /// An identity's profile name and fingerprint, or its fingerprint, for messages.

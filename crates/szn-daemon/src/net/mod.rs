@@ -5,10 +5,12 @@
 //! - Feed sync: every `sync_interval_secs`, and soon after a publish, a follow or a new connection, with the
 //!   connected peers and the providers of the replicated authors' feeds.
 //! - Orphan lookups for `szn whois` (SPEC §8).
-//! - Downloads and rebuilds ([`jobs`]).
+//! - Downloads and rebuilds ([`jobs`]); pausing, details, uploads and rates ([`transfers`]); previews ([`preview`]).
 
 pub mod jobs;
+pub mod preview;
 pub mod quota;
+pub mod transfers;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,7 +24,6 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
-use szn_audio::trackcache::TrackCache;
 use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, Release, TocId, version_id};
 use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
@@ -70,6 +71,7 @@ pub struct Net {
     last_sync: Mutex<Option<Value>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     me: std::sync::OnceLock<std::sync::Weak<Net>>,
+    previews: preview::Previews,
 }
 
 fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
@@ -79,6 +81,7 @@ fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
 /// `szn-net`'s settings from the node's.
 fn node_config(node: &Node) -> Result<NodeConfig> {
     let c = &node.config;
+    let live = node.settings();
     let mut cfg = NodeConfig::new(node.paths.net());
     if !c.p2p_listen.is_empty() {
         cfg.listen = multiaddrs(&c.p2p_listen, "p2p_listen")?;
@@ -94,8 +97,8 @@ fn node_config(node: &Node) -> Result<NodeConfig> {
     cfg.record_budget = c.record_budget;
     cfg.announce_per_hour = c.announce_per_hour;
     cfg.announce_tick = Duration::from_secs(c.announce_tick_secs.max(1));
-    cfg.upload_slots = c.upload_slots as usize;
-    cfg.upload_rate = (c.upload_rate > 0).then_some(c.upload_rate);
+    cfg.upload_slots = live.upload_slots as usize;
+    cfg.upload_rate = (live.upload_rate > 0).then_some(live.upload_rate);
     // The output folder of a download is checked before it starts (`jobs::check_space`), and the download folder can
     // change while the daemon runs: `szn-net` checks only the data folder.
     cfg.download_dir = None;
@@ -115,7 +118,7 @@ impl Net {
         let cfg = node_config(&node)?;
         std::fs::create_dir_all(node.paths.net())?;
         let cache = node.paths.cache();
-        let tracks = Arc::new(TrackCache::open(&cache.join("tracks"), node.config.track_cache_bytes)?);
+        let tracks = node.track_cache()?;
         let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
         let blobs: Arc<dyn BlobStore> = node.blobs.clone();
@@ -155,11 +158,15 @@ impl Net {
             last_sync: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             me: std::sync::OnceLock::new(),
+            previews: Default::default(),
         });
         let _ = net.me.set(Arc::downgrade(&net));
         let n = net.clone();
         let rx = net.stop.subscribe();
         net.spawn(async move { n.sync_loop(rx).await });
+        let n = net.clone();
+        let rx = net.stop.subscribe();
+        net.spawn(async move { n.reap_previews(rx).await });
         for j in net.jobs.all() {
             match j.state.as_str() {
                 "running" if j.download.is_some() => net.clone().spawn_waiter(j.id),
@@ -184,7 +191,6 @@ impl Net {
     // ---- Feed sync ----
 
     async fn sync_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
-        let interval = Duration::from_secs(self.node.config.sync_interval_secs.max(5));
         let mut wait = Duration::from_secs(2);
         loop {
             tokio::select! {
@@ -195,7 +201,8 @@ impl Net {
                 }
                 _ = stop.changed() => return,
             }
-            wait = interval;
+            // Read each round: the setting changes while the daemon runs.
+            wait = Duration::from_secs(self.node.settings().sync_interval_secs.max(5));
             if let Err(e) = self.sync_round().await {
                 tracing::warn!("feed sync: {e:#}");
             }
@@ -409,6 +416,17 @@ impl Net {
                     });
                     me.clone().spawn_rebuild(id);
                 }
+                Ok(DownloadState::Paused) => {
+                    // `pause` marks the job itself; this is a job left running whose download was paused (a stop
+                    // between the two), unless it was resumed since.
+                    if transfers::still_paused(&p2p, did) {
+                        let _ = me.jobs.update(id, |j| {
+                            if j.state == "running" {
+                                j.state = "paused".into();
+                            }
+                        });
+                    }
+                }
                 Ok(other) => {
                     let why = match other {
                         DownloadState::Failed(e) => e,
@@ -523,6 +541,7 @@ impl Net {
                 tracks: Vec::new(),
                 blobs,
                 peers: peers.into_iter().map(|p| (p.peer, p.addrs)).collect(),
+                preview: false,
             };
             let did = p2p.download(spec).await.map_err(|e| e.to_string())?;
             let st = tokio::time::timeout(wait, p2p.wait_download(did)).await;
@@ -545,12 +564,17 @@ impl Net {
         let mut out = std::collections::HashMap::new();
         let Ok(p2p) = self.p2p() else { return out };
         let infos = self.rt.block_on(p2p.downloads()).unwrap_or_default();
-        for i in infos {
+        let now = std::time::Instant::now();
+        for i in infos.into_iter().filter(|i| !i.preview) {
             let mut v = json!({
                 "bytes_done": i.bytes_done, "bytes_total": i.bytes_total,
                 "pieces_done": i.pieces_done, "pieces_total": i.pieces_total,
             });
             if let Some(s) = p2p.download_stats(i.id) {
+                v["down_rate"] = json!(transfers::down_rate(&s, now));
+                if matches!(i.state, DownloadState::Running) {
+                    v["eta_secs"] = json!(transfers::eta_secs(&s, &i, now));
+                }
                 v["peers"] = json!(s.peers.values().filter(|p| p.pieces > 0).count());
                 v["peak_peers"] = json!(s.peak_peers);
                 v["resumed_pieces"] = json!(s.resumed_pieces);
@@ -703,12 +727,19 @@ impl NetApi for Net {
 
     fn downloads(&self) -> Value {
         let live = self.live_progress();
+        let rates = self.upload_rates();
         let mut list: Vec<Value> = self
             .jobs
             .all()
             .iter()
             .rev()
-            .map(|j| jobs::job_json(j, j.download.filter(|_| j.state == "running").and_then(|d| live.get(&d))))
+            .map(|j| {
+                let l =
+                    j.download.filter(|_| matches!(j.state.as_str(), "running" | "paused")).and_then(|d| live.get(&d));
+                let mut v = jobs::job_json(j, l);
+                self.add_uploaded(j, &mut v, &rates);
+                v
+            })
             .collect();
         // Downloads `szn-net` has that no job knows (a lost downloads.json).
         let known: HashSet<i64> = self.jobs.all().iter().filter_map(|j| j.download).collect();
@@ -727,7 +758,7 @@ impl NetApi for Net {
         let id: u64 = id.parse().map_err(|_| anyhow!("{id}: not a download ID"))?;
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
         match job.state.as_str() {
-            "running" => {}
+            "running" | "paused" => {}
             "rebuilding" => bail!("download {id} is being written to its folder; wait for it to finish"),
             s => bail!("download {id} is {s}"),
         }

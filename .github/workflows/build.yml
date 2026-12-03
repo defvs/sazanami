@@ -219,10 +219,11 @@ jobs:
           $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sazanami.lnk"
           $desk = "$([Environment]::GetFolderPath('Desktop'))\Sazanami.lnk"
           foreach ($l in $menu, $desk) { if (-not (Test-Path $l)) { throw "no shortcut $l" } }
-          # A new shell finds szn.
-          $env:Path = "$path;$env:Path"
-          (Get-Command szn).Source
-          python -I tools/smoke/smoke.py --app "$d\sazanami.exe" --szn (Get-Command szn).Source --scratch "$env:RUNNER_TEMP\smoke2"
+          # A new shell finds szn (the user's PATH comes after the system's).
+          $env:Path = "$env:Path;$path"
+          $szn = (Get-Command szn).Source
+          if ($szn -ne "$d\szn.exe") { throw "szn on the PATH is $szn" }
+          python -I tools/smoke/smoke.py --app "$d\sazanami.exe" --szn $szn --scratch "$env:RUNNER_TEMP\smoke2"
           if ($LASTEXITCODE -ne 0) { throw "the installed app does not run" }
           Start-Process -Wait "$d\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
           # The uninstaller goes on from a copy of itself; wait for it.

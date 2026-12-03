@@ -164,6 +164,8 @@ def main():
             copy = node / "bin" / "szn"
             if not copy.is_file():
                 raise Fail(f"no copy of szn at {copy}: the node runs from inside the AppImage")
+            if copy.read_bytes() != szn_bin.read_bytes():
+                raise Fail(f"{copy} is not the szn built ({szn_bin})")
             print("the node runs", copy, "--", run([copy, "--version"]).stdout.strip())
         app.cmd({"cmd": "quit"})
         code = app.p.wait(timeout=60)

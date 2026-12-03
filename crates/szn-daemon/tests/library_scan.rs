@@ -99,7 +99,7 @@ fn retag_move_and_delete() {
     metaflac(&["--add-padding=70000"], &retagged);
     assert_ne!(std::fs::metadata(&retagged).unwrap().len(), size);
     std::fs::create_dir(lib_dir.join("Moved")).unwrap();
-    std::fs::rename(lib_dir.join("Rip").join(&r.audio[2]), lib_dir.join("Moved/Renamed.flac")).unwrap();
+    std::fs::rename(lib_dir.join("Rip").join(&r.audio[2]), lib_dir.join("Moved").join("Renamed.flac")).unwrap();
 
     let decodes = lib.decodes();
     let rep = lib.scan(root).unwrap();
@@ -108,13 +108,13 @@ fn retag_move_and_delete() {
     assert_eq!((rep.decoded, rep.reused, rep.indexed, rep.removed), (0, 2, 2, 1));
     assert_eq!(ids_of(&store, row(&store, root, &format!("Rip/{}", r.audio[1])).0), before[1]);
     assert_eq!(ids_of(&store, row(&store, root, "Moved/Renamed.flac").0), before[2]);
-    assert_eq!(places(&store, &before[2][0]), [lib_dir.join("Moved/Renamed.flac").display().to_string()]);
+    assert_eq!(places(&store, &before[2][0]), [lib_dir.join("Moved").join("Renamed.flac").display().to_string()]);
 
     std::fs::remove_file(lib_dir.join("Rip").join(&r.audio[3])).unwrap();
     let rep = lib.scan(root).unwrap();
     assert_eq!((rep.removed, rep.files_read), (1, 0));
     assert!(places(&store, &before[3][0]).is_empty());
-    assert!(store.file(root, Path::new(&format!("Rip/{}", r.audio[3])), None).unwrap().is_none());
+    assert!(store.file(root, &rel(&format!("Rip/{}", r.audio[3])), None).unwrap().is_none());
 
     // A removed folder leaves the index; scanning it again does nothing.
     lib.remove(root).unwrap();

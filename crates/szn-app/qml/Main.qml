@@ -55,8 +55,9 @@ ApplicationWindow {
     }
 
     Loader {
-        // macOS: the system's menu bar, for the app menu's "Install Command Line Tool…".
-        active: Qt.platform.os === "osx" || Qt.platform.os === "macos"
+        // macOS: the system's menu bar, for the app menu's "Install Command Line Tool…" (not offscreen, which has
+        // no native menus).
+        active: Qt.platform.pluginName === "cocoa"
         source: active ? "MacMenu.qml" : ""
     }
 

@@ -28,7 +28,8 @@ More in [the guide](docs/GUIDE.md). Design: [docs/DESIGN.md](docs/DESIGN.md).
 
 From the [releases](https://github.com/defvs/sazanami/releases) (and a nightly build):
 
-- **Windows**: the installer (`…-windows-setup.exe`), or the portable zip, which keeps everything in its folder.
+- **Windows**: the installer (`…-windows-setup.exe`), or the portable zip, which keeps everything in its folder and
+  runs from a USB stick.
   Windows SmartScreen warns because it is not signed: More info, Run anyway.
 - **macOS** (Apple silicon): the `.dmg`. macOS blocks it the first time because it is not signed: System Settings,
   Privacy & Security, Open Anyway.

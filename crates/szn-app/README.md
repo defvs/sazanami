@@ -1,7 +1,7 @@
 # sazanami: the desktop app
 
-A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.5 or later: the
-downloads carry Qt's own build; built from source on Linux, it uses the system's.
+A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.8 or later (tested
+with 6.8.3 and 6.12): the downloads carry Qt's own build; built from source on Linux, it uses the system's.
 
 ## Run
 
@@ -56,13 +56,13 @@ folder (only when the bytes differ, so a newer AppImage replaces it) and starts 
   the first time the node listens, Windows asks whether `szn` may accept connections, and allowing it needs an
   administrator's consent. Refused, the node still connects out and downloads, but peers cannot connect in, so it
   shares less.
-- Portable: unpack the zip anywhere on an NTFS drive (a USB stick too, once formatted NTFS). On a FAT or exFAT
-  drive, as most USB sticks come, Windows keeps no access lists, so the node's keys could not be private and it
-  refuses to start (SPEC §10, private files). The file named `portable` beside `sazanami.exe` keeps everything
-  in that folder: the node in `data`, its settings in `data\config.toml`, the app's settings in `data\app`, the
-  download folder in `data\downloads` by default, and the root key file written at setup beside the programs (move
-  it offline, as always). No shortcut, no `PATH`, no firewall rule. Delete `portable` to use the user's profile
-  instead (SPEC §10).
+- Portable: unpack the zip anywhere, a USB stick too. On a FAT or exFAT drive, as most USB sticks come, Windows
+  keeps no access lists, so whoever has the drive can read the node's keys; the node takes them as they are and says
+  so once in `data\daemon.log` (SPEC §10, private files). The file named `portable` beside `sazanami.exe` keeps
+  everything in that folder: the node in `data`, its settings in `data\config.toml`, the app's settings in
+  `data\app`, the download folder in `data\downloads` by default, and the root key file written at setup beside the
+  programs (move it offline, as always). No shortcut, no `PATH`, no firewall rule. Delete `portable` to use the
+  user's profile instead (SPEC §10).
 - `szn.exe` runs in a terminal; the app starts it without a window.
 
 ### macOS
@@ -98,7 +98,7 @@ Without `qt6-wayland` the app runs through XWayland, if the compositor has it (n
 
 ### Windows
 
-Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.5 or
+Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.8 or
 later for MSVC 2022 64-bit (Qt's online installer, or `aqt install-qt windows desktop 6.8.3 win64_msvc2022_64`),
 with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 `windeployqt --release --qmldir crates\szn-app\qml target\release\sazanami.exe` (the downloads are made this way, see
@@ -106,7 +106,7 @@ with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 
 ### macOS
 
-The Xcode command line tools, Rust, and Qt 6.5 or later (`brew install qt`, or Qt's installer), with `qmake` on
+The Xcode command line tools, Rust, and Qt 6.8 or later (`brew install qt`, or Qt's installer), with `qmake` on
 `PATH`. `target/release/sazanami` runs as it is; the downloads put it and `szn` in an app bundle with Qt's
 frameworks (`macdeployqt`, see `.github/workflows/build.yml`).
 

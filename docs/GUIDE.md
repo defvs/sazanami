@@ -72,6 +72,9 @@ like this:
 
 Signatures from strangers count for nothing in this order, since anyone can make as many identities as they like.
 
+**Listening first.** A track that is only on the network plays without a download: its pieces are fetched as it
+plays and deleted a couple of minutes after it stops.
+
 **Corrections.** Curators can sign corrections to a release's tags. Downloads keep the tags as they were signed
 unless you choose to apply the corrections.
 
@@ -89,7 +92,8 @@ Sharing and signing are two separate things.
 
 **Sharing.** Add your music folders to your library and choose which ones to share. A shared folder serves every
 release in it that is signed by you or by someone you see. You don't have to sign music someone else already signed
-to share it, and music nobody signed can't be found by anyone.
+to share it, and music nobody signed can't be found by anyone. Your node serves only while it runs: closing the app
+stops it, unless "Keep sharing when the window is closed" is on in Settings.
 
 **Signing.** A record holds the release's details (title, artist, date, label, catalog number), each track by its
 sound, and every other file: log, cue, cover, scans, playlists, with the original tags and folder layout. A download

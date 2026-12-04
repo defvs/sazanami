@@ -143,6 +143,10 @@ pub enum FlacMode {
 ///
 /// With an outboard cache, each piece served is decoded again and checked against the track's outboard when that is
 /// cached, so that a library file changed since it was indexed is noticed before a peer is sent bad data.
+///
+/// A track is served (from the track cache too) only while the locator vouches for it
+/// ([`TrackLocator::vouches`]): serving goes through a locator of the shared folders, so a materialised copy made
+/// for playback, for a rebuild, or before its folder was un-shared or removed is not served.
 pub struct LibraryPieces {
     analyzer: Analyzer,
     locator: Arc<dyn TrackLocator>,
@@ -270,6 +274,11 @@ impl LibraryPieces {
     }
 
     fn find(&self, pcm_id: &PcmId, k: u32) -> Result<Option<PieceAudio>> {
+        // A materialised copy outlives the library entry it was made from (or was made for playback or a rebuild
+        // from a folder that is not shared): it is used only while the locator still vouches for the track.
+        if !self.locator.vouches(pcm_id)? {
+            return Ok(None);
+        }
         if let Some(p) = self.cached_piece(pcm_id, k)? {
             return Ok(Some(p));
         }
@@ -303,7 +312,7 @@ impl LibraryPieces {
 
 impl PieceSource for LibraryPieces {
     fn holding(&self, pcm_id: &PcmId) -> Result<Option<TrackHolding>> {
-        if self.cache.contains(pcm_id) || !self.locator.locate(pcm_id)?.is_empty() {
+        if self.locator.vouches(pcm_id)? && (self.cache.contains(pcm_id) || !self.locator.locate(pcm_id)?.is_empty()) {
             Ok(Some(TrackHolding::Complete))
         } else {
             Ok(None)

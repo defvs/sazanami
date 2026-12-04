@@ -33,6 +33,12 @@ impl TrackLocation {
 pub trait TrackLocator: Send + Sync {
     /// Where the library holds the track, best first (seekable FLAC files first); empty if nowhere.
     fn locate(&self, pcm_id: &PcmId) -> Result<Vec<TrackLocation>>;
+
+    /// Whether the library holds the track at all, whether its file is on disk or not: a copy of it made earlier (the
+    /// materialised track cache, the outboard cache) may be used only then. By default, whether `locate` finds it.
+    fn vouches(&self, pcm_id: &PcmId) -> Result<bool> {
+        Ok(!self.locate(pcm_id)?.is_empty())
+    }
 }
 
 /// Track locations in a map (tests, tools).

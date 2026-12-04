@@ -383,6 +383,30 @@ impl Store {
         Ok(n.is_some())
     }
 
+    /// Whether a library folder holds the track in its index (on disk or not); `shared_only` counts only shared
+    /// folders: what the node may serve, from a cached copy too.
+    pub fn holds_track(&self, pcm_id: &PcmId, shared_only: bool) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> = g
+            .prepare_cached(
+                "SELECT 1 FROM track_locations t JOIN library_files f ON f.id = t.file
+                 JOIN library_roots r ON r.id = f.root WHERE t.pcm_id = ?1 AND (r.shared OR NOT ?2) LIMIT 1",
+            )
+            .db()?
+            .query_row(params![pcm_id.0, shared_only], |r| r.get(0))
+            .optional()
+            .db()?;
+        Ok(n.is_some())
+    }
+
+    /// Whether the download store holds verified pieces of a track ([`Store::set_download_track`]).
+    pub fn download_track_held(&self, pcm_id: &PcmId) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> =
+            g.query_row("SELECT 1 FROM held_tracks WHERE pcm_id = ?1", [pcm_id.0], |r| r.get(0)).optional().db()?;
+        Ok(n.is_some())
+    }
+
     /// Records that the download store holds verified pieces of a track (for `szn/v1/version` announces), or no
     /// longer does.
     pub fn set_download_track(&self, pcm_id: &PcmId, held: bool) -> Result<()> {

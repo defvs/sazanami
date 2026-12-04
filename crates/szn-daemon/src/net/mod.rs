@@ -110,6 +110,17 @@ fn peer_text(p: &PeerId) -> String {
     p.to_string()
 }
 
+/// What the node serves peers of its library: pieces of the tracks of shared folders, and the outboard cache
+/// (SPEC §9). Both check that a shared folder holds the track or file before they use a cached copy (the track cache
+/// is shared with playback and rebuilds, which read every folder).
+pub fn serving(node: &Node) -> Result<(Arc<LibraryPieces>, Arc<OutboardCache>)> {
+    let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
+    let outboards = node.outboard_cache()?;
+    let pieces =
+        LibraryPieces::new(node.analyzer.clone(), shared, node.track_cache()?).with_outboards(outboards.clone());
+    Ok((Arc::new(pieces), outboards))
+}
+
 impl Net {
     /// Starts `szn-net`, the sync loop and the waiters of unfinished downloads. Runs on a blocking thread of the
     /// daemon's runtime.
@@ -117,19 +128,10 @@ impl Net {
         let rt = Handle::current();
         let cfg = node_config(&node)?;
         std::fs::create_dir_all(node.paths.net())?;
-        let cache = node.paths.cache();
         let tracks = node.track_cache()?;
-        let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
         let blobs: Arc<dyn BlobStore> = node.blobs.clone();
-        let outboards = Arc::new(
-            OutboardCache::open(&cache.join("outboards"), node.config.outboard_cache_bytes, node.analyzer.clone())?
-                .with_tracks(shared.clone(), Some(tracks.clone()))
-                .with_blobs(blobs.clone()),
-        );
-        let serve = Arc::new(
-            LibraryPieces::new(node.analyzer.clone(), shared, tracks.clone()).with_outboards(outboards.clone()),
-        );
+        let (serve, outboards) = serving(&node)?;
         let rebuild_pieces = Arc::new(LibraryPieces::new(node.analyzer.clone(), every, tracks));
         let quota = Arc::new(quota::QuotaEntries::new(node.store.clone()));
         quota.refresh()?;

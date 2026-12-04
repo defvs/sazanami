@@ -158,9 +158,40 @@ impl OutboardCache {
         Ok(Some((size, bytes[8..].to_vec())))
     }
 
+    /// Whether the sources vouch for `id`: a track their locator vouches for ([`TrackLocator::vouches`]), or a blob
+    /// their blob store holds. A cache without sources keeps only outboards given to it, and vouches for those.
+    pub fn vouches(&self, id: &ContentId) -> Result<bool> {
+        if self.locator.is_none() && self.blobs.is_none() {
+            return Ok(true);
+        }
+        if let Some(l) = &self.locator
+            && l.vouches(&PcmId(id.0))?
+        {
+            return Ok(true);
+        }
+        match &self.blobs {
+            Some(b) => Ok(b.size(&BlobHash(id.0))?.is_some()),
+            None => Ok(false),
+        }
+    }
+
+    /// The keys of the outboards held.
+    pub fn keys(&self) -> Vec<ContentId> {
+        self.files.keys().into_iter().map(ContentId).collect()
+    }
+
+    /// Forgets an outboard.
+    pub fn remove(&self, id: &ContentId) {
+        self.files.remove(&id.0)
+    }
+
     /// The size and whole outboard of `id`, computed and cached if needed; `None` if this node has neither the
-    /// track nor the blob.
+    /// track nor the blob. An outboard cached earlier is given only while the sources vouch for its track or blob
+    /// ([`OutboardCache::vouches`]): one received during a download, or of a folder since un-shared, is not.
     pub fn get(&self, id: &ContentId) -> Result<Option<(u64, Vec<u8>)>> {
+        if !self.vouches(id)? {
+            return Ok(None);
+        }
         if let Some(x) = self.cached(id)? {
             return Ok(Some(x));
         }

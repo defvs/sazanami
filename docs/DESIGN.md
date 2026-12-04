@@ -288,6 +288,8 @@ Default order, with the reasons shown to the user:
 ## Library
 
 - Library folders are added with an explicit choice: shared or not shared. The download folder is a library folder.
+  Only folders shared now are served: copies the node made of their tracks (decoded ZIP members, outboards) are
+  served only while a shared folder holds them, and are dropped when a folder is un-shared or removed.
 - ZIP files are read like folders: audio inside (stored or deflated) is hashed and served without unpacking. Entry
   names without the UTF-8 flag are decoded by detection (CP932 is common); the raw name bytes are kept.
 - Decode every supported file, hash the PCM, and check the file's own MD5 when it has one. Cache by (library root,

@@ -546,6 +546,10 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   that version.
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
+- From its library a node serves (pieces, outboards, blobs, `Have` answers, announces) only the tracks and files of
+  library folders shared now. The copies it keeps (the materialised track cache, the outboard cache) are served only
+  while a shared folder holds the track or file, and are dropped when a folder is un-shared or removed. Playback and
+  rebuilds read every library folder.
 - A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
   failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
 
@@ -856,7 +860,7 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is

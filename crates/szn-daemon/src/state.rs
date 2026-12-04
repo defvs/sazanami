@@ -22,8 +22,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use szn_audio::{Analyzer, AudioConfig};
 use szn_model::validity::{Register, signing_ts};
 use szn_model::{
-    Device, Entry, EntryBody, EntryId, EntryStore, InsertOutcome, KeyRole, PublicKey, SecretKey, SignedEntry, entry_id,
-    fingerprint, key_to_text,
+    Device, Entry, EntryBody, EntryId, EntryStore, InsertOutcome, KeyRole, PcmId, PublicKey, SecretKey, SignedEntry,
+    entry_id, fingerprint, key_to_text,
 };
 use szn_store::Store;
 
@@ -234,6 +234,8 @@ pub struct Node {
     live: RwLock<Config>,
     /// Materialised tracks, shared by serving, rebuilding and playing; opened on first use.
     track_cache: Mutex<Option<Arc<szn_audio::trackcache::TrackCache>>>,
+    /// Outboards served to peers; opened on first use.
+    outboard_cache: Mutex<Option<Arc<szn_audio::obcache::OutboardCache>>>,
     /// Playing tracks (`/api/play`).
     pub player: crate::play::Player,
 }
@@ -280,6 +282,7 @@ impl Node {
             paths,
             live: RwLock::new(config.clone()),
             track_cache: Default::default(),
+            outboard_cache: Default::default(),
             player: Default::default(),
             config,
             config_file,
@@ -324,6 +327,55 @@ impl Node {
             *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, self.config.track_cache_bytes)?));
         }
         Ok(c.clone().expect("opened"))
+    }
+
+    /// The outboard cache (`cache/outboards`) the node serves from: outboards of the tracks of shared folders
+    /// (computed from their files or materialised copies), of the blobs the node serves, and those received from
+    /// peers.
+    pub fn outboard_cache(&self) -> Result<Arc<szn_audio::obcache::OutboardCache>> {
+        let tracks = self.track_cache()?;
+        let mut c = self.outboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            let dir = self.paths.cache().join("outboards");
+            let shared: Arc<dyn szn_audio::track::TrackLocator> =
+                Arc::new(crate::library::StoreLocator::new(self.store.clone(), true));
+            let blobs: Arc<dyn szn_model::BlobStore> = self.blobs.clone();
+            let cache =
+                szn_audio::obcache::OutboardCache::open(&dir, self.config.outboard_cache_bytes, self.analyzer.clone())?
+                    .with_tracks(shared, Some(tracks))
+                    .with_blobs(blobs);
+            *c = Some(Arc::new(cache));
+        }
+        Ok(c.clone().expect("opened"))
+    }
+
+    /// Drops from the caches what no shared library folder holds any more, after a folder was un-shared or removed
+    /// (SPEC §10, Library): materialised tracks, and outboards (but those of tracks a download holds). Serving checks
+    /// the shared folders anyway; this keeps no copy of them either.
+    pub fn sweep_caches(&self) -> Result<()> {
+        let tracks = self.track_cache()?;
+        let mut dropped = (0, 0);
+        for pcm in tracks.keys() {
+            if !self.store.holds_track(&pcm, true)? {
+                tracks.remove(&pcm);
+                dropped.0 += 1;
+            }
+        }
+        let outboards = self.outboard_cache()?;
+        for id in outboards.keys() {
+            if !outboards.vouches(&id)? && !self.store.download_track_held(&PcmId(id.0))? {
+                outboards.remove(&id);
+                dropped.1 += 1;
+            }
+        }
+        if dropped != (0, 0) {
+            tracing::info!(
+                "caches: dropped {} materialised tracks and {} outboards no shared folder holds",
+                dropped.0,
+                dropped.1
+            );
+        }
+        Ok(())
     }
 
     /// An identity's profile name and fingerprint, or its fingerprint, for messages.

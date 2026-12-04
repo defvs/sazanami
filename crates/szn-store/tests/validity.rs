@@ -67,7 +67,8 @@ fn entries_before_their_device() {
     assert_eq!(synced(&s, &a).len(), 2);
     assert!(s.is_visible(&id_of(&r)).unwrap());
     assert_eq!(s.search("early", 10).unwrap().len(), 1);
-    // A device entry signed by the device key itself, or naming the root, is invalid (rules 3 and 4).
+    // A device entry signed by the device key itself is rejected and leaves no trace (rule 3; security review H1); one
+    // naming the root is invalid (rule 4).
     let self_signed = a.device.sign_entry_bytes(
         Entry {
             v: 1,
@@ -79,8 +80,8 @@ fn entries_before_their_device() {
         .encode()
         .unwrap(),
     );
-    assert!(matches!(s.insert(&self_signed).unwrap(), InsertOutcome::Invalid(_)));
-    assert_eq!(s.state(&id_of(&self_signed)).unwrap(), EntryState::Invalid);
+    assert_eq!(s.insert(&self_signed).unwrap(), InsertOutcome::Rejected(RejectReason::Signature));
+    assert_eq!(s.state(&id_of(&self_signed)).unwrap(), EntryState::Unknown);
     let root_key = a.sign(T0 + 3, EntryBody::Device(Device { key: a.key(), label: None }));
     assert!(matches!(s.insert(&root_key).unwrap(), InsertOutcome::Invalid(_)));
 }

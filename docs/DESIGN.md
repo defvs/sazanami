@@ -229,12 +229,13 @@ Default order, with the reasons shown to the user:
   cue, playlist, tags snapshot, record, and a 15 KB thumbnail). Blobs are stored compressed with zstd (logs shrink
   about 6×), so 100k releases come to about 2 GB on disk, about 0.6 GB without thumbnails (a setting).
 - **Spam** stays small: only followed and trusted feeds are replicated, each with a quota on entries and blob bytes
-  (lower for keys trusted by a curator than for keys the user follows). The node warns at 80 % of a quota, and the
-  user can set an author's limit (any size, twice the current one, or back to the default) when a busy feed they
-  want outgrows it. Over its quota an author's other entries wait, but its control entries (devices, revokes,
-  retracts, trusts, blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on
-  every node that replicates the author. Records from unknown keys arrive only when the user looks up a track they
-  own, and are shown as unknown.
+  (lower for keys trusted by a curator than for keys the user follows, and together the keys one curator trusts hold
+  no more than the curator's own quota, however many there are). The node warns at 80 % of a quota, and the user can
+  set an author's limit (any size, twice the current one, or back to the default) when a busy feed they want outgrows
+  it. Over its quota an author's other entries wait, but its control entries (devices, revokes, retracts, trusts,
+  blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on every node that
+  replicates the author. Records from unknown keys arrive only when the user looks up a track they own, and are shown
+  as unknown.
 
 ## Bootstrap and reachability
 
@@ -408,11 +409,18 @@ Default order, with the reasons shown to the user:
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
+- Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
+  without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
+  device key can always be stopped.
+- A node stores only what it asked a peer for, with what that needs. Entries anyone can sign in an author's name
+  (unknown signer, invalid) count in the author's quota within a small budget of their own and are forgotten after a
+  week; blobs nothing references are deleted.
 - The logs of peer records are checked within limits: each blob once however many files name it, none larger than a
   small blob, a capped number and total size per record, a time budget per run, and a scorer whose time grows with
   the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
   not tried a third time.
-- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+- Message sizes and the items of each list in a message are capped, so a message never decodes to much more than
+  its size; so are request counts per peer. Parsers of peer and file data are fuzzed.
 - The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
   as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
   providers, so peer IDs made up on one machine cannot push out a key's real providers.

@@ -10,6 +10,7 @@
 pub mod jobs;
 pub mod preview;
 pub mod quota;
+pub mod rounds;
 pub mod transfers;
 
 use std::collections::HashSet;
@@ -24,10 +25,11 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
-use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, Release, TocId, version_id};
+use szn_model::{BlobStore, FindKeys, PcmId, PublicKey, Release, TocId, version_id};
 use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::api::{GetRequest, NetApi};
 use crate::library::StoreLocator;
@@ -67,11 +69,42 @@ pub struct Net {
     jobs: Jobs,
     wake: Notify,
     stop: watch::Sender<bool>,
-    sync_lock: tokio::sync::Mutex<()>,
+    peer_syncs: rounds::PeerSyncs,
     last_sync: Mutex<Option<Value>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     me: std::sync::OnceLock<std::sync::Weak<Net>>,
     previews: preview::Previews,
+}
+
+/// One peer's sessions of a round; announces what they stored.
+async fn sync_peer(
+    p2p: Arc<szn_net::Node>,
+    peer: PeerId,
+    sessions: Vec<(Vec<PublicKey>, Option<Vec<String>>)>,
+) -> Value {
+    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
+    for (authors, types) in sessions {
+        match p2p.sync_feed_typed(peer, authors, types).await {
+            Ok(r) => {
+                for (k, n) in [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)] {
+                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
+                }
+                if r.cut.is_some() {
+                    out["more"] = json!(true);
+                }
+            }
+            Err(e) => {
+                out["error"] = json!(e.to_string());
+                break;
+            }
+        }
+    }
+    let stored = out["stored"].as_u64().unwrap_or(0);
+    if stored > 0 {
+        p2p.announce_now();
+        tracing::debug!(%peer, "feed sync: {stored} new entries");
+    }
+    out
 }
 
 fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
@@ -154,7 +187,7 @@ impl Net {
             jobs,
             wake: Notify::new(),
             stop,
-            sync_lock: tokio::sync::Mutex::new(()),
+            peer_syncs: Default::default(),
             last_sync: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             me: std::sync::OnceLock::new(),
@@ -178,10 +211,16 @@ impl Net {
     }
 
     fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_value(f);
+    }
+
+    /// Spawns a task that [`NetApi::shutdown`] aborts.
+    fn spawn_value<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
         let h = self.rt.spawn(f);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.retain(|t| !t.is_finished());
-        tasks.push(h);
+        tasks.push(h.abort_handle());
+        h
     }
 
     fn p2p(&self) -> Result<Arc<szn_net::Node>> {
@@ -210,9 +249,10 @@ impl Net {
     }
 
     /// One sync round: the replicated authors (all their entries under their quotas, only their control or key
-    /// entries over them), with every connected peer and the providers of their feeds.
+    /// entries over them), with every connected peer and the providers of their feeds. Each peer syncs in a task of
+    /// its own ([`rounds`]); the round reports within a minute, with the peers still syncing as `running`, and wakes
+    /// the next round at once when a session stopped at a limit after storing entries (a big feed goes on).
     async fn sync_round(&self) -> Result<Value> {
-        let _g = self.sync_lock.lock().await;
         let p2p = self.p2p()?;
         let quota = self.quota.clone();
         let plan = tokio::task::spawn_blocking(move || quota.refresh()).await??;
@@ -232,43 +272,18 @@ impl Net {
             }
         }
         let sessions = plan.sessions();
-        let mut syncs = tokio::task::JoinSet::new();
-        if !sessions.is_empty() {
-            for peer in peers.iter().copied() {
-                let p2p = p2p.clone();
-                let sessions = sessions.clone();
-                syncs.spawn(async move {
-                    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-                    for (authors, types) in sessions {
-                        match p2p.sync_feed_typed(peer, authors, types).await {
-                            Ok(r) => {
-                                for (k, n) in
-                                    [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)]
-                                {
-                                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
-                                }
-                            }
-                            Err(e) => {
-                                out["error"] = json!(e.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    out
-                });
-            }
-        }
         let mut results = Vec::new();
-        while let Some(r) = syncs.join_next().await {
-            if let Ok(v) = r {
-                results.push(v);
-            }
+        if !sessions.is_empty() {
+            let sync = |peer| sync_peer(p2p.clone(), peer, sessions.clone());
+            results = self.peer_syncs.round(&peers, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t)).await;
         }
         results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
         let stored: u64 = results.iter().filter_map(|r| r["stored"].as_u64()).sum();
         if stored > 0 {
-            p2p.announce_now();
             tracing::info!("feed sync: {stored} new entries from {} peers", results.len());
+        }
+        if results.iter().any(|r| r["more"] == true && r["stored"].as_u64().unwrap_or(0) > 0) {
+            self.wake.notify_one();
         }
         // What the authors use after the round.
         let (quota, node) = (self.quota.clone(), self.node.clone());
@@ -287,43 +302,68 @@ impl Net {
     // ---- Lookups ----
 
     /// Reads up to [`FIND_PAGES`] pages of `Find` from a peer and stores what comes (unknown authors' records go to
-    /// the store's cache). Runs on a blocking thread (inside `Handle::block_on`).
+    /// the store's cache, which is pruned to its size after each peer). Runs on a blocking thread (inside
+    /// `Handle::block_on`).
     async fn find_from(&self, p2p: &szn_net::Node, peer: PeerId, keys: FindKeys, first: &[PublicKey]) -> Value {
         let mut entries = 0usize;
         let mut stored = 0usize;
         let mut cursor = None;
+        let mut error = None;
         for _ in 0..FIND_PAGES {
             let found = match p2p.find(peer, keys.clone(), first.to_vec(), cursor.take()).await {
                 Ok(f) => f,
                 Err(e) => {
-                    return json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored, "error": e.to_string() });
+                    error = Some(e.to_string());
+                    break;
                 }
             };
             entries += found.bundle.entries.len();
             let next = found.cursor.clone();
-            match self.store_found(found) {
+            match self.store_found(&keys, found) {
                 Ok(n) => stored += n,
-                Err(e) => tracing::warn!("storing records found: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("storing records found: {e:#}");
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
             }
             match next {
                 Some(c) => cursor = Some(c),
                 None => break,
             }
         }
-        json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored })
+        if stored > 0
+            && let Err(e) = self.node.store.prune_cache()
+        {
+            tracing::warn!("pruning the cache: {e:#}");
+        }
+        let mut v = json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored });
+        if let Some(e) = error {
+            v["error"] = json!(e);
+        }
+        v
     }
 
-    /// Stores the blobs, then the entries of a `Find` page; returns the entries new to the store.
-    fn store_found(&self, found: szn_net::Found) -> Result<usize> {
-        for b in &found.blobs {
-            if b.len() as u64 <= szn_net::limits::SMALL_BLOB_MAX {
-                self.node.store.put(b)?;
-            }
+    /// Stores what a `Find` page may carry (the entries that mention what was asked, with the key entries and small
+    /// blobs they need) through the feed quotas; returns the entries new to the store. An entry failing the signature
+    /// or encoding checks ends the lookup with that peer.
+    fn store_found(&self, keys: &FindKeys, found: szn_net::Found) -> Result<usize> {
+        let asked = szn_net::feed::Asked::find(keys);
+        let (out, _) = szn_net::feed::insert_answer(
+            &*self.quota,
+            &*self.node.blobs,
+            &asked,
+            found.bundle.entries,
+            found.bundle.key_entries,
+            found.blobs,
+        )?;
+        if out.unasked + out.unasked_blobs > 0 {
+            tracing::debug!("lookup: {} entries and {} blobs not asked for left out", out.unasked, out.unasked_blobs);
         }
-        let mut all = found.bundle.key_entries;
-        all.extend(found.bundle.entries);
-        let out = self.node.store.insert_all(&all)?;
-        Ok(out.iter().filter(|o| matches!(o, InsertOutcome::Stored | InsertOutcome::Pending(_))).count())
+        if let Some(why) = out.rejected {
+            bail!("{why}");
+        }
+        Ok(out.stored)
     }
 
     fn unknown_tracks(&self, pcm_ids: &[PcmId]) -> usize {
@@ -354,7 +394,9 @@ impl Net {
         let p2p = self.p2p()?;
         // Runs on the caller's blocking thread (NetApi::lookup), so the store can be read here.
         let before = self.unknown_tracks(&pcm_ids);
-        let first = self.node.store.trust_sets()?.followed;
+        // Followed authors in order; a `Find` names at most 10,000 (SPEC §9).
+        let mut first = self.node.store.trust_sets()?.followed;
+        first.truncate(szn_net::limits::LIST_MAX);
         let mut steps = Vec::new();
         if before == 0 {
             return Ok(json!({ "tracks": pcm_ids.len(), "unknown_before": 0, "unknown_after": 0, "steps": steps }));

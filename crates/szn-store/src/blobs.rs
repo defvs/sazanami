@@ -69,10 +69,15 @@ pub(crate) fn held(conn: &Connection, hash: &BlobHash) -> Result<bool> {
     Ok(stored_size(conn, hash)?.is_some() || !library::blob_files(conn, hash)?.is_empty())
 }
 
-/// Stores a blob; returns whether it is new.
+/// Stores a blob; returns whether it is new. Storing a blob already stored starts its grace again (the prune deletes
+/// a blob nothing references only a day after it was last stored).
 pub(crate) fn put_stored(conn: &Connection, data: &[u8], now: u64) -> Result<(BlobHash, bool)> {
     let hash = blob_hash(data);
     if stored_size(conn, &hash)?.is_some() {
+        conn.prepare_cached("UPDATE blobs SET added = ?2 WHERE hash = ?1 AND added < ?2")
+            .db()?
+            .execute(params![hash.0, i(now)])
+            .db()?;
         return Ok((hash, false));
     }
     conn.prepare_cached("INSERT INTO blobs (hash, size, added) VALUES (?1, ?2, ?3)")

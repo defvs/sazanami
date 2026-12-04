@@ -251,6 +251,9 @@ impl EntryStore for SlowEntries {
         self.pause();
         self.inner.find(query)
     }
+    fn generation(&self) -> Option<u64> {
+        self.inner.generation()
+    }
 }
 
 /// A blob store whose `get` can be slowed down.

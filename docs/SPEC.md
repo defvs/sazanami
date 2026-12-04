@@ -195,6 +195,10 @@ An entry is valid when all of these hold:
    invalid. Retracts are permanent.
 8. The entry is not "from the future" (see Clocks).
 
+A `device` or `revoke` entry signed by a key other than its author's (rule 3) is refused with the signature check of
+rule 1: only the author's own signature counts for them. It is neither stored nor recorded as invalid, and the peer
+that sent it is dropped for the session, so no other key can add to an author's key entries.
+
 Entries with an unknown `type` are valid when rules 1–3 and 8 hold; they are stored and relayed, not interpreted. An
 unknown value in a known enum: a file `role` reads as `other`, a release `kind` reads as `other`, and a `note` with an
 unknown `kind` or `target` variant is ignored.
@@ -336,16 +340,27 @@ releases supersede one record and are themselves not superseded, all of them are
   follows are stored or published for them. Like the main identity, each of them counts as followed: its `trust`
   and `block` entries apply (one level), its notes count, and its records are trusted.
 - Replicated feeds = `followed` ∪ `trusted` (the node's identities included), with per-author quotas. Quotas count the
-  entries in the reconciliation set (§9), the small blobs they reference, and the entries on the busiest UTC day by
-  `ts` among those held. The node's identities are never pruned from the unknown-author cache.
+  entries held (in the reconciliation set (§9), pending, or signed by a revoked device), the small blobs they
+  reference, and the entries on the busiest UTC day by `ts` among those held. The node's identities are never pruned
+  from the unknown-author cache.
 
 | Author | Entries | Small blobs | Entries per UTC day |
 |---|---|---|---|
 | the user (every identity the node holds) | no limit | no limit | no limit |
 | followed | 200,000 | 1 GB | 20,000 |
 | trusted, not followed | 20,000 | 100 MB | 2,000 |
+| the trusted keys charged to one followed key, together (on top of their own) | that key's limit (200,000 by default) | that key's limit (1 GB by default) | no limit |
 | with a limit `S` set by the user | ⌈S / 5,000⌉ | `S` | ⌈S / 50,000⌉ |
 
+- **Trusted keys share.** A key trusted and not followed is charged to the first followed key in the priority order
+  whose `trust` names it. The keys charged to one followed key share a budget: together they hold at most that
+  key's entry and small-blob limits in force (its own limit if the user set one, else 200,000 entries and 1 GB), on
+  top of each key's own quota. So the keys a followed key trusts cost no more together than the followed key
+  itself, however many there are. A key that one of the node's identities trusts first, or whose limit the user
+  set, keeps its own quota only. Raising the followed key's limit raises the budget. A key's level is the higher of
+  its quota's and its budget's; over either, it is synced as over its quota (only control entries, below; only
+  `device` and `revoke` at twice the budget). The warning shows the budget's measure when the budget is the reason
+  for it (higher than the key's own level, or both `near` and the budget closer).
 - **Limits set by the user.** The user can set a limit for a followed or trusted author, as a size `S` of small
   blobs (1 byte to 2^63 − 1; sizes are decimal, 1 GB = 10^9 bytes). The entry and per-day limits scale with it as in
   the defaults, which the formulas give back for 1 GB and 100 MB. The node keeps it with the author (`store.sqlite`,
@@ -363,8 +378,18 @@ releases supersede one record and are themselves not superseded, all of them are
   register (only the active one counts) with one avatar blob of at most 1 MiB.
 - **Bounded cost.** Control entries are taken while the author holds fewer than twice its entry limit and twice its
   small-blob limit; past that, only `device` and `revoke`. A node takes at most 1,000 `device` and `revoke`
-  entries of an author with a quota (held or recorded as invalid). Root-signed entries otherwise go in whatever the
-  quota (other entries depend on them).
+  entries of an author with a quota (held or recorded as invalid; only the author can sign them, §5). A `revoke` of a
+  device key the author has authorised and not revoked yet is always taken, whatever the quota and that cap: it is
+  what stops a stolen device. Root-signed entries otherwise go in whatever the quota (other entries depend on them).
+- **Pending entries.** Anyone can sign an entry in an author's name with a key the author never authorised, or one
+  the author revoked, or that breaks a validity rule (§5). Of each replicated author, the node's identities included,
+  a node takes at most 1,000 entries whose signer it does not know or that wait for a keep list or are invalid by
+  revocation, and recorded invalid entries, together; and at most 4 MiB of the bytes of those it keeps. Honest peers
+  never send such entries (an answer carries the `device` and `revoke` entries its entries need). Entries whose
+  signer is unknown and recorded invalid IDs are forgotten 7 days after they came, whatever the author, unless the
+  user kept them; a later answer may bring them back. Seven days give a `device` entry that comes late (another peer,
+  a later round) time to come, while bounding how long forged entries hold the budget. The others stay: only the
+  author's own `revoke` makes them.
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
   again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
@@ -514,7 +539,9 @@ close of a relayed connection to it, counts as hole punched.
 
 ## 9. Peer protocols
 
-libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`; semantics:
+libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`. A message
+over its size, or with a list longer than its cap (Limits, below), is undecodable: the receiver resets the stream.
+Semantics:
 
 - **`/szn/feed/1`**: Negentropy set reconciliation.
   - Items are `(ts, entry_id)`.
@@ -529,18 +556,46 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     copy of its set up to 10 s old, so an initiator starting a reconciliation takes the session ID it used least
     recently.
     `frame_size_limit` = 60,000.
+  - The responder keeps at most 1,024 sessions of all peers together, and their sets take at most 256 MiB together
+    (40 bytes an entry); a new session over the same authors and `types` as another shares its set when that set is
+    under 10 s old and the responder's store has not changed since it was read. A new session past either limit is
+    answered `busy` and not kept; the initiator tries again at its next round. Every minute the responder removes
+    the sessions that have ended, and the sets no session uses.
   - A typed session: a message may also carry `types`, at most 16 entry `type` names of at most 64 bytes each
     (more is a bad request). The set is then only the authors' entries of those types. Nodes use it for authors over
     their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an
     asked-for entry of another type. A responder that does not know the field ignores it and answers with the full
     set, so a typed session with it ends that way.
-  - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
-    blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
+  - Then `Get {entry_ids}` (at most 1,000 IDs; more is a bad request) returns the entries, with the device and
+    revoke entries they need (§5), and the small blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`,
+    keep lists and avatars, each at most 1 MiB. The responder builds the answer entry by entry in the order asked,
+    each with what it needs that the answer does not carry yet, and stops before the response size or a list's cap;
+    a first entry that does not fit with its blobs goes with those that fit. The initiator asks again for the
+    rest.
+  - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
+    fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
+    for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
+    at a limit after storing entries.
+  - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
+    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
+    `more: true` when a session stopped at a limit, `error`, or only `running: true` for a peer still syncing.
+  - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
+    (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
+    that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
+    does not know. Anything else in an answer is left out.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
   mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
-  `authors_first` come first, then the responder's own trusted authors. Receivers keep entries by authors outside
-  their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them
-  (follow, download, import).
+  `authors_first` come first, then the responder's own trusted authors; a node sends its first 10,000 followed
+  authors there. The answer is built as for `Get`, and the cursor follows the last entry sent. Receivers keep only
+  the entries that mention an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like
+  synced ones (§6). They keep entries by authors outside their replicated feeds in a cache (LRU, 30 days, size
+  setting) and keep them only when the user acts on them (follow, download, import). The cache counts its entries'
+  bytes and stored small blobs, and 128 bytes per recorded invalid ID; it is pruned to its size after each peer's
+  answers.
+- **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
+  since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
+  included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.
 - **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
   - per track, complete or a bitmap of the pieces the peer can serve;
   - per blob, held or not;
@@ -605,6 +660,11 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | streams open on one connection, per protocol, both ways together | 32; more inbound streams are dropped |
 | connections to one peer | 8 |
 | inbound connections | 2,048 open, 128 being set up |
+| `Get` | 1,000 entry IDs |
+| feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
+| feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
+| one peer's feed syncs of a round | 30 minutes |
+| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
 
 **Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
 - A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without
@@ -1034,11 +1094,14 @@ The desktop app (`sazanami`):
 
 Feed quotas (§6):
 - `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
-  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom}`. `level` is `ok`, `near` or `over`;
-  `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`. `entries`,
-  `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
+  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom, shared, pool}`. `level` is `ok`, `near`
+  or `over`; `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`.
+  `entries`, `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
   `limit_per_day` the quota in force; `default_limit` the class's default in bytes; `custom` whether the user set
-  the limit. It is `null` for the node's identities and for authors the node does not replicate.
+  the limit. For a trusted key that shares a budget (§6), `pool` is `{by, keys, entries, blob_bytes, limit,
+  limit_entries}`: the followed key it is charged to, how many keys share it, what they hold together and the
+  budget; `shared` is true when `measure`, `used` and `of` are the budget's. `pool` is `null` for other authors.
+  `quota` is `null` for the node's identities and for authors the node does not replicate.
 - `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key; `GET
   /api/key/{key}` gives `quota`. `GET /api/status` and `POST /api/sync` give `quota_warnings`: the authors `near`
   or `over`, each with its author fields and `quota`.

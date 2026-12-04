@@ -200,10 +200,13 @@ fn quotas() {
         entries,
         blob_bytes,
         busiest_day,
+        pending: 0,
+        pending_bytes: 0,
         key_entries: 0,
         quota,
         default: quota,
         limit: None,
+        pool: None,
     };
     let lim = Quota { entries: 10, blob_bytes: 100, per_day: 5 };
     assert!(!q(9, 99, 4, Some(lim)).full());
@@ -409,6 +412,89 @@ fn limits_set_by_the_user() {
     assert_eq!(qm.measure(), None);
 }
 
+/// Security review M11: the keys trusted by one followed key share its quota as a budget (SPEC §6 "Trusted keys
+/// share"); before, each had the trusted quota of its own, so a followed key could trust any number of its own keys
+/// and take any amount of disk. Each key is charged to its first truster in the priority order; a key the user
+/// trusts, or with a limit set, keeps its own quota only; the truster's limit is the budget.
+#[test]
+fn trusted_keys_share_a_budget() {
+    let s = TestStore::new();
+    let me = user();
+    let (c1, c2) = (ident(50), ident(51));
+    let keys: Vec<TestIdentity> = (52..57).map(ident).collect();
+    let mut all = vec![&me, &c1, &c2];
+    all.extend(&keys);
+    setup(&s, &all);
+    s.set_identity(&me.key()).unwrap();
+    s.follow(&c1.key()).unwrap();
+    s.follow(&c2.key()).unwrap();
+    // c1 trusts keys 0 to 2, c2 keys 2 to 4, and the user key 4.
+    for k in &keys[..3] {
+        s.add(&trust(&c1, T0 + 1, k));
+    }
+    for k in &keys[2..] {
+        s.add(&trust(&c2, T0 + 1, k));
+    }
+    s.add(&trust(&me, T0 + 1, &keys[4]));
+    // c1's limit: 30 entries. Each key holds 10 entries (its device entry and 9 profiles).
+    s.set_limit(&c1.key(), Some(150_000)).unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        for n in 0..9u64 {
+            s.add(
+                &k.sign(
+                    T0 + 2 + n,
+                    EntryBody::Profile(Profile { name: format!("{i} {n}"), about: None, avatar: None }),
+                ),
+            );
+        }
+    }
+    let of = |k: &TestIdentity| s.replicated().unwrap().into_iter().find(|q| q.author == k.key()).unwrap();
+    for k in &keys {
+        assert_eq!(s.quota_use(&k.key()).unwrap().unwrap(), of(k), "one key's use as in the list");
+    }
+    let p = of(&keys[0]).pool.unwrap();
+    assert_eq!((p.by, p.keys, p.entries, p.quota), (c1.key(), 3, 30, Quota::of_bytes(150_000)));
+    assert_eq!(of(&keys[2]).pool.unwrap().by, c1.key(), "charged to its first truster");
+    let p = of(&keys[3]).pool.unwrap();
+    assert_eq!((p.by, p.keys, p.entries, p.quota), (c2.key(), 1, 10, FOLLOWED_QUOTA));
+    assert_eq!(of(&keys[4]).pool, None, "the user trusts it");
+    assert_eq!(of(&c1).pool, None);
+    // c1's keys are over the budget, each well under its own quota: synced as over it, the budget shown.
+    let q = of(&keys[0]);
+    assert_eq!(
+        (q.entries, q.level(), q.scope(), q.shared(), q.measure()),
+        (10, QuotaLevel::Over, SyncScope::Control, true, Some((QuotaMeasure::Entries, 30, 30)))
+    );
+    assert!(!s.sync_authors().unwrap().contains(&keys[1].key()));
+    let q = of(&keys[3]);
+    assert_eq!(
+        (q.level(), q.shared(), q.measure()),
+        (QuotaLevel::Ok, false, Some((QuotaMeasure::Entries, 10, 20_000)))
+    );
+    // A limit set on a key takes it out of the budget.
+    s.set_limit(&keys[1].key(), Some(TRUSTED_QUOTA.blob_bytes)).unwrap();
+    assert_eq!(of(&keys[1]).pool, None);
+    let q = of(&keys[0]);
+    assert_eq!((q.pool.as_ref().unwrap().keys, q.pool.as_ref().unwrap().entries, q.level()), (2, 20, QuotaLevel::Ok));
+    assert!(s.sync_authors().unwrap().contains(&keys[0].key()));
+    s.set_limit(&keys[1].key(), None).unwrap();
+    assert_eq!(of(&keys[0]).level(), QuotaLevel::Over);
+    // Near: the budget's measure when it is closer.
+    s.set_limit(&c1.key(), Some(185_000)).unwrap();
+    let q = of(&keys[0]);
+    assert_eq!((q.level(), q.shared(), q.measure()), (QuotaLevel::Near, true, Some((QuotaMeasure::Entries, 30, 37))));
+    // Raising the truster's limit raises the budget.
+    s.set_limit(&c1.key(), Some(300_000)).unwrap();
+    let q = of(&keys[0]);
+    assert_eq!((q.level(), q.scope(), q.shared()), (QuotaLevel::Ok, SyncScope::All, false));
+    // At twice the budget, only `device` and `revoke`.
+    s.set_limit(&c1.key(), Some(75_000)).unwrap();
+    assert_eq!(of(&keys[0]).scope(), SyncScope::Keys);
+    // Followed, a key no longer shares.
+    s.follow(&keys[0].key()).unwrap();
+    assert_eq!((of(&keys[0]).pool, of(&keys[1]).pool.unwrap().keys), (None, 2));
+}
+
 /// The 80 % warning, the measure shown and what is synced over a quota (SPEC §6).
 #[test]
 fn warnings_and_scope() {
@@ -420,10 +506,13 @@ fn warnings_and_scope() {
         entries,
         blob_bytes,
         busiest_day,
+        pending: 0,
+        pending_bytes: 0,
         key_entries: 0,
         quota: Some(lim),
         default: Some(FOLLOWED_QUOTA),
         limit: None,
+        pool: None,
     };
     use QuotaLevel::*;
     use QuotaMeasure::*;

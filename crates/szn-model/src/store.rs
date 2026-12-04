@@ -46,7 +46,8 @@ pub enum PendingReason {
 /// Why an entry was refused without being stored. The peer that sent it is dropped for the session (SPEC §9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RejectReason {
-    /// The signature does not verify.
+    /// The signature does not verify, or a `device` or `revoke` entry is signed by a key other than its author's
+    /// root key (rule 3; only the author's own signature counts for those).
     Signature,
     /// The bytes fail the strict CBOR check, or are not an entry map.
     Encoding,
@@ -147,6 +148,13 @@ pub trait EntryStore: Send + Sync {
 
     /// The held entries among `ids`, with their key entries and small blobs (a `Get` response).
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle>;
+
+    /// A number that changes whenever the store does (an entry stored, removed or changing state; other changes may
+    /// move it too), if the store keeps one. A responder shares a reconciliation set with a new session only while it
+    /// is unchanged (SPEC §9); without it, each session has a set of its own.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
 
     /// Entries of any author that mention the query's tracks or TOCs (a `Find` response).
     fn find(&self, query: &FindQuery) -> Result<FindPage>;

@@ -65,9 +65,34 @@ pub const TYPE_NAME_MAX: usize = 64;
 pub const SESSIONS_PER_PEER: usize = 8;
 /// A feed session ends this long after its last message (§9).
 pub const SESSION_TTL: Duration = Duration::from_secs(60);
+/// Feed sessions a responder keeps, all peers together; more are answered `busy` (§9). A peer holds about 3 at
+/// a time (one per kind of session, each for a minute after its last message, every 5 minutes).
+pub const FEED_SESSIONS_MAX: usize = 1_024;
+/// Bytes of the sets a responder's feed sessions hold, all together (40 bytes an entry); a session whose set would
+/// pass it is answered `busy` (§9).
+pub const FEED_SETS_MAX_BYTES: u64 = 256 * MIB;
+/// Reconcile rounds an initiator runs in one feed session (§9). A fresh sync of 200,000 entries takes 108, of
+/// 1,000,000 entries 536; two sets of 200,000 with nothing in common, 262.
+pub const SYNC_ROUNDS_MAX: u32 = 10_000;
+/// Entry IDs to fetch an initiator learns in one feed session before it stops reconciling and fetches them (§9):
+/// twice a followed author's default quota.
+pub const SYNC_NEED_MAX: usize = 400_000;
+/// How long an initiator's feed session runs before it stops with what it has stored (§9).
+pub const SYNC_SESSION_MAX: Duration = Duration::from_secs(10 * 60);
+/// Most items in a list of a message: IDs, entries, key entries, blobs, holdings (§9). Far above what is sent there:
+/// 1,000 authors per feed session and IDs per `Get`, 200 entries per `Find` page, the tracks and files of one release
+/// (a record holds at most about 7,900 32-byte hashes). A longer list makes the message undecodable; an answer stops
+/// before it.
+pub const LIST_MAX: usize = 10_000;
+/// Most items in a short list: a session's `types` (16 allowed), a `Have` response's `peers` (30 sent) and each
+/// peer's `addrs` (16 sent) (§9).
+pub const SHORT_LIST_MAX: usize = 64;
 
 /// Entries per `Find` response (§9).
 pub const FIND_PAGE: u32 = 200;
+/// `device` and `revoke` entries of one author a receiver takes from one `Get` or `Find` answer (§9): the cap of §6
+/// on what a node takes from an author with a quota.
+pub const KEY_ENTRIES_PER_ANSWER: usize = 1_000;
 /// Other peers in a `Have` response (§9).
 pub const HAVE_PEERS: usize = 30;
 /// Addresses taken per peer of a `Have` response (§9).

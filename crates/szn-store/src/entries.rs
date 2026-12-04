@@ -49,6 +49,13 @@ const REFUSED: i64 = 7;
 
 /// SQL condition: in the reconciliation set (SPEC §9).
 pub(crate) const IN_SYNC_SET: &str = "status IN (0, 1)";
+/// SQL condition: held with its bytes (valid, pending, or signed by a revoked device), as quotas count it (SPEC §6).
+pub(crate) const HELD: &str = "status BETWEEN 0 AND 5";
+/// SQL condition: waiting for a keep list, signed by an unknown or revoked device, or invalid: what the pending
+/// budget of an author counts (SPEC §6).
+pub(crate) const PENDING: &str = "status BETWEEN 3 AND 6";
+/// Statuses that expire when unused (SPEC §6): signed by a device key with no known `device` entry, or invalid.
+pub(crate) const EXPIRES: &str = "status IN (4, 6)";
 
 impl Status {
     fn code(self) -> i64 {
@@ -215,13 +222,18 @@ fn outcome(status: Status, reason: Option<String>) -> InsertOutcome {
     }
 }
 
-/// The checks before an entry is decoded (SPEC §5 rule 1, in order: size, encoding, signature).
+/// The checks before an entry is decoded (SPEC §5 rule 1, in order: size, encoding, signature). A `device` or
+/// `revoke` entry counts only with its author's own signature (rule 3): one signed by another key is rejected as a bad
+/// signature and leaves no trace, so nobody can fill an author's key entries or quota with forged ones.
 fn check_envelope(e: &SignedEntry) -> std::result::Result<szn_model::Envelope, RejectReason> {
     let env = decode_envelope(&e.entry_bytes).map_err(|err| match err {
         DecodeError::TooLarge => RejectReason::TooLarge,
         _ => RejectReason::Encoding,
     })?;
     if !verify(&env.signer, &signing_input(&e.entry_bytes), &e.sig) {
+        return Err(RejectReason::Signature);
+    }
+    if szn_model::validity::root_signed(&env.type_name) && env.signer != env.author {
         return Err(RejectReason::Signature);
     }
     Ok(env)
@@ -261,6 +273,27 @@ fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
+/// An entry about to be stored, as [`Store::insert_if`] shows it to its caller.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival<'a> {
+    /// Its `author`.
+    pub author: &'a PublicKey,
+    /// Its `type`.
+    pub type_name: &'a str,
+    /// Its `ts`.
+    pub ts: u64,
+    /// The length of its `entry_bytes`.
+    pub size: u64,
+    /// The status it would be stored with.
+    pub status: Status,
+    /// A valid `revoke` of a device key the author has authorised and not revoked yet: it changes what the node
+    /// accepts from the author.
+    pub revokes_device: bool,
+}
+
+/// Whether an arriving entry is taken (see [`Store::insert_if`]).
+pub type Fits<'a> = &'a mut dyn FnMut(&Arrival<'_>) -> bool;
+
 fn insert_in(
     conn: &Connection,
     keys: &mut Keys,
@@ -268,16 +301,39 @@ fn insert_in(
     id: &EntryId,
     env: &szn_model::Envelope,
     now: u64,
+    fits: Fits<'_>,
 ) -> Result<InsertOutcome> {
+    let arrival = |status, revokes_device| Arrival {
+        author: &env.author,
+        type_name: &env.type_name,
+        ts: env.ts,
+        size: e.entry_bytes.len() as u64,
+        status,
+        revokes_device,
+    };
     let entry = match env.to_entry() {
         Ok(entry) => entry,
         Err(err) => {
+            if !fits(&arrival(Status::Invalid, false)) {
+                return Ok(InsertOutcome::Known);
+            }
             let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now };
             insert_row(conn, row)?;
             return Ok(InsertOutcome::Invalid(err.0));
         }
     };
     let (status, reason) = verdict(conn, keys, &entry, id, now)?;
+    let revokes_device = status == Status::Valid
+        && match &entry.body {
+            EntryBody::Revoke(r) => {
+                let ks = key_state(conn, keys, &entry.author)?;
+                ks.is_authorised(&r.key) && !ks.is_revoked(&r.key)
+            }
+            _ => false,
+        };
+    if !fits(&arrival(status, revokes_device)) {
+        return Ok(InsertOutcome::Known);
+    }
     let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now })?;
     changed(conn, keys, rowid, id, &entry, None, status, now)?;
     // Retracts that arrived before their target are checked again now (rule 7).
@@ -645,7 +701,7 @@ fn encode_cursor((rank, id): (u8, [u8; 32])) -> Vec<u8> {
 }
 
 impl Store {
-    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>) -> Result<InsertOutcome> {
+    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>, fits: Fits<'_>) -> Result<InsertOutcome> {
         let id = entry_id(&e.entry_bytes);
         let now = self.now();
         let mut g = self.lock();
@@ -669,7 +725,7 @@ impl Store {
                 let row = NewRow { id: &id, env: &env, signed: e, status: Status::Refused, reason: Some(reason), now };
                 insert_row(&tx, row).map(|_| InsertOutcome::Invalid(reason.to_string()))
             }
-            None => insert_in(&tx, keys, e, &id, &env, now),
+            None => insert_in(&tx, keys, e, &id, &env, now, fits),
         };
         match res {
             Ok(out) => {
@@ -687,7 +743,15 @@ impl Store {
     /// reads as [`EntryState::Invalid`], so it is not fetched again until [`Store::forget_refused`] clears the
     /// author's refusals. The size, encoding and signature checks run first, as for [`EntryStore::insert`].
     pub fn refuse(&self, e: &SignedEntry, reason: &str) -> Result<InsertOutcome> {
-        self.insert_checked(e, Some(reason))
+        self.insert_checked(e, Some(reason), &mut |_| true)
+    }
+
+    /// Inserts an entry as [`EntryStore::insert`] does, if `fits` takes it. After the size, encoding and signature
+    /// checks, `fits` sees the entry's author, type and the status it would be stored with (the store's lock is held:
+    /// it must not call the store). When it says no, nothing is recorded and the outcome is
+    /// [`InsertOutcome::Known`]: the ID stays unknown, so a later sync may fetch it again.
+    pub fn insert_if(&self, e: &SignedEntry, fits: Fits<'_>) -> Result<InsertOutcome> {
+        self.insert_checked(e, None, fits)
     }
 
     /// Forgets the refused entry IDs of an author (after an unblock, or a raised quota), so they can be fetched again.
@@ -706,7 +770,7 @@ impl Store {
         order.sort_by_key(|&n| !root(&entries[n]));
         let mut out = vec![InsertOutcome::Known; entries.len()];
         for n in order {
-            out[n] = self.insert_checked(&entries[n], None)?;
+            out[n] = self.insert_checked(&entries[n], None, &mut |_| true)?;
         }
         Ok(out)
     }
@@ -782,6 +846,11 @@ impl Store {
 }
 
 impl EntryStore for Store {
+    /// The rows the writer had changed when it was last released: every write moves it.
+    fn generation(&self) -> Option<u64> {
+        Some(self.changes.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn state(&self, id: &EntryId) -> Result<EntryState> {
         let g = self.reader()?;
         let row: Option<(i64, Option<Vec<u8>>)> = g
@@ -816,7 +885,7 @@ impl EntryStore for Store {
     }
 
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.insert_checked(entry, None)
+        self.insert_checked(entry, None, &mut |_| true)
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

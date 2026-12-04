@@ -10,15 +10,13 @@ use std::time::{Duration, Instant};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use szn_model::{
-    BlobHash, BlobStore, ContentId, EntryStore, FindKeys, FindQuery, OutboardStore, PcmId, PieceDecoder, PieceSource,
-    PublicKey, TocId, TrackHolding, VersionId,
+    BlobHash, BlobStore, ContentId, EntryStore, FindKeys, OutboardStore, PcmId, PieceDecoder, PieceSource, PublicKey,
+    TocId, TrackHolding, VersionId,
 };
 
 use crate::dstore::DownloadStore;
-use crate::feed::{FeedSessions, fit};
-use crate::limits::{
-    AUDIO_DATA_MAX, FIND_PAGE, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, RESPONSE_MAX, SMALL_BLOB_MAX,
-};
+use crate::feed::FeedSessions;
+use crate::limits::{AUDIO_DATA_MAX, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX};
 use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
 use crate::served::ServeLog;
@@ -590,39 +588,7 @@ impl Server {
         };
         let authors_first: Vec<PublicKey> =
             authors_first.unwrap_or_default().into_iter().map(|a| PublicKey(a.0)).collect();
-        let cursor = cursor.map(|c| c.0);
-        let mut next = None;
-        let fitted = fit(
-            |n| {
-                let q = FindQuery {
-                    keys: keys.clone(),
-                    authors_first: authors_first.clone(),
-                    cursor: cursor.clone(),
-                    limit: n as u32,
-                };
-                let page = self.stores.entries.find(&q)?;
-                next = page.cursor;
-                Ok(page.bundle)
-            },
-            &*self.stores.blobs,
-            FIND_PAGE as usize,
-            RESPONSE_MAX,
-        );
-        match fitted {
-            Ok((f, _)) => RecsResponse::Found {
-                entries: f.entries,
-                key_entries: f.key_entries,
-                blobs: f.blobs,
-                cursor: next.map(Bytes),
-            },
-            Err(szn_model::Error::Encoding(_) | szn_model::Error::Invalid(_)) => {
-                RecsResponse::Refused(Refusal::BadRequest)
-            }
-            Err(e) => {
-                tracing::warn!("recs: find: {e}");
-                RecsResponse::Refused(Refusal::Internal)
-            }
-        }
+        crate::feed::find(&*self.stores.entries, &*self.stores.blobs, keys, authors_first, cursor.map(|c| c.0))
     }
 
     /// What this node can serve of a track: the library and the download store together.

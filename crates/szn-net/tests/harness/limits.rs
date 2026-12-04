@@ -30,11 +30,13 @@ async fn big_request_scenario(net: Net) {
         s.node.serve_stats().refused_requests.load(Ordering::Relaxed) == 1
     })
     .await;
-    // 30,000 IDs: about 1.02 MB, under the limit.
-    let ok = Request::Have(HaveRequest::Have { version: None, pcm_ids: ids(30_000), blobs: None });
+    // 10,000 tracks and 10,000 blobs, each list at its cap (SPEC §9): about 0.68 MB, under the limit.
+    let ok = Request::Have(HaveRequest::Have { version: None, pcm_ids: ids(10_000), blobs: Some(ids(10_000)) });
     assert!(szn_net::wire::encode(&big_inner(&ok)).len() < (1 << 20));
     match c.node.request(s.id(), ok).await.unwrap() {
-        Response::Have(HaveResponse::Have { tracks, .. }) => assert_eq!(tracks.len(), 30_000),
+        Response::Have(HaveResponse::Have { tracks, blobs, .. }) => {
+            assert_eq!((tracks.len(), blobs.len()), (10_000, 10_000))
+        }
         other => panic!("{other:?}"),
     }
     assert_eq!(s.node.serve_stats().refused_requests.load(Ordering::Relaxed), 1);

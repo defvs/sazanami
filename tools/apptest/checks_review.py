@@ -5,6 +5,7 @@ window shows is compared with what bob's node answers (`/api/import/{id}`, its t
 files on disk are read back. Runs after the other modules: it signs releases and shares a folder."""
 
 import hashlib
+import shutil
 import subprocess
 import zipfile
 from pathlib import Path
@@ -28,6 +29,10 @@ EVENT = "Spring Session"
 
 def work(t):
     d = t.scratch / "review"
+    # Signing writes the tag fixes into these releases, so every run starts from new copies.
+    if not S.get("work"):
+        shutil.rmtree(d, ignore_errors=True)
+        S["work"] = True
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -276,7 +281,10 @@ def check_review_tags(t):
     got = value_of(node_tags(t, iid, first), "TITLE")
     need(got == [TITLE_FIX], f"TITLE on the node: {got}")
     flag = app.js(f"const t = d.shell().review.tagsTable; return t.cell({js_str(first)}, 'flag').icon || '';")
-    need(flag == "edit", f"flag {flag!r}")
+    if flag != "edit":
+        seen = app.js(f"const r = d.shell().review; const f = r.tagMap[{js_str(first)}]; "
+                      f"return [!!f, f ? f.edited : null, f ? f.writable : null, Object.keys(r.tagDirty), r.findings.filter((x) => x.file === {js_str(first)}).map((x) => x.severity)];")
+        need(False, f"flag {flag!r}; window: in tags, edited, writable, dirty, findings {seen}; node edited {node_tags(t, iid, first)['edited']}")
 
     # DATE on every file (added to the first one when it has none).
     shown = tag_rows(app)

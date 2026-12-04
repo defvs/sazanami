@@ -383,6 +383,76 @@ impl Store {
         Ok(n.is_some())
     }
 
+    /// Whether a library folder holds the track in its index (on disk or not); `shared_only` counts only shared
+    /// folders: what the node may serve, from a cached copy too.
+    pub fn holds_track(&self, pcm_id: &PcmId, shared_only: bool) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> = g
+            .prepare_cached(
+                "SELECT 1 FROM track_locations t JOIN library_files f ON f.id = t.file
+                 JOIN library_roots r ON r.id = f.root WHERE t.pcm_id = ?1 AND (r.shared OR NOT ?2) LIMIT 1",
+            )
+            .db()?
+            .query_row(params![pcm_id.0, shared_only], |r| r.get(0))
+            .optional()
+            .db()?;
+        Ok(n.is_some())
+    }
+
+    /// Records files a download writes besides the release's tracks (extras), by BLAKE3 and size: the library scan
+    /// hashes such a file and never reads it as audio (SPEC §10). Bytes the index already holds as an audio file with
+    /// tracks are not recorded (the user's own file: a record cannot hide it).
+    pub fn add_download_extras(&self, files: &[([u8; 32], u64)]) -> Result<()> {
+        let now = self.now();
+        let mut g = self.lock();
+        let tx = g.conn.transaction().db()?;
+        {
+            let mut st = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO download_extras (blake3, size, added) SELECT ?1, ?2, ?3
+                     WHERE NOT EXISTS (SELECT 1 FROM library_files f JOIN track_locations t ON t.file = f.id
+                                       WHERE f.blake3 = ?1 AND f.size = ?2)",
+                )
+                .db()?;
+            for (hash, size) in files {
+                st.execute(params![hash, i(*size), i(now)]).db()?;
+            }
+        }
+        tx.commit().db()
+    }
+
+    /// Whether some download extra has this size (a file of another size is not one).
+    pub fn download_extra_size(&self, size: u64) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> = g
+            .prepare_cached("SELECT 1 FROM download_extras WHERE size = ?1 LIMIT 1")
+            .db()?
+            .query_row([i(size)], |r| r.get(0))
+            .optional()
+            .db()?;
+        Ok(n.is_some())
+    }
+
+    /// Whether a file with these bytes is a download extra ([`Store::add_download_extras`]).
+    pub fn is_download_extra(&self, blake3: &[u8; 32], size: u64) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> = g
+            .prepare_cached("SELECT 1 FROM download_extras WHERE blake3 = ?1 AND size = ?2")
+            .db()?
+            .query_row(params![blake3, i(size)], |r| r.get(0))
+            .optional()
+            .db()?;
+        Ok(n.is_some())
+    }
+
+    /// Whether the download store holds verified pieces of a track ([`Store::set_download_track`]).
+    pub fn download_track_held(&self, pcm_id: &PcmId) -> Result<bool> {
+        let g = self.reader()?;
+        let n: Option<i64> =
+            g.query_row("SELECT 1 FROM held_tracks WHERE pcm_id = ?1", [pcm_id.0], |r| r.get(0)).optional().db()?;
+        Ok(n.is_some())
+    }
+
     /// Records that the download store holds verified pieces of a track (for `szn/v1/version` announces), or no
     /// longer does.
     pub fn set_download_track(&self, pcm_id: &PcmId, held: bool) -> Result<()> {

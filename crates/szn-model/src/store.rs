@@ -174,6 +174,29 @@ pub trait BlobStore: Send + Sync {
 
     /// Stores a blob and returns its hash.
     fn put(&self, data: &[u8]) -> Result<BlobHash>;
+
+    /// Stores the blob `hash` of `size` bytes given piece by piece: `piece(k)` returns bytes `[k·2^20, (k+1)·2^20)`
+    /// (shorter at its end). Fails, storing nothing, when they are not `size` bytes hashing to `hash`. By default the
+    /// pieces are joined and given to [`BlobStore::put`]; a store that keeps large blobs takes them a piece at a time,
+    /// never whole in memory.
+    fn put_pieces(&self, hash: &BlobHash, size: u64, piece: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<()> {
+        let mut data = Vec::new();
+        for k in 0..size.div_ceil(1 << 20) {
+            data.extend_from_slice(&piece(k)?);
+        }
+        if data.len() as u64 != size || crate::codec::blob_hash(&data) != *hash {
+            return Err(crate::Error::Io(std::io::Error::other("the pieces are not the blob")));
+        }
+        self.put(&data)?;
+        Ok(())
+    }
+
+    /// Whether serving a piece of the blob now reads it whole first (a deflated ZIP member not unpacked yet): such
+    /// requests run one at a time per asking peer (SPEC §9). By default, never.
+    fn needs_decode(&self, hash: &BlobHash) -> Result<bool> {
+        let _ = hash;
+        Ok(false)
+    }
 }
 
 /// A `size` and a slice of an outboard (an `Outboard` response, SPEC §9).
@@ -195,6 +218,13 @@ pub trait OutboardStore: Send + Sync {
 
     /// Stores a whole outboard whose root the caller has checked against `id` and `size`.
     fn put_outboard(&self, id: &ContentId, size: u64, outboard: &[u8]) -> Result<()>;
+
+    /// Whether giving the outboard now takes reading the whole track or blob (it is not computed yet): such requests
+    /// run one at a time per asking peer (SPEC §9). By default, never.
+    fn needs_decode(&self, id: &ContentId) -> Result<bool> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 /// Class of a `szn/v1/feed` announce, for the announce budget (SPEC §8).

@@ -291,6 +291,8 @@ Default order, with the reasons shown to the user:
 ## Library
 
 - Library folders are added with an explicit choice: shared or not shared. The download folder is a library folder.
+  Only folders shared now are served: copies the node made of their tracks (decoded ZIP members, outboards) are
+  served only while a shared folder holds them, and are dropped when a folder is un-shared or removed.
 - ZIP files are read like folders: audio inside (stored or deflated) is hashed and served without unpacking. Entry
   names without the UTF-8 flag are decoded by detection (CP932 is common); the raw name bytes are kept.
 - Decode every supported file, hash the PCM, and check the file's own MD5 when it has one. Cache by (library root,
@@ -385,8 +387,9 @@ Default order, with the reasons shown to the user:
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
-  case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
-  ZIP members with absolute paths or `..`.
+  case. Downloads never write outside the download folder; they write in a private folder with a random name, create
+  every file new and never write through a link. The importer maps unsafe names before signing and refuses ZIP
+  members with absolute paths or `..`.
 - The local API listens on 127.0.0.1 by default, needs the token on every request (no cookie, no login link, no
   web page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser
   cannot call it. The `szn` command and the app never send the token: each request carries a one-time proof made
@@ -408,7 +411,9 @@ Default order, with the reasons shown to the user:
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
-  would decode wrongly without saying so.
+  would decode wrongly without saying so. The files a download writes besides the release's tracks (logs, scans,
+  other files, whatever their names) are listed by hash, and the library scan only hashes them: they never reach a
+  decoder and never become tracks.
 - Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
   without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
   device key can always be stopped.
@@ -420,7 +425,11 @@ Default order, with the reasons shown to the user:
   the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
   not tried a third time.
 - Message sizes and the items of each list in a message are capped, so a message never decodes to much more than
-  its size; so are request counts per peer. Parsers of peer and file data are fuzzed.
+  its size; so are request counts per peer and decoded sizes. A peer gets one whole decode at a time (a track that
+  cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read by
+  ranges is inflated once into a cache. Tags snapshots and the pictures a download embeds are capped, large blobs
+  are moved a piece at a time, and a rebuild cut short twice (the node died during it) is not started again.
+  Parsers of peer and file data are fuzzed.
 - The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
   as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
   providers, so peer IDs made up on one machine cannot push out a key's real providers.

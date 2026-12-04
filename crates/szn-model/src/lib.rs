@@ -45,7 +45,7 @@ pub use keys::{KeyTextError, SecretKey, fingerprint, follow_link, key_from_text,
 pub use paths::{PathCollision, PathRule, check_collisions, check_component, check_path, map_name};
 pub use release::{
     CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,
-    ReleaseKind, TagsFile, TagsSnapshot, TocEntry, Track,
+    ReleaseKind, TAGS_SNAPSHOT_ITEMS, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot, TocEntry, Track,
 };
 pub use store::{
     Announce, AnnounceSource, BlobStore, EntryBundle, EntryState, EntryStore, FeedClass, FindKeys, FindPage, FindQuery,

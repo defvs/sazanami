@@ -228,6 +228,9 @@ pub fn add_download_dir(node: &Node) -> Result<()> {
         Some(_) => {
             // Only the flag changes: the index stays.
             node.library.add_with(&dir, shared, false)?;
+            if !shared {
+                crate::librarian::sweep(node);
+            }
         }
         None => {
             node.library.add(&dir, shared)?;

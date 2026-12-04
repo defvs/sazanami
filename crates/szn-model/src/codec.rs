@@ -16,7 +16,7 @@ use crate::entry::{
 use crate::id::{BlobHash, EntryId, PcmId, PublicKey, Signature, TocId, VersionId};
 use crate::release::{
     CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,
-    ReleaseKind, TagsFile, TagsSnapshot, TocEntry, Track,
+    ReleaseKind, TAGS_SNAPSHOT_ITEMS, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot, TocEntry, Track,
 };
 
 /// Largest `entry_bytes` (SPEC §5).
@@ -741,9 +741,21 @@ impl TagsSnapshot {
         cbor::encode(&map(vec![("v", Some(uint(self.v))), ("files", Some(Value::Array(files.collect())))]))
     }
 
-    /// Reads a tags snapshot blob: the strict CBOR check, then the fields of SPEC §5. Only `v` 1 is read.
+    /// Reads a tags snapshot blob: the strict CBOR check, then the fields of SPEC §5. Only `v` 1 is read, of at most
+    /// [`TAGS_SNAPSHOT_MAX`] bytes and [`TAGS_SNAPSHOT_ITEMS`] items.
     pub fn from_cbor(data: &[u8]) -> Result<Self, DecodeError> {
-        let v = cbor::decode_strict(data).map_err(DecodeError::Cbor)?;
+        if data.len() as u64 > TAGS_SNAPSHOT_MAX {
+            return Err(DecodeError::Shape(format!(
+                "tags snapshot of {} bytes, over the limit of {TAGS_SNAPSHOT_MAX}",
+                data.len()
+            )));
+        }
+        let v = cbor::decode_strict_limited(data, TAGS_SNAPSHOT_ITEMS).map_err(|e| match e {
+            CborError::TooManyItems => {
+                DecodeError::Shape(format!("tags snapshot of more than {TAGS_SNAPSHOT_ITEMS} CBOR items"))
+            }
+            e => DecodeError::Cbor(e),
+        })?;
         let shape = |e: BodyError| DecodeError::Shape(e.0);
         let f = Fields::of("tags", &v).map_err(shape)?;
         let version: u64 = f.uint("v").map_err(shape)?;

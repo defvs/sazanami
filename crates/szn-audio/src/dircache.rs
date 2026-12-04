@@ -143,6 +143,16 @@ impl DirCache {
         self.state.lock().unwrap().total
     }
 
+    /// The most bytes held.
+    pub fn cap(&self) -> u64 {
+        self.cap
+    }
+
+    /// The keys held.
+    pub fn keys(&self) -> Vec<[u8; 32]> {
+        self.state.lock().unwrap().entries.keys().copied().collect()
+    }
+
     fn evict(&self, keep: Option<&[u8; 32]>) {
         let mut st = self.state.lock().unwrap();
         while st.total > self.cap {

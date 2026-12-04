@@ -169,6 +169,13 @@ pub trait PieceSource: Send + Sync {
     /// Piece `k` of the track as a FLAC stream meeting the bounds of SPEC §9 (`f0 − 65535 ≤ first_frame ≤ f0`, at
     /// most 65535 frames past `f1`); `None` if this source cannot serve it.
     fn piece_audio(&self, pcm_id: &PcmId, k: u32) -> Result<Option<PieceAudio>>;
+
+    /// Whether serving a piece of the track now takes a decode of the whole track (a deflated ZIP member or an ffmpeg
+    /// format not decoded yet): such requests run one at a time per asking peer (SPEC §9). By default, never.
+    fn needs_decode(&self, pcm_id: &PcmId) -> Result<bool> {
+        let _ = pcm_id;
+        Ok(false)
+    }
 }
 
 /// Turns a received `PieceAudio` into the bytes of `S` it covers (SPEC §9, receiver steps 1–4).

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use libp2p::multiaddr::Protocol;
@@ -16,7 +16,9 @@ use szn_model::{
 
 use crate::dstore::DownloadStore;
 use crate::feed::FeedSessions;
-use crate::limits::{AUDIO_DATA_MAX, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX};
+use crate::limits::{
+    AUDIO_DATA_MAX, AUDIO_TIMEOUT, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX,
+};
 use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
 use crate::served::ServeLog;
@@ -460,6 +462,38 @@ pub struct ServeStats {
     pub pieces_served: AtomicU64,
 }
 
+/// One whole decode at a time per asking peer (SPEC §9): audio requests that take a decode of a whole track, or a
+/// whole ZIP member inflated, wait while the same peer has one running.
+#[derive(Default)]
+pub(crate) struct DecodeTurns {
+    busy: Mutex<HashSet<PeerId>>,
+    freed: Condvar,
+}
+
+/// A peer's turn to decode, given back when dropped.
+pub(crate) struct DecodeTurn<'a> {
+    turns: &'a DecodeTurns,
+    peer: PeerId,
+}
+
+impl DecodeTurns {
+    /// Waits for `peer`'s turn, at most `wait`; `None` if it did not come.
+    pub(crate) fn take(&self, peer: PeerId, wait: Duration) -> Option<DecodeTurn<'_>> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut busy, _) =
+            self.freed.wait_timeout_while(busy, wait, |b| b.contains(&peer)).unwrap_or_else(|e| e.into_inner());
+        // A turn is made only when taken: dropping one gives the peer's turn back, and takes the lock held here.
+        if busy.insert(peer) { Some(DecodeTurn { turns: self, peer }) } else { None }
+    }
+}
+
+impl Drop for DecodeTurn<'_> {
+    fn drop(&mut self) {
+        self.turns.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.peer);
+        self.turns.freed.notify_all();
+    }
+}
+
 /// Answers requests.
 pub struct Server {
     pub(crate) stores: Stores,
@@ -472,6 +506,7 @@ pub struct Server {
     pub(crate) local: PeerId,
     pub(crate) stats: Arc<ServeStats>,
     pub(crate) log: Arc<ServeLog>,
+    pub(crate) decodes: DecodeTurns,
 }
 
 impl Server {
@@ -616,7 +651,7 @@ impl Server {
         if let Some(n) = self.stores.blobs.size(hash)? {
             return Ok(Some(n));
         }
-        Ok(if self.dstore.has_blob(hash)? { self.dstore.blob(hash)?.map(|b| b.len() as u64) } else { None })
+        self.dstore.blob_size(hash)
     }
 
     fn have(&self, peer: PeerId, r: HaveRequest) -> HaveResponse {
@@ -670,7 +705,23 @@ impl Server {
         HaveResponse::Have { tracks, blobs: held, peers }
     }
 
+    /// Whether an audio request takes a whole decode now (see [`DecodeTurns`]).
+    fn needs_decode(&self, r: &AudioRequest) -> bool {
+        let needs = match r {
+            AudioRequest::Outboard { id, .. } => self.stores.outboards.needs_decode(&ContentId(id.0)),
+            AudioRequest::PieceAudio { pcm_id, .. } => self.stores.library.needs_decode(&PcmId(pcm_id.0)),
+            AudioRequest::PieceBlob { hash, .. } => self.stores.blobs.needs_decode(&BlobHash(hash.0)),
+        };
+        needs.unwrap_or(false)
+    }
+
     fn audio(&self, peer: PeerId, r: AudioRequest) -> AudioResponse {
+        let _turn = if self.needs_decode(&r) {
+            let Some(t) = self.decodes.take(peer, AUDIO_TIMEOUT) else { return AudioResponse::Busy };
+            Some(t)
+        } else {
+            None
+        };
         let out = match r {
             AudioRequest::Outboard { id, offset, len } => {
                 if len as u64 > AUDIO_DATA_MAX {
@@ -750,6 +801,37 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Security review M14: a peer gets one whole decode at a time; other peers are not held up by it, and a turn
+    /// that does not come in time is refused.
+    #[test]
+    fn one_decode_per_peer() {
+        let turns = Arc::new(DecodeTurns::default());
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let (turns, running, most) = (turns.clone(), running.clone(), most.clone());
+                std::thread::spawn(move || {
+                    let _t = turns.take(a, Duration::from_secs(10)).expect("a turn");
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 1, "one decode at a time for a peer");
+        let held = turns.take(a, Duration::from_secs(1)).unwrap();
+        assert!(turns.take(b, Duration::ZERO).is_some(), "another peer is not held up");
+        assert!(turns.take(a, Duration::from_millis(50)).is_none(), "a turn that does not come is refused");
+        drop(held);
+        assert!(turns.take(a, Duration::ZERO).is_some());
+    }
 
     /// Security review M12: a slot only for what is served, freed at once after `not found`; one address alone may
     /// hold every slot; while all are taken and another address waits, an address over its share gives one up.

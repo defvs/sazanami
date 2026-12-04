@@ -109,4 +109,9 @@ impl TrackLocator for StoreLocator {
         found.sort_by_key(|(r, _)| *r);
         Ok(found.into_iter().map(|(_, t)| t).collect())
     }
+
+    /// The index alone (a shared folder for serving), without looking at the disk.
+    fn vouches(&self, pcm_id: &PcmId) -> Result<bool> {
+        self.store.holds_track(pcm_id, self.shared_only)
+    }
 }

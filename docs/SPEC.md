@@ -280,6 +280,9 @@ The avatar is a JPEG or PNG of at most 256 KiB and travels with the profile.
   copied as raw bytes, even when they are not UTF-8 or have no `=`. PICTURE fields are copied verbatim, never
   recomputed (the CD samples have 0×0). FLAC comments named `METADATA_BLOCK_PICTURE` or `COVERART` stay in
   `comments`. Non-FLAC tags map to Vorbis comment names (§12).
+  A node reads a snapshot of at most 16 MiB (`size` in the record; a larger one is not fetched or read: downloads
+  get tags from the record and say so) and at most 262,144 CBOR items, counting every map, array, string and integer
+  (one with more is malformed). The importer warns about a snapshot over either limit.
 - The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover the same way on
   every system, so that the same cover gives the same bytes: the cover is decoded (a JPEG without processor-specific
   code), shrunk with a Lanczos3 filter when a side is over 256 px (the image crate's resampling, with a portable
@@ -625,6 +628,10 @@ Semantics:
   that version.
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
+- From its library a node serves (pieces, outboards, blobs, `Have` answers, announces) only the tracks and files of
+  library folders shared now. The copies it keeps (the materialised track cache, the outboard cache, the inflated ZIP
+  members) are served only while a shared folder holds the track or file, and are dropped when a folder is un-shared
+  or removed. Playback and rebuilds read every library folder.
 - A peer that sends data failing verification is dropped for the rest of the download.
 - A stream that fails once the request's timeout has passed (the responder gave up first) is a timeout. Requests to
   a peer that time out together count as one round. After a round the peer is backed off a quarter of the timeout
@@ -665,6 +672,7 @@ Semantics:
 | feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
 | one peer's feed syncs of a round | 30 minutes |
 | items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
+| whole decodes per asking peer (an `Outboard` not computed yet, a `PieceAudio` of a track that cannot be read in place and is not in the track cache, a `PieceBlob` of a deflated ZIP member not inflated yet) | 1 at a time; the others wait for it, at most the `/szn/audio/1` timeout, then are answered busy |
 
 **Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
 - A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without
@@ -728,7 +736,7 @@ Semantics:
 | `downloads.json` | the unfinished download jobs (below) |
 | `facts.pending` | the record whose logs the background check is on, and how many times it started on it (§7, Log checks) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
-| `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
+| `cache/tracks/`, `cache/outboards/`, `cache/members/` | the materialised track cache, the outboard cache, and deflated ZIP members inflated once for range reads |
 | `tmp/` | work files |
 
 **Private** files (key files, the root key file `szn init` writes, `api.token`) and folders (the data folder and the
@@ -767,7 +775,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
 | `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
 | `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
-| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
+| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes (an eighth of `track_cache_bytes` holds inflated ZIP members; a member larger than that is read in place) |
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
 | `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |
@@ -799,14 +807,20 @@ once.
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
   partial files. A running download can be paused (`POST /api/downloads/{id}/pause`): it stops asking peers, the
   pieces already verified stay, and it fetches nothing until it is resumed (`/resume`), which starts it again from
-  those pieces, as after a restart. A paused download stays paused across restarts, and it can be cancelled.
+  those pieces, as after a restart. A paused download stays paused across restarts, and it can be cancelled. A
+  download being rebuilt can be cancelled too: the rebuild stops at its next step, its staging folder is removed,
+  nothing is placed, and its pieces are deleted (a cancel that comes while the files are renamed into place is too
+  late: the job ends `done`).
 - A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
   `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States: `running`
   (fetching; tracks and files already in the library, in files still on disk, are not fetched), `rebuilding`
   (everything is here; writing), then `done` (with the output path, the files written, those left as they were, what
   is missing and notes), `failed` (with the error) or `cancelled`; `paused` is a `running` job that fetches nothing.
   A restarted daemon picks up `running` jobs where they were, keeps `paused` ones paused and starts `rebuilding` ones
-  again. When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
+  again, unless two runs of the rebuild were cut short (the daemon died during them, perhaps for lack of memory; the
+  job counts its runs in `rebuild_starts`, and a run stopped by an orderly stop does not count): such a job becomes
+  `failed`, with an error that says so, its staging folder is removed and its pieces are left as for any failed job.
+  When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
   download's pieces are deleted. Only unfinished jobs (`running`, `paused`, `rebuilding`) are written to
   `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Job numbers
   keep counting up while the daemon runs and start again after the highest unfinished one.
@@ -858,6 +872,15 @@ once.
   `--skip <glob>` (repeatable) leaves out the extras whose release path matches: a glob without `/` (`*.m3u`,
   `Cover.jpg`, `Scans`) is matched against each name in the path, one with `/` (`Scans/*`) against the path and each
   of its folders; `*` and `?` stay within a name, `**` crosses folders, case is ignored.
+- The node keeps a list of the extras downloads write (their BLAKE3 and size, in the store; recorded before they are
+  written, by every download: any layout, `--to`, `--replace`, `--zip`, some tracks only, and files added when
+  missing ones arrive). The library scan indexes a file with those bytes as a non-audio file, hashed only, whatever
+  its name and wherever it is in the library (moved, renamed, or a ZIP member): it is never read as audio (no
+  format detection, tag reading, cue matching or decoding, so no external decoder), never sliced, and never becomes
+  a track, and a cue sheet among the extras is not used to slice other files. A file changed afterwards (other
+  bytes) is the user's own and is read as usual. Bytes the library already holds as an audio file with tracks are
+  not added to the list, so that a record cannot hide the user's own files. The download's tracks are FLAC the node
+  wrote and checked, and are read as usual.
 - `--embed-cover` (default: the `download_embed_cover` setting; `--no-embed-cover`) embeds the release's cover (the
   first file of role `cover`) as a front-cover PICTURE (type 3, MIME type from its bytes, width and height read from
   the image, first among the pictures) in each audio file that has no front cover of its own; those that have one
@@ -868,12 +891,21 @@ once.
 ### Rebuilding the release
 
 - Output goes to the output folder in the layout above, or to `<container.zip>` with `--zip`. Nothing appears there
-  until it has been written and checked. For a folder, each file is written to a hidden name in its destination
-  folder (`.szn-<nonce>-<i>.part`); once every file is written and every audio file checked, each is compared with
-  a file already at its path (the same bytes: left as it is; other bytes: an error unless replacing, and then no
-  file is placed) and renamed into place. Folders made for files that were not written are removed. A ZIP is built
-  in a hidden folder beside it and renamed into place; a ZIP already there with the same bytes is left as it is, one
-  with other bytes is an error unless replacing (a rebuild run again when missing files have arrived).
+  until it has been written and checked. Files are written in a **staging folder** made for each run in the output
+  folder (the download dir or the `--to` folder, so that the final rename stays on one file system):
+  `.szn-<32 hex digits>`, a name from the system's random source that must not exist yet, mode 0700 on Unix (on
+  Windows it inherits the output folder's access list, which a private one would leave on the files moved out of
+  it). Each file in it is created new (`<i>.part`; never through a link: `O_EXCL` and `O_NOFOLLOW` on Unix,
+  `CREATE_NEW` on Windows). The staging folder is removed with what it holds when the run ends, after an error or a
+  cancel too; one left by a run that did not end (the daemon died) is removed before the job's next run (its name is
+  kept in the job). For a folder, once every file is written and every audio file checked, each is compared with
+  what is at its path, looked at without following a link (a regular file with the same bytes: left as it is; other
+  bytes, a link or anything else: an error unless replacing, and then no file is placed), and renamed into place. A
+  destination below a mount point (another file system) is copied beside it under a random name, created new, then
+  renamed. Folders below the output folder that are links are refused: files are never placed through one. Folders
+  made for files that were not written are removed. A ZIP is built in the staging folder and renamed into place; a
+  ZIP already there with the same bytes is left as it is, one with other bytes is an error unless replacing (a
+  rebuild run again when missing files have arrived).
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
@@ -884,6 +916,12 @@ once.
   ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
 - The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
   `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
+- Pictures embedded in a FLAC file are held whole while it is written. A picture is embedded only when its PICTURE
+  block fits FLAC's limit (2^24 − 1 bytes) and the file's pictures, the cover embedded by `--embed-cover` included,
+  total at most 32 MiB; the others are listed as missing (`picture N (too large)`, `cover to embed (too large)`). The
+  files written at once hold at most 64 MiB of pictures; the others wait. Other files (scans, booklets, covers, logs)
+  are copied a piece of 1 MiB at a time, and a blob over 1 MiB is never held whole when a finished download moves it
+  into the node's store or when it is served.
 - `--layout image` writes the image as defined in §3. For a track-layout rip it writes each `cd` disc as one FLAC
   file, `<artist> - <title>.flac` (` (Disc N)` added on releases of several discs, ` (image i)` when the name or its
   cue's is taken) in the folder of the disc's first track, with a cue of the same name generated from the tracks'
@@ -999,7 +1037,7 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
@@ -1154,8 +1192,9 @@ For the desktop app:
   character per piece of 1 MiB of what the job fetches, in the order fetched (tracks, then files): `H` held, `A`
   arriving (asked for; a paused job has none), `M` missing.
 - `POST /api/downloads/{id}/pause` and `/resume` answer the job; pausing a paused job or resuming a running one does
-  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/clear` drops the finished jobs and answers
-  `{cleared: n}`.
+  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`, `paused`
+  or `rebuilding` job (§10, Downloads) and answers `{cancelled: id}`; a finished job is refused. `POST
+  /api/downloads/clear` drops the finished jobs and answers `{cleared: n}`.
 - `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
   up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
   peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a

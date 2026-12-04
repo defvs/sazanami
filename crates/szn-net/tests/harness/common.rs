@@ -354,6 +354,7 @@ impl Release {
                 .map(|b| BlobSpec { hash: BlobHash(*blake3::hash(b).as_bytes()), size: b.len() as u64 })
                 .collect(),
             peers,
+            preview: false,
         }
     }
 

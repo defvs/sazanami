@@ -26,7 +26,7 @@ jobs:
       - name: Install the build tools
         # flac, WavPack and ffmpeg: the tests that make or decode rips with them skip without them.
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative flac wavpack ffmpeg
+          pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative alsa-lib flac wavpack ffmpeg
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
         with:

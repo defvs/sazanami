@@ -17,8 +17,8 @@ impl AnnounceSource for Store {
     /// - `version` for each version of a visible record by one of this node's identities or a trusted author with a
     ///   track held in a shared library folder or in the download store.
     fn announces(&self) -> Result<Vec<Announce>> {
-        let g = self.fresh()?;
-        let conn = &g.conn;
+        let g = self.reader_fresh()?;
+        let conn = &g;
         let trust = sets(conn)?;
         let mut out = Vec::new();
         if get_meta(conn, "mirror")?.is_some_and(|v| v == [1]) {

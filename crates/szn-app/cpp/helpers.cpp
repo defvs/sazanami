@@ -1,7 +1,12 @@
 #include "helpers.h"
 
+#include <QtCore/QDir>
 #include <QtCore/QFile>
+#include <QtCore/QFileInfo>
 #include <QtCore/QSettings>
+#include <QtCore/QUrl>
+#include <QtGui/QDesktopServices>
+#include <QtGui/QClipboard>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QIcon>
 #include <QtGui/QImage>
@@ -27,15 +32,58 @@ void setup(const QString& settingsDir)
     QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/sazanami/icon.png")));
 }
 
-bool grabWindow(const QString& path)
+bool grabWindow(const QString& path, const QString& name)
 {
     for (QWindow* w : QGuiApplication::topLevelWindows()) {
-        if (auto* q = qobject_cast<QQuickWindow*>(w); q && q->isVisible()) {
+        auto* q = qobject_cast<QQuickWindow*>(w);
+        if (q && q->isVisible() && (name.isEmpty() || q->objectName() == name)) {
             const QImage img = q->grabWindow();
             return !img.isNull() && img.save(path, "PNG");
         }
     }
     return false;
+}
+
+void quitOnLastWindow(bool on)
+{
+    QGuiApplication::setQuitOnLastWindowClosed(on);
+}
+
+QString localPath(const QString& url)
+{
+    // With the system's separators (`\` on Windows).
+    const QUrl u(url);
+    return u.isLocalFile() ? QDir::toNativeSeparators(u.toLocalFile()) : QString();
+}
+
+QString fileUrl(const QString& path)
+{
+    return QUrl::fromLocalFile(path).toString();
+}
+
+bool openFolder(const QString& path)
+{
+    if (path.isEmpty())
+        return false;
+    QFileInfo f(path);
+    if (f.exists() && !f.isDir())
+        f = QFileInfo(f.absolutePath());
+    if (!f.isDir())
+        return false;
+    return QDesktopServices::openUrl(QUrl::fromLocalFile(f.absoluteFilePath()));
+}
+
+void copyText(const QString& text)
+{
+    QClipboard* c = QGuiApplication::clipboard();
+    c->setText(text, QClipboard::Clipboard);
+    if (c->supportsSelection())
+        c->setText(text, QClipboard::Selection);
+}
+
+QString clipboardText()
+{
+    return QGuiApplication::clipboard()->text(QClipboard::Clipboard);
 }
 
 }

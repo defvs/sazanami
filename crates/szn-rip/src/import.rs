@@ -131,7 +131,7 @@ fn bandcamp_url(t: &TagsFile) -> Option<String> {
 }
 
 /// A date tag in one of the forms the record takes (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`).
-fn iso_date(v: &str) -> Option<String> {
+pub(crate) fn iso_date(v: &str) -> Option<String> {
     let v = v.trim();
     let ok = match v.len() {
         4 => v.bytes().all(|b| b.is_ascii_digit()),

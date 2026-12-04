@@ -168,7 +168,7 @@ def main():
         print("the app is ready")
         app.wait("the Start button", "return !!d.find('start');")
         app.cmd({"cmd": "click", "name": "start"})
-        app.wait("the connection", "return App.inflight === 0 && App.ready && !!d.find('page');")
+        app.wait("the connection", "return App.inflight === 0 && App.ready && !!d.find('shell');")
         texts = app.cmd({"cmd": "texts"})
         print("connected; the app shows:", " | ".join(texts[:25]))
         said = [t for t in texts if "FAT" in t or "readable by" in t]

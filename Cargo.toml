@@ -57,12 +57,16 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["flac", 
 flacenc = { version = "=0.5.1", default-features = false }
 lofty = "=0.25.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Deflating a rewritten ZIP member (SPEC §12). Already in the lock through zip.
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 # The JPEG decoder under image, used directly for thumbnails (its portable code, the same pixels on every processor),
 # and a portable sine for their resampling.
 zune-jpeg = "=0.5.15"
 libm = "=0.2.16"
 notify = "=8.2.0"
+# The desktop app's audio output: ALSA (which PipeWire serves), WASAPI, CoreAudio.
+cpal = "=0.18.2"
 
 # Storage
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

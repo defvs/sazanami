@@ -41,7 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::announce::{self, AnnouncePlan, Announcer};
-use crate::download::{self, Ctx, DownloadError, DownloadStats};
+use crate::download::{self, Ctx, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
 use crate::keys::DhtKey;
@@ -52,6 +52,7 @@ use crate::limits::{
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
 use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
+use crate::served::{ServeLog, Upload};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, Codec, FeedRequest, FeedResponse, Fixed,
     HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
@@ -1698,7 +1699,7 @@ fn build_swarm(
 }
 
 struct Running {
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Stop>,
     stats: Arc<Mutex<DownloadStats>>,
     done: watch::Receiver<Option<DownloadState>>,
     handle: Option<JoinHandle<()>>,
@@ -1756,6 +1757,8 @@ struct Inner {
     pex: Arc<Pex>,
     book: Arc<Mutex<AddressBook>>,
     serve_stats: Arc<ServeStats>,
+    uploads: Arc<Uploads>,
+    served: Arc<ServeLog>,
     have_interval: Duration,
     downloads: Mutex<HashMap<DownloadId, Running>>,
     sessions: SessionIds,
@@ -1772,6 +1775,13 @@ pub struct Node {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, NodeError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| NodeError::Io(std::io::Error::other(e)))
+}
+
+/// A download store call off the async threads.
+async fn store_call<T: Send + 'static>(
+    f: impl FnOnce() -> szn_model::Result<T> + Send + 'static,
+) -> Result<T, DownloadError> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(|e| szn_model::Error::Invalid(e.to_string()))??)
 }
 
 fn now_ms() -> u64 {
@@ -1831,15 +1841,18 @@ impl Node {
             }
         }
         let pex = Arc::new(Pex::default());
+        let uploads = Arc::new(Uploads::new(cfg.upload_slots, cfg.upload_rate));
+        let served = Arc::new(ServeLog::default());
         let server = Arc::new(Server {
             stores: stores.clone(),
             dstore: dstore.clone(),
             sessions: Default::default(),
             pex: pex.clone(),
             book: book.clone(),
-            uploads: Uploads::new(cfg.upload_slots, cfg.upload_rate),
+            uploads: uploads.clone(),
             local: peer_id,
             stats: serve_stats.clone(),
+            log: served.clone(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(None));
@@ -1880,6 +1893,8 @@ impl Node {
                 pex,
                 book,
                 serve_stats,
+                uploads,
+                served,
                 have_interval: cfg.have_interval,
                 downloads: Mutex::default(),
                 sessions: SessionIds::default(),
@@ -1887,6 +1902,15 @@ impl Node {
                 task: Mutex::new(Some(handle)),
             }),
         };
+        // Previews are not kept across restarts.
+        let ds = node.inner.dstore.clone();
+        blocking(move || -> szn_model::Result<()> {
+            for i in ds.list()?.into_iter().filter(|i| i.preview) {
+                ds.remove(i.id)?;
+            }
+            Ok(())
+        })
+        .await??;
         if cfg.resume {
             let ds = node.inner.dstore.clone();
             let running = blocking(move || ds.ids(Some(&DownloadState::Running))).await??;
@@ -2146,13 +2170,18 @@ impl Node {
 
     fn spawn_download(&self, id: DownloadId, spec: DownloadSpec) {
         let stats = Arc::new(Mutex::new(DownloadStats::default()));
-        let (cancel, cancel_rx) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(Stop::Go);
         let (done_tx, done) = watch::channel(None);
         let ctx = self.ctx();
         let st = stats.clone();
         let handle = tokio::spawn(async move {
+            let stop = cancel_rx.clone();
             let r = download::run(ctx, id, spec, st, cancel_rx).await;
-            let _ = done_tx.send(Some(r.unwrap_or_else(|| DownloadState::Failed("cancelled".into()))));
+            let r = r.unwrap_or_else(|| match *stop.borrow() {
+                Stop::Pause => DownloadState::Paused,
+                _ => DownloadState::Failed("cancelled".into()),
+            });
+            let _ = done_tx.send(Some(r));
         });
         self.inner.downloads.lock().unwrap().insert(id, Running { cancel, stats, done, handle: Some(handle) });
     }
@@ -2161,6 +2190,86 @@ impl Node {
     pub async fn downloads(&self) -> Result<Vec<DownloadInfo>, NodeError> {
         let ds = self.inner.dstore.clone();
         Ok(blocking(move || ds.list()).await??)
+    }
+
+    /// Pauses a running download: the scheduler stops, its verified pieces stay, and its state is
+    /// [`DownloadState::Paused`] (not resumed when the node starts). Waiters of the download get `Paused`. Pausing a
+    /// paused download does nothing; one that already ended is refused.
+    pub async fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        let running = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .map(|r| (r.cancel.clone(), r.handle.take(), r.done.clone()));
+        let Some((cancel, handle, done)) = running else {
+            return match self.state_of(id).await? {
+                DownloadState::Paused => Ok(()),
+                s => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+            };
+        };
+        let _ = cancel.send(Stop::Pause);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        let ended = done.borrow().clone();
+        match ended {
+            Some(DownloadState::Paused) | None => {
+                let ds = self.inner.dstore.clone();
+                store_call(move || ds.set_state(id, &DownloadState::Paused)).await?;
+                Ok(())
+            }
+            Some(s) => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+        }
+    }
+
+    /// Resumes a paused download (or a running one this node does not run, e.g. after a start without resume): its
+    /// scheduler starts again from the pieces kept, as after a restart.
+    pub async fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        let running = self.inner.downloads.lock().unwrap().get(&id).is_some_and(|r| r.done.borrow().is_none());
+        if running {
+            return Ok(());
+        }
+        match self.state_of(id).await? {
+            DownloadState::Paused | DownloadState::Running => {}
+            s => return Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+        }
+        let ds = self.inner.dstore.clone();
+        let spec = store_call(move || {
+            ds.set_state(id, &DownloadState::Running)?;
+            ds.spec(id)
+        })
+        .await?
+        .ok_or(DownloadError::Unknown(id))?;
+        self.spawn_download(id, spec);
+        Ok(())
+    }
+
+    async fn state_of(&self, id: DownloadId) -> Result<DownloadState, DownloadError> {
+        let ds = self.inner.dstore.clone();
+        let info = store_call(move || ds.info(id)).await?;
+        info.map(|i| i.state).ok_or(DownloadError::Unknown(id))
+    }
+
+    /// Changes the upload slots and rate (`None`: unlimited) while the node runs.
+    pub fn set_upload_limits(&self, slots: usize, rate: Option<u64>) {
+        self.inner.uploads.set(slots, rate);
+    }
+
+    /// Peers sent pieces within `within`, per peer and version.
+    pub fn uploads(&self, within: Duration) -> Vec<Upload> {
+        self.inner.served.uploads(within)
+    }
+
+    /// Bytes of these tracks and blobs sent to peers since the node started.
+    pub fn sent_of(&self, ids: &[[u8; 32]]) -> u64 {
+        self.inner.served.sent_of(ids)
+    }
+
+    /// Bytes per second sent to peers (all uploads).
+    pub fn upload_rate(&self) -> u64 {
+        self.inner.served.rate()
     }
 
     /// Waits until a download completes or fails.
@@ -2190,7 +2299,7 @@ impl Node {
     pub async fn cancel(&self, id: DownloadId) -> Result<(), DownloadError> {
         let running = self.inner.downloads.lock().unwrap().remove(&id);
         if let Some(mut r) = running {
-            let _ = r.cancel.send(true);
+            let _ = r.cancel.send(Stop::Cancel);
             if let Some(h) = r.handle.take() {
                 let _ = h.await;
             }
@@ -2206,7 +2315,7 @@ impl Node {
     pub async fn shutdown(self) {
         let running: Vec<Running> = self.inner.downloads.lock().unwrap().drain().map(|(_, r)| r).collect();
         for mut r in running {
-            let _ = r.cancel.send(true);
+            let _ = r.cancel.send(Stop::Cancel);
             if let Some(h) = r.handle.take() {
                 let _ = h.await;
             }

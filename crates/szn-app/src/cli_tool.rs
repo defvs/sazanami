@@ -1,4 +1,4 @@
-//! macOS: "Install Command Line Tool…" in the app menu links `szn`, which is inside the app bundle
+//! macOS: "Install Command Line Tool…" in the File menu links `szn`, which is inside the app bundle
 //! (`Contents/MacOS/szn`), as `/usr/local/bin/szn`, on the `PATH` of every shell. Writing there takes an
 //! administrator's password, asked for the standard way (an AppleScript `do shell script … with administrator
 //! privileges`). The link follows the app as long as it stays where it is; moving the app breaks it, and running the

@@ -2,8 +2,9 @@
 //! node lacks of a record (tracks not in the library, files not held) through `szn-net`, then rebuilds the release
 //! into the download folder, adds it to the library and frees the download store.
 //!
-//! Jobs are kept in `<data dir>/downloads.json`, so that a restarted daemon picks up the downloads `szn-net` resumes
-//! and the results of finished ones stay listed.
+//! Unfinished jobs (running, paused, rebuilding) are kept in `<data dir>/downloads.json`, so that a restarted daemon
+//! picks up the downloads `szn-net` resumes (a paused one stays paused); finished ones (done, failed, cancelled) are
+//! kept in memory only, until `POST /api/downloads/clear` or the next start.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -66,7 +67,7 @@ pub struct Job {
     /// `--embed-cover` or the `download_embed_cover` setting.
     #[serde(default)]
     pub embed_cover: bool,
-    /// `running` (fetching), `rebuilding`, `done`, `failed`, `cancelled`.
+    /// `running` (fetching), `paused`, `rebuilding`, `done`, `failed`, `cancelled`.
     pub state: String,
     /// The folder or ZIP written.
     pub output: Option<PathBuf>,
@@ -102,6 +103,26 @@ pub struct Job {
     pub resumed_pieces: u64,
     /// Per peer: pieces and bytes received (kept when the download ends).
     pub sources: BTreeMap<String, (u64, u64)>,
+    /// The size of the release written: estimated from the record until it is written (the tracks' `orig.size` for
+    /// a file of one track, else 0.6 × its PCM bytes; the files' sizes), then the bytes written.
+    #[serde(default)]
+    pub size: u64,
+    /// The tracks and blobs fetched (hex), for the bytes of them served to others.
+    #[serde(default)]
+    pub contents: Vec<String>,
+    /// Their sizes (a track's `S` bytes, a blob's bytes), for the pieces map of a job whose pieces are gone.
+    #[serde(default)]
+    pub content_sizes: Vec<u64>,
+    /// The tracks of the release.
+    #[serde(default)]
+    pub release_tracks: usize,
+}
+
+impl Job {
+    /// Whether the job has ended (done, failed or cancelled).
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "failed" | "cancelled")
+    }
 }
 
 /// Jobs written when `zip` could be `null`.
@@ -113,26 +134,30 @@ fn auto() -> String {
     "auto".into()
 }
 
-/// The jobs, persisted.
+/// The jobs: unfinished ones persisted, finished ones in memory.
 pub struct Jobs {
     path: PathBuf,
     list: Mutex<Vec<Job>>,
+    next: std::sync::atomic::AtomicU64,
 }
 
 impl Jobs {
-    /// Loads `downloads.json`.
+    /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
     pub fn open(path: PathBuf) -> Result<Self> {
-        let list = match std::fs::read(&path) {
+        let mut list: Vec<Job> = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, list: Mutex::new(list) })
+        list.retain(|j| !j.finished());
+        let next = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        Ok(Self { path, list: Mutex::new(list), next: next.into() })
     }
 
     fn save(&self, list: &[Job]) -> Result<()> {
+        let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&keep)?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -140,10 +165,20 @@ impl Jobs {
     /// Adds a job, giving it the next ID.
     pub fn add(&self, mut job: Job) -> Result<Job> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        job.id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        job.id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         list.push(job.clone());
         self.save(&list)?;
         Ok(job)
+    }
+
+    /// Drops the finished jobs; returns how many.
+    pub fn clear(&self) -> Result<usize> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let before = list.len();
+        list.retain(|j| !j.finished());
+        let n = before - list.len();
+        self.save(&list)?;
+        Ok(n)
     }
 
     /// Changes a job.
@@ -282,7 +317,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
     };
     // The settings give the defaults of a folder download; a ZIP is written whole, as published.
     let zip = req.zip.unwrap_or(false);
-    let c = &node.config;
+    let c = &node.settings();
     let name = match req.name.as_deref() {
         Some(t) => t,
         None if zip => "",
@@ -326,6 +361,10 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         fetched_ms: None,
         resumed_pieces: 0,
         sources: BTreeMap::new(),
+        size: 0,
+        contents: Vec::new(),
+        content_sizes: Vec::new(),
+        release_tracks: r.discs.iter().map(|d| d.tracks.len()).sum(),
     };
     Ok((job, r))
 }
@@ -393,6 +432,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
     let mut blobs = Vec::new();
     let mut sizeless = Vec::new();
     let (mut n_tracks, mut n_files) = (0, 0);
+    job.size = planned.files.iter().map(|f| file_size(f, &tracks_by_id)).sum();
     let mut need = |hash: BlobHash, size: Option<u64>| -> Result<()> {
         if seen_blobs.insert(hash) && node.store.size(&hash)?.is_none() {
             match size {
@@ -429,14 +469,37 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
     job.tracks_fetched = tracks.len();
     job.files = n_files;
     job.files_fetched = blobs.len();
+    job.contents = tracks
+        .iter()
+        .map(|t| hex::encode(t.shape.pcm_id.0))
+        .chain(blobs.iter().map(|b| hex::encode(b.hash.0)))
+        .collect();
+    job.content_sizes = tracks.iter().map(|t| t.shape.s_len()).chain(blobs.iter().map(|b| b.size)).collect();
     let spec = (!tracks.is_empty() || !blobs.is_empty()).then(|| DownloadSpec {
         label: job.title.clone(),
         version: Some(version_id(release)),
         tracks,
         blobs,
         peers: Vec::new(),
+        preview: false,
     });
     Ok(Plan { job, spec, sizeless })
+}
+
+/// The estimated size of a planned file: the blob's, or the track's `orig.size` for a file of one track, else 0.6 ×
+/// the PCM bytes of its tracks.
+pub fn file_size(f: &szn_audio::rebuild::PlannedFile, tracks: &BTreeMap<PcmId, &szn_model::Track>) -> u64 {
+    if let Some((_, size)) = f.blob {
+        return size;
+    }
+    let ts: Vec<&szn_model::Track> = f.tracks.iter().filter_map(|id| tracks.get(id).copied()).collect();
+    match ts.as_slice() {
+        [t] if t.orig.is_some() => t.orig.map_or(0, |o| o.size),
+        ts => ts
+            .iter()
+            .map(|t| t.frames.saturating_mul(u64::from(t.channels) * u64::from(t.bits.div_ceil(8))) * 6 / 10)
+            .sum(),
+    }
 }
 
 /// Free bytes where `dir` is, or would be created.
@@ -453,18 +516,15 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 /// Refuses a download that does not fit (SPEC §10: 2 × the estimate + 1 GiB, and the `download_keep_free` setting).
 pub fn check_space(node: &Node, out_dir: &Path, spec: &DownloadSpec) -> Result<()> {
     let free = free_space_at(out_dir)?;
-    let needed = spec.space_needed().saturating_add(node.config.download_keep_free);
+    let keep_free = node.settings().download_keep_free;
+    let needed = spec.space_needed().saturating_add(keep_free);
     if free < needed {
         bail!(
             "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",
             out_dir.display(),
             gib(needed),
             gib(spec.estimate()),
-            if node.config.download_keep_free > 0 {
-                format!(" + {} kept free by the settings", gib(node.config.download_keep_free))
-            } else {
-                String::new()
-            },
+            if keep_free > 0 { format!(" + {} kept free by the settings", gib(keep_free)) } else { String::new() },
             gib(free)
         );
     }
@@ -580,12 +640,15 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
         "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
-        "bytes_total": j.bytes_total, "bytes_done": if j.state == "done" { j.bytes_total } else { 0 },
+        "bytes_total": j.bytes_total, "bytes_done": if matches!(j.state.as_str(), "rebuilding" | "done") { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
         "resumed_pieces": j.resumed_pieces, "download": j.download,
         "sources": j.sources.iter().map(|(p, (pieces, bytes))| json!({ "peer": p, "pieces": pieces, "bytes": bytes }))
             .collect::<Vec<_>>(),
         "peers": j.sources.values().filter(|(p, _)| *p > 0).count(),
+        "size": j.size, "added_ms": j.started_ms,
+        "what": if j.chosen.is_empty() || j.chosen.len() == j.release_tracks { "release" } else { "tracks" },
+        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null,
     });
     if let Some(l) = live
         && let Some(o) = l.as_object()
@@ -601,6 +664,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
 pub fn state_text(s: &DownloadState) -> &'static str {
     match s {
         DownloadState::Running => "running",
+        DownloadState::Paused => "paused",
         DownloadState::Complete => "complete",
         DownloadState::Failed(_) => "failed",
     }

@@ -23,9 +23,14 @@ anyhow = { workspace = true }
 dirs = { workspace = true }
 serde_json = { workspace = true }
 image = { workspace = true }
+symphonia = { workspace = true }
+cpal = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"] }
+tempfile = { workspace = true }
 
 [build-dependencies]
 cxx-qt-build = { workspace = true }
 
-[dev-dependencies]
-tempfile = { workspace = true }

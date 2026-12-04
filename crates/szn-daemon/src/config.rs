@@ -62,6 +62,8 @@ pub struct Config {
     pub download_extras: String,
     /// Embed the release's cover in downloaded tracks that have none.
     pub download_embed_cover: bool,
+    /// Apply followed keys' metadata corrections to downloads: the default of the app's download window.
+    pub download_apply_corrections: bool,
     /// Feed sync with connected peers, every this many seconds.
     pub sync_interval_secs: u64,
     /// Library rescan, every this many minutes (0: never; the watcher still runs).
@@ -76,6 +78,8 @@ pub struct Config {
     pub entry_cache_bytes: u64,
     /// Ask the AccurateRip database about CD records when checking logs.
     pub accuraterip: bool,
+    /// Write tag fixes made in the import review into the files too (SPEC §12).
+    pub write_tag_fixes: bool,
     /// The ffmpeg and ffprobe programs (TAK, APE, WavPack, TTA).
     pub ffmpeg: PathBuf,
     /// See `ffmpeg`.
@@ -107,6 +111,7 @@ impl Default for Config {
             download_name: String::new(),
             download_extras: "auto".into(),
             download_embed_cover: false,
+            download_apply_corrections: false,
             sync_interval_secs: 300,
             rescan_minutes: 60,
             watch: true,
@@ -114,6 +119,7 @@ impl Default for Config {
             outboard_cache_bytes: 1 << 30,
             entry_cache_bytes: 256 << 20,
             accuraterip: true,
+            write_tag_fixes: true,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
         }

@@ -1,6 +1,8 @@
 //! Import with review (SPEC §12): a folder or ZIP becomes a draft (szn-rip's importer, run in the background), the
 //! user reviews every file, the log and the tags snapshot with what looks personal highlighted, drops files or
-//! edits record fields, then signs. The audio and the log bytes are never changed.
+//! edits record fields and tags, then signs. The audio and the log bytes are never changed; tag fixes go into the
+//! record's tags snapshot and, with the setting `write_tag_fixes`, into the files' tags ([`crate::tagfix`]). An
+//! import of one of the node's own records is an edit of it, signed as a record superseding it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,8 +30,12 @@ pub const SMALL_BLOB: u64 = 1 << 20;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportRequest {
-    /// The release folder or ZIP.
+    /// The release folder or ZIP (with `record`: where the record's files are, when not where the library has them).
+    #[serde(default)]
     pub path: PathBuf,
+    /// An own record to edit: its folder or ZIP imported again, filled from it, superseding it.
+    #[serde(default)]
+    pub record: Option<String>,
     /// Field edits applied when the draft is ready (as [`Edit::set`]).
     #[serde(default)]
     pub set: BTreeMap<String, String>,
@@ -70,6 +76,7 @@ struct Job {
     texts: BTreeMap<String, Vec<String>>,
     pending: Option<Edit>,
     started: u64,
+    fix: crate::tagfix::Fix,
 }
 
 /// The node's import jobs.
@@ -239,10 +246,24 @@ fn check_set(node: &Node, set: &BTreeMap<String, String>) -> Result<()> {
 impl Imports {
     /// Starts importing a folder or ZIP; the draft is ready when [`Imports::view`] says so.
     pub fn start(node: &Arc<Node>, req: ImportRequest) -> Result<u64> {
-        let path = szn_sys::path::canonical(&req.path).with_context(|| format!("{}", req.path.display()))?;
         check_set(node, &req.set)?;
+        let given = (!req.path.as_os_str().is_empty()).then_some(req.path.as_path());
+        let mut fix = crate::tagfix::Fix::default();
+        let (path, set) = match &req.record {
+            // An edit: the record's fields, then the ones asked for.
+            Some(text) => {
+                let (of, path, mut set) = crate::tagfix::open_record(node, text, given)?;
+                set.extend(req.set);
+                fix.edit_of = Some(of);
+                (path, set)
+            }
+            None => {
+                let p = given.ok_or_else(|| anyhow!("give the folder or ZIP to import (path), or a record to edit"))?;
+                (szn_sys::path::canonical(p).with_context(|| format!("{}", p.display()))?, req.set)
+            }
+        };
         let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;
-        let pending = Edit { drop: req.drop, undrop: Vec::new(), set: req.set };
+        let pending = Edit { drop: req.drop, undrop: Vec::new(), set };
         node.imports.lock().insert(
             id,
             Job {
@@ -253,20 +274,25 @@ impl Imports {
                 texts: BTreeMap::new(),
                 pending: Some(pending),
                 started: crate::state::now_ms(),
+                fix,
             },
         );
         let node = node.clone();
         std::thread::Builder::new().name(format!("import-{id}")).spawn(move || {
             let res = szn_rip::import::import(&path, &node.analyzer);
             let texts = res.as_ref().map(|d| texts(&node.analyzer, d)).unwrap_or_default();
+            let audio = res.as_ref().map(|d| crate::tagfix::audio_files(&node, d)).unwrap_or_default();
             let mut jobs = node.imports.lock();
             let Some(job) = jobs.get_mut(&id) else { return };
             match res {
-                Ok(d) => {
+                Ok(mut d) => {
+                    let ready = job.fix.ready(&node, &mut d, &mut job.dropped, audio);
                     job.draft = Some(d);
                     job.texts = texts;
                     job.state = State::Ready;
-                    if let Some(e) = job.pending.take()
+                    if let Err(err) = ready {
+                        job.state = State::Failed(format!("{err:#}"));
+                    } else if let Some(e) = job.pending.take()
                         && let Err(err) = edit_job(&node, job, &e)
                     {
                         job.state = State::Failed(format!("{err:#}"));
@@ -310,8 +336,35 @@ impl Imports {
         let roots = node.store.roots()?;
         let mut jobs = self.lock();
         let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        if j.fix.signing {
+            bail!("the import is being signed");
+        }
         edit_job(node, j, e)?;
         Ok(view(id, j, &roots))
+    }
+
+    /// The tags of every audio file of a ready draft (SPEC §12).
+    pub fn tags(&self, node: &Node, id: u64) -> Result<Value> {
+        let jobs = self.lock();
+        let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        let d = j.draft.as_ref().ok_or_else(|| anyhow!("the draft is not ready"))?;
+        Ok(j.fix.view(d, crate::tagfix::write_on(node)))
+    }
+
+    /// Sets the tags wanted for audio files, held until signing; answers as [`Imports::tags`].
+    pub fn set_tags(&self, node: &Node, id: u64, req: &crate::tagfix::TagsRequest) -> Result<Value> {
+        let mut jobs = self.lock();
+        let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        match &j.state {
+            State::Ready if !j.fix.signing => {}
+            State::Ready => bail!("the import is being signed"),
+            State::Running => bail!("the import is still running"),
+            State::Failed(e) => bail!("the import failed: {e}"),
+            State::Signed(e) => bail!("already signed as {}", e.to_hex()),
+        }
+        let d = j.draft.as_mut().ok_or_else(|| anyhow!("the draft is not ready"))?;
+        j.fix.set(d, req)?;
+        Ok(j.fix.view(d, crate::tagfix::write_on(node)))
     }
 
     /// Forgets a job.
@@ -319,10 +372,27 @@ impl Imports {
         self.lock().remove(&id).map(|_| ()).ok_or_else(|| anyhow!("no import {id}"))
     }
 
-    /// Signs a ready draft: stores its blobs, signs the release with the device key, sets its ranking facts.
+    /// Signs a ready draft: writes its tag fixes into the files (with the setting `write_tag_fixes`), stores its
+    /// blobs, signs the release with the device key, sets its ranking facts. An edit of a record is signed as its
+    /// author unless `as_` says otherwise.
     pub fn sign(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
-        let identity = node.signer(as_)?;
-        let (path, draft, dropped) = {
+        {
+            let mut jobs = node.imports.lock();
+            let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+            if j.fix.signing {
+                bail!("the import is being signed");
+            }
+            j.fix.signing = true;
+        }
+        let res = Self::sign_ready(node, id, as_);
+        if let Some(j) = node.imports.lock().get_mut(&id) {
+            j.fix.signing = false;
+        }
+        res
+    }
+
+    fn sign_ready(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
+        let (path, draft, dropped, author, edited, plan) = {
             let jobs = node.imports.lock();
             let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
             match &j.state {
@@ -331,7 +401,17 @@ impl Imports {
                 State::Failed(e) => bail!("the import failed: {e}"),
                 State::Signed(e) => bail!("already signed as {}", e.to_hex()),
             }
-            (j.path.clone(), j.draft.clone().expect("ready"), j.dropped.clone())
+            let draft = j.draft.clone().expect("ready");
+            let plan = j.fix.plan(&draft);
+            let author = j.fix.edit_of.as_ref().map(|e| e.author);
+            (j.path.clone(), draft, j.dropped.clone(), author, !j.fix.edited().is_empty(), plan)
+        };
+        let identity = match (as_, author) {
+            (None, Some(a)) => {
+                node.can_sign(&a)?;
+                a
+            }
+            _ => node.signer(as_)?,
         };
         if draft.blocked() {
             let why: Vec<&str> = draft
@@ -350,6 +430,24 @@ impl Imports {
             && e.author != identity
         {
             bail!("it supersedes {}, a release by {}: sign it with --as", old.to_hex(), node.label(&e.author));
+        }
+        // Tag fixes (SPEC §12): in the record's snapshot already; a store download whose tags were edited is no
+        // longer as downloaded; with the setting on, the fixes go into the files too.
+        if edited && let Some(dg) = &mut release.digital {
+            dg.as_downloaded = false;
+        }
+        let mut rewritten = Vec::new();
+        if crate::tagfix::write_on(node) && !plan.is_empty() {
+            // A file found on writing to take no tags stays as it is; the record takes its fix all the same.
+            let done = crate::tagfix::write_files(node, &plan)?;
+            crate::tagfix::set_orig(&mut release, &done.origs);
+            if let Some(j) = node.imports.lock().get_mut(&id) {
+                if let Some(d) = j.draft.as_mut() {
+                    crate::tagfix::set_orig(&mut d.release, &done.origs);
+                }
+                j.fix.not_writable(&done.not_writable);
+            }
+            rewritten = done.origs.into_iter().map(|(p, _)| p).collect();
         }
         let in_library = node.store.roots()?.iter().any(|r| path.starts_with(&r.path));
         let mut wanted: Vec<_> = release.files.iter().map(|f| f.blob).collect();
@@ -381,7 +479,7 @@ impl Imports {
             j.state = State::Signed(entry);
         }
         Ok(json!({ "entry": entry.to_hex(), "version": version.to_hex(), "log_score": facts.log_score,
-                   "accurate_rip": facts.accurate_rip }))
+                   "accurate_rip": facts.accurate_rip, "rewritten": rewritten }))
     }
 }
 
@@ -447,7 +545,8 @@ pub fn sharing(roots: &[LibraryRoot], path: &Path) -> Value {
 
 fn view(id: u64, j: &Job, roots: &[LibraryRoot]) -> Value {
     let mut v = json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started,
-                        "sharing": sharing(roots, &j.path) });
+                        "sharing": sharing(roots, &j.path), "edit": j.fix.edit_of.is_some(),
+                        "supersedes": j.fix.edit_of.as_ref().map(|e| e.entry.to_hex()) });
     match &j.state {
         State::Failed(e) => v["error"] = json!(e),
         State::Signed(e) => v["entry"] = json!(e.to_hex()),
@@ -514,6 +613,8 @@ fn view(id: u64, j: &Job, roots: &[LibraryRoot]) -> Value {
     v["tags"] = d.tags.as_ref().map(views::tags_json).unwrap_or(Value::Null);
     v["blocked"] = json!(d.blocked());
     v["dropped"] = json!(j.dropped);
+    v["supersedes"] = json!(d.release.supersedes.map(|e| e.to_hex()));
+    v["edited_tags"] = json!(j.fix.edited());
     v
 }
 

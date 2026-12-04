@@ -44,7 +44,7 @@ pub struct BlobSpec {
 }
 
 /// What to download.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadSpec {
     /// For listings.
     pub label: String,
@@ -57,6 +57,9 @@ pub struct DownloadSpec {
     pub blobs: Vec<BlobSpec>,
     /// Peers to ask besides the DHT (peer ID bytes and multiaddrs), e.g. the peer the record came from.
     pub peers: Vec<(libp2p::PeerId, Vec<libp2p::Multiaddr>)>,
+    /// A preview (a track listened to before it is downloaded): pieces are fetched in order (tracks in the spec's
+    /// order, each from its start), the version is not announced, and the node removes it when it starts.
+    pub preview: bool,
 }
 
 impl DownloadSpec {
@@ -105,6 +108,8 @@ struct SpecRow {
     tracks: Vec<(H32, u32, u16, u16, u64, Option<u64>)>,
     blobs: Vec<(H32, u64)>,
     peers: Vec<(Bytes, Vec<Bytes>)>,
+    #[serde(default)]
+    preview: bool,
 }
 
 impl From<&DownloadSpec> for SpecRow {
@@ -126,6 +131,7 @@ impl From<&DownloadSpec> for SpecRow {
                 .iter()
                 .map(|(p, a)| (Bytes(p.to_bytes()), a.iter().map(|m| Bytes(m.to_vec())).collect()))
                 .collect(),
+            preview: s.preview,
         }
     }
 }
@@ -154,6 +160,7 @@ impl From<SpecRow> for DownloadSpec {
                     ))
                 })
                 .collect(),
+            preview: r.preview,
         }
     }
 }
@@ -166,6 +173,8 @@ pub type DownloadId = i64;
 pub enum DownloadState {
     /// Fetching (or waiting for peers).
     Running,
+    /// Stopped by the user with its pieces kept; not resumed when the node starts.
+    Paused,
     /// Every piece and blob verified.
     Complete,
     /// Stopped for good, with the reason (e.g. the record's size does not match the data).
@@ -176,6 +185,7 @@ impl DownloadState {
     fn to_row(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Running => ("running", None),
+            Self::Paused => ("paused", None),
             Self::Complete => ("complete", None),
             Self::Failed(e) => ("failed", Some(e)),
         }
@@ -184,6 +194,7 @@ impl DownloadState {
     fn from_row(state: &str, error: Option<String>) -> Self {
         match state {
             "running" => Self::Running,
+            "paused" => Self::Paused,
             "complete" => Self::Complete,
             _ => Self::Failed(error.unwrap_or_default()),
         }
@@ -207,6 +218,8 @@ pub struct DownloadInfo {
     pub bytes_done: u64,
     /// Bytes of `S` and blobs in all.
     pub bytes_total: u64,
+    /// A preview ([`DownloadSpec::preview`]).
+    pub preview: bool,
 }
 
 /// A piece of a track or blob, kept or to fetch.
@@ -360,13 +373,14 @@ impl DownloadStore {
     /// A download's state and progress.
     pub fn info(&self, id: DownloadId) -> Result<Option<DownloadInfo>> {
         let conn = self.conn.lock().unwrap();
-        let head: Option<(String, String, Option<String>)> = conn
-            .query_row("SELECT label, state, error FROM downloads WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let head: Option<(String, String, Option<String>, Vec<u8>)> = conn
+            .query_row("SELECT label, state, error, spec FROM downloads WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(db_err)?;
-        let Some((label, state, error)) = head else { return Ok(None) };
+        let Some((label, state, error, spec)) = head else { return Ok(None) };
+        let preview = decode::<SpecRow>(&spec).is_ok_and(|s| s.preview);
         let mut st = conn
             .prepare(
                 "SELECT c.size, (SELECT COUNT(*) FROM pieces p WHERE p.content = c.id),
@@ -389,6 +403,7 @@ impl DownloadStore {
             pieces_total: 0,
             bytes_done: 0,
             bytes_total: 0,
+            preview,
         };
         for (size, n, bytes) in rows {
             info.pieces_total += piece_count(size) as u64;
@@ -427,6 +442,15 @@ impl DownloadStore {
         let mut st = conn.prepare_cached("SELECT k FROM pieces WHERE content = ?1").map_err(db_err)?;
         let rows = st.query_map([id], |r| r.get::<_, u32>(0)).map_err(db_err)?;
         rows.collect::<rusqlite::Result<HashSet<u32>>>().map_err(db_err)
+    }
+
+    /// The shape of a track some download fetches.
+    pub fn track_shape(&self, pcm_id: &PcmId) -> Result<Option<TrackShape>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(match self.kind(&conn, &pcm_id.0)? {
+            Some(ContentKind::Track(shape)) => Some(shape),
+            _ => None,
+        })
     }
 
     fn write_file(&self, id: &[u8; 32], name: &str, parts: &[&[u8]]) -> Result<()> {
@@ -609,7 +633,7 @@ impl DownloadStore {
             .map_err(db_err)
     }
 
-    /// Versions of downloads holding at least one verified piece, for announcing.
+    /// Versions of downloads holding at least one verified piece, for announcing (previews are not announced).
     pub fn versions_with_pieces(&self) -> Result<Vec<(VersionId, u64)>> {
         let rows: Vec<(i64, Vec<u8>, i64)> = {
             let conn = self.conn.lock().unwrap();
@@ -628,6 +652,9 @@ impl DownloadStore {
             .into_iter()
             .filter_map(|(_, spec, created)| {
                 let spec: DownloadSpec = decode::<SpecRow>(&spec).ok()?.into();
+                if spec.preview {
+                    return None;
+                }
                 Some((spec.version?, created as u64))
             })
             .collect())
@@ -697,6 +724,7 @@ mod tests {
             }],
             blobs: vec![BlobSpec { hash: BlobHash([2; 32]), size: 3_000_000 }],
             peers: vec![(libp2p::PeerId::random(), vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()])],
+            preview: false,
         }
     }
 

@@ -2,6 +2,11 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod library;
+pub mod play;
+pub mod prefs;
+mod review;
+pub mod transfers;
 pub mod ui;
 
 use std::sync::Arc;
@@ -33,7 +38,7 @@ pub struct App {
 }
 
 /// What the API asks of the network layer.
-pub trait NetApi: Send + Sync {
+pub trait NetApi: Send + Sync + transfers::NetTransfers {
     /// Network status (peer ID, addresses, peers, announces, serving).
     fn status(&self) -> Value;
     /// Connected peers.
@@ -146,6 +151,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/import/{id}/edit", post(import_edit))
         .route("/api/import/{id}/sign", post(import_sign))
         .route("/api/import/{id}/discard", post(import_discard))
+        .route("/api/import/{id}/tags", get(review::tags).post(review::set_tags))
         .route("/api/whois", post(whois_route))
         .route("/api/search", get(search))
         .route("/api/show/{id}", get(show_route))
@@ -157,6 +163,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/image/{hash}", get(image_get))
         .route("/api/text/{hash}", get(text_get))
         .route("/api/releases", get(releases))
+        // Library browsing.
+        .route("/api/browse", get(library::browse))
+        .route("/api/release/{id}", get(library::release))
+        .route("/api/artist", get(library::artist))
         .route("/api/files/fetch", post(files_fetch))
         .route("/api/lookup", post(lookup))
         .route("/api/get", post(get_route))
@@ -177,10 +187,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/note", post(note))
         .route("/api/retract", post(retract))
         .route("/api/mirror", post(mirror))
-        .route("/api/settings", post(settings))
         .route("/api/devices", get(devices))
         .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
+        .merge(prefs::routes())
+        .merge(transfers::routes())
+        .merge(play::routes())
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
         .layer(axum::middleware::from_fn(ui::headers))
@@ -269,15 +281,16 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "identities": node.locals().len(),
             "data_dir": node.paths.data,
             "download_dir": node.download_dir(),
-            "download_name": node.config.download_name,
-            "download_extras": node.config.download_extras,
-            "download_embed_cover": node.config.download_embed_cover,
+            "download_name": node.settings().download_name,
+            "download_extras": node.settings().download_extras,
+            "download_embed_cover": node.settings().download_embed_cover,
             "mirror": node.store.mirror()?,
             "library_folders": roots.len(),
             "own_entries": node.store.entries_of(&node.identity, None)?.len(),
             "stored_blobs": blobs, "stored_blob_bytes": blob_bytes,
             "cache_entries": cache_entries, "cache_bytes": cache_bytes,
             "quota_warnings": warnings,
+            "catalog": crate::catalog::version(&node)?,
         }))
     })
     .await?;
@@ -286,6 +299,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
     if let Some(n) = app.net.clone() {
         v["net"] = blocking(move || Ok(n.status())).await?;
     }
+    transfers::add_rates(&app, &mut v).await?;
     Ok(Json(v))
 }
 
@@ -833,18 +847,6 @@ async fn mirror(State(app): State<Arc<App>>, Json(b): Json<OnBody>) -> R {
         n.mirror_changed(on);
     }
     Ok(Json(json!({ "mirror": on })))
-}
-
-/// `POST /api/settings`: settings changed while the daemon runs.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsBody {
-    download_dir: std::path::PathBuf,
-}
-
-async fn settings(State(app): State<Arc<App>>, Json(b): Json<SettingsBody>) -> R {
-    let node = app.node.clone();
-    Ok(Json(blocking(move || crate::settings::set_download_dir(&node, &b.download_dir)).await?))
 }
 
 async fn devices(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {

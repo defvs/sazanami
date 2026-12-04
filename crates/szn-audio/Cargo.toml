@@ -20,6 +20,7 @@ symphonia = { workspace = true }
 flacenc = { workspace = true }
 lofty = { workspace = true }
 zip = { workspace = true }
+flate2 = { workspace = true }
 image = { workspace = true }
 zune-jpeg = { workspace = true }
 libm = { workspace = true }

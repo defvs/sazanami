@@ -20,13 +20,49 @@ Item {
         function onFrameSwapped() { d.frames++; }
     }
 
-    // The window's top item (above the content and the popups' overlay).
-    function root() {
-        let r = win.contentItem;
+    // A window's top item (above the content and the popups' overlay).
+    function root(w) {
+        let r = (w || win).contentItem;
         while (r.parent) r = r.parent;
         return r;
     }
-    // Every item of the window, popups included.
+    // The shell (once connected), whose aliases hold the separate windows.
+    function shell() {
+        const walk = (it) => {
+            if (!it) return null;
+            if (it.objectName === "shell") return it;
+            for (const c of it.children) { const f = walk(c); if (f) return f; }
+            return null;
+        };
+        return walk(root());
+    }
+    // The shell's separate windows, and the Settings tab's (a folder to add, a device to revoke).
+    function separate(s) {
+        const list = [s.review, s.download, s.importer, s.text, s.msgBox, s.addIdentity];
+        if (s.settings) list.push(s.settings.prompt, s.settings.revoke);
+        return list.filter((w) => !!w);
+    }
+    // The app's windows that are shown: the main one, then the others (review, download, import, questions …).
+    function windows() {
+        const out = [win];
+        const s = shell();
+        if (s) for (const w of separate(s)) if (w.visible) out.push(w);
+        return out;
+    }
+    // The window an item is in.
+    function windowOf(it) {
+        let r = it;
+        while (r.parent) r = r.parent;
+        for (const w of windows()) if (root(w) === r) return w;
+        return win;
+    }
+    // The window keys go to: the last shown one with an item that has the focus. (A window of the app reads `active`
+    // whenever any of them is: windows with a parent window answer for it.)
+    function focusWin() {
+        const ws = windows().filter((w) => w.active && !!w.activeFocusItem && w.activeFocusItem.activeFocus);
+        return ws.length ? ws[ws.length - 1] : win;
+    }
+    // Every item of every shown window (or below `from`), popups included.
     function all(from) {
         const out = [];
         const walk = (it) => {
@@ -34,7 +70,8 @@ Item {
             out.push(it);
             for (const c of it.children) walk(c);
         };
-        walk(from || root());
+        if (from) walk(from);
+        else for (const w of windows()) walk(root(w));
         return out;
     }
     function shown(it) {
@@ -59,6 +96,8 @@ Item {
     // Closes every open popup and dialog (Escape, as the user would).
     function closePopups() {
         for (let i = 0; i < 6 && openPopups() > 0; i++) ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1);
+        const s = shell();
+        if (s) for (const w of separate(s)) if (w.visible) w.close();
         return openPopups();
     }
     function openPopups() {
@@ -69,9 +108,20 @@ Item {
     function reveal(it) {
         for (let p = it.parent; p; p = p.parent) if (typeof p.reveal === "function") { p.reveal(it); break; }
     }
-    function click(it) {
+    function click(it, button) {
         reveal(it);
-        ev.mouseClick(it, it.width / 2, it.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
+        ev.mouseClick(it, it.width / 2, it.height / 2, button || Qt.LeftButton, Qt.NoModifier, -1);
+    }
+    // A left click at a point of `it` given as fractions of its size (0.5, 0.5: the centre).
+    function clickAt(it, fx, fy) {
+        reveal(it);
+        ev.mouseClick(it, it.width * fx, it.height * fy, Qt.LeftButton, Qt.NoModifier, -1);
+        return true;
+    }
+    function item(c) {
+        const it = c.name ? find(c.name, c.index) : byText(c.text, c.index);
+        if (!it) throw new Error("not shown: " + (c.name || c.text));
+        return it;
     }
     // Text elements that can show text in another format than plain text.
     function notPlain() {
@@ -90,29 +140,40 @@ Item {
     function run(c) {
         switch (c.cmd) {
         case "eval":
-            return new Function("d", "App", "Theme", "Backend", c.js)(d, App, Theme, Backend);
+            return new Function("d", "App", "Theme", "Backend", "Nav", "Player", "Fmt", c.js)(d, App, Theme, Backend, Nav, Player, Fmt);
         case "frame":
             win.update();
             return frames;
         case "frames":
             return frames;
-        case "click": {
-            const it = c.name ? find(c.name, c.index) : byText(c.text, c.index);
-            if (!it) throw new Error("not shown: " + (c.name || c.text));
-            click(it);
+        case "click":
+            click(item(c), c.right ? Qt.RightButton : Qt.LeftButton);
+            return true;
+        case "dclick": {
+            const it = item(c);
+            reveal(it);
+            ev.mouseDoubleClickSequence(it, it.width / 2, it.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
+            return true;
+        }
+        case "hover": {
+            const it = item(c);
+            reveal(it);
+            ev.mouseMove(it, it.width / 2, it.height / 2, -1, Qt.NoButton, Qt.NoModifier);
             return true;
         }
         case "focus": {
             const it = find(c.name, c.index);
             if (!it) throw new Error("not shown: " + c.name);
             reveal(it);
+            const w = windowOf(it);
+            if (!w.active) w.requestActivate();
             it.forceActiveFocus();
             return true;
         }
         case "type":
             // Key events for ASCII; other characters go in as an input method would put them.
             for (const ch of Array.from(c.text)) {
-                const f = win.activeFocusItem;
+                const f = focusWin().activeFocusItem;
                 if (/^[ -~]$/.test(ch) || !f || typeof f.insert !== "function") ev.keyClickChar(ch, Qt.NoModifier, -1);
                 else f.insert(f.cursorPosition, ch);
             }
@@ -124,12 +185,20 @@ Item {
             win.width = c.w;
             win.height = c.h;
             return true;
+        case "park":
+            // The pointer out of every window, so that nothing shows as hovered.
+            for (const w of windows()) ev.mouseMove(w.contentItem, -20, -20, -1, Qt.NoButton, Qt.NoModifier);
+            return true;
         case "grab":
-            return Backend.grab(c.path);
+            return Backend.grab(c.path, c.window || "");
         case "plain":
             return notPlain();
         case "texts":
             return texts();
+        case "close":
+            // The window's close button.
+            win.close();
+            return true;
         case "quit":
             Qt.quit();
             return true;

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import net.sazanami.app
 
 // Buttons of which one is on. `choices`: [value, label] pairs.
 Row {
@@ -17,7 +18,7 @@ Row {
             readonly property bool on: modelData[0] === s.value
             checkable: false
             focusPolicy: Qt.StrongFocus
-            palette.button: on ? Theme.surface2 : Theme.surface
+            palette.button: on ? Theme.midlight : Theme.button
             topPadding: 5
             bottomPadding: 5
             leftPadding: 12

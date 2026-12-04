@@ -94,11 +94,19 @@ pub struct Made {
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
 pub fn default_root_file() -> PathBuf {
+    root_file_names().find(|p| !p.exists()).unwrap_or_else(|| root_file_names().next().unwrap_or_default())
+}
+
+/// The first of the default root key file names that is a file.
+pub fn found_root_file() -> Option<PathBuf> {
+    root_file_names().find(|p| p.is_file())
+}
+
+/// `~/sazanami-root.key`, `~/sazanami-root-2.key`, … up to 999.
+fn root_file_names() -> impl Iterator<Item = PathBuf> {
     let home = szn_daemon::config::default_root_key_dir().unwrap_or_default();
     (1..1000)
-        .map(|n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| home.join("sazanami-root.key"))
+        .map(move |n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
 }
 
 /// Whether a root key file has a passphrase (only its first bytes are read).
@@ -145,6 +153,31 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
     };
     forget(v);
     Ok(Made { key, root_key_file, words })
+}
+
+/// Revokes a device of an identity (`szn device revoke <device> --root-key <file> --keep-all`): the root key file is
+/// the identity's, its passphrase goes in `SZN_PASSPHRASE`. Every entry the device signed so far stays valid; what it
+/// signs afterwards is refused everywhere. Answers the revoke entry's ID.
+pub fn revoke(local: &Local, device: &str, file: &Path, passphrase: Secret) -> Result<String> {
+    let file = absolute(file)?;
+    if !file.is_file() {
+        bail!("{}: no such file", file.display());
+    }
+    if device.trim().is_empty() {
+        bail!("no device");
+    }
+    let args: Vec<OsString> = vec![
+        "device".into(),
+        "revoke".into(),
+        device.trim().into(),
+        "--root-key".into(),
+        file.into_os_string(),
+        "--keep-all".into(),
+    ];
+    let v = run_szn(local, &args, &passphrase, None)?;
+    let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    forget(v);
+    Ok(id)
 }
 
 fn absolute(p: &Path) -> Result<PathBuf> {

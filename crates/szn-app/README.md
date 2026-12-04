@@ -1,13 +1,15 @@
 # sazanami: the desktop app
 
-A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.5 or later: the
-downloads carry Qt's own build; built from source on Linux, it uses the system's.
+A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.8 or later (tested
+with 6.8.3 and 6.12): the downloads carry Qt's own build; built from source on Linux, it uses the system's.
 
 ## Run
 
 It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that folder has no node yet, it
 sets one up. When that node is not running it offers to start it, with the `szn` beside it (from an AppImage, a copy
-of it: below) or on `PATH`, and stops it on quit. A login link from `szn ui` on another machine connects to that node instead.
+of it: below) or on `PATH`, and stops it on quit. With Settings → "Keep sharing when the window is closed", closing
+the window leaves the node running (the app stays in the tray where the desktop has one) and the next start connects
+to it; File → Quit stops both.
 
 ```
 sazanami [--data-dir DIR] [--config FILE]
@@ -69,7 +71,7 @@ Open the `.dmg` and drag Sazanami into Applications. The app is signed ad hoc on
 time: open it, then choose Open Anyway in System Settings, Privacy & Security (or remove the quarantine with
 `xattr -dr com.apple.quarantine /Applications/Sazanami.app`).
 
-`szn` in Terminal: in the app menu, Sazanami, choose Install Command Line Tool… It links
+`szn` in Terminal: in the File menu, choose Install Command Line Tool… It links
 `/usr/local/bin/szn` to the `szn` inside the app, asking for an administrator's password (`src/cli_tool.rs`). The
 app must run from where it stays (not from the disk image); after moving it, choose the item again. To remove it:
 `sudo rm /usr/local/bin/szn`.
@@ -87,8 +89,8 @@ The build finds Qt by its `qmake` (`qmake6` or `qmake` on `PATH`, or the `QMAKE`
 
 | | Arch | Debian 13, Ubuntu 25.04 and later |
 |---|---|---|
-| Build | `qt6-base qt6-declarative`, `base-devel` | `qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools qmake6 g++` |
-| Run | `qt6-base qt6-declarative` | `qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtcore` |
+| Build | `qt6-base qt6-declarative alsa-lib`, `base-devel` | `qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools qmake6 g++ libasound2-dev pkg-config` |
+| Run | `qt6-base qt6-declarative alsa-lib` | `libasound2t64 qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtquick-shapes qml6-module-qtqml-workerscript qml6-module-qtcore qml6-module-qt-labs-platform qml6-module-qt-labs-folderlistmodel` |
 | Wayland (niri, Sway, GNOME, KDE) | `qt6-wayland` | `qt6-wayland` |
 | Tests (`tools/apptest`) | `python-pillow` | `qml6-module-qttest python3-pil` |
 
@@ -96,7 +98,7 @@ Without `qt6-wayland` the app runs through XWayland, if the compositor has it (n
 
 ### Windows
 
-Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.5 or
+Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.8 or
 later for MSVC 2022 64-bit (Qt's online installer, or `aqt install-qt windows desktop 6.8.3 win64_msvc2022_64`),
 with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 `windeployqt --release --qmldir crates\szn-app\qml target\release\sazanami.exe` (the downloads are made this way, see
@@ -104,6 +106,14 @@ with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 
 ### macOS
 
-The Xcode command line tools, Rust, and Qt 6.5 or later (`brew install qt`, or Qt's installer), with `qmake` on
+The Xcode command line tools, Rust, and Qt 6.8 or later (`brew install qt`, or Qt's installer), with `qmake` on
 `PATH`. `target/release/sazanami` runs as it is; the downloads put it and `szn` in an app bundle with Qt's
 frameworks (`macdeployqt`, see `.github/workflows/build.yml`).
+
+## Playing
+
+The app plays through the system's default output: on Linux through ALSA, which PipeWire and PulseAudio serve
+(`alsa-lib` is all it needs, no Qt Multimedia); on Windows through WASAPI; on macOS through CoreAudio. A track plays
+at its own sample rate when the output takes it, else resampled to the output's. When there is no output device, or
+the device goes away while playing, it plays on silently at real time (the player shows no output), and the next
+track started tries the device again. `SZN_AUDIO_OUTPUT=none` plays silently even with a device (tests, CI).

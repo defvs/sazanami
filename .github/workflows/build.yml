@@ -44,7 +44,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git pkg-config \
             python3 python3-pip file musl-tools patchelf dosfstools libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
-            libxkbcommon-x11-0 libfontconfig1-dev libfreetype6-dev libdbus-1-3 libxcb-cursor0 libxcb-icccm4 \
+            libxkbcommon-x11-0 libfontconfig1-dev libfreetype6-dev libdbus-1-3 libasound2-dev libxcb-cursor0 libxcb-icccm4 \
             libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
             libxcb-xkb1 libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxcb-util1 libx11-xcb1 libwayland-client0 \
             libwayland-cursor0 libwayland-egl1
@@ -357,7 +357,7 @@ jobs:
           stage="$RUNNER_TEMP/dmg"
           app="$stage/Sazanami.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
-          # szn inside the app: Contents/MacOS/szn (the app menu's Install Command Line Tool links it onto the PATH).
+          # szn inside the app: Contents/MacOS/szn (File, Install Command Line Tool links it onto the PATH).
           cp target/release/sazanami target/release/szn "$app/Contents/MacOS/"
           cp README.md LICENSE "$app/Contents/Resources/"
           # The icon, from the app's 64-pixel picture.
@@ -444,7 +444,7 @@ jobs:
           cat "$d/data/daemon.log"
           test "$(grep -c 'readable by anyone with the drive' "$d/data/daemon.log")" = 1
           hdiutil detach "$mnt"
-      - name: Look at the app menu
+      - name: Look at the File menu
         # Information only: reading another program's menus needs the accessibility permission, which the runner may
         # not give.
         continue-on-error: true
@@ -455,7 +455,7 @@ jobs:
           pid=$!
           trap 'kill $pid' EXIT
           sleep 20
-          osascript -e "tell application \"System Events\" to tell (first process whose unix id is $pid) to get name of every menu item of menu 1 of menu bar item 2 of menu bar 1"
+          osascript -e "tell application \"System Events\" to tell (first process whose unix id is $pid) to get name of every menu item of menu 1 of menu bar item \"File\" of menu bar 1"
       - uses: actions/upload-artifact@v7
         with:
           name: macos

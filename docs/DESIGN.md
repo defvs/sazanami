@@ -111,7 +111,16 @@ the files are as downloaded), and corroboration by trusted buyers.
 - **Import review**: before signing, the importer sees every file of the release, the log and the tags snapshot, with
   anything that looks like a file path, user name, e-mail address or URL highlighted. Logs often hold the ripper's
   Windows paths and cannot be edited without breaking their checksum; store ZIPs may hold buyer-specific files. The
-  user can drop a file before signing.
+  user can drop a file before signing, fix the release's details, and fix the tags of any audio file or set one tag
+  on all of them.
+- **Tag fixes** go into the record's tags snapshot, so everyone who downloads the release gets them. A setting, on by
+  default, writes them into the user's own files too: only the changed tags, through a copy beside the file that is
+  decoded and checked to hold the same audio (same `pcm_id`) before it replaces the original; a ZIP is rewritten
+  with its other members copied as they were. With it off the files are never touched. Either way a store download
+  whose tags were fixed is no longer "as downloaded". A format whose tags cannot be written safely keeps its file and
+  takes the fix in the record only.
+- Editing a published release opens the same review on its folder or ZIP, filled from its record; signing it signs a
+  record superseding the old one. The tracks' audio hashes do not change with tags, so the library keeps one entry.
 - Files are never byte-identical to the original (the audio is re-encoded); the audio, tags, pictures and every
   other file are. Byte-exact rebuilds (re-encoding with the same libFLAC version and settings, checked against the
   original file hash) come later; they would also allow cross-seeding the scene's torrents.
@@ -268,7 +277,12 @@ Default order, with the reasons shown to the user:
 - Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
   limits and upload slots are settings; requests per peer are capped.
 - Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
-  and can be listed and cancelled.
+  and can be listed, paused (they stay paused across restarts), resumed and cancelled. The node counts what it
+  receives and sends per peer, so the app can show rates, who sends what, and what others fetch from this node.
+- A track can be listened to before it is downloaded: a **preview** fetches it from its start, in order, into the
+  download store, and the node serves it as a WAV file by byte ranges while it arrives (a library track the same
+  way, whatever its format). Previews are small and short-lived: dropped when no one reads them for two minutes,
+  and at start.
 - Each written file is decoded and checked against its `pcm_id` before a download is reported done.
 
 ## Library
@@ -289,6 +303,10 @@ Default order, with the reasons shown to the user:
   them (signer vs. claimed ripper).
 - The node's own data (SQLite, keys, caches) must be on a local disk; the daemon refuses a network file system there,
   because SQLite's locking does not work over it.
+- The store database runs in WAL mode with one writer connection, under a lock, and up to four read-only
+  connections. A call that only reads takes a read-only connection and never waits for a write: while records arrive
+  and the writer commits and checkpoints (an fsync that can take seconds on a busy disk), status, browsing and search
+  stay quick.
 
 ## Web page
 
@@ -306,12 +324,37 @@ Default order, with the reasons shown to the user:
 
 ## Desktop app
 
-- `sazanami` is a native desktop app with the web page's pages and actions: Qt 6 with QML and Qt Quick Controls,
-  from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API only
-  and never opens the store, so the two cannot disagree; its requests run off the GUI thread.
+- `sazanami` is a native desktop app: Qt 6 with QML and Qt Quick Controls (the Fusion style, with the desktop's
+  fonts), from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API
+  only and never opens the store, so the two cannot disagree; its requests run off the GUI thread, and long lists are
+  Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
+- One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
+  download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
+  narrow it to one kind, a filter pane (by mark, type, format and years) and pages for a release, an artist and a
+  user, with back and forward. The status the app polls names a version of the library (`catalog`): when it changes
+  (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
+  text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
+  and its review opens.
+- The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made,
+  one request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then
+  it reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most
+  serious first. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
+  restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
+  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds
+  other files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it),
+  signs as the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with
+  the draft as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes
+  into my files" is on, and its row in the tracks list shows the warning mark even after an edit; the record takes
+  the fix all the same. A file found only on signing to take no tags (its ID3v2 tag would lose a frame) is left as
+  it is, and the status line says so after "Signed …" (from the files the sign answer's `rewritten` leaves out). A
+  log, cue or playlist of an import opens in the text window from the import's `texts`, since an import's files are
+  not stored before signing. In a short window the findings box gives up rows (one at least) so that the Release
+  tab still shows its fields and a two-line comment.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
-  node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
-  only a daemon it started. A `szn ui` login link reaches a node on another machine instead.
+  node's daemon is not running it offers to start it (`szn` beside the app, from an AppImage a copy of it in the
+  data folder, else from `PATH`), and on quit it stops only a daemon it started. With "Keep sharing when the window
+  is closed" on, closing the window leaves the node running (the app stays in the tray where there is one) and the
+  next start connects to it; Quit stops both. It connects to the local node only, with its token.
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and
   the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
@@ -320,6 +363,33 @@ Default order, with the reasons shown to the user:
   environment; the words are shown once, and no log or settings file holds them. The root key file is written
   where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
   setting, changed through the API, so a node on another machine keeps its own.
+- The player (the QML singleton `Audio`) is the app's own. It reads a track as a WAV file from the node's
+  `/api/play` through the app's connection, so a node on another machine plays the same; a fetching thread keeps
+  some seconds of bytes ahead of the decoder, so the output never waits on the network, and a track still arriving
+  buffers. symphonia decodes, cpal plays on the system's default output at the track's rate when the output takes
+  it (else a windowed-sinc resampler converts), and with no device a null sink takes the samples at real time.
+  `preload` decodes the next track right after the current one, so it starts without a gap; when it starts by
+  itself `ended` fires and opening it changes nothing. At the end of the last track the player stops at 0 with the
+  track kept (`play` plays it again); `stop` forgets the track. The volume slider's gain is its cube.
+- The Downloads tab is one table of downloads and uploads, a Rust list model keyed `d:<job>` and `u:<upload>` that
+  updates rows in place every second; the filter by state, its counts and the sort are done in the app. Resume is
+  offered for a paused download only, Pause for a running one, and Cancel asks first. An upload row has no progress
+  bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
+  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
+  below the release folder they all share; until the download is written, "Saved to" is that folder in the download
+  folder.
+- The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
+  example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
+  a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
+  extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
+  /api/files/fetch`) when the node does not hold it.
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
+  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
+  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
+  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
+  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
+  once the node has its profile).
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security
@@ -337,8 +407,8 @@ Default order, with the reasons shown to the user:
   Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
-  never opens a URL, loads QML only from its own resources, gets pictures only from `/api/image`, and decodes them
-  in Rust with the JPEG and PNG decoders only and size limits.
+  never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
+  pictures only from `/api/image`, and decodes them in Rust with the JPEG and PNG decoders only and size limits.
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
@@ -403,6 +473,7 @@ Default order, with the reasons shown to the user:
   JavaScript, no framework).
 - **Qt 6** (QML, Qt Quick Controls) through **cxx-qt** for the desktop app, linked dynamically against the system's
   Qt so that it follows the desktop's fonts, scaling and Wayland or X11.
+- **cpal** for the app's audio output (ALSA, which PipeWire serves, WASAPI, CoreAudio), not Qt Multimedia.
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
 
 ## Prior art

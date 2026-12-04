@@ -240,7 +240,7 @@ ColumnLayout {
                     }
                 }
             }
-            TextMetrics { id: numM; font.family: Theme.mono; font.pixelSize: Theme.base; text: "24" }
+            TextMetrics { id: numM; font.family: Theme.mono; font.pixelSize: Theme.px; text: "24" }
         }
         Facts { rows: [["Root key file", s.file]] }
         Muted {

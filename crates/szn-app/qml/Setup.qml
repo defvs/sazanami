@@ -15,7 +15,6 @@ Page {
     property string step: "identity"
     readonly property bool up: App.connected && App.ready
     property string error: ""
-    title: ""
 
     function next(s) {
         error = "";
@@ -25,7 +24,9 @@ Page {
     }
     function finish() {
         App.inSetup = false;
-        App.go("/", true);
+        // The name may have been set here: "Sign as" and the identity lists show it.
+        App.reloadIdentities();
+        Nav.home();
     }
     // A request that is answered whatever page the app shows meanwhile.
     function call(path, body, ok, fail) {
@@ -64,29 +65,6 @@ Page {
         visible: active
         sourceComponent: IdentitySetup {
             onDone: p.next("name")
-        }
-    }
-    Panel {
-        // A node on another machine instead.
-        visible: p.step === "identity" && !!identityStep.item && identityStep.item.screen === "choice"
-        Heading { level: 3; text: "Another node"; Layout.fillWidth: true }
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 8
-            Field {
-                id: link
-                objectName: "login-link"
-                Layout.fillWidth: true
-                hint: "Login link from szn ui"
-                onAccepted: linkBtn.clicked()
-            }
-            Btn {
-                id: linkBtn
-                objectName: "login"
-                text: "Connect"
-                enabled: link.text.trim() !== ""
-                onClicked: { App.loggedOut = false; Backend.connectLink(link.text.trim()); link.text = ""; }
-            }
         }
     }
 

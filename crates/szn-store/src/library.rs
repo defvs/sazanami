@@ -19,7 +19,7 @@ fn path_bytes(p: &Path) -> Vec<u8> {
     szn_sys::path::to_bytes(p.as_os_str())
 }
 
-fn bytes_path(b: &[u8]) -> PathBuf {
+pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
     szn_sys::path::from_bytes(b)
 }
 
@@ -72,7 +72,7 @@ pub struct TrackLocation {
     pub frames: u64,
 }
 
-fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
+pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
     let opt32 = |v: Option<Vec<u8>>| v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     Ok((
         r.get(0)?,
@@ -90,9 +90,9 @@ fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
     ))
 }
 
-const FILE_COLUMNS: &str = "id, root, path, member, name, size, mtime, crc32, blake3, audio_hash";
+pub(crate) const FILE_COLUMNS: &str = "id, root, path, member, name, size, mtime, crc32, blake3, audio_hash";
 
-fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
+pub(crate) fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
     let pcm: Vec<u8> = r.get(2)?;
     Ok(TrackLocation {
         start: u(r.get(0)?),
@@ -103,7 +103,7 @@ fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
     })
 }
 
-const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
+pub(crate) const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
 
 /// Track counts of a library folder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,8 +149,8 @@ impl Store {
 
     /// The library folders.
     pub fn roots(&self) -> Result<Vec<LibraryRoot>> {
-        let g = self.lock();
-        let mut st = g.conn.prepare("SELECT id, path, shared FROM library_roots ORDER BY id").db()?;
+        let g = self.reader()?;
+        let mut st = g.prepare("SELECT id, path, shared FROM library_roots ORDER BY id").db()?;
         let rows = st
             .query_map([], |r| {
                 Ok(LibraryRoot { id: r.get(0)?, path: bytes_path(&r.get::<_, Vec<u8>>(1)?), shared: r.get(2)? })
@@ -223,22 +223,20 @@ impl Store {
 
     /// A file by its place: folder, relative path, and member name for a ZIP member.
     pub fn file(&self, root: i64, path: &Path, member: Option<&[u8]>) -> Result<Option<(i64, LibraryFile)>> {
-        let g = self.lock();
-        g.conn
-            .query_row(
-                &format!("SELECT {FILE_COLUMNS} FROM library_files WHERE root = ?1 AND path = ?2 AND member_key = ?3"),
-                params![root, path_bytes(path), member.unwrap_or_default()],
-                file_from_row,
-            )
-            .optional()
-            .db()
+        let g = self.reader()?;
+        g.query_row(
+            &format!("SELECT {FILE_COLUMNS} FROM library_files WHERE root = ?1 AND path = ?2 AND member_key = ?3"),
+            params![root, path_bytes(path), member.unwrap_or_default()],
+            file_from_row,
+        )
+        .optional()
+        .db()
     }
 
     /// The files of a folder, by path and member name.
     pub fn files(&self, root: i64) -> Result<Vec<(i64, LibraryFile)>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let mut st = g
-            .conn
             .prepare(&format!("SELECT {FILE_COLUMNS} FROM library_files WHERE root = ?1 ORDER BY path, member_key"))
             .db()?;
         st.query_map([root], file_from_row).db()?.collect::<rusqlite::Result<_>>().db()
@@ -285,11 +283,9 @@ impl Store {
 
     /// The tracks of a file, by first frame.
     pub fn tracks(&self, file: i64) -> Result<Vec<TrackLocation>> {
-        let g = self.lock();
-        let mut st = g
-            .conn
-            .prepare(&format!("SELECT {TRACK_COLUMNS} FROM track_locations WHERE file = ?1 ORDER BY start"))
-            .db()?;
+        let g = self.reader()?;
+        let mut st =
+            g.prepare(&format!("SELECT {TRACK_COLUMNS} FROM track_locations WHERE file = ?1 ORDER BY start")).db()?;
         st.query_map([file], track_from_row).db()?.collect::<rusqlite::Result<_>>().db()
     }
 
@@ -297,16 +293,15 @@ impl Store {
     /// decode).
     pub fn tracks_by_audio_hash(&self, audio_hash: &[u8; 32]) -> Result<Option<Vec<TrackLocation>>> {
         let file: Option<i64> = {
-            let g = self.lock();
-            g.conn
-                .query_row(
-                    "SELECT f.id FROM library_files f WHERE f.audio_hash = ?1
+            let g = self.reader()?;
+            g.query_row(
+                "SELECT f.id FROM library_files f WHERE f.audio_hash = ?1
                        AND EXISTS (SELECT 1 FROM track_locations t WHERE t.file = f.id) LIMIT 1",
-                    [audio_hash],
-                    |r| r.get(0),
-                )
-                .optional()
-                .db()?
+                [audio_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?
         };
         file.map(|f| self.tracks(f)).transpose()
     }
@@ -314,9 +309,8 @@ impl Store {
     /// Where a track is in the library: each file holding it, with the track's place in it. `shared_only` leaves out
     /// folders that are not shared (for serving peers).
     pub fn locations(&self, pcm_id: &PcmId, shared_only: bool) -> Result<Vec<(FileRef, TrackLocation)>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let mut st = g
-            .conn
             .prepare_cached(&format!(
                 "SELECT {}, r.path, f.path, f.member FROM track_locations t
                  JOIN library_files f ON f.id = t.file JOIN library_roots r ON r.id = f.root
@@ -348,9 +342,8 @@ impl Store {
         hash: &szn_model::BlobHash,
         shared_only: bool,
     ) -> Result<Vec<(LibraryRoot, i64, LibraryFile)>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let mut st = g
-            .conn
             .prepare_cached(&format!(
                 "SELECT {}, r.path, r.shared FROM library_files f JOIN library_roots r ON r.id = f.root
                  WHERE f.blake3 = ?1 AND (r.shared OR NOT ?2) ORDER BY f.id",
@@ -370,22 +363,20 @@ impl Store {
 
     /// Track counts of a folder: files holding tracks, track locations, distinct `pcm_id`s.
     pub fn track_stats(&self, root: i64) -> Result<TrackStats> {
-        let g = self.lock();
-        g.conn
-            .query_row(
-                "SELECT count(DISTINCT t.file), count(*), count(DISTINCT t.pcm_id)
+        let g = self.reader()?;
+        g.query_row(
+            "SELECT count(DISTINCT t.file), count(*), count(DISTINCT t.pcm_id)
                  FROM track_locations t JOIN library_files f ON f.id = t.file WHERE f.root = ?1",
-                [root],
-                |r| Ok(TrackStats { files: u(r.get(0)?), tracks: u(r.get(1)?), pcm_ids: u(r.get(2)?) }),
-            )
-            .db()
+            [root],
+            |r| Ok(TrackStats { files: u(r.get(0)?), tracks: u(r.get(1)?), pcm_ids: u(r.get(2)?) }),
+        )
+        .db()
     }
 
     /// Whether any library folder (shared or not) holds the track.
     pub fn in_library(&self, pcm_id: &PcmId) -> Result<bool> {
-        let g = self.lock();
+        let g = self.reader()?;
         let n: Option<i64> = g
-            .conn
             .query_row("SELECT 1 FROM track_locations WHERE pcm_id = ?1 LIMIT 1", [pcm_id.0], |r| r.get(0))
             .optional()
             .db()?;

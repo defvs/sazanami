@@ -29,9 +29,10 @@ use szn_rip::tagedit::{self, Tag};
 
 use crate::state::Node;
 
-/// Whether fixes go into the files too: the setting `write_tag_fixes`, read at signing.
+/// Whether fixes go into the files too: the setting `write_tag_fixes` as it is now (`POST /api/settings` changes it
+/// at once), read at signing.
 pub fn write_on(node: &Node) -> bool {
-    node.config.write_tag_fixes
+    node.settings().write_tag_fixes
 }
 
 /// One audio file of an import.

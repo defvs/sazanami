@@ -14,6 +14,7 @@
 mod announce;
 mod blobs;
 pub mod cache;
+pub mod catalog;
 mod entries;
 pub mod groups;
 pub mod library;

@@ -73,6 +73,12 @@ pub mod qobject {
             words: &QString,
         );
 
+        /// Revokes a device of an identity with its root key file (`szn device revoke`); the passphrase goes to
+        /// `szn` in its environment. The answer comes as `revoked`.
+        #[qinvokable]
+        #[cxx_name = "revokeDevice"]
+        fn revoke_device(self: Pin<&mut Backend>, device: &QString, file: &QString, passphrase: &QString);
+
         /// Where a new root key file goes by default.
         #[qinvokable]
         #[cxx_name = "defaultRootFile"]
@@ -135,6 +141,10 @@ pub mod qobject {
         /// for a new identity, its recovery words.
         #[qsignal]
         fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
+
+        /// The answer to `revokeDevice`: the error, "" when the device is revoked.
+        #[qsignal]
+        fn revoked(self: Pin<&mut Backend>, error: QString);
 
         /// A control command (test mode): JSON text.
         #[qsignal]
@@ -226,6 +236,21 @@ impl qobject::Backend {
                     b.made(QString::from(&format!("{e:#}")), QString::default(), QString::default(), QString::default())
                 }
             });
+        });
+    }
+
+    fn revoke_device(self: Pin<&mut Self>, device: &QString, file: &QString, passphrase: &QString) {
+        let thread = self.qt_thread();
+        let device = device.to_string();
+        let file = std::path::PathBuf::from(file.to_string());
+        let passphrase = Secret::new(passphrase.to_string());
+        std::thread::spawn(move || {
+            let r = setup::revoke(&crate::conn().local, &device, &file, passphrase);
+            let error = match r {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = thread.queue(move |b| b.revoked(QString::from(&error)));
         });
     }
 

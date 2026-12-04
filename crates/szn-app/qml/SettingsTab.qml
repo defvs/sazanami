@@ -1,3 +1,109 @@
+pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
 import net.sazanami.app
-Item { objectName: "settings-tab"; function show(section) {} }
+
+// Tab 3: library folders, following and trusts, identity, node and app settings. The node's settings
+// (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value)` (sent at once), `pending(key)`
+// (changed, used from the next start).
+Item {
+    id: st
+    objectName: "settings-tab"
+    property int section: 0
+    readonly property var sections: ["folders", "follow", "identity", "node"]
+    readonly property var names: ["Library folders", "Following and trusts", "Identity", "Node and app"]
+    property alias folders: foldersPane
+    property alias follow: followPane
+    property alias identity: identityPane
+    property alias node: nodePane
+    property alias prompt: promptWin
+    property alias revoke: revokeWin
+
+    // The answer of `GET /api/settings`.
+    property var conf: null
+    readonly property bool loaded: !!conf && !!conf.settings
+    function value(key) { return loaded ? conf.settings[key] : undefined; }
+    function pending(key) { return loaded && (conf.pending || []).indexOf(key) >= 0; }
+    function load() { App.fetch("/api/settings", (v) => st.conf = v, (m) => App.say(m)); }
+    function set(key, v) {
+        const b = {};
+        b[key] = v;
+        App.send("/api/settings", b, (a) => st.conf = a, (m) => { App.say(m); st.load(); });
+    }
+
+    // Shows a section: "folders", "follow", "identity" or "node".
+    function show(name) {
+        const i = sections.indexOf(name);
+        section = i < 0 ? 0 : i;
+        if (section === 1) followPane.focusLink();
+    }
+
+    onVisibleChanged: if (visible) load()
+    Component.onCompleted: if (visible) load()
+
+    SplitView {
+        anchors.fill: parent
+        orientation: Qt.Horizontal
+
+        Rectangle {
+            SplitView.preferredWidth: 190
+            SplitView.minimumWidth: 140
+            color: Theme.base
+            ListView {
+                id: list
+                objectName: "settings-sections"
+                anchors.fill: parent
+                anchors.margins: 1
+                clip: true
+                activeFocusOnTab: true
+                model: st.names
+                currentIndex: st.section
+                Keys.onUpPressed: if (st.section > 0) st.section--
+                Keys.onDownPressed: if (st.section < st.names.length - 1) st.section++
+                delegate: Rectangle {
+                    id: it
+                    required property string modelData
+                    required property int index
+                    objectName: "settings-section-" + st.sections[index]
+                    width: ListView.view.width
+                    height: Theme.rowH + 6
+                    color: st.section === index ? (list.activeFocus ? Theme.highlight : Theme.selection) : "transparent"
+                    T {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 8
+                        verticalAlignment: Text.AlignVCenter
+                        text: it.modelData
+                        color: st.section === it.index && list.activeFocus ? Theme.highlightedText : Theme.windowText
+                    }
+                    MouseArea { anchors.fill: parent; onClicked: { st.section = it.index; list.forceActiveFocus(); } }
+                }
+            }
+            Rectangle { anchors.fill: parent; color: "transparent"; border.color: Theme.frame }
+        }
+
+        ScrollView {
+            id: sv
+            objectName: "settings-scroll"
+            SplitView.fillWidth: true
+            clip: true
+            contentWidth: availableWidth
+            StackLayout {
+                id: stack
+                x: 14
+                y: 12
+                width: sv.availableWidth - 28
+                height: children[currentIndex] ? children[currentIndex].implicitHeight + 24 : 0
+                currentIndex: st.section
+                FoldersPane { id: foldersPane; settings: st; prompt: promptWin }
+                FollowPane { id: followPane }
+                IdentityPane { id: identityPane; revoke: revokeWin }
+                NodePane { id: nodePane; settings: st }
+            }
+        }
+    }
+
+    PromptWindow { id: promptWin; transientParent: st.Window.window }
+    RevokeWindow { id: revokeWin; transientParent: st.Window.window }
+}

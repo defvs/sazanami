@@ -261,7 +261,7 @@ impl Conn {
     #[cfg(test)]
     pub fn for_test(addr: std::net::SocketAddr, token: &str) -> Self {
         let c = Self::new(Local { data_dir: PathBuf::new(), given: false, config: None });
-        c.set_client(Some(Arc::new(Client::new(addr, token))), None);
+        c.set_client(Some(Arc::new(Client::new(addr, token))));
         c
     }
 }

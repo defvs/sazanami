@@ -355,6 +355,79 @@ fn files_that_take_no_tags_are_fixed_in_the_record() {
     d.stop();
 }
 
+/// An ID3v2.4 tag with a title and a PRIV frame; with `encrypted`, the PRIV frame is stored encrypted, which lofty
+/// does not write back right.
+fn id3_tag(title: &str, encrypted: bool) -> Vec<u8> {
+    let size = |n: usize| vec![(n >> 21) as u8 & 0x7F, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F];
+    let frame = |id: &[u8], flags: [u8; 2], body: &[u8]| [id, &size(body.len())[..], &flags[..], body].concat();
+    let data = b"example.com/owner\0\x01\x02\xFF";
+    let private = if encrypted {
+        frame(b"PRIV", [0, 5], &[&[0x81][..], &size(data.len())[..], &data[..]].concat())
+    } else {
+        frame(b"PRIV", [0, 0], data)
+    };
+    let body = [frame(b"TIT2", [0, 0], &[&[3][..], title.as_bytes()].concat()), private].concat();
+    [&b"ID3\x04\0\0"[..], &size(body.len())[..], &body[..]].concat()
+}
+
+/// A WAV file with an `id3 ` chunk added at its end.
+fn with_id3(wav: &[u8], tag: &[u8]) -> Vec<u8> {
+    let mut b = [wav, &b"id3 "[..], &(tag.len() as u32).to_le_bytes()[..], tag].concat();
+    if tag.len() % 2 == 1 {
+        b.push(0);
+    }
+    let riff = (b.len() - 8) as u32;
+    b[4..8].copy_from_slice(&riff.to_le_bytes());
+    b
+}
+
+/// A WAV file whose ID3v2 tag would lose a frame takes no tags: the review says so, the record takes the fix, the
+/// file stays as it is. One found only on writing (its tag changed after the review, the tags it shows did not) is
+/// left as it is too, and the review then says so; signing goes on.
+#[test]
+fn id3_tags_that_would_lose_frames_are_fixed_in_the_record() {
+    let d = Daemon::start("");
+    let rip: Rip = write_rip(&d.dir("rips").join(ALBUM), &RipSpec { codec: Codec::Wav, ..cd(Layout::Tracks) }).unwrap();
+    let wavs: Vec<Vec<u8>> = rip.audio.iter().map(|a| std::fs::read(rip.dir.join(a)).unwrap()).collect();
+    let put = |i: usize, encrypted: bool| {
+        std::fs::write(rip.dir.join(&rip.audio[i]), with_id3(&wavs[i], &id3_tag("A title", encrypted))).unwrap()
+    };
+    for i in 0..rip.audio.len() {
+        put(i, i == 1);
+    }
+    let (lossy, late) = (rip.audio[1].clone(), rip.audio[2].clone());
+    const LOST: &str = "This file's ID3v2 tag has frames that would be lost.";
+
+    let (id, v) = d.import(&rip.dir);
+    assert_eq!(v["state"], "ready", "{v}");
+    let t = d.post(&format!("/api/import/{id}/tags"), json!({ "all": { "name": "GENRE", "value": "Ambient" } }));
+    for f in t["files"].as_array().unwrap() {
+        let is_lossy = f["path"] == json!(lossy);
+        assert_eq!((&f["format"], &f["writable"]), (&json!("WAV"), &json!(!is_lossy)), "{f}");
+        assert_eq!(f["why"], if is_lossy { json!(LOST) } else { Value::Null });
+    }
+    put(2, true);
+    let before = hashes(&rip.dir);
+    let s = d.post(&format!("/api/import/{id}/sign"), json!({}));
+    let mut want: Vec<String> = rip.audio.iter().filter(|a| ![&lossy, &late].contains(a)).cloned().collect();
+    want.sort();
+    assert_eq!(strings(&s["rewritten"]), want);
+    let after = hashes(&rip.dir);
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "no temporary file is left");
+    for name in [&lossy, &late] {
+        assert_eq!(after[name], before[name], "{name} is left as it is");
+    }
+    for name in &want {
+        assert!(tags_of(&FileRef::Path(rip.dir.join(name))).contains(&"GENRE=Ambient".to_owned()), "{name}");
+    }
+    let rt = record_tags(&d, s["entry"].as_str().unwrap());
+    assert!(rt.values().all(|c| c.contains(&"GENRE=Ambient".to_owned())), "{rt:?}");
+    let t = d.get(&format!("/api/import/{id}/tags"));
+    let late_file = t["files"].as_array().unwrap().iter().find(|f| f["path"] == json!(late)).unwrap().clone();
+    assert_eq!((&late_file["writable"], &late_file["why"]), (&json!(false), &json!(LOST)), "{late_file}");
+    d.stop();
+}
+
 /// An image with a cue: the image is one file holding every track; a fix goes into it, the cue stays as ripped.
 #[test]
 fn image_and_cue() {

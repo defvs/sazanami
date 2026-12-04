@@ -1288,10 +1288,23 @@ be decoded again.
     has INFO and no ID3v2 tag), the ID3v2 tag otherwise (made when missing). AIFF, the text chunks for `TITLE`,
     `ARTIST`, `COPYRIGHT` and `COMMENT` when the file has them there, the ID3v2 tag otherwise. MP4, the `ilst` atoms
     of the table below; `TRACKNUMBER` with `TRACKTOTAL` and `DISCNUMBER` with `DISCTOTAL` share `trkn` and `disk`,
-    numbers up to 65535. An ID3v2 tag that is rewritten is written as ID3v2.4, UTF-8.
+    numbers up to 65535. An ID3v2 tag that is rewritten is written as ID3v2.4, UTF-8, every frame stored plain (no
+    compression, unsynchronisation or data length indicator); a `WXXX` frame whose description is in UTF-16 is
+    written in UTF-8.
   - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
     WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
-    Wave64). Such a file stays as it is; the record takes the fixes.
+    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
+    record takes the fixes.
+  - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
+    IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
+    unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
+    a `POPM` play counter counts by its value; ID3v2.3's `TYER`, `TDAT` and `TIME` count as kept in one `TDRC`
+    holding the same date. An ID3v2.2 tag, or one that cannot be read or written through, counts as losing frames.
+    Tags known to lose frames: one with an encrypted frame; one with a frame ID3v2 allows once per key given twice
+    (two `TIT2`, two `TXXX` of one description), of which one is dropped; an ID3v2.3 tag with a frame both grouped and
+    compressed. The review checks a WAV or AIFF file's ID3v2 tags by writing them anew on their own; writing checks
+    the rewritten copy against the file. A file found to lose frames only on writing is left as it is (its copy
+    deleted) and marked not writable in the review; signing goes on, and `rewritten` leaves it out.
 - Non-FLAC tags map to Vorbis comment names, in source order:
 
 | Source | Mapping |

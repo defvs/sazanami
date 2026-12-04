@@ -1876,6 +1876,7 @@ impl Node {
             pex: pex.clone(),
             book: book.clone(),
             uploads: uploads.clone(),
+            origins: origins.clone(),
             local: peer_id,
             stats: serve_stats.clone(),
             log: served.clone(),

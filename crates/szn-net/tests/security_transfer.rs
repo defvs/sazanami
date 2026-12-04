@@ -149,3 +149,115 @@ async fn m15_relayed_records_count_against_the_relay() {
         n.stop().await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// M12: upload slots
+
+fn piece(pcm: [u8; 32], k: u32) -> Request {
+    Request::Audio(AudioRequest::PieceAudio { pcm_id: Fixed(pcm), k })
+}
+
+/// Asks `to` for `req()` every `every` until `stop`; returns (served, busy).
+fn ask_until(
+    from: &TestNode,
+    to: PeerId,
+    req: impl Fn(u32) -> Request + Send + 'static,
+    every: Duration,
+    stop: Instant,
+) -> tokio::task::JoinHandle<(u32, u32)> {
+    let rq = from.node.requester();
+    tokio::spawn(async move {
+        let (mut served, mut busy, mut i) = (0, 0, 0);
+        while Instant::now() < stop {
+            match rq.request(to, req(i)).await {
+                Ok(x) if x.is_busy() => busy += 1,
+                Ok(_) => served += 1,
+                Err(e) => panic!("request failed: {e}"),
+            }
+            i += 1;
+            tokio::time::sleep(every).await;
+        }
+        (served, busy)
+    })
+}
+
+/// Security review M12: one address alone may use every upload slot, but eight peers on one address cannot keep a
+/// peer on another address from getting one, and requests for audio the node does not hold take no slot. Before the
+/// fix, eight peer IDs asking about once a second for audio that does not exist held all 8 slots, and an honest peer
+/// got `busy` 56 times out of 56 in 20 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m12_upload_slots_are_shared_between_addresses() {
+    let (a_ip, h_ip) = (Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3));
+    if !can_bind(a_ip.into()) || !can_bind(h_ip.into()) {
+        eprintln!("skipped: 127.0.0.2 and 127.0.0.3 are not local addresses here");
+        return;
+    }
+    let s = TestNode::start(Net::Tcp4, "m12-seeder").await;
+    let r = Release::new(41, &[600_000], 2 << 20);
+    r.seed(&s);
+    let pcm = r.tracks[0].shape.pcm_id.0;
+    // The seeder dials the others, so that it sees them at their own addresses: eight on 127.0.0.2, one on
+    // 127.0.0.3.
+    let mut many = Vec::new();
+    for i in 0..8 {
+        let a = node_on(a_ip, &format!("m12-a{i}")).start().await;
+        s.connect(&a).await;
+        many.push(a);
+    }
+    let h = node_on(h_ip, "m12-honest").start().await;
+    s.connect(&h).await;
+
+    // One address alone takes every slot.
+    let all = futures::future::join_all(many.iter().map(|a| a.node.request(s.id(), piece(pcm, 0)))).await;
+    let served = all.iter().filter(|x| x.as_ref().is_ok_and(|x| !x.is_busy())).count();
+    assert_eq!(served, 8, "one address alone may use every slot: {all:?}");
+
+    // The eight keep asking for pieces (and their slots linger between requests); the honest peer asks too.
+    let stop = Instant::now() + Duration::from_secs(10);
+    let attack: Vec<_> =
+        many.iter().map(|a| ask_until(a, s.id(), move |_| piece(pcm, 0), Duration::from_millis(300), stop)).collect();
+    let honest = ask_until(&h, s.id(), move |_| piece(pcm, 0), Duration::from_millis(350), stop).await.unwrap();
+    let mut theirs = (0, 0);
+    for t in attack {
+        let (ok, busy) = t.await.unwrap();
+        theirs = (theirs.0 + ok, theirs.1 + busy);
+    }
+    eprintln!(
+        "M12: 10 s with eight peers on one address asking for pieces: the honest peer served {} times, busy {}; the \
+         eight served {} times, busy {}",
+        honest.0, honest.1, theirs.0, theirs.1
+    );
+    assert!(honest.0 >= 12 && honest.1 <= 2, "the honest peer gets a slot and keeps it: {honest:?}");
+    assert!(theirs.0 >= 80, "the eight keep the other slots: {theirs:?}");
+
+    // Requests for audio the seeder does not hold take no slot: the honest peer is never busy. (The slots of the
+    // eight linger out first.)
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    let busy_before = s.node.serve_stats().busy_slots.load(Ordering::Relaxed);
+    let stop = Instant::now() + Duration::from_secs(5);
+    let junk = |i: u32| {
+        Request::Audio(AudioRequest::Outboard {
+            id: Fixed(*blake3::hash(&i.to_le_bytes()).as_bytes()),
+            offset: 0,
+            len: 1,
+        })
+    };
+    let attack: Vec<_> = many.iter().map(|a| ask_until(a, s.id(), junk, Duration::from_millis(50), stop)).collect();
+    let honest = ask_until(&h, s.id(), move |_| piece(pcm, 0), Duration::from_millis(350), stop).await.unwrap();
+    let mut asked = 0;
+    for t in attack {
+        let (n, busy) = t.await.unwrap();
+        assert_eq!(busy, 0);
+        asked += n;
+    }
+    let busy_slots = s.node.serve_stats().busy_slots.load(Ordering::Relaxed) - busy_before;
+    eprintln!(
+        "M12: 5 s of {asked} requests for audio that does not exist: the honest peer served {} times, busy {}; \
+         busy_slots {busy_slots}",
+        honest.0, honest.1
+    );
+    assert!(honest.0 >= 6 && honest.1 == 0 && busy_slots == 0, "{honest:?}");
+    for n in many.into_iter().chain([h, s]) {
+        n.stop().await;
+    }
+}

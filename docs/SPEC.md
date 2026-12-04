@@ -566,7 +566,18 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | requests in flight to one peer | 4 per protocol |
 | inbound requests served at once per peer | 8; more are refused as busy |
 
-Upload slots (default 8 peers) and the upload rate are settings.
+**Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
+- A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without
+  one.
+- A peer keeps its slot 3 s after a request that was served, so that a downloader between requests is not pushed
+  out; after one that was not, the slot is free at once.
+- Peers count by address: an IPv4 address exactly, an IPv6 address by its /64. A peer connected only through a relay
+  counts as the relay's address (as in the record store, §8): its own address is not known, and the peers behind one
+  relay share its slots.
+- One address alone may hold every slot. While every slot is taken and an address with less than its share (the
+  slots divided by the addresses holding a slot or waiting) has been refused one in the last 3 s, the address furthest
+  over its share gives one up: a lingering slot at once, else one that takes no more requests and, once those in
+  progress end, is kept 3 s for the waiting address.
 
 ## 10. Local files, downloads and API
 

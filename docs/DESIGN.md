@@ -401,6 +401,8 @@ Default order, with the reasons shown to the user:
 - The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
   as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
   providers, so peer IDs made up on one machine cannot push out a key's real providers.
+- Upload slots go only to requests for audio the node holds, and while they are all taken an address over its share
+  gives one up to a waiting address, so peers on one machine cannot keep everyone else waiting.
 
 ## Privacy and private groups (v2)
 

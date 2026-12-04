@@ -1,7 +1,7 @@
 //! The responder side of the peer protocols (SPEC §9), the address book, peer exchange for `Have`, and upload slots
 //! and rate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ use szn_model::{
 use crate::dstore::DownloadStore;
 use crate::feed::{FeedSessions, fit};
 use crate::limits::{AUDIO_DATA_MAX, FIND_PAGE, HAVE_PEERS, PIECE, RESPONSE_MAX, SMALL_BLOB_MAX};
+use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
 use crate::served::ServeLog;
 use crate::wire::{
@@ -244,13 +245,133 @@ pub struct Uploads {
     slots: AtomicUsize,
     /// Bytes per second; 0: unlimited.
     rate: AtomicU64,
-    active: Mutex<HashMap<PeerId, (usize, Instant)>>,
+    state: Mutex<Slots>,
     next_free: tokio::sync::Mutex<Instant>,
 }
 
-/// A peer keeps its upload slot this long after its last audio request, so that a downloader between requests is
-/// not pushed out.
+/// A peer keeps its upload slot this long after its last audio request was served, so that a downloader between
+/// requests is not pushed out.
 const SLOT_LINGER: Duration = Duration::from_secs(3);
+
+/// An address refused a slot counts as waiting this long after the refusal (a downloader asks a busy peer again
+/// after 1 s).
+const SLOT_WAIT: Duration = Duration::from_secs(3);
+
+/// Who holds the upload slots. Peers count by address ([`AddrKey`]); while every slot is taken and another address
+/// waits, an address with more than its share (the slots over the addresses holding or waiting) gives slots up.
+#[derive(Default)]
+struct Slots {
+    held: HashMap<PeerId, Slot>,
+    /// Addresses refused a slot while under their share, by the time of the last refusal.
+    waiting: HashMap<AddrKey, Instant>,
+    /// Slots given up for a waiting address, kept for it until it asks again (or `SLOT_WAIT` passes).
+    reserved: Vec<(AddrKey, Instant)>,
+}
+
+struct Slot {
+    key: AddrKey,
+    /// Requests being answered.
+    n: usize,
+    /// When the last request ended.
+    last: Instant,
+    /// The last request was served: the slot lingers.
+    linger: bool,
+    /// Taking no more requests: given up for this waiting address once the ones in progress end.
+    closing: Option<AddrKey>,
+}
+
+impl Slots {
+    fn prune(&mut self, now: Instant) {
+        self.held.retain(|_, s| s.n > 0 || (s.linger && now.duration_since(s.last) < SLOT_LINGER));
+        self.waiting.retain(|_, t| now.duration_since(*t) < SLOT_WAIT);
+        self.reserved.retain(|(_, t)| now.duration_since(*t) < SLOT_WAIT);
+    }
+
+    fn acquire(&mut self, slots: usize, peer: PeerId, key: AddrKey, now: Instant) -> bool {
+        self.prune(now);
+        if let Some(s) = self.held.get_mut(&peer) {
+            if s.closing.is_some() {
+                return false;
+            }
+            s.n += 1;
+            return true;
+        }
+        let new = Slot { key, n: 1, last: now, linger: false, closing: None };
+        if let Some(i) = self.reserved.iter().position(|(k, _)| *k == key) {
+            self.reserved.swap_remove(i);
+            self.held.insert(peer, new);
+            self.waiting.remove(&key);
+            return true;
+        }
+        // Slots per address, those closing left out; the share of each address holding or waiting.
+        let mut count: HashMap<AddrKey, usize> = HashMap::new();
+        for s in self.held.values().filter(|s| s.closing.is_none()) {
+            *count.entry(s.key).or_default() += 1;
+        }
+        let mut addrs: HashSet<AddrKey> = self.held.values().map(|s| s.key).collect();
+        addrs.extend(self.waiting.keys().copied());
+        addrs.insert(key);
+        let share = (slots / addrs.len()).max(1);
+        let mine = self.held.values().filter(|s| s.key == key).count();
+        let others_wait = self.waiting.keys().any(|k| *k != key);
+        if self.held.len() + self.reserved.len() < slots && (!others_wait || mine < share) {
+            self.held.insert(peer, new);
+            self.waiting.remove(&key);
+            return true;
+        }
+        if mine >= share {
+            return false;
+        }
+        // Every slot is taken and this address has less than its share: it waits, and the address furthest over
+        // its share gives up a slot, a lingering one at once, else the one with the fewest requests in progress
+        // once they end. One slot at a time per waiting address.
+        self.waiting.insert(key, now);
+        if self.reserved.iter().any(|(k, _)| *k == key) || self.held.values().any(|s| s.closing == Some(key)) {
+            return false;
+        }
+        let Some(over) =
+            count.iter().filter(|(k, n)| **k != key && **n > share).max_by_key(|(_, n)| **n).map(|(k, _)| *k)
+        else {
+            return false;
+        };
+        let victim = self
+            .held
+            .iter()
+            .filter(|(_, s)| s.key == over && s.closing.is_none())
+            .min_by_key(|(_, s)| (s.n, s.last))
+            .map(|(p, s)| (*p, s.n));
+        match victim {
+            Some((v, 0)) => {
+                self.held.remove(&v);
+                self.held.insert(peer, new);
+                self.waiting.remove(&key);
+                true
+            }
+            Some((v, _)) => {
+                if let Some(s) = self.held.get_mut(&v) {
+                    s.closing = Some(key);
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn release(&mut self, peer: PeerId, served: bool, now: Instant) {
+        let Some(s) = self.held.get_mut(&peer) else { return };
+        s.n = s.n.saturating_sub(1);
+        s.last = now;
+        s.linger = served;
+        if s.n == 0 {
+            if let Some(k) = s.closing {
+                self.reserved.push((k, now));
+                self.held.remove(&peer);
+            } else if !served {
+                self.held.remove(&peer);
+            }
+        }
+    }
+}
 
 impl Uploads {
     /// `slots` peers at once; `rate` bytes per second (`None`: unlimited).
@@ -258,7 +379,7 @@ impl Uploads {
         Self {
             slots: AtomicUsize::new(slots),
             rate: AtomicU64::new(rate.unwrap_or(0)),
-            active: Mutex::default(),
+            state: Mutex::default(),
             next_free: tokio::sync::Mutex::new(Instant::now()),
         }
     }
@@ -269,28 +390,16 @@ impl Uploads {
         self.rate.store(rate.unwrap_or(0), Ordering::Relaxed);
     }
 
-    /// Takes a slot for `peer`; `false` if every slot is held by other peers.
-    pub fn acquire(&self, peer: PeerId) -> bool {
-        let now = Instant::now();
-        let mut a = self.active.lock().unwrap();
-        a.retain(|_, (n, t)| *n > 0 || now.duration_since(*t) < SLOT_LINGER);
-        if let Some((n, _)) = a.get_mut(&peer) {
-            *n += 1;
-            return true;
-        }
-        if a.len() >= self.slots.load(Ordering::Relaxed) {
-            return false;
-        }
-        a.insert(peer, (1, now));
-        true
+    /// Takes a slot for one request of `peer`, which counts against address `key`; `false` if every slot is held
+    /// by other peers (or the peer's slot is being given up to another address).
+    pub fn acquire(&self, peer: PeerId, key: AddrKey) -> bool {
+        self.state.lock().unwrap().acquire(self.slots.load(Ordering::Relaxed), peer, key, Instant::now())
     }
 
-    /// Releases one request of `peer`.
-    pub fn release(&self, peer: PeerId) {
-        if let Some((n, t)) = self.active.lock().unwrap().get_mut(&peer) {
-            *n = n.saturating_sub(1);
-            *t = Instant::now();
-        }
+    /// Ends one request of `peer`. After a served request the slot lingers; after one that was not (not found),
+    /// it is free at once.
+    pub fn release(&self, peer: PeerId, served: bool) {
+        self.state.lock().unwrap().release(peer, served, Instant::now());
     }
 
     /// Waits until `bytes` may be sent under the upload rate.
@@ -309,12 +418,26 @@ impl Uploads {
     }
 }
 
+/// An upload slot held for one request: released when dropped (a request that panicked included).
+struct UploadSlot {
+    uploads: Arc<Uploads>,
+    peer: PeerId,
+    served: bool,
+}
+
+impl Drop for UploadSlot {
+    fn drop(&mut self) {
+        self.uploads.release(self.peer, self.served);
+    }
+}
+
 /// Counters of what the responder did.
 #[derive(Default)]
 pub struct ServeStats {
     /// Requests answered `busy` because the peer had 8 in progress.
     pub busy_inbound: AtomicU64,
-    /// Audio requests answered `busy` because every upload slot was taken.
+    /// Audio requests answered `busy` because every upload slot was taken (requests for what this node does not
+    /// hold take no slot).
     pub busy_slots: AtomicU64,
     /// Requests that failed after they were read (the answer could not be sent, or timed out).
     pub inbound_failures: AtomicU64,
@@ -332,6 +455,7 @@ pub struct Server {
     pub(crate) pex: Arc<Pex>,
     pub(crate) book: Arc<Mutex<AddressBook>>,
     pub(crate) uploads: Arc<Uploads>,
+    pub(crate) origins: Arc<Origins>,
     pub(crate) local: PeerId,
     pub(crate) stats: Arc<ServeStats>,
     pub(crate) log: Arc<ServeLog>,
@@ -340,11 +464,6 @@ pub struct Server {
 impl Server {
     /// Answers one request of `peer`.
     pub async fn handle(self: Arc<Self>, peer: PeerId, req: Request) -> Response {
-        let audio = matches!(req, Request::Audio(_));
-        if audio && !self.uploads.acquire(peer) {
-            self.stats.busy_slots.fetch_add(1, Ordering::Relaxed);
-            return req.busy();
-        }
         let piece_of = match &req {
             Request::Audio(AudioRequest::PieceAudio { pcm_id, .. }) => Some(pcm_id.0),
             Request::Audio(AudioRequest::PieceBlob { hash, .. }) | Request::Blob(BlobRequest::Get { hash }) => {
@@ -352,12 +471,38 @@ impl Server {
             }
             _ => None,
         };
+        // A peer counts against its address; a relayed one against its relay's (SPEC §9 "Upload slots").
+        let key = self.origins.get(&peer).map_or(AddrKey::Peer(peer), |o| o.key);
         let s = self.clone();
         let fallback = req.refused(Refusal::Internal);
-        let resp = tokio::task::spawn_blocking(move || s.answer(peer, req)).await.unwrap_or(fallback);
-        if audio {
-            self.uploads.release(peer);
-        }
+        let resp = tokio::task::spawn_blocking(move || {
+            // An audio request takes an upload slot only for what this node holds; the others are answered (not
+            // found) without one.
+            let mut slot = None;
+            if let Request::Audio(a) = &req
+                && s.will_serve(a)
+            {
+                if !s.uploads.acquire(peer, key) {
+                    s.stats.busy_slots.fetch_add(1, Ordering::Relaxed);
+                    return req.busy();
+                }
+                slot = Some(UploadSlot { uploads: s.uploads.clone(), peer, served: false });
+            }
+            let resp = s.answer(peer, req);
+            if let Some(slot) = &mut slot {
+                slot.served = matches!(
+                    resp,
+                    Response::Audio(
+                        AudioResponse::Outboard { .. }
+                            | AudioResponse::PieceAudio { .. }
+                            | AudioResponse::PieceBlob { .. }
+                    )
+                );
+            }
+            resp
+        })
+        .await
+        .unwrap_or(fallback);
         self.uploads.pace(resp.payload_len()).await;
         if let Some(id) = piece_of
             && matches!(
@@ -369,6 +514,26 @@ impl Server {
             self.log.sent(peer, id, resp.payload_len());
         }
         resp
+    }
+
+    /// Whether this node holds what an audio request asks for, from lookups only (nothing read or encoded).
+    fn will_serve(&self, r: &AudioRequest) -> bool {
+        let held = |id: &[u8; 32], k: Option<u32>| match self.holding(&PcmId(*id)) {
+            Ok(Some(TrackHolding::Complete)) => true,
+            Ok(Some(TrackHolding::Partial(b))) => k.is_none_or(|k| b.get(k)),
+            _ => false,
+        };
+        let blob = |h: &[u8; 32], k: Option<u32>| match self.stores.blobs.size(&BlobHash(*h)) {
+            Ok(Some(size)) => k.is_none_or(|k| k < piece_count(size)),
+            _ => self.dstore.verified(h).is_ok_and(|v| k.map_or(!v.is_empty(), |k| v.contains(&k))),
+        };
+        match r {
+            AudioRequest::Outboard { id, len, .. } => {
+                *len as u64 <= AUDIO_DATA_MAX && (held(&id.0, None) || blob(&id.0, None))
+            }
+            AudioRequest::PieceAudio { pcm_id, k } => held(&pcm_id.0, Some(*k)),
+            AudioRequest::PieceBlob { hash, k } => blob(&hash.0, Some(*k)),
+        }
     }
 
     fn answer(&self, peer: PeerId, req: Request) -> Response {
@@ -593,18 +758,62 @@ impl Server {
 mod tests {
     use super::*;
 
+    /// Security review M12: a slot only for what is served, freed at once after `not found`; one address alone may
+    /// hold every slot; while all are taken and another address waits, an address over its share gives one up.
     #[test]
     fn upload_slots() {
-        let u = Uploads::new(2, None);
+        let k = |s: &str| AddrKey::of_ip(s.parse().unwrap());
         let (a, b, c) = (PeerId::random(), PeerId::random(), PeerId::random());
-        assert!(u.acquire(a) && u.acquire(a) && u.acquire(b));
-        assert!(!u.acquire(c), "both slots held by other peers");
-        u.release(b);
-        assert!(!u.acquire(c), "b keeps its slot for a moment after its last request");
-        assert!(u.acquire(b));
+        let u = Uploads::new(2, None);
+        assert!(u.acquire(a, k("10.0.0.1")) && u.acquire(a, k("10.0.0.1")) && u.acquire(b, k("10.0.0.2")));
+        assert!(!u.acquire(c, k("10.0.0.3")), "both slots held by other peers");
+        u.release(b, true);
+        assert!(!u.acquire(c, k("10.0.0.3")), "b keeps its slot for a moment after its last request");
+        assert!(u.acquire(b, k("10.0.0.2")));
+        u.release(b, false);
+        assert!(u.acquire(c, k("10.0.0.3")), "after not found, b's slot is free at once");
         u.set(3, Some(1000));
-        assert!(u.acquire(c), "a third slot");
+        assert!(u.acquire(b, k("10.0.0.2")), "a third slot");
         assert_eq!(u.rate.load(Ordering::Relaxed), 1000);
+
+        // One address alone takes every slot; its peers keep them between requests.
+        let t0 = Instant::now();
+        let mut s = Slots::default();
+        let one = k("2001:db8:1:2::1");
+        let many: Vec<PeerId> = (0..8).map(|_| PeerId::random()).collect();
+        for p in &many {
+            assert!(s.acquire(8, *p, one, t0));
+            s.release(*p, true, t0);
+        }
+        assert_eq!(s.held.len(), 8);
+        // Another host of the same /64 is the same address: no share of its own.
+        assert!(!s.acquire(8, PeerId::random(), k("2001:db8:1:2::ffff"), t0));
+        assert!(s.waiting.is_empty());
+        // Another address waits: a lingering slot of the full address goes to it at once.
+        let other = PeerId::random();
+        assert!(s.acquire(8, other, k("198.51.100.7"), t0));
+        assert_eq!(s.held.values().filter(|x| x.key == one).count(), 7);
+        // A third address while every slot is busy: a slot of the address over its share closes, and is kept for
+        // the waiting address once its request ends.
+        let holders: Vec<PeerId> = many.iter().copied().filter(|p| s.held.contains_key(p)).collect();
+        for p in &holders {
+            assert!(s.acquire(8, *p, one, t0));
+        }
+        let third = PeerId::random();
+        assert!(!s.acquire(8, third, k("203.0.113.9"), t0));
+        let closing: Vec<PeerId> = s.held.iter().filter(|(_, x)| x.closing.is_some()).map(|(p, _)| *p).collect();
+        assert_eq!(closing.len(), 1, "one slot at a time");
+        assert!(!s.acquire(8, closing[0], one, t0), "a closing slot takes no more requests");
+        assert!(!s.acquire(8, PeerId::random(), one, t0), "nor does the address over its share get a free one");
+        s.release(closing[0], true, t0);
+        assert!(!s.acquire(8, PeerId::random(), one, t0), "the freed slot is kept for the waiting address");
+        assert!(s.acquire(8, third, k("203.0.113.9"), t0));
+        // Once nobody waits (3 s on), the address may take every free slot again.
+        let later = t0 + SLOT_WAIT + Duration::from_millis(1);
+        s.release(other, false, later);
+        s.release(third, false, later);
+        assert!(s.acquire(8, closing[0], one, later) && s.acquire(8, PeerId::random(), one, later));
+        assert!(s.held.len() == 8 && s.held.values().all(|x| x.key == one));
     }
 
     #[test]

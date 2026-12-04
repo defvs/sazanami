@@ -24,6 +24,8 @@ Page {
     }
     function finish() {
         App.inSetup = false;
+        // The name may have been set here: "Sign as" and the identity lists show it.
+        App.reloadIdentities();
         Nav.home();
     }
     // A request that is answered whatever page the app shows meanwhile.

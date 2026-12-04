@@ -1108,8 +1108,9 @@ For the web page:
   as `{entry, version, title, artist, author, thumb}`.
 - `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`; each
   followed, trusted and blocked author also has `avatar` (its profile picture's blob, or `null`) and `records` (its
-  visible records), which the app's tables show. `GET /api/status` adds `download_name`, `download_extras` and
-  `download_embed_cover`. Search hits add
+  visible records), which the app's tables show. `GET /api/status` adds `download_name`, `download_extras`,
+  `download_embed_cover` and `catalog` (a short text that changes whenever the library routes' answers may have
+  changed, so the app reloads a page it shows; see Library browsing). Search hits add
   `kind`, `date` and `thumb`; `show` adds `held` to each file (the node holds the blob) and `thumb` to each record.
 
 Imports and their review (§12):
@@ -1151,7 +1152,8 @@ takes `--json` to print the daemon's answers as they are.
 The app's library pages use `GET /api/browse`, `GET /api/release/{id}` and `GET /api/artist`. They read a catalog the
 daemon keeps in memory: the releases the library shows with their tracks, the artists their credits name, and the
 users the node knows. The next request after a change builds it again: a change to the records, the trust sets, the
-node's identities, the profiles or the library index, or tags read in the background.
+node's identities, the profiles or the library index, or tags read in the background. `catalog` in `GET
+/api/status` changes with each such change without building it.
 
 What the catalog holds:
 - Releases: one per version with a visible record by an author who is not blocked, from the record `get` rebuilds

@@ -32,7 +32,7 @@ ColumnLayout {
     function setShared(f, on) {
         if (!f) return;
         // The download folder's sharing is a setting of its own (the node sets the folder from it at each start).
-        if (isDownloads(f)) { settings.set("download_dir_shared", on); Qt.callLater(load); return; }
+        if (isDownloads(f)) { settings.set("download_dir_shared", on, (m) => { App.fail(m); fp.load(); }, () => fp.load()); return; }
         App.send("/api/library/add", { path: f.path, shared: on, scan: false }, () => fp.load(), (m) => { App.fail(m); fp.load(); });
     }
     function add() {

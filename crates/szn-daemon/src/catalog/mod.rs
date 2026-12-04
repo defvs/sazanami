@@ -216,28 +216,37 @@ fn holder(node: &Arc<Node>) -> Arc<Holder> {
     h
 }
 
+/// What the catalog is built from: the store's catalog stamp and the generation of the tags read. The stamp is read
+/// again only after the store changed.
+fn stamp(node: &Node, h: &Holder) -> Result<(String, u64)> {
+    let generation = h.tags.generation();
+    let n = node.store.changes()?;
+    if let Some((m, s)) = h.stamp.lock().unwrap().as_ref()
+        && *m == n
+    {
+        return Ok((s.clone(), generation));
+    }
+    let s = node.store.catalog_stamp()?;
+    *h.stamp.lock().unwrap() = Some((n, s.clone()));
+    Ok((s, generation))
+}
+
+/// A text that changes whenever what the library routes answer may have changed (`catalog` in `/api/status`), without
+/// building the catalog.
+pub fn version(node: &Arc<Node>) -> Result<String> {
+    let (s, generation) = stamp(node, &holder(node))?;
+    Ok(blake3::hash(format!("{s};{generation}").as_bytes()).to_hex()[..16].to_owned())
+}
+
 /// The node's catalog, built again first when the store, the library index or the tags read changed.
 pub fn get(node: &Arc<Node>) -> Result<Arc<Catalog>> {
     let h = holder(node);
     let fresh = |stamp: &(String, u64)| h.current.lock().unwrap().as_ref().filter(|c| &c.stamp == stamp).cloned();
-    // The stamp is read again only after the store changed.
-    let stamp = || -> Result<(String, u64)> {
-        let generation = h.tags.generation();
-        let n = node.store.changes()?;
-        if let Some((m, s)) = h.stamp.lock().unwrap().as_ref()
-            && *m == n
-        {
-            return Ok((s.clone(), generation));
-        }
-        let s = node.store.catalog_stamp()?;
-        *h.stamp.lock().unwrap() = Some((n, s.clone()));
-        Ok((s, generation))
-    };
-    if let Some(c) = fresh(&stamp()?) {
+    if let Some(c) = fresh(&stamp(node, &h)?) {
         return Ok(c);
     }
     let _one = h.build.lock().unwrap_or_else(|e| e.into_inner());
-    let stamp = stamp()?;
+    let stamp = stamp(node, &h)?;
     if let Some(c) = fresh(&stamp) {
         return Ok(c);
     }

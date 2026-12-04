@@ -88,6 +88,23 @@ Item {
         running: v.shown
         onTriggered: v.refresh()
     }
+    // And when the node says the library changed (records, users, the library folders): at once while shown, else
+    // when shown again.
+    property string seenCatalog: ""
+    property bool stale: false
+    Connections {
+        target: App
+        function onStatusChanged() {
+            const c = App.status && App.status.catalog || "";
+            if (c === "" || c === v.seenCatalog) return;
+            const first = v.seenCatalog === "";
+            v.seenCatalog = c;
+            if (first) return;
+            if (v.shown) v.refresh();
+            else v.stale = true;
+        }
+    }
+    onShownChanged: if (shown && stale) { stale = false; refresh(); }
     Component.onCompleted: load(false)
 
     // ---- A chip: its category, a page at a time ----

@@ -207,7 +207,7 @@ Flickable {
                     visible: !!pg.r && !!pg.r.path
                     muted: true
                     elide: Text.ElideMiddle
-                    text: !pg.r || !pg.r.path ? "" : pg.r.path + (pg.cls === "local" ? "" : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? "" : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
                 }
 
                 Flow {

@@ -442,6 +442,36 @@ fn browse_classes_filters_sorts_and_pages() {
 }
 
 #[test]
+fn catalog_version_follows_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = node_in(tmp.path());
+    let v0 = catalog::version(&node).unwrap();
+    assert_eq!(v0.len(), 16);
+    // Nothing changed: the same text, also once the catalog is built.
+    browse(&node, "kind=releases");
+    assert_eq!(catalog::version(&node).unwrap(), v0);
+    // A record of the node's own.
+    node.publish(EntryBody::Release(Box::new(release("Own", "Me", &pcms(30, 2), false, None, (44100, 16))))).unwrap();
+    let v1 = catalog::version(&node).unwrap();
+    assert_ne!(v1, v0);
+    // A key followed, then its profile.
+    let a = TestIdentity::new(31);
+    submit(&node, &a.device_entry(T0));
+    node.store.follow(&a.key()).unwrap();
+    let v2 = catalog::version(&node).unwrap();
+    assert_ne!(v2, v1);
+    submit(&node, &a.sign(T0 + 1, EntryBody::Profile(Profile { name: "A".into(), about: None, avatar: None })));
+    let v3 = catalog::version(&node).unwrap();
+    assert_ne!(v3, v2);
+    // A file in a library folder.
+    let root = node.store.add_root(&tmp.path().join("music"), true).unwrap();
+    put(&node, root, "A - B/01.flac", pcm(32, 0), PcmFormat::CD);
+    let v4 = catalog::version(&node).unwrap();
+    assert_ne!(v4, v3);
+    assert_eq!(catalog::version(&node).unwrap(), v4);
+}
+
+#[test]
 fn retracted_and_superseded_records() {
     let tmp = tempfile::tempdir().unwrap();
     let node = node_in(tmp.path());

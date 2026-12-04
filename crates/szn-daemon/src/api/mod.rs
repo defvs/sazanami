@@ -290,6 +290,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "stored_blobs": blobs, "stored_blob_bytes": blob_bytes,
             "cache_entries": cache_entries, "cache_bytes": cache_bytes,
             "quota_warnings": warnings,
+            "catalog": crate::catalog::version(&node)?,
         }))
     })
     .await?;

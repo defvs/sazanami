@@ -85,8 +85,10 @@ Win {
         list.sort((a, b) => ((order[a.f.severity] ?? 4) - (order[b.f.severity] ?? 4)) || a.i - b.i);
         return list.map((x) => x.f);
     }
-    readonly property var sevIcon: ({ blocking: "error", warning: "warning", highlight: "done", info: "info" })
-    readonly property var sevColor: ({ blocking: Theme.bad, warning: Theme.warn, highlight: Theme.ok, info: Theme.link })
+    // The node's "highlight" is something to look at before sharing (a file path, a user name, an e-mail address or a
+    // URL in a log or a tag), not good news.
+    readonly property var sevIcon: ({ blocking: "error", warning: "warning", highlight: "info", info: "info" })
+    readonly property var sevColor: ({ blocking: Theme.bad, warning: Theme.warn, highlight: Theme.warn, info: Theme.link })
     readonly property int discCount: w.v ? new Set((w.v.tracks || []).map((t) => t.disc)).size : 0
     readonly property bool writeFixes: !!w.tv && w.tv.write_tag_fixes !== false
     // Rows of the tables: paths, set only when the list itself changes (the cells follow the node's answers).
@@ -665,7 +667,7 @@ Win {
                             required property int index
                             readonly property string key: modelData[0]
                             objectName: "review-field-" + key
-                            hint: modelData[1]
+                            Accessible.name: modelData[1]
                             Layout.row: index
                             Layout.column: 1
                             Layout.fillWidth: true
@@ -687,7 +689,7 @@ Win {
                     Area {
                         id: comment
                         objectName: "review-field-comment"
-                        hint: "Comment"
+                        Accessible.name: "Comment"
                         Layout.row: w.fieldKeys.length
                         Layout.column: 1
                         Layout.fillWidth: true

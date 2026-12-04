@@ -43,6 +43,16 @@ ApplicationWindow {
     palette.disabled.base: Theme.window
     palette.disabled.highlight: Theme.dark ? "#4a4a4a" : "#9a9a9a"
 
+    // A separate window opens no larger than the screen's free area (less a title bar): on a small screen its own
+    // size could run past the screen's edge.
+    onVisibleChanged: {
+        if (!visible || !dialog || !screen) return;
+        const sw = Math.min(screen.width, screen.desktopAvailableWidth || screen.width) - 16;
+        const sh = Math.min(screen.height, screen.desktopAvailableHeight || screen.height) - 48;
+        if (width > sw) width = Math.max(minimumWidth, sw);
+        if (height > sh) height = Math.max(minimumHeight, sh);
+    }
+
     Shortcut {
         enabled: w.dialog && w.active
         sequence: "Esc"

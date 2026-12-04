@@ -21,8 +21,14 @@ def need(cond, msg):
 class App:
     def __init__(self, binary, data_dir, config_dir, log_path, scale=1, size=(1440, 900), env=None):
         e = dict(os.environ)
+        Path(config_dir).mkdir(parents=True, exist_ok=True)
+        # The offscreen platform's screen is 800 × 600 unless told: a screen as large as a desktop's, so that a separate
+        # window keeps its own size (it is made to fit the screen) and a screenshot sets the size it wants.
+        screens = Path(config_dir) / "offscreen.json"
+        screens.write_text(json.dumps({"screens": [{"name": "shot", "x": 0, "y": 0, "width": 2560, "height": 1600,
+                                                    "logicalDpi": 96, "logicalBaseDpi": 96, "dpr": 1}]}))
         e.update({
-            "QT_QPA_PLATFORM": "offscreen",
+            "QT_QPA_PLATFORM": f"offscreen:configfile={screens}",
             "QT_QUICK_BACKEND": "software",
             "QT_SCALE_FACTOR": str(scale),
             "QT_FORCE_STDERR_LOGGING": "1",
@@ -35,7 +41,6 @@ class App:
         })
         e.pop("SZN_DATA_DIR", None)
         e.update(env or {})
-        Path(config_dir).mkdir(parents=True, exist_ok=True)
         self.log_path = Path(log_path)
         self.log = open(self.log_path, "ab")
         args = [str(binary), "--control"]

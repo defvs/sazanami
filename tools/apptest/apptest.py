@@ -157,6 +157,10 @@ class T:
                     app.idle()
                     prepare(app)
                     app.idle()
+                if window == "download-window":
+                    # As the mockup's: shorter beside an 800 × 600 main window.
+                    app.js(f"const x = d.shell().download; x.width = 780; x.height = {720 if w >= 1000 else 580}; return true;")
+                    app.idle()
                 app.frame()
                 time.sleep(0.05)
                 app.grab(self.shots / f"{self.n:02d}-{name}-{theme}-{w}x{h}.png", window)

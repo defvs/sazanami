@@ -13,6 +13,8 @@ Button {
     property bool busy: false
     enabled: !busy
     highlighted: primary
+    // As PButton: more room on the sides than Fusion's 4 px.
+    horizontalPadding: small ? 8 : 12
     focusPolicy: Qt.StrongFocus
     font.pixelSize: small ? Theme.small : Theme.px
     contentItem: PText {

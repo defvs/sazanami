@@ -265,4 +265,8 @@ impl BlobStore for LibraryBlobs {
     fn put(&self, data: &[u8]) -> Result<BlobHash> {
         BlobStore::put(&*self.store, data)
     }
+
+    fn put_pieces(&self, hash: &BlobHash, size: u64, piece: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<()> {
+        self.store.put_pieces(hash, size, piece)
+    }
 }

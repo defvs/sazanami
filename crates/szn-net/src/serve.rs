@@ -498,7 +498,7 @@ impl Server {
         if let Some(n) = self.stores.blobs.size(hash)? {
             return Ok(Some(n));
         }
-        Ok(if self.dstore.has_blob(hash)? { self.dstore.blob(hash)?.map(|b| b.len() as u64) } else { None })
+        self.dstore.blob_size(hash)
     }
 
     fn have(&self, peer: PeerId, r: HaveRequest) -> HaveResponse {

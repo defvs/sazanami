@@ -89,6 +89,8 @@ pub enum CborError {
     DuplicateKey,
     /// Maps and arrays nested deeper than [`MAX_DEPTH`].
     TooDeep,
+    /// More items than the caller allows ([`decode_strict_limited`]).
+    TooManyItems,
 }
 
 impl fmt::Display for CborError {
@@ -109,6 +111,7 @@ impl fmt::Display for CborError {
             CborError::UnsortedKeys => "map keys not sorted",
             CborError::DuplicateKey => "duplicate map key",
             CborError::TooDeep => "nested deeper than 16",
+            CborError::TooManyItems => "too many items",
         })
     }
 }
@@ -183,6 +186,8 @@ pub fn encode(v: &Value) -> Vec<u8> {
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
+    /// Items that may still be read ([`decode_strict_limited`]).
+    items_left: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -231,7 +236,14 @@ impl<'a> Reader<'a> {
         usize::try_from(n).ok().filter(|&n| n <= self.remaining()).ok_or(CborError::Truncated)
     }
 
+    /// Counts `n` items against the limit, before their memory is taken.
+    fn count(&mut self, n: usize) -> Result<(), CborError> {
+        self.items_left = self.items_left.checked_sub(n).ok_or(CborError::TooManyItems)?;
+        Ok(())
+    }
+
     fn item(&mut self, depth: usize) -> Result<Value, CborError> {
+        self.count(1)?;
         let (major, ai, n) = self.head()?;
         Ok(match major {
             0 => Value::Uint(n),
@@ -250,6 +262,9 @@ impl<'a> Reader<'a> {
                     return Err(CborError::TooDeep);
                 }
                 let len = self.len(n)?;
+                if len > self.items_left {
+                    return Err(CborError::TooManyItems);
+                }
                 let mut items = Vec::with_capacity(len);
                 for _ in 0..len {
                     items.push(self.item(depth + 1)?);
@@ -261,6 +276,9 @@ impl<'a> Reader<'a> {
                     return Err(CborError::TooDeep);
                 }
                 let len = self.len(n)?;
+                if len.saturating_mul(2) > self.items_left {
+                    return Err(CborError::TooManyItems);
+                }
                 let mut items: Vec<(String, Value)> = Vec::with_capacity(len);
                 let mut prev: Option<&[u8]> = None;
                 for _ in 0..len {
@@ -297,7 +315,14 @@ impl<'a> Reader<'a> {
 
 /// Decodes `data` as one deterministic CBOR item under the rules of SPEC §5, or says which rule it breaks first.
 pub fn decode_strict(data: &[u8]) -> Result<Value, CborError> {
-    let mut r = Reader { data, pos: 0 };
+    decode_strict_limited(data, usize::MAX)
+}
+
+/// [`decode_strict`] of at most `max_items` items (every item counts: each array element, each map key and value,
+/// and the arrays and maps themselves), refused before the memory of the items over it is taken: a blob of `n` bytes
+/// could otherwise take about 32 × `n` bytes once decoded.
+pub fn decode_strict_limited(data: &[u8], max_items: usize) -> Result<Value, CborError> {
+    let mut r = Reader { data, pos: 0, items_left: max_items };
     let v = r.item(1)?;
     if r.remaining() != 0 {
         return Err(CborError::TrailingBytes);
@@ -353,6 +378,20 @@ mod tests {
         assert_eq!(decode_strict(&[0xa2, 0x61, b'b', 1, 0x61, b'a', 2]), Err(CborError::UnsortedKeys));
         assert_eq!(decode_strict(&[0xa2, 0x61, b'a', 1, 0x61, b'a', 2]), Err(CborError::DuplicateKey));
         assert_eq!(decode_strict(&[0xa1, 0x01, 0x02]), Err(CborError::NonTextKey));
+    }
+
+    #[test]
+    fn item_limit() {
+        let v = Value::Map(vec![("a".into(), Value::Array(vec![Value::Uint(1), Value::Uint(2)]))]);
+        let b = encode(&v);
+        assert_eq!(decode_strict_limited(&b, 5), Ok(v.clone()));
+        assert_eq!(decode_strict_limited(&b, 4), Err(CborError::TooManyItems));
+        assert_eq!(decode_strict(&b), Ok(v));
+        // An array head announcing more items than allowed is refused before they are read.
+        let mut big = vec![0x9a, 0, 0x10, 0, 0];
+        big.resize(5 + (1 << 20), 0x80);
+        assert_eq!(decode_strict_limited(&big, 1000), Err(CborError::TooManyItems));
+        assert!(decode_strict(&big).is_ok());
     }
 
     #[test]

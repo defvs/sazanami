@@ -404,7 +404,9 @@ Default order, with the reasons shown to the user:
   decoder and never become tracks.
 - Message sizes, request counts per peer and decoded sizes are capped. A peer gets one whole decode at a time (a
   track that cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read
-  by ranges is inflated once into a cache. Parsers of peer and file data are fuzzed.
+  by ranges is inflated once into a cache. Tags snapshots and the pictures a download embeds are capped, large blobs
+  are moved a piece at a time, and a rebuild cut short twice (the node died during it) is not started again. Parsers
+  of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)
 

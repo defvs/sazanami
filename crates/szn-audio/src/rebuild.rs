@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 use szn_model::paths::{check_collisions, check_component, check_path, collision_key, map_name, release_paths};
 use szn_model::{
@@ -229,6 +229,65 @@ pub struct Options {
     /// The name of the staging folder to make in the output folder (one component, which must not exist); `None`:
     /// a random one. The caller picks it to remove the folder left by a run that did not end (the process died).
     pub staging: Option<String>,
+    /// Set to cancel the rebuild: it stops at its next step (a chunk of audio or of a blob, a file checked, the
+    /// placing), with an [`io::ErrorKind::Interrupted`] error, having placed nothing.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Picture bytes embedded in one audio file, the cover included (SPEC §10): pictures beyond are left out and listed
+/// as missing.
+pub const PICTURE_BYTES_PER_FILE: u64 = 32 << 20;
+
+/// Picture bytes the writer threads read at once (for the audio files whose headers they are writing): a file waits
+/// until its pictures fit.
+pub const PICTURE_BYTES_AT_ONCE: u64 = 64 << 20;
+
+/// The largest picture data a FLAC PICTURE block holds with `mime` and `desc` (a block is under 16 MiB).
+fn picture_max(mime: usize, desc: usize) -> u64 {
+    ((1u64 << 24) - 1).saturating_sub(32 + mime as u64 + desc as u64)
+}
+
+/// The error of a cancelled rebuild.
+fn cancelled() -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::Interrupted, "the rebuild was cancelled"))
+}
+
+/// Whether the rebuild was cancelled: checked at each step.
+#[derive(Clone, Copy)]
+struct Stop<'a>(Option<&'a AtomicBool>);
+
+impl Stop<'_> {
+    fn check(self) -> Result<()> {
+        if self.0.is_some_and(|c| c.load(Ordering::Relaxed)) { Err(cancelled()) } else { Ok(()) }
+    }
+}
+
+/// The picture bytes the writer threads may read at once ([`PICTURE_BYTES_AT_ONCE`]).
+struct Budget {
+    left: Mutex<u64>,
+    freed: Condvar,
+}
+
+impl Budget {
+    /// Takes `n` bytes (at most the whole budget), waiting until they are free; given back when the result drops.
+    fn take(&self, n: u64) -> Taken<'_> {
+        let n = n.min(PICTURE_BYTES_AT_ONCE);
+        let mut left = self.left.lock().unwrap_or_else(|e| e.into_inner());
+        while *left < n {
+            left = self.freed.wait(left).unwrap_or_else(|e| e.into_inner());
+        }
+        *left -= n;
+        Taken(self, n)
+    }
+}
+
+struct Taken<'a>(&'a Budget, u64);
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        *self.0.left.lock().unwrap_or_else(|e| e.into_inner()) += self.1;
+        self.0.freed.notify_all();
+    }
 }
 
 /// Something the rebuild could not write.
@@ -236,7 +295,8 @@ pub struct Options {
 pub struct Missing {
     /// The path concerned, as in [`Rebuilt::written`] (for a picture, the audio file's).
     pub path: String,
-    /// What is missing: `audio of track N`, `picture N`, `cover to embed`, or the file's role.
+    /// What is missing: `audio of track N`, `picture N`, `picture N (too large)`, `cover to embed`, `cover to embed
+    /// (too large)`, or the file's role.
     pub what: String,
 }
 
@@ -869,9 +929,13 @@ pub fn rebuild(
     let mut missing = Vec::new();
     let mut cover = None;
     let embedded = plan.items.iter().filter(|i| matches!(&i.content, Content::Audio(a) if a.embed)).count();
+    let stop = Stop(opts.cancel.as_deref());
     if let Some(f) = plan.cover.filter(|_| embedded > 0) {
         let mut data = Vec::new();
-        if blobs.size(&f.blob)?.is_some() && copy_blob(blobs, &f.blob, f.size, &mut data)? {
+        if f.size > picture_max(10, 0) {
+            let path = f.path.clone().unwrap_or_default();
+            missing.push(Missing { path, what: "cover to embed (too large)".into() });
+        } else if blobs.size(&f.blob)?.is_some() && copy_blob(blobs, &f.blob, f.size, &mut data, stop)? {
             let (width, height) = image::ImageReader::new(io::Cursor::new(&data))
                 .with_guessed_format()
                 .ok()
@@ -897,6 +961,8 @@ pub fn rebuild(
         threads,
         replace: opts.replace,
         staging: opts.staging.as_deref(),
+        stop,
+        pictures: &Budget { left: Mutex::new(PICTURE_BYTES_AT_ONCE), freed: Condvar::new() },
     };
     let mut r = if opts.zip { ctx.zip(&plan, out_dir)? } else { ctx.tree(&plan, out_dir)? };
     r.missing.splice(0..0, missing);
@@ -912,6 +978,8 @@ struct Writer<'a> {
     threads: usize,
     replace: bool,
     staging: Option<&'a str>,
+    stop: Stop<'a>,
+    pictures: &'a Budget,
 }
 
 /// The private folder files are written in before they are placed (SPEC §10): made fresh in the output folder (it
@@ -981,7 +1049,7 @@ impl Writer<'_> {
                     while !failed.load(Ordering::Relaxed) {
                         let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                         let dest = staged[i].as_deref().expect("staged");
-                        let r = write_item(&items[i], self.audio, self.blobs, self.cover, dest);
+                        let r = self.stop.check().and_then(|()| write_item(&items[i], self, dest));
                         if r.is_err() {
                             failed.store(true, Ordering::Relaxed);
                         }
@@ -990,6 +1058,7 @@ impl Writer<'_> {
                 });
             }
         });
+        self.stop.check()?;
         let mut missing = Vec::new();
         let mut written = Vec::new();
         for i in order {
@@ -1041,10 +1110,11 @@ impl Writer<'_> {
                 (FileRef::ZipMember { zip: out_zip.clone(), raw_name }, &plan.items[i])
             })
             .collect();
-        verify(self.analyzer, &audio, self.threads)?;
+        verify(self.analyzer, &audio, self.threads, self.stop)?;
         let mut written: Vec<String> = written.into_iter().map(|i| plan.items[i].path.clone()).collect();
         written.sort();
         let mut unchanged = Vec::new();
+        self.stop.check()?;
         match existing(&dest)? {
             Existing::File if same_bytes(&out_zip, &dest)? => unchanged = std::mem::take(&mut written),
             Existing::Nothing => place(&out_zip, &dest)?,
@@ -1102,7 +1172,7 @@ impl Writer<'_> {
                 .filter(|&&i| matches!(items[i].content, Content::Audio(_)))
                 .map(|&i| (FileRef::Path(staged[i].clone().expect("staged")), &items[i]))
                 .collect();
-            verify(self.analyzer, &audio, self.threads)?;
+            verify(self.analyzer, &audio, self.threads, self.stop)?;
             let mut placed = Vec::new();
             for &i in &written {
                 let (tmp, dest) =
@@ -1123,6 +1193,7 @@ impl Writer<'_> {
             if !differ.is_empty() {
                 return Err(differ_error(&differ));
             }
+            self.stop.check()?;
             for &i in &placed {
                 place(staged[i].as_deref().expect("staged"), &szn_sys::path::join_rel(out_dir, &items[i].path))?;
             }
@@ -1239,22 +1310,16 @@ fn finish(w: BufWriter<File>) -> Result<()> {
     Ok(())
 }
 
-fn write_item(
-    item: &Item,
-    audio: &dyn TrackAudio,
-    blobs: &dyn BlobStore,
-    cover: Option<&Cover>,
-    dest: &Path,
-) -> Result<Outcome> {
+fn write_item(item: &Item, wr: &Writer<'_>, dest: &Path) -> Result<Outcome> {
     match &item.content {
-        Content::Audio(a) => write_audio(&item.path, a, audio, blobs, cover.filter(|_| a.embed), dest),
+        Content::Audio(a) => write_audio(&item.path, a, wr, wr.cover.filter(|_| a.embed), dest),
         Content::Blob(hash, size, role) => {
             let what = || vec![Missing { path: item.path.clone(), what: role.name().to_string() }];
-            if blobs.size(hash)?.is_none() {
+            if wr.blobs.size(hash)?.is_none() {
                 return Ok(Outcome::Missing(what()));
             }
             let mut w = create(dest)?;
-            if !copy_blob(blobs, hash, *size, &mut w)? {
+            if !copy_blob(wr.blobs, hash, *size, &mut w, wr.stop)? {
                 drop(w);
                 fs::remove_file(dest)?;
                 return Ok(Outcome::Missing(what()));
@@ -1272,11 +1337,12 @@ fn write_item(
 }
 
 /// Copies a blob to `w` 1 MiB at a time, checking its size and hash; false if it went away.
-fn copy_blob(blobs: &dyn BlobStore, hash: &BlobHash, size: u64, w: &mut dyn Write) -> Result<bool> {
+fn copy_blob(blobs: &dyn BlobStore, hash: &BlobHash, size: u64, w: &mut dyn Write, stop: Stop<'_>) -> Result<bool> {
     let wrong_size = || Error::Verify(format!("a blob is not of the record's size, {size} bytes"));
     let mut h = blake3::Hasher::new();
     let mut at = 0;
     while at < size {
+        stop.check()?;
         let Some(chunk) = blobs.read(hash, at, pcm::PIECE_LEN as u32)? else { return Ok(false) };
         if chunk.is_empty() || at + chunk.len() as u64 > size {
             return Err(wrong_size());
@@ -1305,19 +1371,14 @@ fn from_io(e: io::Error) -> Error {
     }
 }
 
-/// Writes one audio file, with `cover` as its first picture when given.
-fn write_audio(
-    path: &str,
-    a: &AudioFile,
-    audio: &dyn TrackAudio,
-    blobs: &dyn BlobStore,
-    cover: Option<&Cover>,
-    dest: &Path,
-) -> Result<Outcome> {
+/// Writes one audio file, with `cover` as its first picture when given. Its pictures are read once the writer's
+/// picture budget allows, as far as [`PICTURE_BYTES_PER_FILE`] allows, and held until its header is written.
+fn write_audio(path: &str, a: &AudioFile, wr: &Writer<'_>, cover: Option<&Cover>, dest: &Path) -> Result<Outcome> {
+    let (blobs, stop) = (wr.blobs, wr.stop);
     let mut readers = Vec::with_capacity(a.tracks.len());
     let mut missing = Vec::new();
     for t in &a.tracks {
-        match audio.open(&track_shape(t))? {
+        match wr.audio.open(&track_shape(t))? {
             Some(r) => readers.push(r),
             None => missing.push(Missing { path: path.to_string(), what: format!("audio of track {}", t.n) }),
         }
@@ -1326,25 +1387,45 @@ fn write_audio(
         return Ok(Outcome::Missing(missing));
     }
     let mut file_tags = a.tags.clone();
-    let mut kept = Vec::with_capacity(file_tags.pictures.len());
-    let mut data = Vec::with_capacity(file_tags.pictures.len());
+    let mut total = cover.map_or(0, |c| c.data.len() as u64);
+    let mut sized = Vec::with_capacity(file_tags.pictures.len());
     for (i, p) in file_tags.pictures.iter().enumerate() {
-        let mut d = Vec::new();
         match blobs.size(&p.blob)? {
-            Some(size) if copy_blob(blobs, &p.blob, size, &mut d)? => {
-                kept.push(p.clone());
-                data.push(d);
+            Some(size)
+                if size > picture_max(p.mime.len(), p.desc.len())
+                    || total.saturating_add(size) > PICTURE_BYTES_PER_FILE =>
+            {
+                missing.push(Missing { path: path.to_string(), what: format!("picture {i} (too large)") });
             }
-            _ => missing.push(Missing { path: path.to_string(), what: format!("picture {i}") }),
+            Some(size) => {
+                total += size;
+                sized.push((i, p, size));
+            }
+            None => missing.push(Missing { path: path.to_string(), what: format!("picture {i}") }),
         }
     }
+    let taken = wr.pictures.take(total);
+    let mut kept = Vec::with_capacity(sized.len() + 1);
+    let mut data = Vec::with_capacity(sized.len() + 1);
     if let Some(c) = cover {
-        kept.insert(0, c.picture.clone());
-        data.insert(0, c.data.clone());
+        kept.push(c.picture.clone());
+        data.push(c.data.clone());
+    }
+    for (i, p, size) in sized {
+        let mut d = Vec::with_capacity(size as usize);
+        if copy_blob(blobs, &p.blob, size, &mut d, stop)? {
+            kept.push(p.clone());
+            data.push(d);
+        } else {
+            missing.push(Missing { path: path.to_string(), what: format!("picture {i}") });
+        }
     }
     file_tags.pictures = kept;
     let blocks = tags::to_flac_blocks(&file_tags, &data)?;
+    drop(data);
     let mut w = FlacWriter::new(create(dest)?, a.format, &blocks)?;
+    drop(blocks);
+    drop(taken);
     let fs = a.format.frame_size() as usize;
     let mut chunk = vec![0u8; fs * 16384];
     let mut samples = Vec::with_capacity(chunk.len());
@@ -1362,6 +1443,7 @@ fn write_audio(
         h.update(&head);
         let mut left = t.frames as usize * fs;
         while left > 0 {
+            stop.check()?;
             let n = left.min(chunk.len());
             r.read_exact(&mut chunk[..n]).map_err(short)?;
             h.update(&chunk[..n]);
@@ -1383,13 +1465,15 @@ fn write_audio(
 }
 
 /// Decodes each written audio file and checks each track's `pcm_id`.
-fn verify(analyzer: &Analyzer, files: &[(FileRef, &Item)], threads: usize) -> Result<()> {
+fn verify(analyzer: &Analyzer, files: &[(FileRef, &Item)], threads: usize, stop: Stop<'_>) -> Result<()> {
     let next = AtomicUsize::new(0);
     let errors = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..threads.min(files.len()) {
             s.spawn(|| {
-                while let Some((file, item)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while stop.check().is_ok()
+                    && let Some((file, item)) = files.get(next.fetch_add(1, Ordering::Relaxed))
+                {
                     if let Content::Audio(a) = &item.content
                         && let Err(e) = verify_one(analyzer, file, a)
                     {
@@ -1399,6 +1483,7 @@ fn verify(analyzer: &Analyzer, files: &[(FileRef, &Item)], threads: usize) -> Re
             });
         }
     });
+    stop.check()?;
     let errors = errors.into_inner().unwrap();
     if errors.is_empty() { Ok(()) } else { Err(Error::Verify(errors.join("; "))) }
 }
@@ -2264,6 +2349,160 @@ mod tests {
         }
         untouched();
         assert!(hidden().is_empty());
+    }
+
+    /// Blobs from `inner`, but `claims` says some are this large: those must never be read.
+    struct Claims<'a> {
+        inner: &'a MemBlobStore,
+        claims: Vec<(BlobHash, u64)>,
+    }
+
+    impl Claims<'_> {
+        fn claimed(&self, hash: &BlobHash) -> Option<u64> {
+            self.claims.iter().find(|(h, _)| h == hash).map(|&(_, n)| n)
+        }
+    }
+
+    impl BlobStore for Claims<'_> {
+        fn size(&self, hash: &BlobHash) -> szn_model::Result<Option<u64>> {
+            match self.claimed(hash) {
+                Some(n) => Ok(Some(n)),
+                None => self.inner.size(hash),
+            }
+        }
+
+        fn get(&self, hash: &BlobHash) -> szn_model::Result<Option<Vec<u8>>> {
+            assert!(self.claimed(hash).is_none(), "a blob too large to hold was read");
+            self.inner.get(hash)
+        }
+
+        fn read(&self, hash: &BlobHash, offset: u64, len: u32) -> szn_model::Result<Option<Vec<u8>>> {
+            assert!(self.claimed(hash).is_none(), "a blob too large to hold was read");
+            self.inner.read(hash, offset, len)
+        }
+
+        fn put(&self, data: &[u8]) -> szn_model::Result<BlobHash> {
+            self.inner.put(data)
+        }
+    }
+
+    /// Security review M6: the pictures embedded in a FLAC file are held whole while it is written, so they are
+    /// capped: a picture whose PICTURE block would pass FLAC's block limit, and the pictures past 32 MiB in one file
+    /// (the cover embedded counting), are listed as missing and never read, as is a cover too large to embed; the files
+    /// are written with the pictures that fit.
+    #[test]
+    fn pictures_are_capped() {
+        let node = Node::new();
+        let one = node.track(1, CD, &noise(3000, CD, 21), Some("01.flac"), true);
+        let two = node.track(2, CD, &noise(3100, CD, 22), Some("02.flac"), true);
+        let data: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i; 12 << 20]).collect();
+        let big: Vec<BlobHash> = data.iter().map(|d| node.blobs.put(d).unwrap()).collect();
+        let huge = BlobHash([7; 32]);
+        let picture = |blob| Picture {
+            picture_type: 4,
+            mime: "image/jpeg".into(),
+            desc: b"back".to_vec(),
+            width: 0,
+            height: 0,
+            depth: 0,
+            colors: 0,
+            blob,
+        };
+        let mut tags_one = tags_of(&one, None, false);
+        tags_one.pictures = [huge, big[0], big[1], big[2]].map(picture).to_vec();
+        let mut tags_two = tags_of(&two, None, false);
+        tags_two.pictures = [big[0], big[1]].map(picture).to_vec();
+        let snapshot = TagsSnapshot { v: 1, files: vec![tags_one, tags_two] };
+        let front = vec![9u8; 12 << 20];
+        let cover = node.file("Front.jpg", FileRole::Cover, &front);
+        let rel = release(vec![cd_disc(1, vec![one, two], DiscLayout::Tracks)], vec![cover.clone()], None);
+        let blobs = Claims { inner: &node.blobs, claims: vec![(huge, 1 << 24)] };
+        let src =
+            PieceAudioSource { pieces: &node.pieces, decoder: &FlacPieceDecoder, outboards: Some(&node.outboards) };
+        let out = tempfile::tempdir().unwrap();
+        let pictures =
+            |r: &Rebuilt, name: &str| read_tags(&node.analyzer, &FileRef::Path(r.path.join(name))).unwrap().pictures;
+        // What is missing: the file names and what.
+        let missing = |r: &Rebuilt| {
+            let mut v: Vec<(String, String)> =
+                r.missing.iter().map(|m| (m.path.rsplit('/').next().unwrap().to_string(), m.what.clone())).collect();
+            v.sort();
+            v
+        };
+        let want = |w: &[(&str, &str)]| -> Vec<(String, String)> {
+            w.iter().map(|&(path, what)| (path.to_string(), what.to_string())).collect()
+        };
+
+        // The block limit, then the 32 MiB per file: pictures 0 and 3 of the first file are left out.
+        let opts = Options { extras: Extras::Roles(Vec::new()), ..Options::default() };
+        let r = rebuild(&node.analyzer, &rel, Some(&snapshot), &src, &blobs, &out.path().join("a"), &opts).unwrap();
+        assert_eq!(r.written.len(), 2);
+        assert_eq!(missing(&r), want(&[("01.flac", "picture 0 (too large)"), ("01.flac", "picture 3 (too large)")]));
+        assert_eq!(pictures(&r, "01.flac"), data[..2]);
+        assert_eq!(pictures(&r, "02.flac"), data[..2]);
+
+        // The cover embedded counts: the second picture of each file is left out.
+        let opts = Options { embed_cover: true, ..opts };
+        let r = rebuild(&node.analyzer, &rel, Some(&snapshot), &src, &blobs, &out.path().join("b"), &opts).unwrap();
+        let expected = [
+            ("01.flac", "picture 0 (too large)"),
+            ("01.flac", "picture 2 (too large)"),
+            ("01.flac", "picture 3 (too large)"),
+            ("02.flac", "picture 1 (too large)"),
+        ];
+        assert_eq!(missing(&r), want(&expected));
+        assert_eq!(pictures(&r, "01.flac"), [front.clone(), data[0].clone()]);
+        assert_eq!(pictures(&r, "02.flac"), [front.clone(), data[0].clone()]);
+
+        // A cover over the block limit is not embedded, and never read.
+        let mut large = rel.clone();
+        large.files[0].size = 1 << 24;
+        let blobs = Claims { inner: &node.blobs, claims: vec![(huge, 1 << 24), (cover.blob, 1 << 24)] };
+        let r = rebuild(&node.analyzer, &large, Some(&snapshot), &src, &blobs, &out.path().join("c"), &opts).unwrap();
+        assert!(missing(&r).contains(&want(&[("Front.jpg", "cover to embed (too large)")])[0]), "{:?}", r.missing);
+        assert_eq!(pictures(&r, "02.flac"), data[..2]);
+    }
+
+    /// Opens tracks from `inner`, and cancels the rebuild at the first track opened.
+    struct CancelOnOpen<'a> {
+        inner: &'a dyn TrackAudio,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl TrackAudio for CancelOnOpen<'_> {
+        fn open(&self, track: &TrackShape) -> Result<Option<Box<dyn Read + '_>>> {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.inner.open(track)
+        }
+    }
+
+    /// Security review M6: a cancelled rebuild (before it starts, or while it writes) stops with an `Interrupted`
+    /// error, places nothing (folder or ZIP), and removes its staging folder.
+    #[test]
+    fn cancel_places_nothing() {
+        let node = Node::new();
+        let tracks: Vec<Track> =
+            (1..=3).map(|n| node.track(n, CD, &noise(60000, CD, 30 + n), Some(&format!("0{n}.flac")), true)).collect();
+        let notes = node.file("notes.txt", FileRole::Other, b"notes\n");
+        let rel = release(vec![cd_disc(1, tracks, DiscLayout::Tracks)], vec![notes], None);
+        let src =
+            PieceAudioSource { pieces: &node.pieces, decoder: &FlacPieceDecoder, outboards: Some(&node.outboards) };
+        let out = tempfile::tempdir().unwrap();
+        for zip in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let opts = Options { zip, cancel: Some(cancel.clone()), ..Options::default() };
+            let during = CancelOnOpen { inner: &src, cancel: cancel.clone() };
+            for before in [true, false] {
+                cancel.store(before, Ordering::Relaxed);
+                let audio: &dyn TrackAudio = if before { &src } else { &during };
+                let e = rebuild(&node.analyzer, &rel, None, audio, &node.blobs, out.path(), &opts).unwrap_err();
+                assert!(matches!(&e, Error::Io(e) if e.kind() == io::ErrorKind::Interrupted), "{e}");
+                assert!(cancel.load(Ordering::Relaxed));
+                assert!(entries(out.path()).is_empty(), "{:?}", entries(out.path()));
+            }
+        }
+        let r = rebuild(&node.analyzer, &rel, None, &src, &node.blobs, out.path(), &Options::default()).unwrap();
+        assert_eq!(r.written.len(), 4);
     }
 
     /// Refused records and destinations, a replaced destination, and bad audio: nothing is left behind.

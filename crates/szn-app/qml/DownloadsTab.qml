@@ -95,7 +95,7 @@ Item {
 
     readonly property bool canPause: selDown && sel.state === "running"
     readonly property bool canResume: selDown && sel.state === "paused"
-    readonly property bool canCancel: selDown && (sel.state === "running" || sel.state === "paused")
+    readonly property bool canCancel: selDown && (sel.state === "running" || sel.state === "paused" || sel.state === "rebuilding")
     readonly property string folder: !selDown || sel.state !== "done" ? "" : (sel.job.output || sel.job.out_dir || "")
     readonly property bool canOpen: folder !== ""
 

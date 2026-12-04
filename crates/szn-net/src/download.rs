@@ -408,7 +408,7 @@ impl Sched {
     }
 
     async fn finish(&mut self) -> DownloadState {
-        // Large blobs go to the blob store whole once verified.
+        // Large blobs go to the blob store once verified, a piece at a time.
         let large: Vec<BlobHash> = self
             .contents
             .iter()
@@ -418,10 +418,8 @@ impl Sched {
         let ctx = self.ctx.clone();
         let r = blocking(move || -> szn_model::Result<()> {
             for h in large {
-                if ctx.stores.blobs.size(&h)?.is_none()
-                    && let Some(data) = ctx.dstore.blob(&h)?
-                {
-                    ctx.stores.blobs.put(&data)?;
+                if ctx.stores.blobs.size(&h)?.is_none() {
+                    ctx.dstore.store_blob(&h, &*ctx.stores.blobs)?;
                 }
             }
             Ok(())

@@ -43,6 +43,7 @@ Win {
             template.text = keptTemplate;
             keptTemplate = "";
         }
+        name.restart();
     }
     property alias tracks: tracks
     property alias template: template
@@ -182,7 +183,6 @@ Win {
         }
     }
 
-    onZipChanged: name.restart()
     Timer { id: name; interval: 250; onTriggered: w.askName() }
     Connections {
         target: tracks

@@ -67,7 +67,7 @@ Flickable {
     contentHeight: col.implicitHeight + 2 * margin
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.vertical: ScrollBar { visible: size < 1 }
     // The releases load on as the page scrolls down to them.
     onContentYChanged: if (relModel.paged && contentHeight - contentY - height < 2 * pg.tile) relModel.fetchNext()
 

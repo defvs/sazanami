@@ -41,9 +41,8 @@ impl Store {
     /// index may have changed (counts and highest row IDs of the tables they come from, the follows in order, the
     /// folders with their sharing, the files' sizes and times). Cheap next to reading them.
     pub fn catalog_stamp(&self) -> Result<String> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let (a, b, c): (String, String, String) = g
-            .conn
             .query_row(
                 "SELECT
                    (SELECT count(*) FROM entries WHERE status = 0) || ',' || (SELECT count(*) FROM entries) || ','
@@ -67,19 +66,19 @@ impl Store {
     /// How many rows the store has changed since it was opened, in any table: while it stays the same, so does
     /// [`Store::catalog_stamp`].
     pub fn changes(&self) -> Result<u64> {
-        Ok(self.fresh()?.conn.total_changes())
+        drop(self.reader_fresh()?);
+        Ok(self.changes.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// Every visible record (valid, not retracted, not superseded) with its release. The rows are read under the
-    /// lock and decoded after it.
+    /// Every visible record (valid, not retracted, not superseded) with its release. The rows are read in one read
+    /// transaction and decoded after it.
     pub fn visible_releases(&self) -> Result<Vec<VisibleRelease>> {
         type Row = (Vec<u8>, Vec<u8>, Vec<u8>);
         let rows: Vec<Row> = {
-            let g = self.fresh()?;
+            let g = self.reader_fresh()?;
             // The `visible_records` view, written out: the `+` keeps SQLite from walking each author's entries for
             // every record (seconds on thousands of records) instead of looking retracts and supersedes up by target.
             let mut st = g
-                .conn
                 .prepare(
                     "SELECT e.id, r.version, e.bytes FROM records r JOIN entries e ON e.rowid = r.entry
                      WHERE e.status = 0 AND e.bytes IS NOT NULL
@@ -114,8 +113,8 @@ impl Store {
 
     /// The library index in full: folders, files and track locations.
     pub fn library_index(&self) -> Result<LibraryIndex> {
-        let g = self.lock();
-        let mut st = g.conn.prepare("SELECT id, path, shared FROM library_roots ORDER BY id").db()?;
+        let g = self.reader()?;
+        let mut st = g.prepare("SELECT id, path, shared FROM library_roots ORDER BY id").db()?;
         let roots = st
             .query_map([], |r| {
                 Ok(LibraryRoot { id: r.get(0)?, path: bytes_path(&r.get::<_, Vec<u8>>(1)?), shared: r.get(2)? })
@@ -123,9 +122,9 @@ impl Store {
             .db()?
             .collect::<rusqlite::Result<_>>()
             .db()?;
-        let mut st = g.conn.prepare(&format!("SELECT {FILE_COLUMNS} FROM library_files")).db()?;
+        let mut st = g.prepare(&format!("SELECT {FILE_COLUMNS} FROM library_files")).db()?;
         let files = st.query_map([], file_from_row).db()?.collect::<rusqlite::Result<_>>().db()?;
-        let mut st = g.conn.prepare(&format!("SELECT {TRACK_COLUMNS}, file FROM track_locations")).db()?;
+        let mut st = g.prepare(&format!("SELECT {TRACK_COLUMNS}, file FROM track_locations")).db()?;
         let tracks =
             st.query_map([], |r| Ok((r.get(7)?, track_from_row(r)?))).db()?.collect::<rusqlite::Result<_>>().db()?;
         Ok(LibraryIndex { roots, files, tracks })
@@ -134,10 +133,9 @@ impl Store {
     /// The active profile of every key that has one (as [`Store::profile`] picks it).
     pub fn profiles(&self) -> Result<HashMap<PublicKey, Profile>> {
         let rows: Vec<(Vec<u8>, Vec<u8>)> = {
-            let g = self.fresh()?;
+            let g = self.reader_fresh()?;
             // Registers of kind 2 are profiles; the latest per author comes first.
             let mut st = g
-                .conn
                 .prepare(&format!(
                     "SELECT r.author, e.bytes FROM registers r JOIN entries e ON e.id = r.id
                      WHERE r.kind = 2 AND e.bytes IS NOT NULL AND {}
@@ -163,10 +161,9 @@ impl Store {
 
     /// What a record's log and AccurateRip results give, else what the node's own audio of its version gives.
     pub fn facts_of(&self, record: &EntryId, version: &VersionId) -> Result<Option<RecordFacts>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let read = |sql: &str, key: &[u8; 32]| {
-            g.conn
-                .query_row(sql, [key], |r| Ok(RecordFacts { accurate_rip: r.get(0)?, log_score: r.get(1)? }))
+            g.query_row(sql, [key], |r| Ok(RecordFacts { accurate_rip: r.get(0)?, log_score: r.get(1)? }))
                 .optional()
                 .db()
         };

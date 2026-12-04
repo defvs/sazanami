@@ -585,7 +585,7 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 | File | What |
 |---|---|
-| `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache |
+| `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache (SQLite in WAL mode, with `store.sqlite-wal` and `store.sqlite-shm` next to it while the daemon runs) |
 | `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (mode 0600) |
 | `api.token` | the API token (mode 0600) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |

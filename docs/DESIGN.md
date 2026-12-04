@@ -303,6 +303,10 @@ Default order, with the reasons shown to the user:
   them (signer vs. claimed ripper).
 - The node's own data (SQLite, keys, caches) must be on a local disk; the daemon refuses a network file system there,
   because SQLite's locking does not work over it.
+- The store database runs in WAL mode with one writer connection, under a lock, and up to four read-only
+  connections. A call that only reads takes a read-only connection and never waits for a write: while records arrive
+  and the writer commits and checkpoints (an fsync that can take seconds on a busy disk), status, browsing and search
+  stay quick.
 
 ## Web page
 

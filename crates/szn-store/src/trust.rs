@@ -399,7 +399,7 @@ impl Store {
     /// The keys the main identity follows, in priority order (the node's identities are not listed; they always come
     /// first).
     pub fn follows(&self) -> Result<Vec<PublicKey>> {
-        follows(&self.lock().conn)
+        follows(&*self.reader()?)
     }
 
     /// Replaces the followed keys, highest priority first.
@@ -434,34 +434,34 @@ impl Store {
 
     /// The trust sets now.
     pub fn trust_sets(&self) -> Result<TrustSets> {
-        let g = self.fresh()?;
-        sets(&g.conn)
+        let g = self.reader_fresh()?;
+        sets(&g)
     }
 
     /// The replicated authors (followed keys in priority order, the node's identities first, then other trusted keys
     /// by key) with what they use of their quotas.
     pub fn replicated(&self) -> Result<Vec<QuotaUse>> {
-        let g = self.fresh()?;
-        let t = sets(&g.conn)?;
-        let lim = limits(&g.conn)?;
+        let g = self.reader_fresh()?;
+        let t = sets(&g)?;
+        let lim = limits(&g)?;
         let mut others: Vec<PublicKey> = t.trusted.iter().filter(|k| !t.followed.contains(k)).copied().collect();
         others.sort();
         t.followed
             .iter()
             .chain(&others)
-            .map(|k| quota_use(&g.conn, k, t.class(k), t.is_local(k), lim.get(k).copied()))
+            .map(|k| quota_use(&g, k, t.class(k), t.is_local(k), lim.get(k).copied()))
             .collect()
     }
 
     /// What one author uses of their quota, if the node replicates the author.
     pub fn quota_use(&self, key: &PublicKey) -> Result<Option<QuotaUse>> {
-        let g = self.fresh()?;
-        let t = sets(&g.conn)?;
+        let g = self.reader_fresh()?;
+        let t = sets(&g)?;
         if !t.followed.contains(key) && !t.trusted.contains(key) {
             return Ok(None);
         }
-        let limit = limit(&g.conn, key)?;
-        quota_use(&g.conn, key, t.class(key), t.is_local(key), limit).map(Some)
+        let limit = limit(&g, key)?;
+        quota_use(&g, key, t.class(key), t.is_local(key), limit).map(Some)
     }
 
     /// The replicated authors not at or over a quota: those whose every entry is synced ([`SyncScope::All`]).
@@ -471,7 +471,7 @@ impl Store {
 
     /// The limit the user set for an author (bytes of small blobs), if any.
     pub fn limit(&self, key: &PublicKey) -> Result<Option<u64>> {
-        limit(&self.lock().conn, key)
+        limit(&*self.reader()?, key)
     }
 
     /// Sets the user's limit for an author, in bytes of small blobs (at most [`MAX_LIMIT`]; the entry and per-day

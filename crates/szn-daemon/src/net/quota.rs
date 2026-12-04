@@ -11,14 +11,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use szn_model::codec::decode_envelope;
 use szn_model::validity::{CONTROL_TYPES, KEY_TYPES, control, root_signed};
 use szn_model::{
     EntryBundle, EntryId, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, PublicKey, Result, SignedEntry,
     SyncItem,
 };
 use szn_store::trust::MAX_KEY_ENTRIES;
-use szn_store::{QuotaLevel, QuotaUse, Store, SyncScope};
+use szn_store::{Arrival, QuotaLevel, QuotaUse, Store, SyncScope};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -74,8 +73,14 @@ struct Room {
 }
 
 impl Room {
-    /// Whether one more entry of this type fits; counts it if so.
-    fn take(&mut self, type_name: &str, ts: u64) -> bool {
+    /// Whether one more entry fits; counts it if so. A valid `revoke` of a device the author has authorised always
+    /// fits, whatever the quota and the key-entry cap (it is what stops a stolen device).
+    fn take(&mut self, a: &Arrival<'_>) -> bool {
+        let (type_name, ts) = (a.type_name, a.ts);
+        if a.revokes_device {
+            self.keys = self.keys.saturating_sub(1);
+            return true;
+        }
         if root_signed(type_name) {
             return take_one(&mut self.keys);
         }
@@ -153,11 +158,11 @@ impl QuotaEntries {
             .collect()
     }
 
-    /// Whether one more entry of this author and type fits; counts it if so. Authors without a quota (the node's
-    /// identities, authors not replicated) always fit.
-    fn take(&self, author: &PublicKey, type_name: &str, ts: u64) -> bool {
+    /// Whether one more entry fits; counts it if so. Authors without a quota (the node's identities, authors not
+    /// replicated) always fit.
+    fn take(&self, a: &Arrival<'_>) -> bool {
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
-        room.get_mut(author).is_none_or(|r| r.take(type_name, ts))
+        room.get_mut(a.author).is_none_or(|r| r.take(a))
     }
 }
 
@@ -170,14 +175,11 @@ impl EntryStore for QuotaEntries {
         EntryStore::get(&*self.store, id)
     }
 
+    /// Entries over the author's room are not stored and read as [`InsertOutcome::Known`]. The store checks the
+    /// size, encoding and signature first (a `device` or `revoke` entry not signed by its author is rejected there and
+    /// takes no room), then shows this the status the entry would have.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        if let Ok(env) = decode_envelope(&entry.entry_bytes)
-            && self.store.state(&EntryId(*blake3::hash(&entry.entry_bytes).as_bytes()))? == EntryState::Unknown
-            && !self.take(&env.author, &env.type_name, env.ts)
-        {
-            return Ok(InsertOutcome::Known);
-        }
-        self.store.insert(entry)
+        self.store.insert_if(entry, &mut |a| self.take(a))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

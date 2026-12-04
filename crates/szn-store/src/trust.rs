@@ -257,7 +257,8 @@ pub struct QuotaUse {
     pub blob_bytes: u64,
     /// The most entries on one UTC day (by `ts`).
     pub busiest_day: u64,
-    /// `device` and `revoke` entries the node holds or has recorded as invalid.
+    /// `device` and `revoke` entries signed by the author's root key that the node holds or has recorded as invalid
+    /// (rule 3: no other key can add to them).
     pub key_entries: u64,
     /// The quota in force: `None` for the user's identities (no limit).
     pub quota: Option<Quota>,
@@ -352,8 +353,11 @@ fn quota_use(
              SELECT s.blob FROM small_blobs s JOIN entries e ON e.rowid = s.entry WHERE e.author = ?1)",
         author,
     )?;
-    let key_entries =
-        count(conn, "SELECT count(*) FROM entries WHERE author = ?1 AND type IN ('device', 'revoke')", author)?;
+    let key_entries = count(
+        conn,
+        "SELECT count(*) FROM entries WHERE author = ?1 AND signer = author AND type IN ('device', 'revoke')",
+        author,
+    )?;
     let default = match class {
         _ if local => None,
         AuthorClass::Own => None,

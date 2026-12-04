@@ -195,6 +195,10 @@ An entry is valid when all of these hold:
    invalid. Retracts are permanent.
 8. The entry is not "from the future" (see Clocks).
 
+A `device` or `revoke` entry signed by a key other than its author's (rule 3) is refused with the signature check of
+rule 1: only the author's own signature counts for them. It is neither stored nor recorded as invalid, and the peer
+that sent it is dropped for the session, so no other key can add to an author's key entries.
+
 Entries with an unknown `type` are valid when rules 1–3 and 8 hold; they are stored and relayed, not interpreted. An
 unknown value in a known enum: a file `role` reads as `other`, a release `kind` reads as `other`, and a `note` with an
 unknown `kind` or `target` variant is ignored.
@@ -363,8 +367,9 @@ releases supersede one record and are themselves not superseded, all of them are
   register (only the active one counts) with one avatar blob of at most 1 MiB.
 - **Bounded cost.** Control entries are taken while the author holds fewer than twice its entry limit and twice its
   small-blob limit; past that, only `device` and `revoke`. A node takes at most 1,000 `device` and `revoke`
-  entries of an author with a quota (held or recorded as invalid). Root-signed entries otherwise go in whatever the
-  quota (other entries depend on them).
+  entries of an author with a quota (held or recorded as invalid; only the author can sign them, §5). A `revoke` of a
+  device key the author has authorised and not revoked yet is always taken, whatever the quota and that cap: it is
+  what stops a stolen device. Root-signed entries otherwise go in whatever the quota (other entries depend on them).
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
   again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries

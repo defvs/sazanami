@@ -397,6 +397,9 @@ Default order, with the reasons shown to the user:
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
+- Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
+  without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
+  device key can always be stopped.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)

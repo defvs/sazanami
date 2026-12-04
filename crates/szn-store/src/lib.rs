@@ -36,7 +36,7 @@ use szn_model::{Error, PublicKey, Result};
 
 pub use cache::Pruned;
 pub(crate) use conns::{Reader, Readers, Writer};
-pub use entries::{EntryInfo, FIND_LIMIT, Status};
+pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
 pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
 pub use search::SearchHit;

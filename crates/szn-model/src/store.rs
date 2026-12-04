@@ -46,7 +46,8 @@ pub enum PendingReason {
 /// Why an entry was refused without being stored. The peer that sent it is dropped for the session (SPEC §9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RejectReason {
-    /// The signature does not verify.
+    /// The signature does not verify, or a `device` or `revoke` entry is signed by a key other than its author's
+    /// root key (rule 3; only the author's own signature counts for those).
     Signature,
     /// The bytes fail the strict CBOR check, or are not an entry map.
     Encoding,

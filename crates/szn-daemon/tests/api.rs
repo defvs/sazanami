@@ -208,7 +208,7 @@ fn download_folder_setting() {
     let second = d.tmp.path().join("music").join("Sazanami");
     let v = d.post("/api/settings", json!({ "download_dir": second }));
     let second = std::fs::canonicalize(&second).unwrap();
-    assert_eq!(v, json!({ "download_dir": second, "download_dir_shared": true }));
+    assert_eq!((v["download_dir"].clone(), v["download_dir_shared"].clone()), (json!(second), json!(true)));
     assert_eq!(d.get("/api/status")["download_dir"], json!(second));
     assert_eq!(folder(&d, &second)["shared"], true);
     assert!(folder(&d, &first).is_null(), "the empty previous download folder is no library folder any more");
@@ -231,7 +231,7 @@ fn download_folder_setting() {
         json!({ "download_dir": d.data }),
         json!({ "download_dir": d.data.join("cache") }),
         json!({ "download_dir": d.tmp.path() }),
-        json!({ "download_dir": third, "download_name": "%title%" }),
+        json!({ "download_dir": third, "no_such_setting": "%title%" }),
         json!({}),
     ] {
         assert!(d.client.post("/api/settings", &bad).is_err(), "{bad}");

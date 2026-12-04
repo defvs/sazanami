@@ -575,7 +575,8 @@ Upload slots (default 8 peers) and the upload rate are settings.
   `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
   that folder (not the home folder), and the desktop app keeps its own settings in `data/app/` (INI files, with Qt's
   compiled QML cache in `data/app/qmlcache/`). `--data-dir`, `--config` and their variables still win. The Windows
-  portable zip has the file.
+  portable zip has the file. Its folder must keep access lists (NTFS, not FAT or exFAT), as key files are private
+  (below).
 - The data dir must be on a local file system. At start the daemon checks and refuses to run on a network file
   system: on Linux NFS, SMB/CIFS or a FUSE network file system (the type in `/proc/mounts`), on macOS a file system
   not marked local, on Windows a network drive (a mapped drive letter or a `\\server\share` path). Library folders

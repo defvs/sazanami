@@ -258,11 +258,11 @@ impl Conn {
         self.bytes(&format!("/api/play/{pcm_id}?offset={offset}&len={len}"), len.max(64 << 10))
     }
 
-    /// A connection to a daemon at an address, for tests.
+    /// A connection to the daemon instance `instance` at an address, for tests.
     #[cfg(test)]
-    pub fn for_test(addr: std::net::SocketAddr, token: &str) -> Self {
+    pub fn for_test(addr: std::net::SocketAddr, instance: &str, token: &str) -> Self {
         let c = Self::new(Local { data_dir: PathBuf::new(), given: false, config: None });
-        c.set_client(Some(Arc::new(Client::new(addr, token))));
+        c.set_client(Some(Arc::new(Client::new(addr, instance, token))));
         c
     }
 }

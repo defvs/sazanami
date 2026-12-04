@@ -83,6 +83,10 @@ impl Paths {
     pub fn tmp(&self) -> PathBuf {
         self.data.join("tmp")
     }
+    /// `facts.pending`: the record whose logs the facts worker is checking ([`crate::checks::Pending`]).
+    pub fn facts_pending(&self) -> PathBuf {
+        self.data.join("facts.pending")
+    }
 }
 
 /// Where the root key of `szn init` comes from.

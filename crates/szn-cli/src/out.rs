@@ -459,8 +459,10 @@ fn span_at(span: &Value, k: &str) -> usize {
     span[k].as_u64().unwrap_or(0) as usize
 }
 
-/// A line with byte ranges marked.
+/// A line with byte ranges marked; its pieces cleaned for a terminal ([`crate::clean`]: the ranges are byte offsets
+/// into the line as the API gave it).
 fn highlight(line: &str, marks: &[(usize, usize, String)]) -> String {
+    let piece = |t: &str| if crate::clean::stdout() { crate::clean::line(t) } else { t.to_owned() };
     let mut marks: Vec<&(usize, usize, String)> = marks
         .iter()
         .filter(|(a, b, _)| a < b && *b <= line.len() && line.is_char_boundary(*a) && line.is_char_boundary(*b))
@@ -472,11 +474,11 @@ fn highlight(line: &str, marks: &[(usize, usize, String)]) -> String {
         if *a < at {
             continue;
         }
-        out.push_str(&line[at..*a]);
-        out.push_str(&mark(&line[*a..*b], sev));
+        out.push_str(&piece(&line[at..*a]));
+        out.push_str(&mark(&piece(&line[*a..*b]), sev));
         at = *b;
     }
-    out.push_str(&line[at..]);
+    out.push_str(&piece(&line[at..]));
     out
 }
 

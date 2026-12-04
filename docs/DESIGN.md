@@ -384,11 +384,20 @@ Default order, with the reasons shown to the user:
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
   case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
   ZIP members with absolute paths or `..`.
-- The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
-  page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
-  call it. A LAN option exists for headless machines such as a NAS.
+- The local API listens on 127.0.0.1 by default, needs the token on every request (no cookie, no login link, no
+  web page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser
+  cannot call it. The `szn` command and the app never send the token: each request carries a one-time proof made
+  with it, bound to the running daemon, and they take no answer without the daemon's own proof. A program that takes
+  the port of a daemon that died learns nothing it can use and cannot answer in the daemon's name; a daemon removes
+  the `api.json` such a daemon left when it starts, and `szn identity join` signs only the device key it reads from
+  the data folder itself. Other clients may send the token itself in a header. A LAN option exists for headless
+  machines such as a NAS. The `szn` command and the app talk to it directly, never through a proxy set in the
+  environment.
 - Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
   that lets nothing load or run, and `nosniff`.
+- The `szn` command removes control and direction characters from what it prints to a terminal (peer titles, names,
+  notes, paths and logs), so peer text cannot drive the terminal or disguise a name; `--json` and piped output stay
+  as the daemon answered.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
   never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
@@ -397,6 +406,10 @@ Default order, with the reasons shown to the user:
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
+- The logs of peer records are checked within limits: each blob once however many files name it, none larger than a
+  small blob, a capped number and total size per record, a time budget per run, and a scorer whose time grows with
+  the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
+  not tried a third time.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)

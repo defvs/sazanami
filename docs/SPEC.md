@@ -407,6 +407,23 @@ Order, with the reasons shown:
 4. Number of distinct trusted **authors** (not signers) with a record of this version.
 5. Best log score.
 
+**Log checks.** The node checks in the background the logs of the records of the user and of followed and trusted
+authors (the facts for 3 and 5, kept in the store), and those of any record for `szn whois` and `szn log`. Records
+come from peers, so these checks have fixed limits, far above what a real release needs:
+- each log blob is read and scored once, however many files, tracks or records name it;
+- a log whose held blob is larger than a small blob (1 MiB, §9) is not read, whatever size the record states;
+- at most 1,000 `log` files of a record, and at most 32 MiB of its distinct logs in all (in the order of its files,
+  whichever disc is asked for), are checked;
+- one run of checks (one record's logs in the background, one `whois` or `log` request) reads at most 32 MiB of logs
+  and starts no log after 20 s;
+- a log the checker fails on (it stops with an error, or takes more than 10 s) is not checked again while the daemon
+  runs;
+- the background check writes the record it is on to `facts.pending` in the data folder until the record's facts are
+  stored; a record the daemon stopped on twice (killed or crashed) gets empty facts instead of a third try.
+
+A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
+score; its facts are stored all the same, so the background check does not take it again.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
@@ -589,7 +606,8 @@ Upload slots (default 8 peers) and the upload rate are settings.
 - **Identities**: the identity `szn init` set up is the node's main identity (`meta` key `identity` in the store); it
   cannot be changed. More identities are added with `szn identity new` (a new root key, its words, and a device key)
   or `szn identity join` (an identity made elsewhere: the node makes a device key for it; with `--root-key` or
-  `--recover` the CLI also signs its `device` entry, otherwise the root key holder adds it with `szn device add`).
+  `--recover` the CLI also signs its `device` entry, after checking that the device key the daemon names is the one
+  in `identities/<szn1…>.key` of the data folder, otherwise the root key holder adds it with `szn device add`).
   Each identity has its own device key in `identities/`, listed in the store's `identities` table. The main
   identity's follows drive browsing, search, ranking and downloads, with every identity of the node counted as
   followed (§6); every identity's feed is replicated without a quota, announced (`szn/v1/feed`, and `szn/v1/toc` and
@@ -605,9 +623,10 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (private) |
 | `api.token` | the API token (private) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
-| `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
+| `api.json` | `{addr, pid, instance}` of the running daemon's API, for the CLI and the app (Local API, below) |
 | `daemon.log` | the output of a daemon the desktop app started (appended) |
 | `downloads.json` | the unfinished download jobs (below) |
+| `facts.pending` | the record whose logs the background check is on, and how many times it started on it (§7, Log checks) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
 | `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
 | `tmp/` | work files |
@@ -835,18 +854,42 @@ Local file names, the same rules on Linux, macOS and Windows, so that the same f
 
 - HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
   unencrypted.
-- Every request needs the token from the data folder in an `Authorization` header. There is no other way in (no
-  cookie, no login link) and no web page.
+- Every request needs the token from the data folder (`api.token`): a request proof made with it (what the `szn`
+  command and the app send; the token itself never leaves them), or the token in an `Authorization` header (other
+  clients). There is no other way in (no cookie, no login link) and no web page. An answer to a request with a proof
+  carries the daemon's proof, and the `szn` command and the app take no answer without it.
 - Requests that change state must have a JSON content type.
 - The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
   headers.
+- The `szn` command and the app reach the API directly: they ignore the proxy settings of the environment
+  (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY` and the like), which are for the internet.
 
 Details:
-- The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.
-- Answers: 421 for a wrong Host, 401 without the token, 415 for a request that changes state without
-  `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
-  an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
-  `{"error": "<message>"}`. Every other answer is JSON too (`/api/image`, `/api/blobs` and `/api/play` excepted).
+- The token is 32 random bytes in hex, made by `szn init` (`api.token`). A client may send it in `Authorization:
+  Bearer <token>`.
+- `api.json` holds `{"addr", "pid", "instance"}`: `instance` is 16 random bytes in hex, new at each daemon start. The
+  daemon writes the file once it listens and removes it when it stops; at start, once it holds `daemon.lock` and
+  before it listens, it removes one left by a daemon that did not stop cleanly.
+- Request proof: `Authorization: SznProof t=<t>,n=<nonce>,p=<proof>`, with `t` the client's time in ms since the Unix
+  epoch (decimal), `nonce` 16 random bytes in hex (lower case), and `proof` 32 bytes in hex:
+  `BLAKE3-keyed(K_req, F(instance) ‖ F(t) ‖ F(nonce) ‖ F(method) ‖ F(host) ‖ F(target))`, where `K_req =
+  BLAKE3-derive_key("sazanami local API 2026 request proof", token)` (the token as its 64 hex characters), `F(x)` is
+  the UTF-8 bytes of `x` after their length as 8 bytes big-endian, `t` and `nonce` are written as in the header,
+  `method` is the HTTP method (`GET`, `POST`), `host` the Host header sent (lower case) and `target` the path with its
+  query, as sent. The daemon takes a proof only for its own `instance`, Host, method and target, only when `t` is
+  within 5 minutes of its clock, and only once (it remembers the nonces of the last 10 minutes, at most 2^20; past
+  that it answers 429). A proof made for a daemon that has stopped is no use with the next one.
+- Answer proof: every answer to a request whose proof matches (refusals included) has the header `Szn-Answer:
+  <hex>` = `BLAKE3-keyed(K_ans, proof ‖ status)`, with `K_ans = BLAKE3-derive_key("sazanami local API 2026 answer
+  proof", token)`, `proof` the request proof's 32 bytes and `status` the HTTP status as 2 bytes big-endian. The `szn`
+  command and the app refuse an answer without it, saying the program answering on the port is not this node's
+  daemon (the app then reads `api.json` again). So a program that listens on the port of a daemon that died gets
+  nothing it can use to reach a daemon, and cannot answer in its name.
+- Answers: 421 for a wrong Host, 401 without the token or with a proof that is malformed, does not match, is too old
+  or was used before, 429 when the daemon remembers too many proofs (above), 415 for a request that changes state
+  without `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405
+  for an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each
+  with `{"error": "<message>"}`. Every other answer is JSON too (`/api/image`, `/api/blobs` and `/api/play` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
@@ -872,8 +915,9 @@ Headers:
 
 The desktop app (`sazanami`):
 - A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
-  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`, with the CLI client's User-Agent (`szn-cli`). It
-  connects to the local node only, and it opens no browser.
+  `SZN_DATA_DIR`) and sends request proofs made with `api.token` (never the token), with the CLI client's User-Agent
+  (`szn-cli`), and takes only answers with the daemon's proof. It connects to the local node only, and it opens no
+  browser.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
@@ -1130,7 +1174,11 @@ import's `sharing` is not `null`, signing first shares `folder` with `--share` (
 adds and scans a folder that is not a library folder), signs without it with `--no-share`, asks `[y/N]` naming
 `folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
 default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
-takes `--json` to print the daemon's answers as they are.
+takes `--json` to print the daemon's answers as they are. Without it, text printed to a terminal (standard output or
+standard error, each on its own) has its control characters (C0, DEL, C1) and Unicode direction marks, embeddings,
+overrides and isolates (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) removed, since peers write most of
+it; tabs and line breaks become spaces, except in text shown on several lines on purpose (a log, a note's text, a
+profile's about), where they stay. Output to a pipe or a file is left as the daemon answered.
 
 ### Library browsing
 

@@ -30,7 +30,7 @@ Win {
         error = "";
         busy = false;
         pass.text = "";
-        if (rootFile.text === "") rootFile.text = Backend.defaultRootFile();
+        if (rootFile.text === "") rootFile.text = Backend.foundRootFile();
         show();
         raise();
         requestActivate();
@@ -52,7 +52,6 @@ Win {
             if (e !== "") { w.error = e; return; }
             pass.text = "";
             w.close();
-            App.say("Revoked " + w.label + ".");
             w.done();
         }
     }

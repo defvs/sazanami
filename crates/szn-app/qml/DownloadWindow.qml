@@ -55,6 +55,9 @@ Win {
         return ["log", "cue", "playlist", "cover", "scan", "booklet", "other"].filter((k) => s.includes(k));
     }
     readonly property var fixes: !multi && r ? r.corrections || [] : []
+    // The fields of metadata notes (Vorbis comment names), as the corrections table names them.
+    readonly property var fieldNames: ({ TITLE: "title", ARTIST: "artist", ALBUM: "album", ALBUMARTIST: "album artist",
+        DATE: "date", LABEL: "label", CATALOGNUMBER: "catalog number", GENRE: "genre", EVENT: "event" })
 
     function openFor(id, trackIds) {
         rid = id || "";
@@ -149,7 +152,6 @@ Win {
             if (--left > 0) return;
             w.busy = false;
             if (failed) { w.error = failed; return; }
-            App.say(w.multi ? "Downloading " + Fmt.plural(w.picked.length, "track", "tracks") + "." : "Downloading " + (w.r ? w.r.title : "") + ".");
             Nav.changed();
             w.close();
         };
@@ -306,7 +308,10 @@ Win {
             ]
             cell: function (x, key) {
                 if (!x) return "";
-                if (key === "field") return x.track ? w.trackNo(x.track) + " " + x.field : x.field;
+                if (key === "field") {
+                    const f = w.fieldNames[x.field] || x.field;
+                    return x.track ? "Track " + x.track.disc + "." + x.track.n + " " + f : f.charAt(0).toUpperCase() + f.slice(1);
+                }
                 if (key === "by") return x.by ? { text: Fmt.userName(x.by), target: x.by.key } : "";
                 const v = x[key];
                 return v === null || v === undefined ? "" : String(v);

@@ -84,6 +84,11 @@ pub mod qobject {
         #[cxx_name = "defaultRootFile"]
         fn default_root_file(self: &Backend) -> QString;
 
+        /// The root key file offered first for a revoke: the first default name that is a file ("" when none is).
+        #[qinvokable]
+        #[cxx_name = "foundRootFile"]
+        fn found_root_file(self: &Backend) -> QString;
+
         /// Whether a root key file has a passphrase.
         #[qinvokable]
         #[cxx_name = "rootFileLocked"]
@@ -256,6 +261,10 @@ impl qobject::Backend {
 
     fn default_root_file(&self) -> QString {
         QString::from(&setup::default_root_file().display().to_string())
+    }
+
+    fn found_root_file(&self) -> QString {
+        QString::from(&setup::found_root_file().map(|p| p.display().to_string()).unwrap_or_default())
     }
 
     fn root_file_locked(&self, file: &QString) -> bool {

@@ -22,9 +22,10 @@ pub mod qobject {
         type QList_i32 = cxx_qt_lib::QList<i32>;
     }
 
-    extern "C++Qt" {
+    // A plain C++ type here, not a `#[qobject]` one: each bridge that declares the base as a QObject defines the same
+    // casting symbols, and model.rs already does.
+    unsafe extern "C++" {
         include!(<QtCore/QAbstractListModel>);
-        #[qobject]
         type QAbstractListModel;
     }
 
@@ -399,7 +400,10 @@ fn rows_of(downloads: &Value, uploads: &Value) -> Vec<Row> {
     let list = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut out: Vec<Row> = Vec::new();
     let mut seen = HashSet::new();
-    let rows = list(downloads, "downloads").into_iter().map(download_row).chain(list(uploads, "uploads").into_iter().map(upload_row));
+    let rows = list(downloads, "downloads")
+        .into_iter()
+        .map(download_row)
+        .chain(list(uploads, "uploads").into_iter().map(upload_row));
     for r in rows {
         if seen.insert(r.key.clone()) {
             out.push(r);
@@ -613,7 +617,10 @@ mod tests {
         assert_eq!(all[2].value["eta"], Value::Null);
         assert_eq!(all[1].value["frac"], json!(1.0));
         let up = &all[4].value;
-        assert_eq!((up["dir"].as_str(), up["name"].as_str(), up["peers"].as_u64()), (Some("up"), Some("Delta"), Some(1)));
+        assert_eq!(
+            (up["dir"].as_str(), up["name"].as_str(), up["peers"].as_u64()),
+            (Some("up"), Some("Delta"), Some(1))
+        );
         assert_eq!(up["frac"], Value::Null);
     }
 

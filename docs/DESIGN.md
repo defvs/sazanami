@@ -352,6 +352,20 @@ Default order, with the reasons shown to the user:
   `preload` decodes the next track right after the current one, so it starts without a gap; when it starts by
   itself `ended` fires and opening it changes nothing. At the end of the last track the player stops at 0 with the
   track kept (`play` plays it again); `stop` forgets the track. The volume slider's gain is its cube.
+- The Downloads tab is one table of downloads and uploads, a Rust list model keyed `d:<job>` and `u:<upload>` that
+  updates rows in place every second; the filter by state, its counts and the sort are done in the app. Resume is
+  offered for a paused download only, Pause for a running one, and Cancel asks first. An upload row has no progress
+  bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
+  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces.
+- The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
+  example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
+  a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
+  extras or cover. The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
+  /api/files/fetch`) when the node does not hold it.
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
+  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
+  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
+  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security

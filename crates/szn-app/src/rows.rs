@@ -18,9 +18,10 @@ pub mod qobject {
         type QList_i32 = cxx_qt_lib::QList<i32>;
     }
 
-    extern "C++Qt" {
+    // A plain C++ type here, not a `#[qobject]` one: each bridge that declares the base as a QObject defines the same
+    // casting symbols, and model.rs already does.
+    unsafe extern "C++" {
         include!(<QtCore/QAbstractListModel>);
-        #[qobject]
         type QAbstractListModel;
     }
 

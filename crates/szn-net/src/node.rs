@@ -2198,16 +2198,18 @@ impl Node {
     /// [`DownloadState::Paused`] (not resumed when the node starts). Waiters of the download get `Paused`. Pausing a
     /// paused download does nothing; one that already ended is refused.
     pub async fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
-        let (cancel, handle, done) = {
-            let mut map = self.inner.downloads.lock().unwrap();
-            let Some(r) = map.get_mut(&id) else {
-                drop(map);
-                return match self.state_of(id).await? {
-                    DownloadState::Paused => Ok(()),
-                    s => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
-                };
+        let running = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .map(|r| (r.cancel.clone(), r.handle.take(), r.done.clone()));
+        let Some((cancel, handle, done)) = running else {
+            return match self.state_of(id).await? {
+                DownloadState::Paused => Ok(()),
+                s => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
             };
-            (r.cancel.clone(), r.handle.take(), r.done.clone())
         };
         let _ = cancel.send(Stop::Pause);
         if let Some(h) = handle {

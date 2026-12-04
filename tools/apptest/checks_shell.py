@@ -1,6 +1,6 @@
-"""Checks of the shell: connecting (no node, a node that is not running), the tabs, menus, status line,
-keys and colours, File → Import… and a dropped folder, and closing the window with and without "Keep sharing when the
-window is closed"."""
+"""Checks of the shell: connecting (no node, a node that is not running), the tabs, menus (File → Sync Now included),
+status line, keys and colours, File → Import… and a dropped folder, and closing the window with and without "Keep
+sharing when the window is closed"."""
 
 import json
 import shutil
@@ -99,6 +99,14 @@ def check_shell(t):
     t.shoot("menu-view", prepare=lambda a: (a.click("menu-view"), a.wait("menu", "return !!d.find('menu-dark');")))
     t.shoot("menu-file", views=[("light", (1440, 900)), ("dark", (800, 600))],
             prepare=lambda a: (a.click("menu-file"), a.wait("menu", "return !!d.find('menu-quit');")))
+    # File → Sync Now: a sync round, its result on the status line.
+    app.js("App.say(''); return true;")
+    menu(app, "file", "menu-sync")
+    app.wait("the sync", "return !d.find('shell').syncing && /^(Synced with \\d+ peers?, |No peers to sync with$)/"
+             ".test(App.message);", 120)
+    synced = app.js("return App.message;")
+    app.click("status-message")
+    app.wait("cleared", "return App.message === '';", 5)
     # The status line's message: news in the text colour, an error in the error colour; a click clears it.
     for fn, colour in [("say", "windowText"), ("fail", "bad")]:
         app.js(f"App.{fn}({js_str('<b>' + fn + '</b> from the app test')}); return true;")
@@ -106,7 +114,7 @@ def check_shell(t):
         app.click("status-message")
         app.wait("cleared", "return App.message === '';", 5)
     return (f"tabs {seen} by click and from View, the player and status line on each ({peers}); View → Filters; "
-            "the status message for news and errors")
+            f"File → Sync Now ({synced!r}); the status message for news and errors")
 
 
 def check_theme(t):

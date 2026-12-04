@@ -23,6 +23,27 @@ Item {
     property alias addIdentity: addIdentityWin
     property alias releaseMenu: releaseMenu
     property alias trackMenu: trackMenu
+    // A feed sync asked from the menu is running (the node also syncs on its own, every few minutes and after a
+    // follow).
+    property bool syncing: false
+
+    // Syncs the followed feeds with the connected peers now; the status line shows what came of it.
+    function syncNow() {
+        if (syncing || !App.connected) return;
+        syncing = true;
+        App.send("/api/sync", {}, (v) => {
+            syncing = false;
+            const peers = (v && v.peers) ? v.peers.length : 0;
+            const stored = (v && v.stored) || 0;
+            if (peers === 0) {
+                App.say("No peers to sync with");
+                return;
+            }
+            App.say("Synced with " + Fmt.count(peers) + (peers === 1 ? " peer, " : " peers, ")
+                    + (stored ? Fmt.count(stored) + (stored === 1 ? " new entry" : " new entries") : "nothing new"));
+            if (stored) Nav.changed();
+        }, (m) => { syncing = false; App.fail(m); });
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -58,6 +79,13 @@ Item {
             Menu {
                 title: "&File"
                 MItem { objectName: "menu-import"; text: "&Import…"; shortcutText: "Ctrl+O"; onTriggered: Nav.importRequested() }
+                MItem {
+                    objectName: "menu-sync"
+                    text: "&Sync Now"
+                    shortcutText: "F5"
+                    enabled: App.connected && !shell.syncing
+                    onTriggered: shell.syncNow()
+                }
                 // macOS: links the app's szn onto the PATH (the menu bar is the system's there).
                 MItem {
                     objectName: "menu-install-tool"
@@ -179,6 +207,7 @@ Item {
         onActivatedAmbiguously: activated()
     }
     Shortcut { sequence: "Ctrl+O"; onActivated: Nav.importRequested() }
+    Shortcut { sequence: "F5"; onActivated: shell.syncNow() }
     Shortcut { sequences: [StandardKey.Quit, "Ctrl+Q"]; onActivated: shell.quit(); onActivatedAmbiguously: activated() }
     Shortcut { sequence: "Ctrl+1"; onActivated: Nav.tab = 0 }
     Shortcut { sequence: "Ctrl+2"; onActivated: Nav.tab = 1 }

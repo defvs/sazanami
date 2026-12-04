@@ -27,6 +27,8 @@ QtObject {
     property string error: ""
     // Waiting for the node to start fetching the track.
     property bool fetching: false
+    // The next track given to the engine to follow this one without a gap.
+    property string preloaded: ""
     property real volume: store.volume
     onVolumeChanged: { store.volume = volume; if (audio) audio.volume = volume; }
 
@@ -58,6 +60,7 @@ QtObject {
         const t = current;
         if (!t || !audio) return;
         error = "";
+        if (preloaded) { audio.preload(""); preloaded = ""; }
         if (t.held) {
             fetching = false;
             audio.open(t.pcm_id);
@@ -98,19 +101,29 @@ QtObject {
         index = -1;
         queue = [];
         fetching = false;
+        preloaded = "";
     }
 
     property Connections engine: Connections {
         target: p.audio
         ignoreUnknownSignals: true
         function onEnded() {
-            if (p.index + 1 < p.queue.length) p.next();
-            else p.audio.stop();
+            if (p.index + 1 >= p.queue.length) { p.audio.stop(); return; }
+            p.index++;
+            // A preloaded track: the engine went on into it.
+            const going = p.audio.state === "playing" || p.audio.state === "buffering";
+            if (going && p.preloaded === p.queue[p.index].pcm_id) { p.preloaded = ""; return; }
+            p.start();
         }
         function onFailed(message) { p.error = message; }
         function onStateChanged() {
-            // The next track is made ready while this one plays.
-            if (p.audio.state === "playing" && p.index + 1 < p.queue.length && p.queue[p.index + 1].held) p.audio.preload(p.queue[p.index + 1].pcm_id);
+            // The next track, when held here, is made ready while this one plays.
+            if (p.audio.state !== "playing" || p.index + 1 >= p.queue.length) return;
+            const n = p.queue[p.index + 1];
+            if (n.held && p.preloaded !== n.pcm_id) {
+                p.preloaded = n.pcm_id;
+                p.audio.preload(n.pcm_id);
+            }
         }
     }
     Component.onCompleted: if (audio) audio.volume = volume

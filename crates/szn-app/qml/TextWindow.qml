@@ -4,7 +4,8 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // A log, cue or playlist of a release, as text (`GET /api/text`). A file the node does not hold is fetched from peers
-// first (`POST /api/files/fetch`).
+// first (`POST /api/files/fetch`). For an import (`import:<id>`), the text the node read from the file
+// (`texts` of `GET /api/import/{id}`).
 Win {
     id: w
     objectName: "text-window"
@@ -33,7 +34,15 @@ Win {
         view.text = "";
         loading = true;
         const n = ++ask;
-        App.fetch("/api/release/" + encodeURIComponent(id), (v) => {
+        if (id.startsWith("import:")) App.fetch("/api/import/" + encodeURIComponent(id.slice(7)), (v) => {
+            if (n !== w.ask) return;
+            w.r = v.release || null;
+            const lines = (v.texts || {})[p];
+            if (!Array.isArray(lines)) { w.fail("No such file in this import."); return; }
+            w.loading = false;
+            w.view.text = lines.join("\n");
+        }, (m) => { if (n === w.ask) w.fail(m); });
+        else App.fetch("/api/release/" + encodeURIComponent(id), (v) => {
             if (n !== w.ask) return;
             w.r = v;
             const f = (v.files || []).find((x) => x.path === p);

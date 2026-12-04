@@ -115,7 +115,8 @@ Win {
     // The release fields and their names; the store for a digital release only.
     readonly property var fieldKeys: [["title", "Title"], ["artist", "Artist"], ["date", "Date"], ["label", "Label"],
         ["catalog", "Catalog number"], ["event", "Event"], ["folder", "Folder"]].concat(w.digital ? [["store", "Store"]] : [])
-    readonly property bool canDiscard: w.ready && !w.editing && !!w.v.sharing && w.v.sharing.library === false
+    // `w.v` is read again here: `ready` may not have followed it yet when the window is reset.
+    readonly property bool canDiscard: w.ready && !!w.v && !w.editing && !!w.v.sharing && w.v.sharing.library === false
     readonly property bool canSign: w.ready && !w.signing && !w.blocked && (!w.editing || w.dirty)
     readonly property bool dirty: {
         void w.trev;
@@ -123,6 +124,19 @@ Win {
         return JSON.stringify(w.state()) !== JSON.stringify(w.snap);
     }
     readonly property var choices: App.identities.map((i) => [i.key, i.name || Fmt.groups(i.fp)])
+    // The findings shown before their box scrolls: five; in a short window three at most, fewer when the Release tab
+    // would not have room for its fields and a two-line comment.
+    readonly property int findRows: {
+        if (w.height >= 700) return 5;
+        const first = inputs.count > 0 ? inputs.itemAt(0) : null;
+        const release = w.fieldKeys.length * ((first ? first.implicitHeight : 25) + fieldGrid.rowSpacing) + 44 + 20;
+        const gap = content.spacing;
+        const shown = (x) => x.visible ? x.height + gap : 0;
+        // The margins, the header, the tab bar and the Release tab, what shows below it and the box's own margins.
+        const rest = 24 + head.height + 3 * gap + tabBar.height + release + shown(failureText) + shown(shareBox)
+            + shown(errorText) + signRow.height + 8;
+        return Math.max(1, Math.min(3, Math.floor((w.height - rest) / (Theme.rowH + 2))));
+    }
 
     function baseName(p) {
         const parts = String(p || "").split(/[\\/]+/).filter((x) => x);
@@ -435,11 +449,19 @@ Win {
                 if (!ok) { stop(""); return; }
                 w.postTags(null, (ok2) => {
                     if (!ok2) { stop(w.tagError); return; }
-                    const signNow = () => App.send(w.path("/sign"), body, () => {
+                    // The files whose fixes signing writes; one found then to take no tags is left as it is.
+                    const planned = !w.writeFixes ? [] : (w.tv.files || []).filter((f) => f.path && f.edited && f.writable)
+                        .map((f) => f.path);
+                    const signNow = () => App.send(w.path("/sign"), body, (a) => {
                         done();
                         if (g !== w.gen) return;
                         w.signing = false;
-                        App.say((editing ? "Signed a replacement record for " : "Signed ") + title() + ".");
+                        const kept = planned.filter((p) => !(a.rewritten || []).includes(p));
+                        const m = (editing ? "Signed a replacement record for " : "Signed ") + title() + "."
+                            + (kept.length === 1 ? " " + w.baseName(kept[0]) + " keeps its old tags."
+                            : kept.length ? " " + kept.length + " files keep their old tags." : "");
+                        if (kept.length && App.fail) App.fail(m);
+                        else App.say(m);
                         Nav.changed();
                         w.close();
                     }, (m) => stop(m));
@@ -470,6 +492,7 @@ Win {
 
         // The release.
         RowLayout {
+            id: head
             Layout.fillWidth: true
             spacing: 12
             CoverImg {
@@ -525,6 +548,7 @@ Win {
         }
 
         PText {
+            id: failureText
             objectName: "review-failure"
             Layout.fillWidth: true
             visible: w.failure !== ""
@@ -538,8 +562,7 @@ Win {
             objectName: "review-findings"
             Layout.fillWidth: true
             visible: w.ready && w.findings.length > 0
-            // Up to five rows (three in a short window), then it scrolls.
-            implicitHeight: Math.min(findCol.implicitHeight + 8, (w.height < 700 ? 3 : 5) * (Theme.rowH + 2) + 8)
+            implicitHeight: Math.min(findCol.implicitHeight + 8, w.findRows * (Theme.rowH + 2) + 8)
             color: Theme.base
             border.color: Theme.frame
             ScrollView {
@@ -924,7 +947,7 @@ Win {
             id: shareBox
             objectName: "review-share"
             Layout.fillWidth: true
-            visible: w.ready && !!w.v.sharing && !w.v.edit
+            visible: w.ready && !!w.v && !!w.v.sharing && !w.v.edit
             enabled: !w.signing
             text: {
                 const s = w.v ? w.v.sharing : null;
@@ -936,6 +959,7 @@ Win {
             }
         }
         PText {
+            id: errorText
             objectName: "review-error"
             Layout.fillWidth: true
             visible: w.actError !== ""
@@ -944,6 +968,7 @@ Win {
             wrapMode: Text.Wrap
         }
         RowLayout {
+            id: signRow
             Layout.fillWidth: true
             spacing: 6
             T { text: "Sign as" }

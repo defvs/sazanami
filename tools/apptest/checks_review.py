@@ -5,6 +5,7 @@ window shows is compared with what bob's node answers (`/api/import/{id}`, its t
 files on disk are read back. Runs after the other modules: it signs releases and shares a folder."""
 
 import hashlib
+import math
 import shutil
 import subprocess
 import zipfile
@@ -15,7 +16,7 @@ from driver import Fail, need
 from helpers import js_str
 
 ORDER = 90
-STEPS = ["review_rip", "review_tags", "review_blocked", "review_zip", "review_sign", "review_edit"]
+STEPS = ["review_rip", "review_tags", "review_blocked", "review_zip", "review_sign", "review_edit", "review_kept"]
 
 # What the steps hand on: the rip's import, its signed record, …
 S = {}
@@ -85,6 +86,36 @@ def tag(f, name):
 
 def sha(f):
     return hashlib.sha256(Path(f).read_bytes()).hexdigest()
+
+
+def safe(n):
+    """A syncsafe 32-bit size (7 bits a byte)."""
+    return bytes([(n >> 21) & 0x7F, (n >> 14) & 0x7F, (n >> 7) & 0x7F, n & 0x7F])
+
+
+def id3(frames):
+    """An ID3v2.4 tag of frames [(id, data, format flags)]."""
+    body = b"".join(fid.encode() + safe(len(data)) + bytes([0, flags]) + data for fid, data, flags in frames)
+    return b"ID3\x04\0\0" + safe(len(body)) + body
+
+
+def text_frame(fid, value):
+    """A text frame in UTF-8."""
+    return (fid, b"\x03" + value.encode(), 0)
+
+
+def wav(path, tag):
+    """Writes a second of a stereo sine as a 16-bit WAV file at 44.1 kHz with this ID3v2 tag (an `id3 ` chunk)."""
+    pcm = bytearray()
+    for i in range(44100):
+        v = int(math.sin(i * 330 * math.tau / 44100) * 12000).to_bytes(2, "little", signed=True)
+        pcm += v + v
+    fmt = (1).to_bytes(2, "little") + (2).to_bytes(2, "little") + (44100).to_bytes(4, "little") \
+        + (176400).to_bytes(4, "little") + (4).to_bytes(2, "little") + (16).to_bytes(2, "little")
+    body = b"WAVE"
+    for cid, data in ((b"fmt ", fmt), (b"data", bytes(pcm)), (b"id3 ", tag)):
+        body += cid + len(data).to_bytes(4, "little") + data + (b"\0" if len(data) % 2 else b"")
+    path.write_bytes(b"RIFF" + len(body).to_bytes(4, "little") + body)
 
 
 # ---- The window ----
@@ -215,6 +246,11 @@ def check_review_rip(t):
     need(app.js("return d.find('review-view').enabled;"), "View for the log")
     app.click("review-view")
     app.wait("the text window", "return d.shell().text.visible;", 10)
+    # The log as the node read it from the file.
+    app.wait("the log's text", "const v = d.find('text-view'); return !!v && v.text !== '';", 30)
+    need(app.js("return d.find('text-view').text;") == "\n".join(v["texts"][log]), "the log is not the node's text")
+    need(app.js("return d.find('text-path').text;") == log, "the text window's file")
+    need(not app.js("const e = d.find('text-error'); return !!e && e.visible;"), "an error in the text window")
     app.js("d.shell().text.close(); return true;")
     track = next(f["path"] for f in v["files"] if f.get("role") == "audio")
     select_file(app, "filesTable", track)
@@ -518,3 +554,43 @@ def check_review_edit(t):
     need(msg.startswith("Signed a replacement record for "), f"status {msg!r}")
     t.guard(app)
     return f"edit {iid}: filled in, Sign as locked; {new[:12]} supersedes {entry[:12]}; {msg}"
+
+
+def check_review_kept(t):
+    """A file found only on signing to take no tags (a WAV file given after the import an ID3v2 frame that would be
+    lost): the record is signed, the file is left as it is and the status line says so."""
+    app = t.app
+    d = work(t) / "Harbor Lights - Night Ferry"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    f = d / "01 - Night Ferry.wav"
+    base = [text_frame("TIT2", "Night Ferry"), text_frame("TPE1", "Harbor Lights"), text_frame("TALB", "Night Ferry")]
+    wav(f, id3(base))
+    iid = open_review(t, f"Nav.importPath({js_str(str(d))})")
+    reopen(app, iid, 2)
+    need(not t.api(f"/api/import/{iid}")["blocked"], "the import is blocked")
+    path = node_tags(t, iid, f.name)["path"]
+    need(node_tags(t, iid, path)["writable"], f"{path} not writable on import")
+    select_file(app, "tagsTable", path)
+    shown = tag_rows(app)
+    i = next(k for k, x in enumerate(shown) if x[0].upper() == "TITLE")
+    app.fill("review-tag-value", "Night Ferry (Live)", index=i)
+    settle(app)
+    need(value_of(node_tags(t, iid, path), "TITLE") == ["Night Ferry (Live)"], "TITLE on the node")
+    # Then an encrypted frame (no tag of the file's changes; written again, it would not be kept as it is).
+    wav(f, id3(base + [("PRIV", b"\x81" + safe(6) + b"enc\0\x01\x02", 0x05)]))
+    before = sha(f)
+    app.click("review-share")
+    need(not app.js("return d.find('review-share').checked;"), "share box off")
+    app.click("review-sign")
+    app.wait("signed and closed", "return !d.shell().review.visible;", 120)
+    v = t.api(f"/api/import/{iid}")
+    need(v["state"] == "signed", f"state {v['state']}")
+    need(sha(f) == before, f"{f.name} changed")
+    msg = app.js("return App.message;")
+    need(msg == f"Signed Night Ferry. {f.name} keeps its old tags.", f"status {msg!r}")
+    rec = t.api(f"/api/show/{v['entry']}")["records"][v["entry"]]
+    titles = [x.get("title") for x in rec["discs"][0]["tracks"]]
+    need(titles == ["Night Ferry (Live)"], f"record titles {titles}")
+    t.guard(app)
+    return f"review {iid}: {f.name} refused its tags on signing; {msg}"

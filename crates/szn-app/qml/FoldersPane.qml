@@ -21,7 +21,7 @@ ColumnLayout {
         App.fetch("/api/library", (v) => {
             rows.setJson(JSON.stringify(v.folders || []));
             fp.sync();
-        }, (m) => App.say(m));
+        }, (m) => App.fail ? App.fail(m) : App.say(m));
     }
     function sync() {
         const i = selKey ? rows.indexOf(selKey) : -1;
@@ -33,7 +33,7 @@ ColumnLayout {
         if (!f) return;
         // The download folder's sharing is a setting of its own (the node sets the folder from it at each start).
         if (isDownloads(f)) { settings.set("download_dir_shared", on); Qt.callLater(load); return; }
-        App.send("/api/library/add", { path: f.path, shared: on, scan: false }, () => fp.load(), (m) => { App.say(m); fp.load(); });
+        App.send("/api/library/add", { path: f.path, shared: on, scan: false }, () => fp.load(), (m) => { App.fail ? App.fail(m) : App.say(m); fp.load(); });
     }
     function add() {
         prompt.ask({ heading: "Add a library folder", hint: "/path/to/music", checkText: "Share it", okText: "Add", folder: true,
@@ -41,13 +41,13 @@ ColumnLayout {
                 (v) => { fp.prompt.close(); fp.selKey = String(v.path || path); fp.load(); }, (m) => fp.prompt.fail(m)) });
     }
     function rescan() {
-        if (sel) App.send("/api/library/scan", { path: sel.path }, () => fp.load(), (m) => App.say(m));
+        if (sel) App.send("/api/library/scan", { path: sel.path }, () => fp.load(), (m) => App.fail ? App.fail(m) : App.say(m));
     }
     function remove() {
         const p = sel ? sel.path : "";
         if (!p) return;
         Nav.ask("Remove " + p + " from the library?", "Remove",
-            () => App.send("/api/library/remove", { path: p }, () => { fp.selKey = ""; fp.load(); Nav.changed(); }, (m) => App.say(m)));
+            () => App.send("/api/library/remove", { path: p }, () => { fp.selKey = ""; fp.load(); Nav.changed(); }, (m) => App.fail ? App.fail(m) : App.say(m)));
     }
 
     RowsModel { id: rows; key: "path" }

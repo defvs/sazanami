@@ -35,7 +35,7 @@ ColumnLayout {
             followed.sync();
             trusted.sync();
             blocked.sync();
-        }, (m) => App.say(m));
+        }, (m) => App.fail ? App.fail(m) : App.say(m));
     }
     function changed() {
         load();
@@ -80,18 +80,18 @@ ColumnLayout {
         if (i < 0 || j < 0 || j >= keys.length) return;
         keys.splice(i, 1);
         keys.splice(j, 0, u.key);
-        App.send("/api/follows/order", { keys: keys }, () => fp.changed(), (m) => App.say(m));
+        App.send("/api/follows/order", { keys: keys }, () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m));
     }
-    function setLimit(u, l) { App.send("/api/limit", { key: u.key, limit: l }, () => fp.changed(), (m) => App.say(m)); }
+    function setLimit(u, l) { App.send("/api/limit", { key: u.key, limit: l }, () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)); }
     function unfollow(u) {
-        Nav.ask("Unfollow " + nameOf(u) + "?", "Unfollow", () => App.send("/api/unfollow", { key: u.key }, () => fp.changed(), (m) => App.say(m)));
+        Nav.ask("Unfollow " + nameOf(u) + "?", "Unfollow", () => App.send("/api/unfollow", { key: u.key }, () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)));
     }
-    function follow(u) { App.send("/api/follow", { key: u.key }, () => fp.changed(), (m) => App.say(m)); }
-    function untrust(u) { App.send("/api/untrust", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.say(m)); }
+    function follow(u) { App.send("/api/follow", { key: u.key }, () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)); }
+    function untrust(u) { App.send("/api/untrust", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)); }
     function block(u) {
-        Nav.ask("Block " + nameOf(u) + "?", "Block", () => App.send("/api/block", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.say(m)));
+        Nav.ask("Block " + nameOf(u) + "?", "Block", () => App.send("/api/block", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)));
     }
-    function unblock(u) { App.send("/api/unblock", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.say(m)); }
+    function unblock(u) { App.send("/api/unblock", App.withAs({ key: u.key }), () => fp.changed(), (m) => App.fail ? App.fail(m) : App.say(m)); }
 
     onVisibleChanged: if (visible) load()
     Connections {

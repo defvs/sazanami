@@ -25,12 +25,12 @@ Item {
     readonly property bool loaded: !!conf && !!conf.settings
     function value(key) { return loaded ? conf.settings[key] : undefined; }
     function pending(key) { return loaded && (conf.pending || []).indexOf(key) >= 0; }
-    function load() { App.fetch("/api/settings", (v) => st.conf = v, (m) => App.say(m)); }
+    function load() { App.fetch("/api/settings", (v) => st.conf = v, (m) => App.fail ? App.fail(m) : App.say(m)); }
     // `fail(message)`, when given, takes a refusal instead of the status line.
     function set(key, v, fail) {
         const b = {};
         b[key] = v;
-        App.send("/api/settings", b, (a) => st.conf = a, (m) => { if (fail) fail(m); else App.say(m); st.load(); });
+        App.send("/api/settings", b, (a) => st.conf = a, (m) => { if (fail) fail(m); else App.fail ? App.fail(m) : App.say(m); st.load(); });
     }
 
     // Shows a section: "folders", "follow", "identity" or "node".

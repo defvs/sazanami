@@ -150,6 +150,7 @@ class T:
                 app.theme(theme == "dark")
                 app.size(w, h)
                 app.js(f"Nav.filtersShown = {json.dumps(bool(was[2] and (filters or w >= 1000)))}; return true;")
+                app.cmd({"cmd": "park"})
                 app.idle()
                 if prepare:
                     app.js("d.closePopups(); return true;")

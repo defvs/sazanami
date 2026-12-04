@@ -8,8 +8,8 @@ from driver import Fail, need
 from helpers import js_str
 
 ORDER = 30
-STEPS = ["library_start", "search", "chips", "filters", "marks", "sorts", "release_page", "history", "artist_page",
-         "user_page", "context_menus", "tracks_chip", "notes", "people", "hostile"]
+STEPS = ["library_start", "search", "chips", "filters", "marks", "sorts", "release_page", "table_edges", "history",
+         "artist_page", "user_page", "context_menus", "tracks_chip", "notes", "people", "hostile"]
 
 
 def browse(t, **params):
@@ -336,6 +336,34 @@ def check_release_page(t):
         need(ids == [x["id"] for x in page.get(key) or []][:len(ids)], f"{sec}: {ids}")
     app.click("release-tab-tracks")
     return "; ".join(out)
+
+
+def check_table_edges(t):
+    """A table that fits its rows takes clicks down to the last row's lower edge: no idle scroll bar over it."""
+    app = t.app
+    home(app)
+    rel = net_release(t)
+    app.open("release", rel["id"], "const p = d.find('release-page'); const t = d.find('release-tracks'); "
+                                   "return !!p && !!p.r && !!t && t.count > 0;")
+    app.idle()
+    last = ("const t = d.find('release-tracks'); "
+            "const r = d.all(t).find((x) => x.objectName === 'row' && x.index === t.count - 1 && d.shown(x));")
+    bars = app.js("const t = d.find('release-tracks'); return d.all(t).filter((x) => x.orientation !== undefined "
+                  "&& x.policy !== undefined && d.shown(x)).length;")
+    need(bars == 0, f"{bars} scroll bar(s) shown over a table that scrolls nowhere")
+    n = app.js("return d.find('release-tracks').count;")
+    # Two pixels above the last row's lower edge: on its title, then on its tick box.
+    app.js(last + " const c = d.within(r, 'cell-title'); return d.clickAt(c, 0.5, (c.height - 2) / c.height);")
+    app.wait("the last row picked", "const t = d.find('release-tracks'); return t.current === t.count - 1;", 5)
+    # The tick box is taller than its row: the point is the row's, in the box's coordinates.
+    tick = (last + " const c = d.within(r, 'row-check'); "
+            "return d.clickAt(c, 0.5, c.mapFromItem(r, 0, r.height - 2).y / c.height);")
+    app.js(tick)
+    app.wait("the last row ticked", "return d.find('release-tracks').checkedCount === 1;", 5)
+    app.js(tick)
+    app.wait("the last row unticked", "return d.find('release-tracks').checkedCount === 0;", 5)
+    home(app)
+    return f"{rel['title']}: no scroll bar shown; row {n} of {n} picked and ticked 2 px above its lower edge"
 
 
 def check_history(t):

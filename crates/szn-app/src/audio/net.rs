@@ -71,14 +71,6 @@ pub enum Fail {
     Refused(u16, String),
 }
 
-impl Fail {
-    pub fn message(&self) -> &str {
-        match self {
-            Fail::Unreachable(m) | Fail::Refused(_, m) => m,
-        }
-    }
-}
-
 /// Tracks' bytes and states, as `/api/play` gives them.
 pub trait Source: Send + Sync {
     fn state(&self, pcm_id: &str) -> Result<TrackState, Fail>;

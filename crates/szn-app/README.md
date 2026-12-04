@@ -1,7 +1,7 @@
 # sazanami: the desktop app
 
-A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.5 or later: the
-downloads carry Qt's own build; built from source on Linux, it uses the system's.
+A native app (Qt 6, QML) for the node `szn daemon` runs, on Linux, Windows and macOS. It needs Qt 6.8 or later (tested
+with 6.8.3 and 6.12): the downloads carry Qt's own build; built from source on Linux, it uses the system's.
 
 ## Run
 
@@ -98,7 +98,7 @@ Without `qt6-wayland` the app runs through XWayland, if the compositor has it (n
 
 ### Windows
 
-Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.5 or
+Rust for MSVC (`x86_64-pc-windows-msvc`, rustup's default), the Visual Studio 2022 C++ build tools, and Qt 6.8 or
 later for MSVC 2022 64-bit (Qt's online installer, or `aqt install-qt windows desktop 6.8.3 win64_msvc2022_64`),
 with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 `windeployqt --release --qmldir crates\szn-app\qml target\release\sazanami.exe` (the downloads are made this way, see
@@ -106,7 +106,7 @@ with Qt's `bin` folder on `PATH`. To run the app elsewhere, put Qt beside it:
 
 ### macOS
 
-The Xcode command line tools, Rust, and Qt 6.5 or later (`brew install qt`, or Qt's installer), with `qmake` on
+The Xcode command line tools, Rust, and Qt 6.8 or later (`brew install qt`, or Qt's installer), with `qmake` on
 `PATH`. `target/release/sazanami` runs as it is; the downloads put it and `szn` in an app bundle with Qt's
 frameworks (`macdeployqt`, see `.github/workflows/build.yml`).
 

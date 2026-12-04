@@ -354,11 +354,13 @@ Default order, with the reasons shown to the user:
   updates rows in place every second; the filter by state, its counts and the sort are done in the app. Resume is
   offered for a paused download only, Pause for a running one, and Cancel asks first. An upload row has no progress
   bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
-  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces.
+  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
+  below the release folder they all share; until the download is written, "Saved to" is that folder in the download
+  folder.
 - The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
   example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
   a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
-  extras or cover. The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
+  extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
   /api/files/fetch`) when the node does not hold it.
 - Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
   every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes

@@ -23,7 +23,7 @@ ColumnLayout {
         Layout.fillWidth: true
         Layout.maximumWidth: t.maxWidth
         hint: "Original layout"
-        font.family: text !== "" ? Theme.mono : Theme.font.family
+        font.family: Theme.mono
         onEditingFinished: t.edited()
     }
     T {
@@ -36,6 +36,7 @@ ColumnLayout {
         wrapMode: Text.Wrap
     }
     Flow {
+        visible: t.enabled
         Layout.fillWidth: true
         Layout.maximumWidth: t.maxWidth
         spacing: 8

@@ -33,6 +33,17 @@ Win {
     property string example: ""
     property string exampleError: ""
     property alias zip: zipBox.checked
+    // A ZIP keeps the original layout: the template is put aside while it is ticked.
+    property string keptTemplate: ""
+    onZipChanged: {
+        if (zip) {
+            keptTemplate = template.text;
+            template.text = "";
+        } else if (keptTemplate !== "") {
+            template.text = keptTemplate;
+            keptTemplate = "";
+        }
+    }
     property alias tracks: tracks
     property alias template: template
     property alias to: to
@@ -234,7 +245,7 @@ Win {
                 PButton { objectName: "download-choose"; text: "Choose…"; onClicked: folderDialog.open() }
             }
 
-            T { text: "Name template"; enabled: !w.zip; Layout.alignment: Qt.AlignTop; Layout.topMargin: 6 }
+            T { text: "Name template"; color: w.zip ? Theme.disabledText : Theme.windowText; Layout.alignment: Qt.AlignTop; Layout.topMargin: 6 }
             TemplateField {
                 id: template
                 maxWidth: Number.POSITIVE_INFINITY
@@ -252,7 +263,7 @@ Win {
                 font.family: w.exampleError !== "" ? Theme.font.family : Theme.mono
             }
 
-            T { text: "Extras"; enabled: !w.zip }
+            T { text: "Extras"; color: w.zip ? Theme.disabledText : Theme.windowText }
             Flow {
                 Layout.fillWidth: true
                 spacing: 10

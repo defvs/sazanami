@@ -102,6 +102,8 @@ Item {
         id: progressC
         Item {
             readonly property var v: c.value || ({})
+            // No bar for a row without a value (an upload has nothing to measure against).
+            visible: c.value !== null && typeof c.value === "object"
             Rectangle {
                 anchors.fill: parent
                 anchors.topMargin: 3

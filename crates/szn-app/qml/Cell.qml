@@ -109,21 +109,35 @@ Item {
                 color: Theme.base
                 border.color: Theme.frame
                 Rectangle {
+                    id: bar
                     x: 1
                     y: 1
                     height: parent.height - 2
                     width: Math.max(0, Math.min(1, Number(parent.parent.v.frac) || 0)) * (parent.width - 2)
                     color: parent.parent.v.color || Theme.barRun
                 }
+                // The text in the window's colour over the empty part, in white over the bar.
                 PText {
+                    id: label
                     objectName: "cell-progress"
                     anchors.centerIn: parent
                     text: parent.parent.v.text || ""
-                    color: "#ffffff"
-                    style: Text.Outline
-                    styleColor: "#30000000"
                     font.pixelSize: Theme.small
                     font.features: { "tnum": 1 }
+                }
+                Item {
+                    x: bar.x
+                    y: bar.y
+                    width: bar.width
+                    height: bar.height
+                    clip: true
+                    PText {
+                        x: label.x - parent.x
+                        y: label.y - parent.y
+                        text: label.text
+                        color: "#ffffff"
+                        font: label.font
+                    }
                 }
             }
         }

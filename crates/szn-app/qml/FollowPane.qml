@@ -103,6 +103,14 @@ ColumnLayout {
         function onChanged() { if (fp.visible) fp.load(); }
     }
 
+    Timer {
+        // The names and feeds of keys just followed come with the node's next fetch: read again while shown.
+        interval: 5000
+        repeat: true
+        running: fp.visible && App.connected
+        onTriggered: fp.load()
+    }
+
     RowsModel { id: followedRows; key: "key" }
     RowsModel { id: trustedRows; key: "key" }
     RowsModel { id: blockedRows; key: "key" }
@@ -143,10 +151,10 @@ ColumnLayout {
                 objectName: "followed-table"
                 list: followedRows
                 columns: [
-                    { key: "priority", title: "#", kind: "num", w: 34, sortable: true },
+                    { key: "priority", title: "#", kind: "num", align: "right", w: 34, sortable: true },
                     { key: "who", kind: "avatar", w: 30 },
                     { key: "name", title: "Name", kind: "link", w: 220, stretch: true, min: 140, sortable: true },
-                    { key: "records", title: "Records", kind: "num", w: 70, sortable: true, desc: true },
+                    { key: "records", title: "Records", kind: "num", align: "right", w: 70, sortable: true, desc: true },
                     { key: "feed", title: "Feed", kind: "state", w: 380 },
                     { key: "limit", title: "Limit", w: 70 }
                 ]

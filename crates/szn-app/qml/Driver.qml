@@ -56,8 +56,12 @@ Item {
         for (const w of windows()) if (root(w) === r) return w;
         return win;
     }
-    // The window keys go to.
-    function focusWin() { return windows().find((w) => w.active) || win; }
+    // The window keys go to: the last shown one with an item that has the focus. (A window of the app reads `active`
+    // whenever any of them is: windows with a parent window answer for it.)
+    function focusWin() {
+        const ws = windows().filter((w) => w.active && !!w.activeFocusItem && w.activeFocusItem.activeFocus);
+        return ws.length ? ws[ws.length - 1] : win;
+    }
     // Every item of every shown window (or below `from`), popups included.
     function all(from) {
         const out = [];

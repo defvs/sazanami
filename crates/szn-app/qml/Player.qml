@@ -79,7 +79,11 @@ QtObject {
         const ids = queue.slice(index).filter((x) => !x.held && x.release && t.release && x.release.id === t.release.id).map((x) => x.pcm_id);
         fetching = true;
         const at = index;
-        App.send("/api/preview", { pcm_ids: ids, record: t.release ? (t.release.record || t.release.id) : "", replace: true }, () => {
+        // The record (or version) its release shows; without one the node picks a record holding the track.
+        const body = { pcm_ids: ids, replace: true };
+        const rec = t.release ? String(t.release.record || t.release.id || "") : "";
+        if (rec !== "" && !rec.startsWith("local-")) body.record = rec;
+        App.send("/api/preview", body, () => {
             if (p.index !== at) return;
             p.fetching = false;
             p.audio.open(t.pcm_id);

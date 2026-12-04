@@ -544,6 +544,11 @@ fn release_artist_and_key_pages() {
     );
     assert_eq!(p["versions"].as_array().unwrap().len(), 1);
     assert_eq!(p["versions"][0]["current"], true);
+    // A version row carries its record's signing time and log facts, as the page does.
+    assert_eq!(
+        (p["versions"][0]["signed_ms"].clone(), p["versions"][0]["log"].clone()),
+        (p["signed_ms"].clone(), p["log"].clone())
+    );
     assert_eq!(titles(&p["also_on"]), ["Various Hits"]);
     assert_eq!(p["more_by"], json!([]));
     assert!(p["signed_ms"].as_u64().unwrap() > T0);

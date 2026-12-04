@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import net.sazanami.app
 
 // A text box of several lines (plain text).
 TextArea {
@@ -11,7 +12,7 @@ TextArea {
     color: Theme.text
     selectionColor: Theme.selection
     selectedTextColor: Theme.text
-    font.pixelSize: Theme.base
+    font.pixelSize: Theme.px
     selectByMouse: true
     focusPolicy: Qt.StrongFocus
     PText {

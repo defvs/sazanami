@@ -27,6 +27,7 @@ pub mod qobject {
         #[qproperty(i32, pw)]
         #[qproperty(i32, ph)]
         #[qproperty(bool, fill)]
+        #[qproperty(bool, round)]
         #[qproperty(QString, status)]
         type Picture = super::PictureRust;
 
@@ -79,19 +80,22 @@ pub struct PictureRust {
     pw: i32,
     ph: i32,
     fill: bool,
+    /// Cut to a circle (avatars).
+    round: bool,
     status: QString,
     image: Option<QImage>,
     /// Which request the image answers; later answers to older requests are dropped.
     asked: u64,
 }
 
-/// What a picture is asked for: a blob at a size in device pixels, filled (cropped) or fitted.
+/// What a picture is asked for: a blob at a size in device pixels, filled (cropped) or fitted, square or round.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Want {
     blob: String,
     w: u32,
     h: u32,
     fill: bool,
+    round: bool,
 }
 
 impl qobject::Picture {
@@ -105,6 +109,7 @@ impl qobject::Picture {
         let blob = self.blob().to_string();
         let (w, h) = ((*self.pw()).max(0) as u32, (*self.ph()).max(0) as u32);
         let fill = *self.fill();
+        let round = *self.round();
         let seq = {
             let mut r = self.as_mut().rust_mut();
             r.asked += 1;
@@ -117,7 +122,7 @@ impl qobject::Picture {
             self.update();
             return;
         }
-        let want = Want { blob, w: w.min(4096), h: h.min(4096), fill };
+        let want = Want { blob, w: w.min(4096), h: h.min(4096), fill, round };
         if let Some(img) = cache().scaled(&want) {
             self.as_mut().rust_mut().image = Some(QImage::from((*img).clone()));
             self.as_mut().set_status(QString::from("ready"));
@@ -189,6 +194,7 @@ impl cxx_qt::Initialize for qobject::Picture {
         self.as_mut().on_pw_changed(|p| p.load()).release();
         self.as_mut().on_ph_changed(|p| p.load()).release();
         self.as_mut().on_fill_changed(|p| p.load()).release();
+        self.as_mut().on_round_changed(|p| p.load()).release();
     }
 }
 
@@ -295,7 +301,11 @@ impl Cache {
                 d
             }
         };
-        let img = Arc::new(scale(&decoded, want.w, want.h, want.fill));
+        let mut img = scale(&decoded, want.w, want.h, want.fill);
+        if want.round {
+            circle(&mut img);
+        }
+        let img = Arc::new(img);
         self.scaled.lock().unwrap_or_else(|e| e.into_inner()).put(want.clone(), img.clone());
         Ok(img)
     }
@@ -365,6 +375,18 @@ pub fn scale(img: &RgbaImage, w: u32, h: u32, fill: bool) -> RgbaImage {
         let k = (f64::from(w) / f64::from(iw)).min(f64::from(h) / f64::from(ih)).min(2.0);
         let (tw, th) = (((f64::from(iw) * k).round() as u32).max(1), ((f64::from(ih) * k).round() as u32).max(1));
         if (tw, th) == (iw, ih) { img.clone() } else { resize(img, tw, th) }
+    }
+}
+
+/// Makes what lies outside the largest centred circle transparent, with a soft edge one pixel wide.
+pub fn circle(img: &mut RgbaImage) {
+    let (w, h) = img.dimensions();
+    let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+    let r = cx.min(cy);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let d = ((f64::from(x) + 0.5 - cx).powi(2) + (f64::from(y) + 0.5 - cy).powi(2)).sqrt();
+        let k = (r - d + 0.5).clamp(0.0, 1.0);
+        p.0[3] = (f64::from(p.0[3]) * k).round() as u8;
     }
 }
 
@@ -447,5 +469,9 @@ mod tests {
         assert_eq!(scale(&img, 100, 100, true).dimensions(), (100, 100));
         assert_eq!(scale(&img, 100, 100, false).dimensions(), (100, 50));
         assert_eq!(scale(&img, 2000, 2000, false).dimensions(), (800, 400));
+        let mut round = RgbaImage::from_pixel(20, 20, image::Rgba([10, 20, 30, 255]));
+        circle(&mut round);
+        assert_eq!(round.get_pixel(0, 0).0[3], 0);
+        assert_eq!(round.get_pixel(10, 10).0[3], 255);
     }
 }

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import net.sazanami.app
 
 // A dialog: a title (plain text), optional fields, and buttons (put in `buttons`).
 Dialog {
@@ -19,9 +20,9 @@ Dialog {
     closePolicy: Popup.CloseOnEscape
     focus: true
     background: Rectangle {
-        color: Theme.surface
-        border.color: Theme.border
-        radius: 10
+        color: Theme.window
+        border.color: Theme.frame
+        radius: 2
     }
     header: PText {
         text: d.heading

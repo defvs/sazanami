@@ -8,8 +8,9 @@
 //! smaller ones, and with the image layout for one CD. The rebuilt ZIP has the original's member names (top folder
 //! and folder entries included); every file that is not audio has the original's bytes; every audio file decodes to
 //! its pcm_id and carries the original's tags. Output goes to SZN_REBUILD_OUT (default
-//! /workspace/sazanami/scratch/a1/rebuild) and is deleted after each release; SZN_REBUILD_ONLY limits the run to the
-//! ZIPs whose name contains it.
+//! /workspace/sazanami/scratch/a1/rebuild; give each concurrent run its own) and is deleted after each release; the
+//! track cache is a folder of this run's own in the system temp dir. SZN_REBUILD_ONLY limits the run to the ZIPs whose
+//! name contains it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -203,7 +204,8 @@ fn sample_rebuilds() {
     let out_root = PathBuf::from(
         std::env::var("SZN_REBUILD_OUT").unwrap_or_else(|_| "/workspace/sazanami/scratch/a1/rebuild".into()),
     );
-    let cache_root = PathBuf::from("/home/dev/.cache/sazanami/a1/rebuild-cache");
+    // One cache per run, on local disk, so that two runs at once do not wipe each other's pieces.
+    let cache_root = std::env::temp_dir().join(format!("szn-rebuild-cache-{}", std::process::id()));
     let mut zips: Vec<(PathBuf, bool)> = Vec::new();
     for (sub, cd) in [("cd", true), ("digital", false)] {
         for e in std::fs::read_dir(dir.join(sub)).into_iter().flatten() {

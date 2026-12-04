@@ -28,6 +28,10 @@ class App:
             "QT_FORCE_STDERR_LOGGING": "1",
             "XDG_CONFIG_HOME": str(config_dir),
             "LANG": "C.UTF-8",
+            # The player's null sink: tracks play at real time, to no device.
+            "SZN_AUDIO_OUTPUT": "none",
+            # The controls' hover on, as on a desktop (the offscreen platform's style hint can leave it off).
+            "QT_QUICK_CONTROLS_HOVER_ENABLED": "1",
         })
         e.pop("SZN_DATA_DIR", None)
         e.update(env or {})
@@ -41,9 +45,19 @@ class App:
         self.buf = b""
         self.seq = 0
         self.scale = scale
-        ready = self._line(30)
-        need(ready.get("ready"), f"app not ready: {ready}")
-        self.size(*size)
+        try:
+            ready = self._line(30)
+            need(ready.get("ready"), f"app not ready: {ready}")
+            self.size(*size)
+        except BaseException as e:
+            # A start that failed (QML that did not load, say) leaves no app behind.
+            self.p.kill()
+            self.p.wait()
+            self.log.close()
+            if isinstance(e, Fail):
+                tail = self.log_path.read_text(errors="replace").strip().splitlines()[-4:]
+                raise Fail(f"{e}; the app's log ends: {' | '.join(tail)}") from e
+            raise
 
     def _line(self, timeout):
         end = time.time() + timeout
@@ -97,10 +111,11 @@ class App:
         time.sleep(0.15)
         self.wait("idle", "return App.inflight === 0 && !d.all().some((it) => it.status === 'loading' && d.shown(it));", timeout)
 
-    def go(self, route, ready=None, timeout=30):
-        self.js(f"App.go({json.dumps(route)}); return true;")
+    def open(self, kind, id, ready=None, timeout=30):
+        """Opens a Library page (`release`, `artist`, `user`) as a click on it would."""
+        self.js(f"Nav.open({json.dumps(kind)}, {json.dumps(id)}); return true;")
         if ready:
-            self.wait(f"{route}: {ready}", ready, timeout)
+            self.wait(f"{kind} {id}: {ready}", ready, timeout)
         self.idle(timeout)
 
     def frame(self, timeout=5):
@@ -112,14 +127,23 @@ class App:
                 raise Fail("no frame rendered")
             time.sleep(0.005)
 
-    def click(self, name=None, text=None, index=0):
+    def _at(self, cmd, name, text, index, **extra):
         self.frame()
-        c = {"cmd": "click", "index": index}
+        c = {"cmd": cmd, "index": index, **extra}
         if name:
             c["name"] = name
         else:
             c["text"] = text
         return self.cmd(c)
+
+    def click(self, name=None, text=None, index=0, right=False):
+        return self._at("click", name, text, index, right=right)
+
+    def dclick(self, name=None, text=None, index=0):
+        return self._at("dclick", name, text, index)
+
+    def hover(self, name=None, text=None, index=0):
+        return self._at("hover", name, text, index)
 
     def has(self, name=None, text=None):
         if name:
@@ -132,7 +156,11 @@ class App:
     def fill(self, name, text, index=0):
         """Focuses a field, clears it and types into it."""
         self.cmd({"cmd": "focus", "name": name, "index": index})
-        self.js("const f = d.win.activeFocusItem; if (f && f.selectAll) { f.selectAll(); f.remove(0, f.length); } return true;")
+        # A window of its own takes the focus a moment after it is asked to: typing waits for it. (Every window of the
+        # app reads `active` while one of them is, so the window's own focus item tells.)
+        at = f"d.find({json.dumps(name)}, {index})"
+        self.wait(f"{name} focused", f"const f = {at}; return !!f && f.activeFocus && d.windowOf(f).activeFocusItem === f && d.focusWin() === d.windowOf(f);", 10)
+        self.js(f"const f = {at}; if (f.selectAll) {{ f.selectAll(); f.remove(0, f.length); }} return true;")
         self.type(text)
 
     def key(self, key, mods=0):
@@ -146,12 +174,17 @@ class App:
 
     def size(self, w, h):
         self.cmd({"cmd": "size", "w": w, "h": h})
+        self.at = (w, h)
 
     def theme(self, dark):
         self.js(f"Theme.store.theme = {json.dumps('dark' if dark else 'light')}; return true;")
 
-    def grab(self, path):
-        need(self.cmd({"cmd": "grab", "path": str(path)}), f"grab {path}")
+    def grab(self, path, window=""):
+        need(self.cmd({"cmd": "grab", "path": str(path), "window": window}), f"grab {path}")
+
+    def close_window(self):
+        """The main window's close button."""
+        return self.cmd({"cmd": "close"})
 
     def quit(self):
         try:

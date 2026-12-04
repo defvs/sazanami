@@ -9,8 +9,24 @@ namespace szn {
 // app's icon, from its resources) to small pictures.
 void setup();
 
-// Grabs the app's window (popups and dialogs included) and saves it as a PNG. False when there is no window or the
-// file could not be written.
-bool grabWindow(const QString& path);
+// Grabs one of the app's windows (popups included) and saves it as a PNG: the visible window whose objectName is
+// `name`, or the first visible one when `name` is empty. False when there is no such window or the file could not be
+// written.
+bool grabWindow(const QString& path, const QString& name);
+
+// Whether closing the last window ends the app.
+void quitOnLastWindow(bool on);
+
+// The local path of a file URL ("" for another kind of URL), and the file URL of a local path.
+QString localPath(const QString& url);
+QString fileUrl(const QString& path);
+
+// Shows a local folder in the file manager (a file's folder for a file); false when there is no such folder. Only
+// local folders: never a URL.
+bool openFolder(const QString& path);
+
+// Puts text on the clipboard (and the X11 selection), and reads the clipboard.
+void copyText(const QString& text);
+QString clipboardText();
 
 }

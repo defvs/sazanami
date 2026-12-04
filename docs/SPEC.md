@@ -622,7 +622,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
-| `write_tag_fixes` | on | write the tag fixes made in an import review into the files too, not only into the record's tags snapshot (§12) |
+| `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |
 | `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
 
 These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
@@ -843,13 +843,24 @@ The web page (`szn ui`):
 
 The desktop app (`sazanami`):
 - A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
-  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`. With a login link instead (any host), it gets the
-  link itself, without following redirects, and sends the `szn_session` cookie the answer sets; a 401 later means
-  the session is gone (the daemon restarted). Its User-Agent is `sazanami-app`.
+  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`, with the CLI client's User-Agent (`szn-cli`). It
+  connects to the local node only: no login link, and it opens no browser.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
+- "Keep sharing when the window is closed" (an app setting per data folder, kept in the app's settings file, off by
+  default): closing the window leaves the local daemon running and notes in the app's settings that it did; the
+  window hides to the tray icon (Open, Quit) where the desktop has one, else the app ends. The next start finds that
+  daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
+  stops the daemon the app started or left running, then ends the app; so does closing the window with the setting
+  off. A daemon started another way (a service, `szn daemon` in a terminal) is never stopped by the app.
+- The Library asks `/api/browse` with `kind=all&limit=24` for the start screen and a search, and with a chip for that
+  kind a page at a time (`offset`, `limit` 60; tracks 200) as the view scrolls. What is shown is refreshed in place,
+  matched by key (a release's `id`, a track's `pcm_id` with its release's `id`, a user's `key`, an artist's `name`),
+  every 30 s while shown and after the app changes something. Pages are opened by the `id` the node gave: a version
+  row's other record as `/api/release/{id}?record=<record>`, a version row without an `id` by its `version`. "Open
+  folder" hands a release's local path to the desktop's file manager; the app opens no URL.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
   init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
   `--root-key <file>`), then starts the daemon as above; "Add an identity" runs `szn --json … identity new|join` the
@@ -868,9 +879,10 @@ The desktop app (`sazanami`):
 | `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
 | `POST /api/sync` | `{}` | `sync` |
 | `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
-| `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
+| `GET /api/import`, `POST /api/import` | `{path, set, drop}`, `{record, path, set, drop}` | `import <path>`, `import --list` |
 | `GET /api/import/candidates` | | `import --candidates` |
 | `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>`, `import --as` |
+| `GET /api/import/{id}/tags`, `POST /api/import/{id}/tags` | `{files: [{path, tags: [{name, value}]}], all: {name, value}}` | (app) |
 | `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
 | `GET /api/search` | `?q=&limit=` | `search <text>` |
 | `GET /api/show/{id}` | | `show <id>` |
@@ -1046,9 +1058,33 @@ For the web page:
 - `POST /api/lookup` runs an orphan lookup (§8) of the tracks given by `pcm_id` and answers `{lookup, records}`:
   `lookup` as `whois` gives it, `records` the visible records holding any of the tracks, blocked authors left out,
   as `{entry, version, title, artist, author, thumb}`.
-- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`. `GET
-  /api/status` adds `download_name`, `download_extras` and `download_embed_cover`. Search hits add
+- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`; each
+  followed, trusted and blocked author also has `avatar` (its profile picture's blob, or `null`) and `records` (its
+  visible records), which the app's tables show. `GET /api/status` adds `download_name`, `download_extras` and
+  `download_embed_cover`. Search hits add
   `kind`, `date` and `thumb`; `show` adds `held` to each file (the node holds the blob) and `thumb` to each record.
+
+Imports and their review (§12):
+- `POST /api/import` takes `{path}`, a release folder or a ZIP (a ZIP of a CD rip folder too), or `{record}`, one of
+  the node's own release records: its folder or ZIP (`path` when given, else where the library holds most of its
+  tracks) is imported again and filled from the record (its fields, its tags, the files it left out dropped), with
+  `supersedes` naming it; `set` and `drop` apply after that. Signing it signs a record superseding the old one, as the
+  old one's author unless `as` says otherwise.
+- `GET /api/import/{id}` adds `edit` (an import of a record), `supersedes` (the entry it supersedes, or null) and
+  `edited_tags` (the audio files whose tags differ from the files' as imported).
+- `GET /api/import/{id}/tags` gives `{files: [{path, disc, n, format, tags: [{name, value}], pictures, writable, why,
+  edited, image, tracks}], write_tag_fixes}`, one element per audio file in the tags snapshot's order: an image file
+  once, with `image` true, `disc` and `n` null and every track cut from it in `tracks` (`[{disc, n}]`). `tags` are the
+  file's comments that have a `=`, named as §12 maps them and decoded as the importer decodes tags; `pictures` its
+  embedded pictures `{type, mime, width, height, blob}`; `writable` is false, with `why` saying why in a sentence, for
+  a file tags cannot be written into; `edited` says its tags differ from the file's as imported; `write_tag_fixes` is
+  the setting.
+- `POST /api/import/{id}/tags` takes `files`, the whole tag list wanted for each file given, and `all`, one tag set
+  on every audio file (alone where its name was, else last; an empty value takes the name out), applied after
+  `files`. All of it applies or, on an error, none; it is held in the import until signing, and answers as `GET`. It
+  is refused while the import runs, is being signed or is signed.
+- `POST /api/import/{id}/sign` adds `rewritten` to its answer: the release paths of the files whose tags it wrote
+  (none with `write_tag_fixes` off).
 
 `szn init`, `szn identity words` and the root-key parts of `szn identity new|join` and `szn device add|revoke` run in
 the CLI (the root key never reaches the daemon): it signs `device` and `revoke` entries and hands them over with
@@ -1153,7 +1189,7 @@ title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
 - `files`: `[{path, role, size, blob, held}]`, the original audio files (`role` `audio`; `held` when all their
   tracks are) and the record's other files, in name order;
 - `versions`: the album group's versions in ranking order, `[{record, version, title, artist, kind, date, signer,
-  class, current}]`;
+  class, current, signed_ms, log}]` (`signed_ms` and `log` of the record listed, as for the page);
 - `also_on`: release rows of the other releases holding one of its numbered tracks; `more_by`: up to 60 other
   releases of its first credited artist, newest first;
 - `notes`: as `show` gives them for every record of the group, each with `retractable` (its author is an identity
@@ -1217,7 +1253,60 @@ be decoded again.
   - shows every file of the release with its role;
   - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL
     highlighted;
-  - lets the user drop files or edit fields. The audio itself and the log bytes are never changed.
+  - lets the user drop files, edit fields and edit the tags of the audio files (Tag fixes, below). The log bytes
+    and the audio are never changed.
+- **Tag fixes** go into the record first; writing them into the files is a second step behind the setting
+  `write_tag_fixes` (§10, on by default).
+  - The record: the tags snapshot takes the new values of every name whose values changed (case aside). All values
+    of such a name are replaced together, at the place of its first comment, spelled as the user spelled it; a new
+    name goes last; every other comment keeps its bytes, comments without `=` included. New values are UTF-8. A name
+    is 1 or more printable ASCII characters (0x20 to 0x7D) without `=`; a value holds no NUL; a file's comments stay
+    under 8 MiB. The record's other fields follow: a release `title`, `artist`, `date` or `catalog` that was what
+    the first track's tags gave (`ALBUM`; `ALBUMARTIST`, else `ARTIST`; `DATE`; `CATALOGNUMBER`) takes what the new
+    tags give; a track file's `title` and `artist` take its new `TITLE` and `ARTIST` (tracks cut from an image keep
+    none, as at import); the personal-data findings of the edited files are made again. A store download
+    (`digital`) whose tags were edited is signed with `as_downloaded` false, whether or not the files are rewritten.
+    Downloads rebuild files with the snapshot's tags (§10), so they get the fixes in every case.
+  - The files, with `write_tag_fixes` on: signing first writes the fixes into the files. Only the changed names are
+    written: the pictures, the other tags, the FLAC vendor string and cue sheet, and the audio bytes stay as they
+    were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
+    skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
+    track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
+    the copies renamed over the originals; otherwise the copies are deleted and nothing is signed. A file whose tags
+    changed on disk since the import is refused (import it again); one that already carries the fixes (an earlier
+    signing that failed after writing) is only checked. The record's `orig` of a rewritten file is the new file's.
+    With the setting off the files are never touched.
+  - A ZIP release is rewritten the same way: a new ZIP beside it, the fixed members written anew and every other
+    member copied as it is (compressed bytes, name, time, comment), checked, then renamed over the old ZIP. The record
+    describes the new ZIP.
+  - A disc image with a cue is one audio file: its tags (album-level, as the image's own tags are) are edited and
+    written into the image file; the cue sheet stays as ripped, as the log does. Per-track titles of an image come
+    from the cue and are not edited here.
+  - Where tags go, by format: FLAC, the VORBIS_COMMENT block (one is added when there is none; an ID3v2 tag before
+    `fLaC` is kept). WavPack, APE, TAK and TTA, the APEv2 tag at the end of the file, before an ID3v1 tag (kept; an
+    APEv2 tag is added when there is none); existing items keep their key's spelling and their flags, new names are
+    written as `Title`, `Artist`, `Album`, `Album Artist`, `Year`, `Track`, `Disc`, `Genre`, `Comment`, `Composer`,
+    others as spelled. WAV, the RIFF INFO list for a single value of a name it holds (or of an INFO name when the file
+    has INFO and no ID3v2 tag), the ID3v2 tag otherwise (made when missing). AIFF, the text chunks for `TITLE`,
+    `ARTIST`, `COPYRIGHT` and `COMMENT` when the file has them there, the ID3v2 tag otherwise. MP4, the `ilst` atoms
+    of the table below; `TRACKNUMBER` with `TRACKTOTAL` and `DISCNUMBER` with `DISCTOTAL` share `trkn` and `disk`,
+    numbers up to 65535. An ID3v2 tag that is rewritten is written as ID3v2.4, UTF-8, every frame stored plain (no
+    compression, unsynchronisation or data length indicator); a `WXXX` frame whose description is in UTF-16 is
+    written in UTF-8.
+  - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
+    WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
+    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
+    record takes the fixes.
+  - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
+    IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
+    unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
+    a `POPM` play counter counts by its value; ID3v2.3's `TYER`, `TDAT` and `TIME` count as kept in one `TDRC`
+    holding the same date. An ID3v2.2 tag, or one that cannot be read or written through, counts as losing frames.
+    Tags known to lose frames: one with an encrypted frame; one with a frame ID3v2 allows once per key given twice
+    (two `TIT2`, two `TXXX` of one description), of which one is dropped; an ID3v2.3 tag with a frame both grouped and
+    compressed. The review checks a WAV or AIFF file's ID3v2 tags by writing them anew on their own; writing checks
+    the rewritten copy against the file. A file found to lose frames only on writing is left as it is (its copy
+    deleted) and marked not writable in the review; signing goes on, and `rewritten` leaves it out.
 - Non-FLAC tags map to Vorbis comment names, in source order:
 
 | Source | Mapping |

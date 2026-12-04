@@ -1,5 +1,5 @@
 //! A client of a running daemon's local API, for the `szn` command, the app and tests: finds the daemon through
-//! `api.json` and `api.token` in the data dir, or logs in with a `szn ui` link (a session cookie).
+//! `api.json` and `api.token` in the data dir.
 
 use std::path::Path;
 use std::time::Duration;
@@ -13,17 +13,11 @@ use crate::state::Paths;
 /// The User-Agent sent to the daemon.
 const AGENT: &str = "szn-cli";
 
-/// How requests prove access: the API token, or a session from a login link.
-enum Access {
-    Token(String),
-    Session(String),
-}
-
 /// A connection to a daemon.
 pub struct Client {
     base: String,
     host: String,
-    access: Access,
+    token: String,
     agent: ureq::Agent,
 }
 
@@ -68,47 +62,7 @@ impl Client {
             addr.ip().to_string()
         };
         let host = format!("{ip}:{}", addr.port());
-        Self { base: format!("http://{host}"), host, access: Access::Token(token.to_owned()), agent: agent(AGENT) }
-    }
-
-    /// Logs in with a one-time login link (`szn ui`, `POST /api/ui/login`): `http://<host>/login?t=<code>`. The
-    /// session lasts until that daemon stops. `agent` is the User-Agent.
-    pub fn login(link: &str, user_agent: &str) -> Result<Self> {
-        let link = link.trim();
-        let uri: ureq::http::Uri = link.parse().map_err(|_| anyhow!("not a login link"))?;
-        let scheme = uri.scheme_str().unwrap_or("");
-        if !matches!(scheme, "http" | "https") || uri.path() != "/login" {
-            bail!("not a login link");
-        }
-        let host = uri.authority().map(|a| a.as_str().to_owned()).filter(|a| !a.is_empty() && !a.contains('@'));
-        let host = host.ok_or_else(|| anyhow!("not a login link"))?;
-        let code = uri
-            .query()
-            .unwrap_or("")
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("t="))
-            .filter(|c| !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric()))
-            .ok_or_else(|| anyhow!("not a login link"))?;
-        let agent = agent(user_agent);
-        let mut r = agent
-            .get(format!("{scheme}://{host}/login?t={code}"))
-            .call()
-            .map_err(|e| Unreachable(format!("cannot reach {host}: {e}")))?;
-        let status = r.status().as_u16();
-        let cookie = r
-            .headers()
-            .get_all(ureq::http::header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .find_map(|v| v.split(';').next()?.trim().strip_prefix("szn_session=").map(str::to_owned))
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-        let _ = r.body_mut().with_config().limit(64 * 1024).read_to_vec();
-        match cookie {
-            Some(s) => Ok(Self { base: format!("{scheme}://{host}"), host, access: Access::Session(s), agent }),
-            None if status == 403 => bail!("this login link was used already or has expired"),
-            None if status == 421 => bail!("{host} is not a name that node accepts (its `api_host_names` setting)"),
-            None => bail!("{host} answered {status}: not a Sazanami node's login link"),
-        }
+        Self { base: format!("http://{host}"), host, token: token.to_owned(), agent: agent(AGENT) }
     }
 
     /// The API's base URL.
@@ -122,10 +76,7 @@ impl Client {
     }
 
     fn with_access<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-        match &self.access {
-            Access::Token(t) => req.header("Authorization", format!("Bearer {t}")),
-            Access::Session(s) => req.header("Cookie", format!("szn_session={s}")),
-        }
+        req.header("Authorization", format!("Bearer {}", self.token))
     }
 
     /// A request with the HTTP status of the answer: `GET` without a body, `POST` with JSON. Transport failures are

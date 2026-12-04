@@ -186,7 +186,7 @@ jobs:
           $dir = "$env:RUNNER_TEMP\app"
           New-Item -ItemType Directory -Force $dir, dist | Out-Null
           Copy-Item target/release/sazanami.exe, target/x86_64-pc-windows-msvc/release/szn.exe, README.md, LICENSE $dir
-          python -I packaging/windows/ico.py crates/szn-daemon/ui/icon.png "$dir\sazanami.ico"
+          python -I packaging/windows/ico.py crates/szn-app/res/icon.png "$dir\sazanami.ico"
           # Qt's libraries, plugins and the QML modules the app imports.
           windeployqt --release --qmldir crates/szn-app/qml --no-compiler-runtime "$dir\sazanami.exe"
           if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
@@ -363,7 +363,7 @@ jobs:
           # The icon, from the app's 64-pixel picture.
           set="$RUNNER_TEMP/sazanami.iconset"
           mkdir -p "$set"
-          for s in 16 32 64; do sips -z $s $s crates/szn-daemon/ui/icon.png --out "$set/$s.png" >/dev/null; done
+          for s in 16 32 64; do sips -z $s $s crates/szn-app/res/icon.png --out "$set/$s.png" >/dev/null; done
           mv "$set/16.png" "$set/icon_16x16.png"
           cp "$set/32.png" "$set/icon_16x16@2x.png"
           mv "$set/32.png" "$set/icon_32x32.png"

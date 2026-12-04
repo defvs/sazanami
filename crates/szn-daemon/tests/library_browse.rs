@@ -725,7 +725,7 @@ fn routes() {
     assert!(d.get_refused("/api/browse?nope=1", 400).contains("nope"));
     assert!(d.get_refused("/api/release/0123456789abcdef", 400).contains("0123456789abcdef"));
     assert!(d.get_refused("/api/artist?name=Nobody", 400).contains("Nobody"));
-    // The release list of the web page still answers.
+    // The release list still answers.
     assert_eq!(d.get("/api/releases")["releases"].as_array().map(Vec::len), Some(1));
 }
 

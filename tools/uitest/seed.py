@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A small, partly hostile Sazanami world for the web UI's browser tests: six local nodes on 127.0.0.1 with made-up
+"""A small, partly hostile Sazanami world for the app's tests (tools/apptest): six local nodes on 127.0.0.1 with made-up
 releases, curators, notes and identities, driven only through the `szn` command.
 
     heavy run --mem 8G --label sazanami-d:seed -- python3 -I tools/uitest/seed.py \\
@@ -8,9 +8,9 @@ releases, curators, notes and identities, driven only through the `szn` command.
 
 `--data` holds the node data folders (SQLite: a local disk, never NFS) and `state.json`; `--scratch` holds the
 generated releases, libraries and bob's download folder. Both are emptied first. Without `--keep` the run sets up,
-checks, prints a summary and stops every node (a self-check); with `--keep` the nodes stay up, bob's one-time login
-URL is printed, and `--stop` stops them later. `--follow` makes bob follow alice and carol; without it bob follows
-nobody. `--bob-port N` puts bob's API on 127.0.0.1:N.
+checks, prints a summary and stops every node (a self-check); with `--keep` the nodes stay up and `--stop` stops
+them later. `--follow` makes bob follow alice and carol; without it bob follows nobody. `--bob-port N` puts bob's
+API on 127.0.0.1:N.
 
 Module use: `setup(bin_dir, data_dir, scratch_dir, follow=False, bob_port=0) -> state` and `teardown(state)`.
 
@@ -19,7 +19,7 @@ Module use: `setup(bin_dir, data_dir, scratch_dir, follow=False, bob_port=0) -> 
 short name: harbor_alice, harbor_alice_dave (dave's record of alice's version), harbor_dave, tides, long, hostile,
 quiet_erin, morning_bob; `notes` and `entries` (carol's); `shared_track` (on Harbor Lights and Collected Tides);
 `retitled_track`; `blobs`; `paths`; `hostile` (the hostile strings) and `hostile_import` (what the importer did with
-them); `reviews`; `erin_lookup`; `bob_ui_url` (one use); `checks`; `setup_seconds`.
+them); `reviews`; `erin_lookup`; `checks`; `setup_seconds`.
 
 The nodes (every name is made up):
 - alice publishes "Harbor Lights" (a CD rip with log, cue, cover and scans), "Collected Tides" (digital, one track
@@ -652,7 +652,6 @@ def _setup(bin_dir, data_dir, scratch_dir, follow, bob_port, nodes, state):
     checks.append("Long Crossing only in carol's library; bob: shared and unshared library folders as planned, "
                   "Second Rip outside them, two active identities (Bob, Night Choir)")
 
-    ui = bob.szn("ui")
     state["nodes"] = {}
     for n in (alice, carol, dave, erin, bob):
         api = n.api()
@@ -691,7 +690,6 @@ def _setup(bin_dir, data_dir, scratch_dir, follow, bob_port, nodes, state):
     state["hostile_import"] = hostile_import(reviews["hostile"], records["hostile"])
     state["erin_lookup"] = {"file": str(p.erin_copies[0]), "steps": len(steps), "stored_steps": len(via),
                             "note": "bob's whois already ran: erin's record is in bob's unknown-author cache"}
-    state["bob_ui_url"] = ui.get("url")
     state["checks"] = checks
 
 
@@ -848,7 +846,6 @@ def main():
     print(f"  state: {Path(a.data).resolve() / 'state.json'}")
     if a.keep:
         print()
-        print(f"bob's login (works once, for 5 minutes): {state['bob_ui_url']}")
         print(f"Stop: python3 -I {Path(__file__).resolve()} --stop --data {Path(a.data).resolve()}")
         return 0
     ok = True

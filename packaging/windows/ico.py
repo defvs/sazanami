@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes a Windows icon (.ico) holding one PNG picture, as Windows Vista and later read them:
 
-    python3 -I packaging/windows/ico.py crates/szn-daemon/ui/icon.png sazanami.ico
+    python3 -I packaging/windows/ico.py crates/szn-app/res/icon.png sazanami.ico
 """
 
 import struct

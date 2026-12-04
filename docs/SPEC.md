@@ -835,24 +835,18 @@ Local file names, the same rules on Linux, macOS and Windows, so that the same f
 
 - HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
   unencrypted.
-- Every request needs the token from the data folder, either in an `Authorization` header or in a session cookie
-  (`/login` and reads of the page's own files under `/ui/` excepted).
-- `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
-  session cookie.
+- Every request needs the token from the data folder in an `Authorization` header. There is no other way in (no
+  cookie, no login link) and no web page.
 - Requests that change state must have a JSON content type.
 - The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
   headers.
 
 Details:
 - The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.
-- `POST /api/ui/login` returns `{url}`, a link with a code that works once, within 5 minutes. `GET /login?t=<code>`
-  sets the cookie `szn_session` (`HttpOnly; SameSite=Strict; Path=/`) and redirects to `/`; a used or expired code
-  gets 403. Sessions last until the daemon stops.
-- Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
+- Answers: 421 for a wrong Host, 401 without the token, 415 for a request that changes state without
   `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
   an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
-  `{"error": "<message>"}`. Every other answer is JSON too (`/`, the login pages, `/ui/…`, `/api/image`,
-  `/api/blobs` and `/api/play` excepted).
+  `{"error": "<message>"}`. Every other answer is JSON too (`/api/image`, `/api/blobs` and `/api/play` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
@@ -870,24 +864,16 @@ Details:
   (`others` 0), or the folder holding the ZIP, and `others` the files and folders directly in it besides the release
   (names starting with `.` left out).
 
-The web page (`szn ui`):
-- `GET /` is the page; it loads `/ui/app.js`, `/ui/style.css` and `/ui/icon.png`. The page and these files are built
-  into the binary; no other name is served under `/ui/` (404). The files under `/ui/` need no session (the login
-  pages use the style sheet); `/` without a session is a page saying to run `szn ui` (401), and a used or expired
-  login code gets a page saying so (403). The files go out with `Cache-Control: no-cache`.
-- Every answer carries `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src
-  'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+Headers:
+- Every answer carries `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none';
+  frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
   `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control:
-  no-store` unless the route sets its own. No inline script or style, no `eval`.
-- The page puts everything that comes from peers (names, titles, file names, logs, cues, playlists, notes, profiles)
-  in as text, never as markup; links in notes and profiles stay plain text. It shows pictures only through
-  `/api/image`.
+  no-store` unless the route sets its own.
 
 The desktop app (`sazanami`):
 - A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
   `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`, with the CLI client's User-Agent (`szn-cli`). It
-  connects to the local node only: no login link, and it opens no browser.
+  connects to the local node only, and it opens no browser.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
@@ -923,7 +909,6 @@ The desktop app (`sazanami`):
 |---|---|---|
 | `GET /api/status` | | `status` |
 | `POST /api/shutdown` | `{}` | `stop` |
-| `POST /api/ui/login` | `{}` | `ui` |
 | `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
 | `POST /api/sync` | `{}` | `sync` |
 | `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
@@ -955,13 +940,13 @@ The desktop app (`sazanami`):
 | `GET /api/settings`, `POST /api/settings` | `{<key>: <value>, …}` | `download-dir [<folder>]` |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
-| `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | (web page) |
+| `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | |
 | `GET /api/browse` | `?q=&kind=&show=&type=&format=&from=&to=&sort=&desc=&by=&artist=&class=&offset=&limit=&as=` | (app) |
 | `GET /api/release/{id}`, `GET /api/artist` | `?record=&as=`; `?name=&offset=&limit=&as=` | (app) |
-| `GET /api/key/{key}` | `?as=` | (web page) |
-| `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (web page) |
-| `POST /api/files/fetch` | `{record, paths}` | (web page) |
-| `POST /api/lookup` | `{pcm_ids}` | (web page) |
+| `GET /api/key/{key}` | `?as=` | `limit <key>` |
+| `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (app) |
+| `POST /api/files/fetch` | `{record, paths}` | (app) |
+| `POST /api/lookup` | `{pcm_ids}` | (app) |
 
 Feed quotas (§6):
 - `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
@@ -1079,7 +1064,7 @@ first; `state` is `active`, `waiting` (no `device` entry for this node's device 
 fields with `new`; the daemon then syncs its feed. `GET /api/status` gives the main identity, its device key and
 `identities`, how many the node holds.
 
-For the web page:
+Also:
 - `GET /api/releases` lists releases one per version: versions with a visible record by an author who is not
   blocked, each with the record `get` rebuilds from (own, then followed in priority order, then trusted, then the
   rest; the newest; the lowest entry ID): `{releases: [{version, record, title, artist, kind, date, ts, author,

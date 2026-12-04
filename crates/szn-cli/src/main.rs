@@ -74,8 +74,6 @@ enum Cmd {
     },
     /// Stop the running daemon.
     Stop,
-    /// Print a one-time login link for the web interface.
-    Ui,
     /// Library folders.
     #[command(subcommand)]
     Library(LibraryCmd),
@@ -535,14 +533,6 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Cmd::Stop => {
             let v = ctx.client()?.post("/api/shutdown", &json!({}))?;
             ctx.print(&v, |_| println!("Stopping."));
-            Ok(())
-        }
-        Cmd::Ui => {
-            let v = ctx.client()?.post("/api/ui/login", &json!({}))?;
-            ctx.print(&v, |v| {
-                println!("{}", v["url"].as_str().unwrap_or_default());
-                eprintln!("Open this link within 5 minutes; it works once.");
-            });
             Ok(())
         }
         Cmd::Library(c) => library(ctx, c),

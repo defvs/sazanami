@@ -308,24 +308,10 @@ Default order, with the reasons shown to the user:
   and the writer commits and checkpoints (an fsync that can take seconds on a busy disk), status, browsing and search
   stay quick.
 
-## Web page
-
-- `szn daemon` serves one local page at `/` (`szn ui` prints a login link): library, search, release pages, import
-  review, downloads, follows and curators, and the node's identities. Its HTML, CSS and JavaScript are written by
-  hand and built into the binary: no build step, no third-party code, nothing loaded from elsewhere. It uses only the
-  local API, so everything it does can also be done from the CLI.
-- The library shows one card per version, with the record `get` would use; the release page shows that version
-  beside the group's other versions, their records and the ranking reasons.
-- Someone who follows nobody sees their own releases first, then the rips in their library folders that are not
-  signed yet, each of which can be looked up (an orphan lookup of its tracks) or imported.
-- A "Sign as" menu, shown when the node holds more than one identity, picks the identity actions sign as (the CLI's
-  `--as`).
-- Light and dark themes (the system's by default, with a switch); the layout works down to phone widths.
-
 ## Desktop app
 
 - `sazanami` is a native desktop app: Qt 6 with QML and Qt Quick Controls (the Fusion style, with the desktop's
-  fonts), from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API
+  fonts), from Rust through cxx-qt, linked against the system's Qt. Like the CLI it is a client of the local API
   only and never opens the store, so the two cannot disagree; its requests run off the GUI thread, and long lists are
   Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
 - One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
@@ -398,13 +384,11 @@ Default order, with the reasons shown to the user:
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
   case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
   ZIP members with absolute paths or `..`.
-- The local API listens on 127.0.0.1 by default, needs a token (in a header, or in a cookie set through a one-time
-  login link, so the web UI can load images), checks the Host header (DNS rebinding) and sends no CORS headers, so web
-  pages in the user's browser cannot call it. A LAN option exists for headless machines such as a NAS.
-- The web page treats everything from peers (names, titles, file names, logs, cues, notes, profiles, pictures) as
-  hostile. It puts peer data in as text, never as markup; links in notes stay plain text; logs and cues are shown as
-  text. Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a strict
-  Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
+- The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
+  page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
+  call it. A LAN option exists for headless machines such as a NAS.
+- Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
+  that lets nothing load or run, and `nosniff`.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
   never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
@@ -469,8 +453,7 @@ Default order, with the reasons shown to the user:
 - **ed25519-dalek** for signatures, **ciborium** for CBOR (with our own canonical check), **bech32** for key text,
   **age** for the root key passphrase.
 - **SQLite** (rusqlite, bundled, FTS5 with trigram) for the library, entries and search.
-- **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon (plain HTML, CSS and
-  JavaScript, no framework).
+- **axum** for the daemon's local HTTP API.
 - **Qt 6** (QML, Qt Quick Controls) through **cxx-qt** for the desktop app, linked dynamically against the system's
   Qt so that it follows the desktop's fonts, scaling and Wayland or X11.
 - **cpal** for the app's audio output (ALSA, which PipeWire serves, WASAPI, CoreAudio), not Qt Multimedia.

@@ -45,8 +45,8 @@ fn folder(d: &Daemon, path: &Path) -> Value {
     all["folders"].as_array().unwrap().iter().find(|f| f["path"] == json!(path)).cloned().unwrap_or(Value::Null)
 }
 
-/// Access (SPEC §10): the token or a session cookie on every request, the Host header, a JSON content type on
-/// requests that change state, one-time login links, no CORS headers.
+/// Access (SPEC §10): the token on every request (no cookie or other way in), the Host header, a JSON content type on
+/// requests that change state, no web page, no CORS headers.
 #[test]
 fn access_checks() {
     let d = Daemon::start("api_host_names = [\"szn-box.test\"]\n");
@@ -61,7 +61,7 @@ fn access_checks() {
 
     // The token.
     let r = call("GET", "/api/status", &[], None);
-    assert_eq!((r.status, r.json()), (401, json!({ "error": "a token or session is needed" })));
+    assert_eq!((r.status, r.json()), (401, json!({ "error": "the API token is needed" })));
     let mut wrong = d.token.clone().into_bytes();
     let last = wrong.len() - 1;
     wrong[last] = if wrong[last] == b'0' { b'1' } else { b'0' };
@@ -139,44 +139,22 @@ fn access_checks() {
         assert!(r.json()["error"].as_str().is_some_and(|m| !m.is_empty()), "{method} {path} {body:?}: {}", r.body);
     }
 
-    // A one-time login link sets a session cookie.
-    let r = call("POST", "/api/ui/login", &[("Authorization", &bearer), ("Content-Type", "application/json")], {
-        Some("{}")
-    });
-    assert_eq!(r.status, 200, "{}", r.body);
-    let url = r.json()["url"].as_str().unwrap().to_owned();
-    let prefix = format!("http://127.0.0.1:{port}/login?t=");
-    let code = url.strip_prefix(&prefix).unwrap_or_else(|| panic!("{url}")).to_owned();
-    assert!(code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()), "{code}");
-    let login = format!("/login?t={code}");
-    let r = call("GET", &login, &[("Host", "evil.example")], None);
-    assert_eq!(r.status, 421, "the Host check comes first, and does not use up the code");
-    let r = call("GET", &login, &[], None);
-    assert_eq!(r.status, 303, "{}", r.body);
-    assert_eq!(r.header("location"), Some("/"));
-    let set = r.header("set-cookie").unwrap().to_owned();
-    let mut parts = set.split(';').map(str::trim);
-    let (name, session) = parts.next().unwrap().split_once('=').unwrap();
-    assert_eq!(name, "szn_session");
-    assert!(session.len() == 64 && session.bytes().all(|b| b.is_ascii_hexdigit()), "{set}");
-    let attrs: BTreeSet<String> = parts.map(str::to_ascii_lowercase).collect();
-    assert_eq!(attrs, BTreeSet::from(["httponly".into(), "samesite=strict".into(), "path=/".into()]), "{set}");
-    let cookie = format!("szn_session={session}");
+    // Only the token: a cookie, even one holding the token, is no way in; there is no web page and no login link.
+    let cookie = format!("szn_session={}", d.token);
     let r = call("GET", "/api/status", &[("Cookie", &cookie)], None);
-    assert_eq!((r.status, r.json()["fp"].clone()), (200, status["fp"].clone()), "{}", r.body);
-    let r = call("GET", "/api/status", &[("Cookie", &format!("other=1; {cookie}"))], None);
-    assert_eq!(r.status, 200, "among other cookies");
-    let r = call("GET", "/api/status", &[("Cookie", &format!("szn_session={}", d.token))], None);
-    assert_eq!(r.status, 401, "the token is not a session");
-    let r = call("POST", "/api/mirror", &[("Cookie", &cookie)], Some(on));
-    assert_eq!(r.status, 415, "a session still needs JSON to change state");
-    let r = call("POST", "/api/mirror", &[("Cookie", &cookie), ("Content-Type", "application/json")], Some(on));
-    assert_eq!(r.status, 200);
-    let r = call("GET", &login, &[], None);
-    assert_eq!(r.status, 403, "the code was used: {}", r.body);
-    assert!(r.header("set-cookie").is_none());
-    let r = call("GET", &format!("/login?t={}", "0".repeat(32)), &[], None);
-    assert_eq!(r.status, 403, "an unknown code");
+    assert_eq!(r.status, 401, "a cookie: {}", r.body);
+    for (method, path) in [("GET", "/"), ("GET", "/login?t=00"), ("GET", "/ui/app.js"), ("POST", "/api/ui/login")] {
+        let r = call(method, path, &[], None);
+        assert_eq!(r.status, 401, "{method} {path} without the token: {}", r.body);
+        let r = call(method, path, &json_ct, (method == "POST").then_some("{}"));
+        assert_eq!(r.status, 404, "{method} {path}: {}", r.body);
+        assert!(r.header("set-cookie").is_none());
+    }
+    // Every answer: nothing in it may load or run, and it may not be framed.
+    let r = call("GET", "/api/status", &[("Authorization", &bearer)], None);
+    let csp = r.header("content-security-policy").unwrap_or_default().to_owned();
+    assert!(csp.starts_with("default-src 'none'") && csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
 
     // No CORS headers, whatever the request.
     let origin = ("Origin", "http://evil.example");

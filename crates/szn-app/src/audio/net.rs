@@ -1,5 +1,4 @@
-//! Where tracks come from: `/api/play` on the node, through the app's connection (a local node or one reached through
-//! a login link alike).
+//! Where tracks come from: `/api/play` on the node, through the app's connection.
 
 use std::sync::Arc;
 

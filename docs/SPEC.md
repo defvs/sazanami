@@ -407,6 +407,23 @@ Order, with the reasons shown:
 4. Number of distinct trusted **authors** (not signers) with a record of this version.
 5. Best log score.
 
+**Log checks.** The node checks in the background the logs of the records of the user and of followed and trusted
+authors (the facts for 3 and 5, kept in the store), and those of any record for `szn whois` and `szn log`. Records
+come from peers, so these checks have fixed limits, far above what a real release needs:
+- each log blob is read and scored once, however many files, tracks or records name it;
+- a log whose held blob is larger than a small blob (1 MiB, §9) is not read, whatever size the record states;
+- at most 1,000 `log` files of a record, and at most 32 MiB of its distinct logs in all (in the order of its files,
+  whichever disc is asked for), are checked;
+- one run of checks (one record's logs in the background, one `whois` or `log` request) reads at most 32 MiB of logs
+  and starts no log after 20 s;
+- a log the checker fails on (it stops with an error, or takes more than 10 s) is not checked again while the daemon
+  runs;
+- the background check writes the record it is on to `facts.pending` in the data folder until the record's facts are
+  stored; a record the daemon stopped on twice (killed or crashed) gets empty facts instead of a third try.
+
+A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
+score; its facts are stored all the same, so the background check does not take it again.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
@@ -609,6 +626,7 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | `api.json` | `{addr, pid, instance}` of the running daemon's API, for the CLI and the app (Local API, below) |
 | `daemon.log` | the output of a daemon the desktop app started (appended) |
 | `downloads.json` | the unfinished download jobs (below) |
+| `facts.pending` | the record whose logs the background check is on, and how many times it started on it (§7, Log checks) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
 | `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
 | `tmp/` | work files |

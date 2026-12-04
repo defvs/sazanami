@@ -227,13 +227,27 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
     let mut authors = sets.followed.clone();
     authors.extend(sets.trusted.iter().filter(|k| !sets.followed.contains(k)));
     let mut n = 0;
-    for id in node.store.records_missing_facts(&authors, 100_000)? {
+    // The record the daemon died on, if any, first (Security review H9: one it died on twice is not tried again).
+    let mut pending = checks::Pending::open(&node.paths.facts_pending());
+    let mut ids = node.store.records_missing_facts(&authors, 100_000)?;
+    if let Some(i) = pending.record().and_then(|p| ids.iter().position(|id| *id == p)) {
+        let id = ids.remove(i);
+        ids.insert(0, id);
+    }
+    for id in ids {
         let Some((_, _, r)) = show::release(node, &id)? else { continue };
         if !checks::facts_ready(&*node.blobs, &r) {
             continue;
         }
         let ar = node.config.accuraterip.then_some(&node.ar);
-        node.store.set_record_facts(&id, checks::record_facts(&*node.blobs, &r, ar))?;
+        let facts = if !checks::has_logs(&r) || pending.start(&id) {
+            checks::record_facts(&*node.blobs, &r, ar)
+        } else {
+            tracing::warn!("the daemon stopped twice while checking the logs of record {}: not checked", id.to_hex());
+            szn_store::RecordFacts::default()
+        };
+        node.store.set_record_facts(&id, facts)?;
+        pending.done();
         n += 1;
     }
     Ok(n)

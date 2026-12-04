@@ -406,6 +406,10 @@ Default order, with the reasons shown to the user:
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
+- The logs of peer records are checked within limits: each blob once however many files name it, none larger than a
+  small blob, a capped number and total size per record, a time budget per run, and a scorer whose time grows with
+  the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
+  not tried a third time.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)

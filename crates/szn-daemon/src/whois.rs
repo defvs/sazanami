@@ -60,6 +60,8 @@ pub fn whois(node: &Node, file: &FileRef, lookup: &dyn Fn(&[szn_model::PcmId]) -
     let pcms: Vec<_> = tracks.iter().map(|t| t.pcm_id).collect();
     let lookups = lookup(&pcms);
     let trust = node.store.trust_sets()?;
+    // One run for the request: a log named by several tracks or records is checked once, within one time budget.
+    let mut run = checks::LogRun::new(false);
     let mut out = Vec::new();
     for t in &tracks {
         let mut cache = HashMap::new();
@@ -72,7 +74,7 @@ pub fn whois(node: &Node, file: &FileRef, lookup: &dyn Fn(&[szn_model::PcmId]) -
             let pos = checks::position(&r, disc, n);
             let real = real_values(node, file, t, pos, &mut cache);
             let mut logs = Vec::new();
-            for (c, problem) in checks::record_logs(&*node.blobs, &r, Some(disc)) {
+            for (c, problem) in run.logs(&*node.blobs, &r, Some(disc)) {
                 let mut v = log_json(&c, problem.as_deref(), false);
                 if let Some(real) = real {
                     let b = checks::bind_log(&c.log, &[(n, real)]);
@@ -113,7 +115,8 @@ pub fn whois(node: &Node, file: &FileRef, lookup: &dyn Fn(&[szn_model::PcmId]) -
 /// claimed values; AccurateRip results when lookups are on.
 pub fn log(node: &Node, record: &EntryId, disc: Option<u32>) -> Result<Value> {
     let (_, _, r) = release(node, record)?.ok_or_else(|| anyhow!("{} is not a release", record.to_hex()))?;
-    let logs: Vec<Value> = checks::record_logs(&*node.blobs, &r, disc)
+    let logs: Vec<Value> = checks::LogRun::new(true)
+        .logs(&*node.blobs, &r, disc)
         .iter()
         .map(|(c, p)| {
             let mut v = log_json(c, p.as_deref(), true);

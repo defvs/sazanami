@@ -97,7 +97,8 @@ rebuilds the release as you published it.
 
 Before you sign, you see every file, with paths, user names, e-mail addresses and links highlighted: rip logs often
 hold a Windows user name, and store downloads can hold buyer details. Drop the files you don't want public, and fix
-the details and the tags. Tag fixes are written into your files before signing.
+the details and the tags. Tag fixes go into the record, and into your files too while "Write tag fixes into my
+files" is on in Settings (it is by default); the sound in your files is checked to stay the same.
 
 What you sign is public and goes to everyone who follows you. You can replace a record with a corrected one, or
 retract it, and nodes hide the old one when they get the update. Still, treat anything you sign as public for good.

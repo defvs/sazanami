@@ -53,15 +53,21 @@ Item {
             v.loading = false;
             const text = JSON.stringify(a);
             if (text !== v.resText) { v.resText = text; v.res = a; }
-            // The formats offered by the filter pane: those found, and those left out (so they can be ticked again).
-            const fs = new Set((a.formats || []).concat(Object.keys(Nav.formatsOff)));
-            const list = Array.from(fs).sort((x, y) => (parseFloat(x) - parseFloat(y)) || (parseFloat(x.split("/")[1]) - parseFloat(y.split("/")[1])));
-            if (JSON.stringify(list) !== JSON.stringify(Nav.formats)) Nav.formats = list;
+            v.found(a);
         }, (m) => {
             if (id !== v.seq) return;
             v.loading = false;
             v.error = m;
         });
+    }
+    // What an answer says beside its rows: the formats offered by the filter pane (those found, and those left out so
+    // they can be ticked again), and whether the node is still reading tags (then the results load again soon).
+    property bool reading: false
+    function found(a) {
+        reading = a.reading === true;
+        const fs = new Set((a.formats || []).concat(Object.keys(Nav.formatsOff)));
+        const list = Array.from(fs).sort((x, y) => (parseFloat(x) - parseFloat(y)) || (parseFloat(x.split("/")[1]) - parseFloat(y.split("/")[1])));
+        if (JSON.stringify(list) !== JSON.stringify(Nav.formats)) Nav.formats = list;
     }
     onBaseChanged: reload.restart()
     onChipChanged: reload.restart()
@@ -77,7 +83,7 @@ Item {
     }
     // What the network brings changes the results: they load again in place now and then while shown.
     Timer {
-        interval: 30000
+        interval: v.reading ? 3000 : 30000
         repeat: true
         running: v.shown
         onTriggered: v.refresh()
@@ -93,6 +99,9 @@ Item {
         pageSize: v.chip === "tracks" ? 200 : 60
         onFailed: (m) => { v.error = m; }
         onPathChanged: v.error = ""
+        onLoaded: {
+            try { v.found(JSON.parse(chipModel.extra)); } catch (e) { v.reading = false; }
+        }
     }
 
     BusyIndicator {

@@ -147,7 +147,7 @@ def check_filters(t):
     home(app)
     chip(app, "releases")
     need(app.has(name="filter-pane"), "the filter pane")
-    t.shoot("filters")
+    t.shoot("filters", filters=True)
     before = grid(app, "release-tile", "r.class") or []
     app.click("filter-net")
     app.wait("net left out", "return Nav.params().show === 'local,shared,unshared,own';")
@@ -173,7 +173,7 @@ def check_filters(t):
     app.idle()
     got = grid(app, "release-tile", "r.year") or []
     need(all((y or 0) >= year for y in got), f"years from {year}: {got}")
-    t.shoot("filters-set", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    t.shoot("filters-set", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True)
     app.click("filter-reset")
     app.wait("reset", "return !Nav.filtered;")
     app.idle()

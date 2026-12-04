@@ -29,12 +29,15 @@ const DECODED_KEPT: usize = 24;
 /// Piece length of `S` (SPEC §4).
 const PIECE: u64 = szn_audio::pcm::PIECE_LEN;
 
+/// A decoded piece of a track's `S`, by track and piece index.
+type Decoded = ((PcmId, u32), Arc<Vec<u8>>);
+
 /// The playing state of a node: its library's pieces and the pieces last decoded.
 #[derive(Default)]
 pub struct Player {
     locator: OnceLock<Arc<StoreLocator>>,
     pieces: OnceLock<Arc<LibraryPieces>>,
-    decoded: Mutex<VecDeque<((PcmId, u32), Arc<Vec<u8>>)>>,
+    decoded: Mutex<VecDeque<Decoded>>,
 }
 
 /// The length of the WAV header of a format.

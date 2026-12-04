@@ -92,7 +92,8 @@ impl Library {
             }
         };
         folder.sort();
-        let (slices, _) = cue::slices_for(&self.analyzer, &file, kind, &name, &folder)?;
+        let extra = |hash: &[u8; 32], size: u64| self.store.is_download_extra(hash, size);
+        let (slices, _) = cue::slices_for(&self.analyzer, &file, kind, &name, &folder, &extra)?;
 
         let roots = self.store.roots()?;
         let raw = match &file {

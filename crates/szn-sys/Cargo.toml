@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 dunce = { workspace = true }
+getrandom = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }

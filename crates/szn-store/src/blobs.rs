@@ -69,10 +69,15 @@ pub(crate) fn held(conn: &Connection, hash: &BlobHash) -> Result<bool> {
     Ok(stored_size(conn, hash)?.is_some() || !library::blob_files(conn, hash)?.is_empty())
 }
 
-/// Stores a blob; returns whether it is new.
+/// Stores a blob; returns whether it is new. Storing a blob already stored starts its grace again (the prune deletes
+/// a blob nothing references only a day after it was last stored).
 pub(crate) fn put_stored(conn: &Connection, data: &[u8], now: u64) -> Result<(BlobHash, bool)> {
     let hash = blob_hash(data);
     if stored_size(conn, &hash)?.is_some() {
+        conn.prepare_cached("UPDATE blobs SET added = ?2 WHERE hash = ?1 AND added < ?2")
+            .db()?
+            .execute(params![hash.0, i(now)])
+            .db()?;
         return Ok((hash, false));
     }
     conn.prepare_cached("INSERT INTO blobs (hash, size, added) VALUES (?1, ?2, ?3)")
@@ -86,6 +91,37 @@ pub(crate) fn put_stored(conn: &Connection, data: &[u8], now: u64) -> Result<(Bl
         st.execute(params![hash.0, k as i64, zstd, bytes]).db()?;
     }
     Ok((hash, true))
+}
+
+/// Stores the blob `hash` of `size` bytes from its pieces, a piece at a time, checking their lengths and hash.
+fn put_stored_pieces(
+    conn: &Connection,
+    hash: &BlobHash,
+    size: u64,
+    piece: &mut dyn FnMut(u64) -> Result<Vec<u8>>,
+    now: u64,
+) -> Result<()> {
+    let wrong = || Error::Io(std::io::Error::other("the pieces are not the blob"));
+    conn.prepare_cached("INSERT INTO blobs (hash, size, added) VALUES (?1, ?2, ?3)")
+        .db()?
+        .execute(params![hash.0, i(size), i(now)])
+        .db()?;
+    let mut st = conn.prepare_cached("INSERT INTO blob_pieces (hash, k, zstd, data) VALUES (?1, ?2, ?3, ?4)").db()?;
+    let mut h = blake3::Hasher::new();
+    for k in 0..size.div_ceil(PIECE) {
+        let chunk = piece(k)?;
+        if chunk.len() as u64 != (size - k * PIECE).min(PIECE) {
+            return Err(wrong());
+        }
+        h.update(&chunk);
+        let z = zstd::bulk::compress(&chunk, LEVEL).map_err(Error::Io)?;
+        let (zstd, bytes) = if z.len() < chunk.len() { (true, z.as_slice()) } else { (false, chunk.as_slice()) };
+        st.execute(params![hash.0, i(k), zstd, bytes]).db()?;
+    }
+    if *h.finalize().as_bytes() != hash.0 {
+        return Err(wrong());
+    }
+    Ok(())
 }
 
 /// Deletes a stored blob.
@@ -184,6 +220,28 @@ impl BlobStore for Store {
             Ok(hash) => {
                 tx.commit().db()?;
                 Ok(hash)
+            }
+            Err(e) => {
+                keys.clear();
+                Err(e)
+            }
+        }
+    }
+
+    /// Stores the blob a piece at a time in one transaction, never whole in memory; nothing is kept unless the pieces
+    /// are the blob.
+    fn put_pieces(&self, hash: &BlobHash, size: u64, piece: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<()> {
+        let now = self.now();
+        let mut g = self.lock();
+        let Inner { conn, keys } = &mut *g;
+        if stored_size(conn, hash)?.is_some() {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction().db()?;
+        match put_stored_pieces(&tx, hash, size, piece, now).and_then(|()| blob_added(&tx, keys, hash, now)) {
+            Ok(()) => {
+                tx.commit().db()?;
+                Ok(())
             }
             Err(e) => {
                 keys.clear();

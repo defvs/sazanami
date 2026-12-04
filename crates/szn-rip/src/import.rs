@@ -341,6 +341,15 @@ impl<'a> Importer<'a> {
             snapshot.files.push(t);
         }
         let tags_bytes = snapshot.to_cbor();
+        if let Err(e) = TagsSnapshot::from_cbor(&tags_bytes) {
+            // Over the snapshot's limits (SPEC §5): nodes will not read it.
+            self.findings.push(finding(
+                Severity::Warning,
+                FindingKind::Other,
+                None,
+                format!("The tags are too large to share ({e}); downloads will tag the files from the record's fields"),
+            ));
+        }
         let tags_hash = BlobHash(*blake3::hash(&tags_bytes).as_bytes());
         files.push(ReleaseFile {
             path: None,

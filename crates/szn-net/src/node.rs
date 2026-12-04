@@ -24,7 +24,7 @@ use libp2p::core::{Endpoint, Multiaddr as CoreAddr};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, GetProvidersOk, QueryResult};
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self as rr, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::request_response::{self as rr, InboundRequestId, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{
@@ -32,8 +32,8 @@ use libp2p::swarm::{
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, dcutr, identify, mdns, noise, ping, relay, tcp,
-    upnp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, connection_limits, dcutr, identify, mdns, noise,
+    ping, relay, tcp, upnp, yamux,
 };
 use rand::rngs::StdRng;
 use szn_model::{Announce, EntryBundle, FindKeys, PublicKey, SignedEntry};
@@ -41,14 +41,17 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::announce::{self, AnnouncePlan, Announcer};
-use crate::download::{self, Ctx, DownloadError, DownloadStats, Stop};
+use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
 use crate::keys::DhtKey;
 use crate::limits::{
-    AUDIO_TIMEOUT, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET, DEFAULT_UPLOAD_SLOTS, FIND_PAGE, INBOUND_PER_PEER,
-    KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PROVIDER_TTL, SESSIONS_PER_PEER,
+    AUDIO_RESPONSE_MAX, AUDIO_TIMEOUT, CONNECTIONS_PER_PEER, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET,
+    DEFAULT_UPLOAD_SLOTS, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER, KAD_PROTOCOL,
+    OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
+    STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
+use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
 use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
@@ -145,6 +148,12 @@ pub struct NodeConfig {
     pub upload_slots: usize,
     /// Upload rate in bytes per second; `None` for unlimited.
     pub upload_rate: Option<u64>,
+    /// Bytes of answers not yet sent, all peers together, past which requests are answered `busy` (SPEC §9;
+    /// [`UNSENT_BUDGET`], lower in tests).
+    pub unsent_budget: u64,
+    /// Request timeout of `/szn/audio/1` ([`AUDIO_TIMEOUT`], lower in tests); a download backs a peer off a quarter
+    /// of it after a timeout (SPEC §9).
+    pub audio_timeout: Duration,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
     /// Resume running downloads at start.
@@ -178,6 +187,8 @@ impl NodeConfig {
             announce_tick: Duration::from_secs(60),
             upload_slots: DEFAULT_UPLOAD_SLOTS,
             upload_rate: None,
+            unsent_budget: UNSENT_BUDGET,
+            audio_timeout: AUDIO_TIMEOUT,
             have_interval: Duration::from_secs(5),
             resume: true,
         }
@@ -201,7 +212,8 @@ pub enum NodeError {
     Stopped,
 }
 
-/// Why a request failed without an answer. None of these count against the peer.
+/// Why a request failed without an answer. None of these mark the peer's data as bad; a download backs the peer off
+/// after them, and drops it after repeated ones (SPEC §9).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     /// No answer within the protocol's timeout.
@@ -225,7 +237,7 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    /// A timeout (SPEC §9: never counted as a failure).
+    /// A timeout (SPEC §9: a download backs the peer off, and drops it after three rounds of them).
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout)
     }
@@ -451,6 +463,7 @@ pub enum FindError {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    limits: connection_limits::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
@@ -476,7 +489,7 @@ fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     rr::Behaviour::with_codec(
         Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
-        rr::Config::default().with_request_timeout(timeout),
+        rr::Config::default().with_request_timeout(timeout).with_max_concurrent_streams(STREAMS_PER_CONNECTION),
     )
 }
 
@@ -495,6 +508,17 @@ impl Proto {
         match self {
             Self::Audio => AUDIO_TIMEOUT,
             _ => OTHER_TIMEOUT,
+        }
+    }
+
+    /// The protocol's `busy` answer.
+    fn busy(self) -> Response {
+        match self {
+            Self::Feed => Response::Feed(FeedResponse::Busy),
+            Self::Recs => Response::Recs(RecsResponse::Busy),
+            Self::Have => Response::Have(HaveResponse::Busy),
+            Self::Audio => Response::Audio(AudioResponse::Busy),
+            Self::Blob => Response::Blob(BlobResponse::Busy),
         }
     }
 
@@ -533,7 +557,7 @@ enum Command {
     AnnounceNow,
     AnnouncePlan(Option<AnnouncePlan>),
     WithStore(StoreFn),
-    InboundDone { peer: PeerId, conn: ConnectionId, chan: Channel, resp: Response },
+    InboundDone { peer: PeerId, conn: ConnectionId, id: (Proto, InboundRequestId), chan: Channel, resp: Response },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -576,7 +600,16 @@ struct Task {
     out: HashMap<(PeerId, Proto), OutQueue>,
     pending: HashMap<(Proto, OutboundRequestId), Pending>,
     inbound: HashMap<PeerId, usize>,
+    /// Inbound requests from their arrival until libp2p reports the answer sent or failed: per peer, and each with
+    /// its peer and the bytes of its answer once handed to libp2p (SPEC §9).
+    held: HashMap<PeerId, usize>,
+    unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
+    unsent_bytes: u64,
+    unsent_budget: u64,
+    audio_timeout: Duration,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
+    /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
+    origins: Arc<Origins>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
     /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
@@ -609,6 +642,9 @@ struct Conn {
     addr: Multiaddr,
     kind: PathKind,
     dialer: bool,
+    /// For a relayed connection, the circuit address (`…/p2p/<relay>/p2p-circuit…`): the one dialled, or on the
+    /// listening end the one this node listens on.
+    circuit: Option<Multiaddr>,
 }
 
 /// A relay this node listens through (or asked to).
@@ -697,8 +733,8 @@ macro_rules! on_rr {
     ($self:ident, $ev:expr, $proto:expr, $req:path, $resp:path, $chan:path) => {
         match $ev {
             rr::Event::Message { peer, connection_id, message } => match message {
-                rr::Message::Request { request, channel, .. } => {
-                    $self.on_inbound(peer, connection_id, $req(request), $chan(channel))
+                rr::Message::Request { request_id, request, channel } => {
+                    $self.on_inbound(peer, connection_id, ($proto, request_id), $req(request), $chan(channel))
                 }
                 rr::Message::Response { request_id, response } => {
                     let response = $resp(response);
@@ -709,11 +745,12 @@ macro_rules! on_rr {
             rr::Event::OutboundFailure { request_id, error, .. } => {
                 $self.complete($proto, request_id, Err(RequestError::from(error)))
             }
-            rr::Event::InboundFailure { peer, error, .. } => {
+            rr::Event::InboundFailure { peer, request_id, error, .. } => {
                 tracing::debug!(%peer, "inbound {:?} request failed: {error}", $proto);
                 $self.server.stats.inbound_failures.fetch_add(1, Ordering::Relaxed);
+                $self.answered(($proto, request_id));
             }
-            rr::Event::ResponseSent { .. } => {}
+            rr::Event::ResponseSent { request_id, .. } => $self.answered(($proto, request_id)),
         }
     };
 }
@@ -726,6 +763,9 @@ impl Task {
         cache.tick().await;
         let mut reach = tokio::time::interval(REACH_TICK);
         reach.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Ended feed sessions of every peer are removed, with their sets (SPEC §9).
+        let mut sessions = tokio::time::interval(crate::limits::SESSION_TTL);
+        sessions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.update_reach();
         loop {
             tokio::select! {
@@ -743,6 +783,7 @@ impl Task {
                 _ = announce.tick() => self.start_announce(),
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
+                _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
             }
         }
     }
@@ -963,15 +1004,30 @@ impl Task {
                 let store = self.kad().store_mut();
                 disk_write(|| f(store))
             }
-            Command::InboundDone { peer, conn, chan, resp } => {
+            Command::InboundDone { peer, conn, id, chan, mut resp } => {
                 if let Some(n) = self.inbound.get_mut(&peer) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
                         self.inbound.remove(&peer);
                     }
                 }
+                // The answer counts until libp2p reports it sent or failed (unless that already happened: the
+                // request timed out or its connection closed). One that would go over the budget is not sent.
+                let bytes = resp.payload_len() + 1024;
+                if self.unsent.contains_key(&id) && self.unsent_bytes + bytes > self.unsent_budget && !resp.is_busy() {
+                    self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+                    resp = id.0.busy();
+                }
+                if let Some(e) = self.unsent.get_mut(&id) {
+                    let bytes = resp.payload_len() + 1024;
+                    e.1 = bytes;
+                    self.unsent_bytes += bytes;
+                    self.server.stats.unsent_peak.fetch_max(self.unsent_bytes, Ordering::Relaxed);
+                }
                 self.count(conn, &resp, false);
-                self.respond(chan, resp);
+                if !self.respond(chan, resp) {
+                    self.answered(id);
+                }
             }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
@@ -1027,7 +1083,8 @@ impl Task {
         }
         // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
         // out, which can reach us before our timer does. A stream failing once the timeout has passed is a timeout.
-        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= proto.timeout() {
+        let timeout = if proto == Proto::Audio { self.audio_timeout } else { proto.timeout() };
+        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= timeout {
             r = Err(RequestError::Timeout);
         }
         let _ = reply.send(r);
@@ -1037,26 +1094,58 @@ impl Task {
         self.pump(peer, proto);
     }
 
-    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress.
-    fn on_inbound(&mut self, peer: PeerId, conn: ConnectionId, req: Request, chan: Channel) {
-        let n = self.inbound.entry(peer).or_default();
-        if *n >= INBOUND_PER_PEER {
+    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress or 32
+    /// whose answers are not sent yet, or when the answers not yet sent to all peers reached their budget.
+    fn on_inbound(
+        &mut self,
+        peer: PeerId,
+        conn: ConnectionId,
+        id: (Proto, InboundRequestId),
+        req: Request,
+        chan: Channel,
+    ) {
+        let making = self.inbound.get(&peer).copied().unwrap_or(0);
+        let held = self.held.get(&peer).copied().unwrap_or(0);
+        if making >= INBOUND_PER_PEER {
             self.server.stats.busy_inbound.fetch_add(1, Ordering::Relaxed);
             let busy = req.busy();
             self.respond(chan, busy);
             return;
         }
-        *n += 1;
+        // Refused while less than the largest audio answer is left of the budget, so that requests are not answered
+        // only to have the answer replaced by `busy` below.
+        if held >= INBOUND_HELD_PER_PEER || self.unsent_bytes + AUDIO_RESPONSE_MAX > self.unsent_budget {
+            self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+            let busy = req.busy();
+            self.respond(chan, busy);
+            return;
+        }
+        *self.inbound.entry(peer).or_default() += 1;
+        *self.held.entry(peer).or_default() += 1;
+        self.unsent.insert(id, (peer, 0));
         let (server, tx) = (self.server.clone(), self.tx.clone());
         tokio::spawn(async move {
             let resp = server.handle(peer, req).await;
             if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(Command::InboundDone { peer, conn, chan, resp });
+                let _ = tx.send(Command::InboundDone { peer, conn, id, chan, resp });
             }
         });
     }
 
-    fn respond(&mut self, chan: Channel, resp: Response) {
+    /// libp2p reported the answer to an inbound request sent, or the request failed.
+    fn answered(&mut self, id: (Proto, InboundRequestId)) {
+        let Some((peer, bytes)) = self.unsent.remove(&id) else { return };
+        self.unsent_bytes = self.unsent_bytes.saturating_sub(bytes);
+        if let Some(n) = self.held.get_mut(&peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.held.remove(&peer);
+            }
+        }
+    }
+
+    /// Hands an answer to libp2p; `false` if its stream is gone.
+    fn respond(&mut self, chan: Channel, resp: Response) -> bool {
         let b = self.swarm.behaviour_mut();
         let sent = match (chan, resp) {
             (Channel::Feed(c), Response::Feed(r)) => b.feed.send_response(c, r).is_ok(),
@@ -1069,6 +1158,7 @@ impl Task {
         if !sent {
             tracing::debug!("a response could not be sent (stream gone)");
         }
+        sent
     }
 
     fn on_swarm(&mut self, ev: SwarmEvent<BehaviourEvent>) {
@@ -1098,8 +1188,13 @@ impl Task {
                     through_hole,
                     hole_lately,
                 );
+                let circuit = endpoint.is_relayed().then(|| match &endpoint {
+                    libp2p::core::ConnectedPoint::Dialer { address, .. } => address.clone(),
+                    libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr.clone(),
+                });
                 tracing::debug!(%peer_id, "connected ({}) {addr}", kind.name());
-                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer });
+                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer, circuit });
+                self.update_origin(peer_id);
                 // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
                 // one (a path that broke, which this end has not noticed yet).
                 if kind != PathKind::Relayed {
@@ -1124,6 +1219,7 @@ impl Task {
                         self.reach.relay_peers.remove(&peer_id);
                     }
                 }
+                self.update_origin(peer_id);
             }
             SwarmEvent::OutgoingConnectionError { connection_id, error, .. } => {
                 if let Some(w) = self.dials.remove(&connection_id) {
@@ -1375,10 +1471,11 @@ impl Task {
         match e {
             kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(mut record) } } => {
                 // Kademlia accepts a provider record only from the provider itself.
-                let (via, ip) = self.provider_origin(&record.provider);
+                let origin = self.origin_of(&record.provider);
+                let via = origin.as_ref().map(|o| o.via.clone());
                 record.addresses.retain(|a| reach::keep_reported(a, via.as_ref()));
                 let store = self.kad().store_mut();
-                match disk_write(|| store.add_remote(&record, ip)) {
+                match disk_write(|| store.add_remote(&record, origin.map(|o| o.key))) {
                     Ok(outcome) => tracing::trace!("provider record from {}: {outcome:?}", record.provider),
                     Err(e) => tracing::warn!("record store: {e}"),
                 }
@@ -1453,17 +1550,29 @@ impl Task {
         self.conns.get(peer)?.values().find_map(|c| ip_of(&c.addr))
     }
 
-    /// Where a provider record from `peer` came from: the remote address of a connection to it (a direct one
-    /// first), and the IP its records count against: the peer's, or for a peer reached through a relay, the relay's
-    /// (SPEC §8, "Provider records").
-    fn provider_origin(&self, peer: &PeerId) -> (Option<Multiaddr>, Option<std::net::IpAddr>) {
-        let Some(c) = self.conns.get(peer) else { return (None, None) };
+    /// Where a connected peer is (SPEC §8 "Record store", §9 "Upload slots"): the remote address of a connection to it
+    /// (a direct one first; else the circuit address of a relayed one), and the address it counts against: its IPv4
+    /// address or IPv6 /64, or for a peer reached only through a relay, the relay's (the IP of this node's connection
+    /// to the relay; else the IP in the circuit address; else the relay's peer ID). A peer behind a relay cannot be
+    /// told apart from the others behind it, so they share the relay's limits.
+    fn origin_of(&self, peer: &PeerId) -> Option<Origin> {
+        let c = self.conns.get(peer)?;
         if let Some(d) = c.values().find(|c| c.kind != PathKind::Relayed) {
-            return (Some(d.addr.clone()), ip_of(&d.addr));
+            let key = ip_of(&d.addr).map_or(AddrKey::Peer(*peer), AddrKey::of_ip);
+            return Some(Origin { via: d.addr.clone(), key });
         }
-        let Some(r) = c.values().next() else { return (None, None) };
-        let ip = reach::relay_of(&r.addr).and_then(|relay| self.direct_ip(&relay));
-        (Some(r.addr.clone()), ip)
+        let r = c.values().next()?;
+        let via = r.circuit.clone().unwrap_or_else(|| r.addr.clone());
+        let relay = reach::relay_of(&via);
+        let ip = relay.and_then(|relay| self.direct_ip(&relay)).or_else(|| first_ip(&via));
+        let key = ip.map_or(AddrKey::Peer(relay.unwrap_or(*peer)), AddrKey::of_ip);
+        Some(Origin { via, key })
+    }
+
+    /// Updates the shared origin of `peer` after its connections changed.
+    fn update_origin(&mut self, peer: PeerId) {
+        let o = self.origin_of(&peer);
+        self.origins.set(peer, o);
     }
 
     /// Computes the announce plan off the swarm task (the announce source reads the stores).
@@ -1627,6 +1736,7 @@ fn build_swarm(
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, data_relay, kad_mode, dcutr_on) =
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.data_relay, cfg.kad_server, cfg.hole_punching);
+    let audio_timeout = cfg.audio_timeout;
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
@@ -1666,7 +1776,12 @@ fn build_swarm(
                 r
             });
             let mdns = if mdns_on { Some(mdns::tokio::Behaviour::new(mdns::Config::default(), id)?) } else { None };
+            let limits = connection_limits::ConnectionLimits::default()
+                .with_max_established_per_peer(Some(CONNECTIONS_PER_PEER))
+                .with_max_pending_incoming(Some(PENDING_INCOMING))
+                .with_max_established_incoming(Some(ESTABLISHED_INCOMING));
             Ok(Behaviour {
+                limits: connection_limits::Behaviour::new(limits),
                 relay_client,
                 relay_server: relay_server.into(),
                 identify: identify::Behaviour::new(
@@ -1682,7 +1797,7 @@ fn build_swarm(
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
                 have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused),
-                audio: rr_behaviour(crate::wire::AUDIO, AUDIO_TIMEOUT, &refused),
+                audio: rr_behaviour(crate::wire::AUDIO, audio_timeout, &refused),
                 blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused),
             })
         })
@@ -1760,6 +1875,9 @@ struct Inner {
     uploads: Arc<Uploads>,
     served: Arc<ServeLog>,
     have_interval: Duration,
+    audio_timeout: Duration,
+    origins: Arc<Origins>,
+    dials: Arc<DialBudget>,
     downloads: Mutex<HashMap<DownloadId, Running>>,
     sessions: SessionIds,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -1841,6 +1959,7 @@ impl Node {
             }
         }
         let pex = Arc::new(Pex::default());
+        let origins = Arc::new(Origins::default());
         let uploads = Arc::new(Uploads::new(cfg.upload_slots, cfg.upload_rate));
         let served = Arc::new(ServeLog::default());
         let server = Arc::new(Server {
@@ -1850,9 +1969,11 @@ impl Node {
             pex: pex.clone(),
             book: book.clone(),
             uploads: uploads.clone(),
+            origins: origins.clone(),
             local: peer_id,
             stats: serve_stats.clone(),
             log: served.clone(),
+            decodes: Default::default(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(None));
@@ -1865,7 +1986,13 @@ impl Node {
             out: HashMap::new(),
             pending: HashMap::new(),
             inbound: HashMap::new(),
+            held: HashMap::new(),
+            unsent: HashMap::new(),
+            unsent_bytes: 0,
+            unsent_budget: cfg.unsent_budget,
+            audio_timeout: cfg.audio_timeout,
             conns: HashMap::new(),
+            origins: origins.clone(),
             dials: HashMap::new(),
             queries: HashMap::new(),
             providing: HashSet::new(),
@@ -1896,6 +2023,9 @@ impl Node {
                 uploads,
                 served,
                 have_interval: cfg.have_interval,
+                audio_timeout: cfg.audio_timeout,
+                origins,
+                dials: Arc::default(),
                 downloads: Mutex::default(),
                 sessions: SessionIds::default(),
                 status,
@@ -2165,6 +2295,9 @@ impl Node {
             book: self.inner.book.clone(),
             local: self.peer_id,
             have_interval: self.inner.have_interval,
+            audio_timeout: self.inner.audio_timeout,
+            origins: self.inner.origins.clone(),
+            dials: self.inner.dials.clone(),
         }
     }
 

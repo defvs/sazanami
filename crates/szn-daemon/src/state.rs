@@ -12,7 +12,7 @@
 //! | `config.toml` | settings, when the data dir was given with `--data-dir` |
 //! | `downloads.json` | download jobs: what was asked, where it goes, how it ended |
 //! | `net/` | the network layer's data: node key, peer cache, DHT records, download store |
-//! | `cache/tracks`, `cache/outboards` | materialised tracks and outboards |
+//! | `cache/tracks`, `cache/outboards`, `cache/members` | materialised tracks, outboards, inflated ZIP members |
 //! | `tmp/` | temporary audio (ffmpeg output) |
 
 use std::path::{Path, PathBuf};
@@ -22,14 +22,17 @@ use anyhow::{Context, Result, anyhow, bail};
 use szn_audio::{Analyzer, AudioConfig};
 use szn_model::validity::{Register, signing_ts};
 use szn_model::{
-    Device, Entry, EntryBody, EntryId, EntryStore, InsertOutcome, KeyRole, PublicKey, SecretKey, SignedEntry, entry_id,
-    fingerprint, key_to_text,
+    Device, Entry, EntryBody, EntryId, EntryStore, InsertOutcome, KeyRole, PcmId, PublicKey, SecretKey, SignedEntry,
+    entry_id, fingerprint, key_to_text,
 };
 use szn_store::Store;
 
 use crate::config::Config;
 use crate::keys;
 use crate::library::{Library, LibraryBlobs, LibraryConfig};
+
+/// The share of `track_cache_bytes` that holds inflated ZIP members (`cache/members`): an eighth.
+const MEMBER_CACHE_SHARE: u64 = 8;
 
 /// The files of a data dir.
 #[derive(Clone, Debug)]
@@ -82,6 +85,10 @@ impl Paths {
     /// `tmp/`.
     pub fn tmp(&self) -> PathBuf {
         self.data.join("tmp")
+    }
+    /// `facts.pending`: the record whose logs the facts worker is checking ([`crate::checks::Pending`]).
+    pub fn facts_pending(&self) -> PathBuf {
+        self.data.join("facts.pending")
     }
 }
 
@@ -234,6 +241,8 @@ pub struct Node {
     live: RwLock<Config>,
     /// Materialised tracks, shared by serving, rebuilding and playing; opened on first use.
     track_cache: Mutex<Option<Arc<szn_audio::trackcache::TrackCache>>>,
+    /// Outboards served to peers; opened on first use.
+    outboard_cache: Mutex<Option<Arc<szn_audio::obcache::OutboardCache>>>,
     /// Playing tracks (`/api/play`).
     pub player: crate::play::Player,
 }
@@ -274,12 +283,18 @@ impl Node {
                 debounce: std::time::Duration::from_secs(2),
             },
         );
-        let blobs = Arc::new(LibraryBlobs::new(store.clone()));
+        let members = szn_audio::dircache::DirCache::open(
+            &paths.cache().join("members"),
+            "bin",
+            config.track_cache_bytes / MEMBER_CACHE_SHARE,
+        )?;
+        let blobs = Arc::new(LibraryBlobs::new(store.clone()).with_members(members));
         let download_dir = RwLock::new(config.download_dir(&paths.data));
         Ok(Arc::new(Self {
             paths,
             live: RwLock::new(config.clone()),
             track_cache: Default::default(),
+            outboard_cache: Default::default(),
             player: Default::default(),
             config,
             config_file,
@@ -316,14 +331,66 @@ impl Node {
         *self.live.write().unwrap_or_else(|e| e.into_inner()) = c;
     }
 
-    /// The materialised track cache (`cache/tracks`).
+    /// The materialised track cache (`cache/tracks`): `track_cache_bytes` but the share of the member cache.
     pub fn track_cache(&self) -> Result<Arc<szn_audio::trackcache::TrackCache>> {
         let mut c = self.track_cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let dir = self.paths.cache().join("tracks");
-            *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, self.config.track_cache_bytes)?));
+            let cap = self.config.track_cache_bytes - self.config.track_cache_bytes / MEMBER_CACHE_SHARE;
+            *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, cap)?));
         }
         Ok(c.clone().expect("opened"))
+    }
+
+    /// The outboard cache (`cache/outboards`) the node serves from: outboards of the tracks of shared folders
+    /// (computed from their files or materialised copies), of the blobs the node serves, and those received from
+    /// peers.
+    pub fn outboard_cache(&self) -> Result<Arc<szn_audio::obcache::OutboardCache>> {
+        let tracks = self.track_cache()?;
+        let mut c = self.outboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            let dir = self.paths.cache().join("outboards");
+            let shared: Arc<dyn szn_audio::track::TrackLocator> =
+                Arc::new(crate::library::StoreLocator::new(self.store.clone(), true));
+            let blobs: Arc<dyn szn_model::BlobStore> = self.blobs.clone();
+            let cache =
+                szn_audio::obcache::OutboardCache::open(&dir, self.config.outboard_cache_bytes, self.analyzer.clone())?
+                    .with_tracks(shared, Some(tracks))
+                    .with_blobs(blobs);
+            *c = Some(Arc::new(cache));
+        }
+        Ok(c.clone().expect("opened"))
+    }
+
+    /// Drops from the caches what no shared library folder holds any more, after a folder was un-shared or removed
+    /// (SPEC §10, Library): materialised tracks, and outboards (but those of tracks a download holds). Serving checks
+    /// the shared folders anyway; this keeps no copy of them either.
+    pub fn sweep_caches(&self) -> Result<()> {
+        let tracks = self.track_cache()?;
+        let mut dropped = (0, 0);
+        for pcm in tracks.keys() {
+            if !self.store.holds_track(&pcm, true)? {
+                tracks.remove(&pcm);
+                dropped.0 += 1;
+            }
+        }
+        let outboards = self.outboard_cache()?;
+        for id in outboards.keys() {
+            if !outboards.vouches(&id)? && !self.store.download_track_held(&PcmId(id.0))? {
+                outboards.remove(&id);
+                dropped.1 += 1;
+            }
+        }
+        let members = self.blobs.sweep_members()?;
+        if dropped != (0, 0) || members > 0 {
+            tracing::info!(
+                "caches: dropped {} materialised tracks, {} outboards and {members} inflated ZIP members no shared \
+                 folder holds",
+                dropped.0,
+                dropped.1
+            );
+        }
+        Ok(())
     }
 
     /// An identity's profile name and fingerprint, or its fingerprint, for messages.

@@ -66,6 +66,11 @@ impl TrackCache {
         self.files.total()
     }
 
+    /// The tracks held.
+    pub fn keys(&self) -> Vec<PcmId> {
+        self.files.keys().into_iter().map(PcmId).collect()
+    }
+
     /// The cached FLAC file of a track, decoding it from `loc` first if needed. The FLAC file is kept only if the
     /// audio decoded hashes to `pcm_id` ([`Error::Verify`] otherwise: the library file changed).
     pub fn materialise(&self, analyzer: &Analyzer, pcm_id: &PcmId, loc: &TrackLocation) -> Result<PathBuf> {

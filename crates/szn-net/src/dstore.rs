@@ -15,11 +15,12 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use szn_model::{
-    BlobHash, ContentId, Error, OutboardSlice, PcmFormat, PcmId, PieceAudio, PieceBitmap, PieceSource, Result,
-    TrackHolding, TrackShape, VersionId,
+    BlobHash, BlobStore, ContentId, Error, OutboardSlice, PcmFormat, PcmId, PieceAudio, PieceBitmap, PieceSource,
+    Result, TrackHolding, TrackShape, VersionId,
 };
 
 use crate::feed::hex;
+use crate::limits::PIECE;
 use crate::pieces::piece_count;
 use crate::records::db_err;
 use crate::wire::{Bytes, Fixed, H32, decode, encode};
@@ -565,7 +566,8 @@ impl DownloadStore {
         self.read_piece_file(&hash.0, k)
     }
 
-    /// A whole blob, if every piece is kept.
+    /// A whole blob, if every piece is kept: for small blobs (at most 1 MiB); larger ones are read by ranges
+    /// ([`DownloadStore::read_blob`]).
     pub fn blob(&self, hash: &BlobHash) -> Result<Option<Vec<u8>>> {
         let kind = {
             let conn = self.conn.lock().unwrap();
@@ -580,6 +582,49 @@ impl DownloadStore {
             }
         }
         Ok(Some(out))
+    }
+
+    /// The size of a blob kept whole (from its pieces' lengths), without reading it.
+    pub fn blob_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(ContentKind::Blob(size)) = self.kind(&conn, &hash.0)? else { return Ok(None) };
+        let (n, len): (u32, i64) = conn
+            .query_row("SELECT count(*), coalesce(sum(len), 0) FROM pieces WHERE content = ?1", [&hash.0], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(db_err)?;
+        Ok((n == piece_count(size)).then_some(len as u64))
+    }
+
+    /// Bytes `[offset, offset + len)` of a blob kept whole (shorter at its end), reading only the pieces they are in.
+    pub fn read_blob(&self, hash: &BlobHash, offset: u64, len: u32) -> Result<Option<Vec<u8>>> {
+        let Some(size) = self.blob_size(hash)? else { return Ok(None) };
+        let end = offset.saturating_add(u64::from(len)).min(size);
+        if offset >= end {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::with_capacity((end - offset) as usize);
+        for k in offset / PIECE..=(end - 1) / PIECE {
+            let Some(p) = self.blob_piece(hash, k as u32)? else { return Ok(None) };
+            let base = k * PIECE;
+            let s = (offset.max(base) - base) as usize;
+            let e = (end.min(base + p.len() as u64) - base) as usize;
+            if s > e {
+                return Ok(None);
+            }
+            out.extend_from_slice(&p[s..e]);
+        }
+        Ok(Some(out))
+    }
+
+    /// Stores a blob kept whole in `blobs`, a piece at a time ([`BlobStore::put_pieces`]): a large blob is never in
+    /// memory whole. False when it is not kept whole.
+    pub fn store_blob(&self, hash: &BlobHash, blobs: &dyn BlobStore) -> Result<bool> {
+        let Some(size) = self.blob_size(hash)? else { return Ok(false) };
+        blobs.put_pieces(hash, size, &mut |k| {
+            self.blob_piece(hash, k as u32)?.ok_or_else(|| Error::Io(std::io::ErrorKind::NotFound.into()))
+        })?;
+        Ok(true)
     }
 
     /// Whether a blob is kept whole.
@@ -800,5 +845,33 @@ mod tests {
         assert!(!s.content_path(&ContentId::from(pcm)).exists());
         assert_eq!(s.content_count().unwrap(), 0);
         assert!(s.list().unwrap().is_empty());
+    }
+
+    /// Security review M6: a blob of several pieces is sized, read by ranges and stored in the node's store a piece at
+    /// a time, never whole; one not kept whole is none of these.
+    #[test]
+    fn large_blobs_by_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = DownloadStore::open(dir.path()).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let hash = BlobHash(*blake3::hash(&data).as_bytes());
+        let mut sp = spec();
+        sp.blobs[0] = BlobSpec { hash, size: data.len() as u64 };
+        s.create(&sp, 5).unwrap();
+        let piece = PIECE as usize;
+        let blobs = szn_model::mem::MemBlobStore::new();
+        for k in 0..2 {
+            s.put_blob_piece(&hash, k, &data[k as usize * piece..][..piece]).unwrap();
+        }
+        assert_eq!(s.blob_size(&hash).unwrap(), None);
+        assert_eq!(s.read_blob(&hash, 0, 10).unwrap(), None);
+        assert!(!s.store_blob(&hash, &blobs).unwrap());
+        s.put_blob_piece(&hash, 2, &data[2 * piece..]).unwrap();
+        assert_eq!(s.blob_size(&hash).unwrap(), Some(3_000_000));
+        assert_eq!(s.read_blob(&hash, PIECE - 5, 10).unwrap().unwrap(), data[piece - 5..][..10]);
+        assert_eq!(s.read_blob(&hash, 2_999_990, 100).unwrap().unwrap(), data[2_999_990..]);
+        assert_eq!(s.read_blob(&hash, 3_000_000, 100).unwrap().unwrap(), b"");
+        assert!(s.store_blob(&hash, &blobs).unwrap());
+        assert_eq!(blobs.get(&hash).unwrap().unwrap(), data);
     }
 }

@@ -36,11 +36,11 @@ use szn_model::{Error, PublicKey, Result};
 
 pub use cache::Pruned;
 pub(crate) use conns::{Reader, Readers, Writer};
-pub use entries::{EntryInfo, FIND_LIMIT, Status};
+pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
 pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
 pub use search::SearchHit;
-pub use trust::{AuthorClass, Quota, QuotaLevel, QuotaMeasure, QuotaUse, SyncScope, TrustSets};
+pub use trust::{AuthorClass, PoolUse, Quota, QuotaLevel, QuotaMeasure, QuotaUse, SyncScope, TrustSets};
 pub use views::{NoteRef, RecordRow, Resolved};
 
 /// Where a device key stands for an author (SPEC §5).

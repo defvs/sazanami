@@ -936,7 +936,7 @@ fn limits() {
             "level": "ok", "measure": "blob_bytes", "used": 0, "of": 2_000_000_000u64,
             "entries": 0, "blob_bytes": 0, "busiest_day": 0,
             "limit": 2_000_000_000u64, "limit_entries": 400_000, "limit_per_day": 40_000,
-            "default_limit": 1_000_000_000u64, "custom": true,
+            "default_limit": 1_000_000_000u64, "custom": true, "shared": false, "pool": null,
         }),
         "{f}"
     );

@@ -1,6 +1,7 @@
 //! The `szn` command: sets up a node (`szn init`, `szn device`), runs it (`szn daemon`), and drives a running daemon
 //! through its local API (every other command). `--json` prints the API's answers as they are.
 
+mod clean;
 mod import;
 mod keycmd;
 mod out;
@@ -481,12 +482,13 @@ impl Ctx {
         Client::for_data_dir(&self.data_dir)
     }
 
-    /// Prints an answer: JSON, or the text `human` makes.
+    /// Prints an answer: JSON as the API gave it, or the text `human` makes (from peer text cleaned for a
+    /// terminal, [`clean`]).
     fn print(&self, v: &Value, human: impl FnOnce(&Value)) {
         if self.json {
             println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
         } else {
-            human(v);
+            human(&clean::out(v));
         }
     }
 }
@@ -513,7 +515,7 @@ fn main() {
     };
     let ctx = Ctx { data_dir, data_given, config: cli.config.clone(), json: cli.json };
     if let Err(e) = run(&ctx, cli.cmd) {
-        eprintln!("szn: {e:#}");
+        eprintln!("szn: {}", clean::err_text(&format!("{e:#}")));
         std::process::exit(1);
     }
 }
@@ -563,7 +565,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         }
         Cmd::Entry { id } => {
             let v = ctx.client()?.get(&format!("/api/entries/{}", query(&id)))?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
+            ctx.print(&v, |v| println!("{}", serde_json::to_string_pretty(v).unwrap_or_default()));
             Ok(())
         }
         Cmd::Get(a) => get(ctx, a),
@@ -787,7 +789,7 @@ fn get(ctx: &Ctx, a: GetArgs) -> Result<()> {
     }
     let id = v["id"].as_u64().context("no download ID")?.to_string();
     if !ctx.json {
-        out::download_started(&v);
+        out::download_started(&clean::out(&v));
     }
     wait_download(ctx, &c, &id)
 }
@@ -803,7 +805,7 @@ fn wait_download(ctx: &Ctx, c: &Client, id: &str) -> Result<()> {
             .with_context(|| format!("no download {id}"))?;
         let state = d["state"].as_str().unwrap_or_default().to_owned();
         if !ctx.json {
-            let line = out::download_line(&d);
+            let line = out::download_line(&clean::err(&d));
             if line != last {
                 eprintln!("{line}");
                 last = line;

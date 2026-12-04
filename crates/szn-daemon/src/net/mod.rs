@@ -10,10 +10,12 @@
 pub mod jobs;
 pub mod preview;
 pub mod quota;
+pub mod rounds;
 pub mod transfers;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -24,10 +26,11 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
-use szn_model::{BlobStore, FindKeys, InsertOutcome, PcmId, PublicKey, Release, TocId, version_id};
+use szn_model::{BlobStore, FindKeys, PcmId, PublicKey, Release, TocId, version_id};
 use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 
 use crate::api::{GetRequest, NetApi};
 use crate::library::StoreLocator;
@@ -67,11 +70,44 @@ pub struct Net {
     jobs: Jobs,
     wake: Notify,
     stop: watch::Sender<bool>,
-    sync_lock: tokio::sync::Mutex<()>,
+    peer_syncs: rounds::PeerSyncs,
     last_sync: Mutex<Option<Value>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     me: std::sync::OnceLock<std::sync::Weak<Net>>,
     previews: preview::Previews,
+    /// The rebuilds running, by job: set to cancel one.
+    rebuilds: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+/// One peer's sessions of a round; announces what they stored.
+async fn sync_peer(
+    p2p: Arc<szn_net::Node>,
+    peer: PeerId,
+    sessions: Vec<(Vec<PublicKey>, Option<Vec<String>>)>,
+) -> Value {
+    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
+    for (authors, types) in sessions {
+        match p2p.sync_feed_typed(peer, authors, types).await {
+            Ok(r) => {
+                for (k, n) in [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)] {
+                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
+                }
+                if r.cut.is_some() {
+                    out["more"] = json!(true);
+                }
+            }
+            Err(e) => {
+                out["error"] = json!(e.to_string());
+                break;
+            }
+        }
+    }
+    let stored = out["stored"].as_u64().unwrap_or(0);
+    if stored > 0 {
+        p2p.announce_now();
+        tracing::debug!(%peer, "feed sync: {stored} new entries");
+    }
+    out
 }
 
 fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
@@ -110,6 +146,17 @@ fn peer_text(p: &PeerId) -> String {
     p.to_string()
 }
 
+/// What the node serves peers of its library: pieces of the tracks of shared folders, and the outboard cache
+/// (SPEC §9). Both check that a shared folder holds the track or file before they use a cached copy (the track cache
+/// is shared with playback and rebuilds, which read every folder).
+pub fn serving(node: &Node) -> Result<(Arc<LibraryPieces>, Arc<OutboardCache>)> {
+    let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
+    let outboards = node.outboard_cache()?;
+    let pieces =
+        LibraryPieces::new(node.analyzer.clone(), shared, node.track_cache()?).with_outboards(outboards.clone());
+    Ok((Arc::new(pieces), outboards))
+}
+
 impl Net {
     /// Starts `szn-net`, the sync loop and the waiters of unfinished downloads. Runs on a blocking thread of the
     /// daemon's runtime.
@@ -117,19 +164,10 @@ impl Net {
         let rt = Handle::current();
         let cfg = node_config(&node)?;
         std::fs::create_dir_all(node.paths.net())?;
-        let cache = node.paths.cache();
         let tracks = node.track_cache()?;
-        let shared: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), true));
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
         let blobs: Arc<dyn BlobStore> = node.blobs.clone();
-        let outboards = Arc::new(
-            OutboardCache::open(&cache.join("outboards"), node.config.outboard_cache_bytes, node.analyzer.clone())?
-                .with_tracks(shared.clone(), Some(tracks.clone()))
-                .with_blobs(blobs.clone()),
-        );
-        let serve = Arc::new(
-            LibraryPieces::new(node.analyzer.clone(), shared, tracks.clone()).with_outboards(outboards.clone()),
-        );
+        let (serve, outboards) = serving(&node)?;
         let rebuild_pieces = Arc::new(LibraryPieces::new(node.analyzer.clone(), every, tracks));
         let quota = Arc::new(quota::QuotaEntries::new(node.store.clone()));
         quota.refresh()?;
@@ -154,11 +192,12 @@ impl Net {
             jobs,
             wake: Notify::new(),
             stop,
-            sync_lock: tokio::sync::Mutex::new(()),
+            peer_syncs: Default::default(),
             last_sync: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             me: std::sync::OnceLock::new(),
             previews: Default::default(),
+            rebuilds: Mutex::new(HashMap::new()),
         });
         let _ = net.me.set(Arc::downgrade(&net));
         let n = net.clone();
@@ -167,6 +206,10 @@ impl Net {
         let n = net.clone();
         let rx = net.stop.subscribe();
         net.spawn(async move { n.reap_previews(rx).await });
+        for j in net.jobs.fail_interrupted()? {
+            tracing::warn!("download {}: {}", j.id, j.error.as_deref().unwrap_or_default());
+            jobs::remove_staging(&j);
+        }
         for j in net.jobs.all() {
             match j.state.as_str() {
                 "running" if j.download.is_some() => net.clone().spawn_waiter(j.id),
@@ -178,10 +221,16 @@ impl Net {
     }
 
     fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_value(f);
+    }
+
+    /// Spawns a task that [`NetApi::shutdown`] aborts.
+    fn spawn_value<T: Send + 'static>(&self, f: impl Future<Output = T> + Send + 'static) -> JoinHandle<T> {
         let h = self.rt.spawn(f);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.retain(|t| !t.is_finished());
-        tasks.push(h);
+        tasks.push(h.abort_handle());
+        h
     }
 
     fn p2p(&self) -> Result<Arc<szn_net::Node>> {
@@ -210,9 +259,10 @@ impl Net {
     }
 
     /// One sync round: the replicated authors (all their entries under their quotas, only their control or key
-    /// entries over them), with every connected peer and the providers of their feeds.
+    /// entries over them), with every connected peer and the providers of their feeds. Each peer syncs in a task of
+    /// its own ([`rounds`]); the round reports within a minute, with the peers still syncing as `running`, and wakes
+    /// the next round at once when a session stopped at a limit after storing entries (a big feed goes on).
     async fn sync_round(&self) -> Result<Value> {
-        let _g = self.sync_lock.lock().await;
         let p2p = self.p2p()?;
         let quota = self.quota.clone();
         let plan = tokio::task::spawn_blocking(move || quota.refresh()).await??;
@@ -232,43 +282,18 @@ impl Net {
             }
         }
         let sessions = plan.sessions();
-        let mut syncs = tokio::task::JoinSet::new();
-        if !sessions.is_empty() {
-            for peer in peers.iter().copied() {
-                let p2p = p2p.clone();
-                let sessions = sessions.clone();
-                syncs.spawn(async move {
-                    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-                    for (authors, types) in sessions {
-                        match p2p.sync_feed_typed(peer, authors, types).await {
-                            Ok(r) => {
-                                for (k, n) in
-                                    [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)]
-                                {
-                                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
-                                }
-                            }
-                            Err(e) => {
-                                out["error"] = json!(e.to_string());
-                                break;
-                            }
-                        }
-                    }
-                    out
-                });
-            }
-        }
         let mut results = Vec::new();
-        while let Some(r) = syncs.join_next().await {
-            if let Ok(v) = r {
-                results.push(v);
-            }
+        if !sessions.is_empty() {
+            let sync = |peer| sync_peer(p2p.clone(), peer, sessions.clone());
+            results = self.peer_syncs.round(&peers, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t)).await;
         }
         results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
         let stored: u64 = results.iter().filter_map(|r| r["stored"].as_u64()).sum();
         if stored > 0 {
-            p2p.announce_now();
             tracing::info!("feed sync: {stored} new entries from {} peers", results.len());
+        }
+        if results.iter().any(|r| r["more"] == true && r["stored"].as_u64().unwrap_or(0) > 0) {
+            self.wake.notify_one();
         }
         // What the authors use after the round.
         let (quota, node) = (self.quota.clone(), self.node.clone());
@@ -287,43 +312,68 @@ impl Net {
     // ---- Lookups ----
 
     /// Reads up to [`FIND_PAGES`] pages of `Find` from a peer and stores what comes (unknown authors' records go to
-    /// the store's cache). Runs on a blocking thread (inside `Handle::block_on`).
+    /// the store's cache, which is pruned to its size after each peer). Runs on a blocking thread (inside
+    /// `Handle::block_on`).
     async fn find_from(&self, p2p: &szn_net::Node, peer: PeerId, keys: FindKeys, first: &[PublicKey]) -> Value {
         let mut entries = 0usize;
         let mut stored = 0usize;
         let mut cursor = None;
+        let mut error = None;
         for _ in 0..FIND_PAGES {
             let found = match p2p.find(peer, keys.clone(), first.to_vec(), cursor.take()).await {
                 Ok(f) => f,
                 Err(e) => {
-                    return json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored, "error": e.to_string() });
+                    error = Some(e.to_string());
+                    break;
                 }
             };
             entries += found.bundle.entries.len();
             let next = found.cursor.clone();
-            match self.store_found(found) {
+            match self.store_found(&keys, found) {
                 Ok(n) => stored += n,
-                Err(e) => tracing::warn!("storing records found: {e:#}"),
+                Err(e) => {
+                    tracing::warn!("storing records found: {e:#}");
+                    error = Some(format!("{e:#}"));
+                    break;
+                }
             }
             match next {
                 Some(c) => cursor = Some(c),
                 None => break,
             }
         }
-        json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored })
+        if stored > 0
+            && let Err(e) = self.node.store.prune_cache()
+        {
+            tracing::warn!("pruning the cache: {e:#}");
+        }
+        let mut v = json!({ "peer": peer_text(&peer), "entries": entries, "stored": stored });
+        if let Some(e) = error {
+            v["error"] = json!(e);
+        }
+        v
     }
 
-    /// Stores the blobs, then the entries of a `Find` page; returns the entries new to the store.
-    fn store_found(&self, found: szn_net::Found) -> Result<usize> {
-        for b in &found.blobs {
-            if b.len() as u64 <= szn_net::limits::SMALL_BLOB_MAX {
-                self.node.store.put(b)?;
-            }
+    /// Stores what a `Find` page may carry (the entries that mention what was asked, with the key entries and small
+    /// blobs they need) through the feed quotas; returns the entries new to the store. An entry failing the signature
+    /// or encoding checks ends the lookup with that peer.
+    fn store_found(&self, keys: &FindKeys, found: szn_net::Found) -> Result<usize> {
+        let asked = szn_net::feed::Asked::find(keys);
+        let (out, _) = szn_net::feed::insert_answer(
+            &*self.quota,
+            &*self.node.blobs,
+            &asked,
+            found.bundle.entries,
+            found.bundle.key_entries,
+            found.blobs,
+        )?;
+        if out.unasked + out.unasked_blobs > 0 {
+            tracing::debug!("lookup: {} entries and {} blobs not asked for left out", out.unasked, out.unasked_blobs);
         }
-        let mut all = found.bundle.key_entries;
-        all.extend(found.bundle.entries);
-        let out = self.node.store.insert_all(&all)?;
-        Ok(out.iter().filter(|o| matches!(o, InsertOutcome::Stored | InsertOutcome::Pending(_))).count())
+        if let Some(why) = out.rejected {
+            bail!("{why}");
+        }
+        Ok(out.stored)
     }
 
     fn unknown_tracks(&self, pcm_ids: &[PcmId]) -> usize {
@@ -354,7 +404,9 @@ impl Net {
         let p2p = self.p2p()?;
         // Runs on the caller's blocking thread (NetApi::lookup), so the store can be read here.
         let before = self.unknown_tracks(&pcm_ids);
-        let first = self.node.store.trust_sets()?.followed;
+        // Followed authors in order; a `Find` names at most 10,000 (SPEC §9).
+        let mut first = self.node.store.trust_sets()?.followed;
+        first.truncate(szn_net::limits::LIST_MAX);
         let mut steps = Vec::new();
         if before == 0 {
             return Ok(json!({ "tracks": pcm_ids.len(), "unknown_before": 0, "unknown_after": 0, "steps": steps }));
@@ -471,28 +523,55 @@ impl Net {
         let me = self.clone();
         self.spawn(async move {
             let m = me.clone();
-            let r = tokio::task::spawn_blocking(move || m.rebuild_now(id)).await;
+            let cancel = Arc::new(AtomicBool::new(false));
+            me.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).insert(id, cancel.clone());
+            let r = tokio::task::spawn_blocking(move || m.rebuild_now(id, cancel)).await;
+            me.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
             let err = match r {
                 Ok(Ok(())) => None,
                 Ok(Err(e)) => Some(format!("{e:#}")),
                 Err(e) => Some(e.to_string()),
             };
             if let Some(e) = err {
-                tracing::warn!("download {id}: {e}");
-                let _ = me.jobs.update(id, |j| {
-                    j.state = "failed".into();
-                    j.error = Some(e);
-                    j.finished_ms = Some(now_ms());
-                });
+                let Ok(job) = me.jobs.update(id, |j| {
+                    if j.state == "rebuilding" {
+                        j.state = "failed".into();
+                        j.error = Some(e.clone());
+                        j.finished_ms = Some(now_ms());
+                    }
+                }) else {
+                    return;
+                };
+                if job.state == "cancelled" {
+                    // Cancelled while rebuilding: its pieces go, as for a download cancelled while fetching.
+                    if let (Some(did), Ok(p2p)) = (job.download, me.p2p()) {
+                        me.keep_stats(&p2p, id, did);
+                        if let Err(e) = p2p.cancel(did).await {
+                            tracing::warn!("freeing download {did}: {e}");
+                        }
+                    }
+                } else {
+                    tracing::warn!("download {id}: {e}");
+                }
             }
         });
     }
 
-    /// Rebuilds a fetched release, indexes it, and frees the download store.
-    fn rebuild_now(&self, id: u64) -> Result<()> {
+    /// Rebuilds a fetched release, indexes it, and frees the download store. Setting `cancel` stops the rebuild at
+    /// its next step, having placed nothing.
+    fn rebuild_now(&self, id: u64, cancel: Arc<AtomicBool>) -> Result<()> {
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
+        if job.state != "rebuilding" {
+            bail!("download {id} was cancelled");
+        }
+        jobs::remove_staging(&job);
+        let staging = szn_sys::staging::random_name(".szn-", "")?;
+        let job = self.jobs.update(id, |j| {
+            j.staging = Some(staging);
+            j.rebuild_starts += 1;
+        })?;
         let p2p = self.p2p()?;
-        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store())?;
+        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel)?;
         // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
         let scan: Vec<PathBuf> = if job.zip {
             vec![rebuilt.path.clone()]
@@ -681,7 +760,7 @@ impl NetApi for Net {
         // fields, and the download fetches it.
         let mut tags = jobs::load_tags(&*self.node.store, &release)?;
         if tags.is_none()
-            && let Some(f) = jobs::tags_file(&release)
+            && let Some(f) = jobs::tags_to_read(&release)
         {
             self.prefetch(&release, vec![BlobSpec { hash: f.blob, size: f.size }], PREFETCH_TAGS);
             tags = jobs::load_tags(&*self.node.store, &release)?;
@@ -758,14 +837,23 @@ impl NetApi for Net {
         let id: u64 = id.parse().map_err(|_| anyhow!("{id}: not a download ID"))?;
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
         match job.state.as_str() {
-            "running" | "paused" => {}
-            "rebuilding" => bail!("download {id} is being written to its folder; wait for it to finish"),
+            "running" | "paused" | "rebuilding" => {}
             s => bail!("download {id} is {s}"),
         }
-        self.jobs.update(id, |j| {
-            j.state = "cancelled".into();
-            j.finished_ms = Some(now_ms());
+        let job = self.jobs.update(id, |j| {
+            if matches!(j.state.as_str(), "running" | "paused" | "rebuilding") {
+                j.state = "cancelled".into();
+                j.finished_ms = Some(now_ms());
+            }
         })?;
+        if job.state != "cancelled" {
+            bail!("download {id} is {}", job.state);
+        }
+        if let Some(cancel) = self.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            // The rebuild stops at its next step, removes its staging folder and places nothing; its pieces go then.
+            cancel.store(true, Ordering::Relaxed);
+            return Ok(json!({ "cancelled": id }));
+        }
         if let Some(did) = job.download {
             let p2p = self.p2p()?;
             self.keep_stats(&p2p, id, did);
@@ -791,6 +879,16 @@ impl NetApi for Net {
         let _ = self.stop.send(true);
         for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
+        }
+        // Rebuilds stop at their next step (removing their staging folders); an orderly stop does not count as one
+        // of the runs cut short, so they start again at the next start.
+        for (&id, cancel) in self.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            cancel.store(true, Ordering::Relaxed);
+            let _ = self.jobs.update(id, |j| {
+                if j.state == "rebuilding" {
+                    j.rebuild_starts = j.rebuild_starts.saturating_sub(1);
+                }
+            });
         }
         let Some(mut p2p) = self.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
         // Tasks just aborted may still hold the node for a moment.

@@ -82,6 +82,9 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
         let changed = r.shared != shared;
         if changed {
             node.store.add_root(&p, shared)?;
+            if !shared {
+                sweep(node);
+            }
         }
         return Ok(json!({ "id": r.id, "path": p, "shared": shared, "scanning": false, "added": false,
                           "changed": changed }));
@@ -99,7 +102,16 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
 pub fn remove(node: &Node, path: &Path) -> Result<Value> {
     let id = root_of(node, path)?;
     node.library.remove(id)?;
+    sweep(node);
     Ok(json!({ "removed": id }))
+}
+
+/// Drops the cached copies of what a folder un-shared or removed held ([`Node::sweep_caches`]); a failure is only
+/// logged (serving checks the shared folders anyway).
+pub fn sweep(node: &Node) {
+    if let Err(e) = node.sweep_caches() {
+        tracing::warn!("clearing the caches: {e:#}");
+    }
 }
 
 /// `szn library scan [dir]`: scans one folder or all, and waits.

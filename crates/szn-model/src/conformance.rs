@@ -253,6 +253,17 @@ pub fn blob_store(s: &dyn BlobStore) {
         assert_eq!(piece, big[start..(start + (1 << 20)).min(big.len())]);
     }
     assert_eq!(s.get(&hb).unwrap().unwrap(), big);
+    // Stored piece by piece: only pieces that are the blob.
+    let other: Vec<u8> = big.iter().map(|b| b ^ 0x5a).collect();
+    let ho = blob_hash(&other);
+    let mut pieces = |k: u64| Ok(other[(k << 20) as usize..((k + 1) << 20).min(other.len() as u64) as usize].to_vec());
+    assert!(s.put_pieces(&BlobHash([8; 32]), other.len() as u64, &mut pieces).is_err());
+    assert_eq!(s.size(&BlobHash([8; 32])).unwrap(), None);
+    assert!(s.put_pieces(&ho, other.len() as u64 + 1, &mut pieces).is_err());
+    assert_eq!(s.size(&ho).unwrap(), None);
+    s.put_pieces(&ho, other.len() as u64, &mut pieces).unwrap();
+    assert_eq!(s.get(&ho).unwrap().unwrap(), other);
+    s.put_pieces(&ho, other.len() as u64, &mut pieces).unwrap();
 }
 
 /// The shared `AnnounceSource` test: the source gives `expected`, in any order, without duplicates.

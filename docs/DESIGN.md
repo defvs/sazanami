@@ -229,12 +229,13 @@ Default order, with the reasons shown to the user:
   cue, playlist, tags snapshot, record, and a 15 KB thumbnail). Blobs are stored compressed with zstd (logs shrink
   about 6×), so 100k releases come to about 2 GB on disk, about 0.6 GB without thumbnails (a setting).
 - **Spam** stays small: only followed and trusted feeds are replicated, each with a quota on entries and blob bytes
-  (lower for keys trusted by a curator than for keys the user follows). The node warns at 80 % of a quota, and the
-  user can set an author's limit (any size, twice the current one, or back to the default) when a busy feed they
-  want outgrows it. Over its quota an author's other entries wait, but its control entries (devices, revokes,
-  retracts, trusts, blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on
-  every node that replicates the author. Records from unknown keys arrive only when the user looks up a track they
-  own, and are shown as unknown.
+  (lower for keys trusted by a curator than for keys the user follows, and together the keys one curator trusts hold
+  no more than the curator's own quota, however many there are). The node warns at 80 % of a quota, and the user can
+  set an author's limit (any size, twice the current one, or back to the default) when a busy feed they want outgrows
+  it. Over its quota an author's other entries wait, but its control entries (devices, revokes, retracts, trusts,
+  blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on every node that
+  replicates the author. Records from unknown keys arrive only when the user looks up a track they own, and are shown
+  as unknown.
 
 ## Bootstrap and reachability
 
@@ -274,8 +275,10 @@ Default order, with the reasons shown to the user:
 - A peer announces a version when it holds **any** of its tracks; "have" maps say which pieces it can serve, and also
   list other peers serving the version (peer exchange). A downloader looks up every version that contains the tracks
   it wants, so a CD version and a digital version that share tracks share a swarm.
-- Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
-  limits and upload slots are settings; requests per peer are capped.
+- Peers that send data failing verification are dropped. Slow peers are not: a piece request may take 120 s, and a
+  peer whose requests time out is backed off and given fewer at a time; only one that times out three times in a row
+  without sending anything is dropped, until the download is resumed. Upload speed limits and upload slots are
+  settings; requests per peer are capped.
 - Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
   and can be listed, paused (they stay paused across restarts), resumed and cancelled. The node counts what it
   receives and sends per peer, so the app can show rates, who sends what, and what others fetch from this node.
@@ -288,6 +291,8 @@ Default order, with the reasons shown to the user:
 ## Library
 
 - Library folders are added with an explicit choice: shared or not shared. The download folder is a library folder.
+  Only folders shared now are served: copies the node made of their tracks (decoded ZIP members, outboards) are
+  served only while a shared folder holds them, and are dropped when a folder is un-shared or removed.
 - ZIP files are read like folders: audio inside (stored or deflated) is hashed and served without unpacking. Entry
   names without the UTF-8 flag are decoded by detection (CP932 is common); the raw name bytes are kept.
 - Decode every supported file, hash the PCM, and check the file's own MD5 when it has one. Cache by (library root,
@@ -382,13 +387,23 @@ Default order, with the reasons shown to the user:
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
-  case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
-  ZIP members with absolute paths or `..`.
-- The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
-  page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
-  call it. A LAN option exists for headless machines such as a NAS.
+  case. Downloads never write outside the download folder; they write in a private folder with a random name, create
+  every file new and never write through a link. The importer maps unsafe names before signing and refuses ZIP
+  members with absolute paths or `..`.
+- The local API listens on 127.0.0.1 by default, needs the token on every request (no cookie, no login link, no
+  web page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser
+  cannot call it. The `szn` command and the app never send the token: each request carries a one-time proof made
+  with it, bound to the running daemon, and they take no answer without the daemon's own proof. A program that takes
+  the port of a daemon that died learns nothing it can use and cannot answer in the daemon's name; a daemon removes
+  the `api.json` such a daemon left when it starts, and `szn identity join` signs only the device key it reads from
+  the data folder itself. Other clients may send the token itself in a header. A LAN option exists for headless
+  machines such as a NAS. The `szn` command and the app talk to it directly, never through a proxy set in the
+  environment.
 - Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
   that lets nothing load or run, and `nosniff`.
+- The `szn` command removes control and direction characters from what it prints to a terminal (peer titles, names,
+  notes, paths and logs), so peer text cannot drive the terminal or disguise a name; `--json` and piped output stay
+  as the daemon answered.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
   never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
@@ -396,8 +411,38 @@ Default order, with the reasons shown to the user:
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
-  would decode wrongly without saying so.
-- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+  would decode wrongly without saying so. The files a download writes besides the release's tracks (logs, scans,
+  other files, whatever their names) are listed by hash, and the library scan only hashes them: they never reach a
+  decoder and never become tracks.
+- Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
+  without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
+  device key can always be stopped.
+- A node stores only what it asked a peer for, with what that needs. Entries anyone can sign in an author's name
+  (unknown signer, invalid) count in the author's quota within a small budget of their own and are forgotten after a
+  week; blobs nothing references are deleted.
+- The logs of peer records are checked within limits: each blob once however many files name it, none larger than a
+  small blob, a capped number and total size per record, a time budget per run, and a scorer whose time grows with
+  the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
+  not tried a third time.
+- Message sizes and the items of each list in a message are capped, so a message never decodes to much more than
+  its size; so are request counts per peer and decoded sizes. A peer gets one whole decode at a time (a track that
+  cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read by
+  ranges is inflated once into a cache. Tags snapshots and the pictures a download embeds are capped, large blobs
+  are moved a piece at a time, and a rebuild cut short twice (the node died during it) is not started again.
+  Parsers of peer and file data are fuzzed.
+- The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
+  as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
+  providers, so peer IDs made up on one machine cannot push out a key's real providers.
+- Upload slots go only to requests for audio the node holds, and while they are all taken an address over its share
+  gives one up to a waiting address, so peers on one machine cannot keep everyone else waiting.
+- A request counts against its peer until its answer is sent: a peer that reads no answers holds at most 32, and
+  unsent answers of all peers at most 256 MiB. Connections per peer, inbound connections and streams per connection
+  are capped too, so that one peer cannot make a node hold gigabytes.
+- Peers listed in `Have` answers are taken within limits (30 an answer, 200 a download, 16 addresses each, no private
+  addresses, new contacts 2 a second, dropped after three failed tries), so that one answer cannot turn a downloader
+  against another machine or the user's LAN.
+- A peer that answers `Have` and then sends nothing is dropped after three timeout rounds, and what timed out goes to
+  other peers, so that it cannot hold a download back.
 
 ## Privacy and private groups (v2)
 

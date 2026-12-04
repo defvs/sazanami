@@ -6,19 +6,20 @@
 //! for the others, so that the IDs of an over-quota author's other entries are never learned or fetched. Within a
 //! round, this wrapper also counts what it stores per author, so that a peer sending a whole large feed at once cannot
 //! take an author far past a limit: entries past the room left are not stored (they read as already known, so the
-//! sync goes on with other authors). What the node holds is kept; status shows the authors near or at a quota.
+//! sync goes on with other authors). The trusted keys charged to one followed author also share the room left in
+//! their budget (SPEC §6). What the node holds is kept; status shows the authors near or at a quota.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use szn_model::codec::decode_envelope;
+use szn_model::store::PendingReason;
 use szn_model::validity::{CONTROL_TYPES, KEY_TYPES, control, root_signed};
 use szn_model::{
     EntryBundle, EntryId, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, PublicKey, Result, SignedEntry,
     SyncItem,
 };
-use szn_store::trust::MAX_KEY_ENTRIES;
-use szn_store::{QuotaLevel, QuotaUse, Store, SyncScope};
+use szn_store::trust::{MAX_KEY_ENTRIES, MAX_PENDING, MAX_PENDING_BYTES};
+use szn_store::{Arrival, QuotaLevel, QuotaUse, Status, Store, SyncScope};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -59,7 +60,7 @@ impl SyncPlan {
     }
 }
 
-/// Room left for one author with a quota until the next refresh.
+/// Room left for one replicated author until the next refresh.
 #[derive(Clone, Debug)]
 struct Room {
     scope: SyncScope,
@@ -71,24 +72,101 @@ struct Room {
     keys: u64,
     per_day: u64,
     days: HashMap<u64, u64>,
+    /// Entries under [`MAX_PENDING`] whose signer is unknown or revoked, or that broke a validity rule.
+    pending: u64,
+    /// Their bytes, under [`MAX_PENDING_BYTES`].
+    pending_bytes: u64,
+    /// The followed author whose budget this trusted key shares, if it does.
+    pool: Option<PublicKey>,
+}
+
+/// Room left in the budget the trusted keys charged to one followed author share (SPEC §6).
+#[derive(Clone, Debug)]
+struct PoolRoom {
+    /// Entries under the budget.
+    entries: u64,
+    /// Entries under twice the budget, for control entries.
+    control: u64,
+}
+
+/// The room of every replicated author, and of every shared budget.
+#[derive(Default)]
+struct Rooms {
+    authors: HashMap<PublicKey, Room>,
+    pools: HashMap<PublicKey, PoolRoom>,
 }
 
 impl Room {
-    /// Whether one more entry of this type fits; counts it if so.
-    fn take(&mut self, type_name: &str, ts: u64) -> bool {
+    /// The room of an author without a quota (the node's identities): only the pending budget.
+    fn unlimited() -> Self {
+        Room {
+            scope: SyncScope::All,
+            entries: u64::MAX,
+            control: u64::MAX,
+            keys: u64::MAX,
+            per_day: u64::MAX,
+            days: HashMap::new(),
+            pending: MAX_PENDING,
+            pending_bytes: MAX_PENDING_BYTES,
+            pool: None,
+        }
+    }
+
+    /// Whether one more entry fits; counts it if so. A valid `revoke` of a device the author has authorised always
+    /// fits, whatever the quota and the key-entry cap (it is what stops a stolen device). An entry whose signer is
+    /// unknown or revoked, or that breaks a validity rule, also needs room in the pending budget (anyone can sign
+    /// those in the author's name); invalid ones need only that (their bytes are not kept).
+    fn take(&mut self, a: &Arrival<'_>, pool: Option<&mut PoolRoom>) -> bool {
+        let (type_name, ts) = (a.type_name, a.ts);
+        if a.revokes_device {
+            self.keys = self.keys.saturating_sub(1);
+            return true;
+        }
         if root_signed(type_name) {
             return take_one(&mut self.keys);
         }
+        let pending = matches!(
+            a.status,
+            Status::Pending(PendingReason::UnknownDevice | PendingReason::WaitingForKeepList(_)) | Status::Revoked
+        );
+        if a.status == Status::Invalid {
+            return take_one(&mut self.pending);
+        }
+        if pending && (self.pending == 0 || self.pending_bytes < a.size) {
+            return false;
+        }
+        let taken = self.take_entry(type_name, ts, pool);
+        if taken && pending {
+            self.pending -= 1;
+            self.pending_bytes -= a.size;
+        }
+        taken
+    }
+
+    /// An entry counted in the author's room and, for a key that shares a budget, in the budget's.
+    fn take_entry(&mut self, type_name: &str, ts: u64, pool: Option<&mut PoolRoom>) -> bool {
         if self.scope == SyncScope::All {
             let day = self.days.entry(ts / DAY_MS).or_insert(0);
-            if self.entries > 0 && *day < self.per_day {
+            if self.entries > 0 && *day < self.per_day && pool.as_ref().is_none_or(|p| p.entries > 0) {
                 self.entries -= 1;
                 *day += 1;
                 self.control = self.control.saturating_sub(1);
+                if let Some(p) = pool {
+                    p.entries -= 1;
+                    p.control = p.control.saturating_sub(1);
+                }
                 return true;
             }
         }
-        self.scope != SyncScope::Keys && control(type_name) && take_one(&mut self.control)
+        if self.scope == SyncScope::Keys || !control(type_name) || self.control == 0 {
+            return false;
+        }
+        if let Some(p) = pool
+            && !take_one(&mut p.control)
+        {
+            return false;
+        }
+        take_one(&mut self.control)
     }
 }
 
@@ -101,20 +179,21 @@ fn take_one(n: &mut u64) -> bool {
 /// The entry store as `szn-net` sees it: the node's store, with quotas.
 pub struct QuotaEntries {
     store: Arc<Store>,
-    room: Mutex<HashMap<PublicKey, Room>>,
+    room: Mutex<Rooms>,
     uses: Mutex<Vec<QuotaUse>>,
 }
 
 impl QuotaEntries {
     /// Wraps the store. Call [`QuotaEntries::refresh`] before syncing.
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, room: Mutex::new(HashMap::new()), uses: Mutex::new(Vec::new()) }
+        Self { store, room: Mutex::new(Rooms::default()), uses: Mutex::new(Vec::new()) }
     }
 
     /// Counts what each replicated author uses and returns what to sync of each now.
     pub fn refresh(&self) -> Result<SyncPlan> {
         let uses = self.store.replicated()?;
         let mut room = HashMap::new();
+        let mut pools = HashMap::new();
         let mut plan = SyncPlan::default();
         for u in &uses {
             let scope = u.scope();
@@ -123,21 +202,32 @@ impl QuotaEntries {
                 SyncScope::Control => plan.control.push(u.author),
                 SyncScope::Keys => plan.keys.push(u.author),
             }
-            if let Some(q) = u.quota {
-                room.insert(
-                    u.author,
-                    Room {
-                        scope,
-                        entries: q.entries.saturating_sub(u.entries),
-                        control: q.entries.saturating_mul(2).saturating_sub(u.entries),
-                        keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
-                        per_day: q.per_day,
-                        days: HashMap::new(),
-                    },
-                );
+            let mut r = match u.quota {
+                Some(q) => Room {
+                    scope,
+                    entries: q.entries.saturating_sub(u.entries),
+                    control: q.entries.saturating_mul(2).saturating_sub(u.entries),
+                    keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
+                    per_day: q.per_day,
+                    days: HashMap::new(),
+                    pending: 0,
+                    pending_bytes: 0,
+                    pool: None,
+                },
+                None => Room::unlimited(),
+            };
+            r.pending = MAX_PENDING.saturating_sub(u.pending);
+            r.pending_bytes = MAX_PENDING_BYTES.saturating_sub(u.pending_bytes);
+            if let Some(p) = &u.pool {
+                r.pool = Some(p.by);
+                pools.entry(p.by).or_insert_with(|| PoolRoom {
+                    entries: p.quota.entries.saturating_sub(p.entries),
+                    control: p.quota.entries.saturating_mul(2).saturating_sub(p.entries),
+                });
             }
+            room.insert(u.author, r);
         }
-        *self.room.lock().unwrap_or_else(|e| e.into_inner()) = room;
+        *self.room.lock().unwrap_or_else(|e| e.into_inner()) = Rooms { authors: room, pools };
         *self.uses.lock().unwrap_or_else(|e| e.into_inner()) = uses;
         Ok(plan)
     }
@@ -153,11 +243,15 @@ impl QuotaEntries {
             .collect()
     }
 
-    /// Whether one more entry of this author and type fits; counts it if so. Authors without a quota (the node's
-    /// identities, authors not replicated) always fit.
-    fn take(&self, author: &PublicKey, type_name: &str, ts: u64) -> bool {
+    /// Whether one more entry fits; counts it if so. Authors not replicated always fit (they go to the store's
+    /// cache, which has its own size); the node's identities have only the pending budget.
+    fn take(&self, a: &Arrival<'_>) -> bool {
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
-        room.get_mut(author).is_none_or(|r| r.take(type_name, ts))
+        let Rooms { authors, pools } = &mut *room;
+        authors.get_mut(a.author).is_none_or(|r| {
+            let pool = r.pool.and_then(|by| pools.get_mut(&by));
+            r.take(a, pool)
+        })
     }
 }
 
@@ -170,14 +264,11 @@ impl EntryStore for QuotaEntries {
         EntryStore::get(&*self.store, id)
     }
 
+    /// Entries over the author's room are not stored and read as [`InsertOutcome::Known`]. The store checks the
+    /// size, encoding and signature first (a `device` or `revoke` entry not signed by its author is rejected there and
+    /// takes no room), then shows this the status the entry would have.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        if let Ok(env) = decode_envelope(&entry.entry_bytes)
-            && self.store.state(&EntryId(*blake3::hash(&entry.entry_bytes).as_bytes()))? == EntryState::Unknown
-            && !self.take(&env.author, &env.type_name, env.ts)
-        {
-            return Ok(InsertOutcome::Known);
-        }
-        self.store.insert(entry)
+        self.store.insert_if(entry, &mut |a| self.take(a))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
@@ -194,5 +285,9 @@ impl EntryStore for QuotaEntries {
 
     fn find(&self, query: &FindQuery) -> Result<FindPage> {
         self.store.find(query)
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.store.generation()
     }
 }

@@ -438,12 +438,16 @@ impl Imports {
         }
         let mut rewritten = Vec::new();
         if crate::tagfix::write_on(node) && !plan.is_empty() {
-            let origs = crate::tagfix::write_files(node, &plan)?;
-            crate::tagfix::set_orig(&mut release, &origs);
-            if let Some(d) = node.imports.lock().get_mut(&id).and_then(|j| j.draft.as_mut()) {
-                crate::tagfix::set_orig(&mut d.release, &origs);
+            // A file found on writing to take no tags stays as it is; the record takes its fix all the same.
+            let done = crate::tagfix::write_files(node, &plan)?;
+            crate::tagfix::set_orig(&mut release, &done.origs);
+            if let Some(j) = node.imports.lock().get_mut(&id) {
+                if let Some(d) = j.draft.as_mut() {
+                    crate::tagfix::set_orig(&mut d.release, &done.origs);
+                }
+                j.fix.not_writable(&done.not_writable);
             }
-            rewritten = origs.into_iter().map(|(p, _)| p).collect();
+            rewritten = done.origs.into_iter().map(|(p, _)| p).collect();
         }
         let in_library = node.store.roots()?.iter().any(|r| path.starts_with(&r.path));
         let mut wanted: Vec<_> = release.files.iter().map(|f| f.blob).collect();

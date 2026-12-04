@@ -5,7 +5,8 @@
 //!   This is the fix: downloads rebuild files with the snapshot's tags.
 //! - the files' part ([`write_files`], at signing, only with the setting `write_tag_fixes`): the edited tags are
 //!   written into the files themselves, through a temporary file beside each one (beside the ZIP for a ZIP member)
-//!   that is renamed over it once every rewritten track's audio is checked to be unchanged.
+//!   that is renamed over it once every rewritten track's audio is checked to be unchanged. A file that turns out
+//!   to take no tags on writing (an ID3v2 tag that would lose frames) is left as it is and marked not writable.
 //!
 //! Dropping the files' part is dropping its call in `imports::Imports::sign`.
 //!
@@ -314,6 +315,15 @@ impl Fix {
         &self.edited
     }
 
+    /// Marks files found on writing to take no tags, each with why.
+    pub fn not_writable(&mut self, files: &[(String, String)]) {
+        for (path, why) in files {
+            if let Some(a) = self.files.get_mut(path) {
+                a.writable = Err(why.clone());
+            }
+        }
+    }
+
     /// Sets the tags wanted (all of `req` or, on an error, none of it) and makes the draft's snapshot carry them.
     pub fn set(&mut self, d: &mut ReleaseDraft, req: &TagsRequest) -> Result<()> {
         let base = self.base.as_ref().ok_or_else(|| anyhow!("this release has no tags to edit"))?;
@@ -436,15 +446,24 @@ fn needs_write(node: &Node, p: &Planned) -> Result<bool> {
     }
 }
 
+/// What [`write_files`] did.
+#[derive(Default)]
+pub struct Written {
+    /// The new `orig` of each file written (or found written by an earlier signing), by release path.
+    pub origs: Vec<(String, OrigFile)>,
+    /// The files found on writing to take no tags, left as they are, and why.
+    pub not_writable: Vec<(String, String)>,
+}
+
 /// Writes the planned fixes into the files: each one into a copy beside it (beside the ZIP, which is rewritten with
 /// the fixed members), whose audio is checked against the import; once every copy is checked, the copies are renamed
-/// over the originals. Nothing is renamed when anything fails. Answers the new `orig` of each file written.
-pub fn write_files(node: &Node, plans: &[Planned]) -> Result<Vec<(String, OrigFile)>> {
+/// over the originals. Nothing is renamed when anything fails.
+pub fn write_files(node: &Node, plans: &[Planned]) -> Result<Written> {
     let mut staged = Vec::new();
     let work = node.paths.tmp().join(format!("tagfix-{}", crate::state::random_hex(8)?));
     let res = stage(node, plans, &work, &mut staged);
     let _ = fs::remove_dir_all(&work);
-    let origs = match res {
+    let done = match res {
         Ok(o) => o,
         Err(e) => {
             for s in &staged {
@@ -461,26 +480,31 @@ pub fn write_files(node: &Node, plans: &[Planned]) -> Result<Vec<(String, OrigFi
             return Err(anyhow!("{}: {e}", s.target.display()));
         }
     }
-    Ok(origs)
+    Ok(done)
 }
 
-fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) -> Result<Vec<(String, OrigFile)>> {
-    let mut origs = Vec::new();
+fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) -> Result<Written> {
+    let mut done = Written::default();
     let mut zips: BTreeMap<PathBuf, Vec<(&Planned, Vec<u8>)>> = BTreeMap::new();
     for p in plans {
         let write = needs_write(node, p)?;
         match &p.file {
             FileRef::Path(src) if write => {
                 let temp = temp_beside(src)?;
-                tagwrite::write(&node.analyzer, src, &temp, &p.want).with_context(|| p.path.clone())?;
+                if let tagwrite::Written::NotWritable(why) =
+                    tagwrite::write(&node.analyzer, src, &temp, &p.want).with_context(|| p.path.clone())?
+                {
+                    done.not_writable.push((p.path.clone(), why));
+                    continue;
+                }
                 staged.push(Staged { temp: temp.clone(), target: src.clone() });
                 fs::set_permissions(&temp, fs::metadata(src)?.permissions())?;
-                origs.push((p.path.clone(), analyze(node, p, &FileRef::Path(temp))?));
+                done.origs.push((p.path.clone(), analyze(node, p, &FileRef::Path(temp))?));
             }
             FileRef::ZipMember { zip, raw_name } if write => {
                 zips.entry(zip.clone()).or_default().push((p, raw_name.clone()));
             }
-            file => origs.push((p.path.clone(), analyze(node, p, file)?)),
+            file => done.origs.push((p.path.clone(), analyze(node, p, file)?)),
         }
     }
     for (zip, members) in zips {
@@ -494,9 +518,17 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
                 std::io::copy(r, &mut fs::File::create(&local)?)?;
                 Ok(())
             })?;
-            tagwrite::write(&node.analyzer, &local, &fixed, &p.want).with_context(|| p.path.clone())?;
-            origs.push((p.path.clone(), analyze(node, p, &FileRef::Path(fixed.clone()))?));
+            if let tagwrite::Written::NotWritable(why) =
+                tagwrite::write(&node.analyzer, &local, &fixed, &p.want).with_context(|| p.path.clone())?
+            {
+                done.not_writable.push((p.path.clone(), why));
+                continue;
+            }
+            done.origs.push((p.path.clone(), analyze(node, p, &FileRef::Path(fixed.clone()))?));
             replace.push((raw, fixed));
+        }
+        if replace.is_empty() {
+            continue;
         }
         let temp = temp_beside(&zip)?;
         staged.push(Staged { temp: temp.clone(), target: zip.clone() });
@@ -504,7 +536,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
         fs::set_permissions(&temp, fs::metadata(&zip)?.permissions())?;
         ziprewrite::check(&temp, &replace).with_context(|| zip.display().to_string())?;
     }
-    Ok(origs)
+    Ok(done)
 }
 
 /// Decodes a file (a rewritten copy) and checks its audio; answers its `orig`.

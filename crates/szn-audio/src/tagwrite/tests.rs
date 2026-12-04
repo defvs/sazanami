@@ -77,7 +77,8 @@ fn roundtrip(src: &Path, edits: &[(&str, &[&str])]) -> PathBuf {
     let new = comments::replace(&old.file.comments, &set(edits));
     assert!(!comments::same_values(&old.file.comments, &new), "the edits change nothing in {}", src.display());
     let dst = src.with_file_name(format!("fixed-{}", src.file_name().unwrap().to_string_lossy()));
-    write(&a, src, &dst, &new).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    let made = write(&a, src, &dst, &new).unwrap_or_else(|e| panic!("{}: {e}", src.display()));
+    assert_eq!(made, Written::Copy, "{}", src.display());
     let back = read_tags(&a, &FileRef::Path(dst.clone())).unwrap();
     assert!(
         comments::same_values(&back.file.comments, &new),

@@ -50,6 +50,9 @@ pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
     match kind {
         Kind::Wav => {
             let mut wav = WavFile::read_from(&mut file, options()).map_err(lofty_err)?;
+            if let Some(t) = wav.id3v2_mut() {
+                id3_plain(t);
+            }
             for (spelled, values) in set {
                 wav_set(&mut wav, spelled, values)?;
             }
@@ -58,6 +61,9 @@ pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
         }
         Kind::Aiff => {
             let mut aiff = AiffFile::read_from(&mut file, options()).map_err(lofty_err)?;
+            if let Some(t) = aiff.id3v2_mut() {
+                id3_plain(t);
+            }
             for (spelled, values) in set {
                 aiff_set(&mut aiff, spelled, values)?;
             }
@@ -134,6 +140,32 @@ fn info_remove(info: &mut RiffInfoList, upper: &str) {
     for k in keys {
         while info.remove(&k).is_some() {}
     }
+}
+
+/// lofty keeps the flags that say how a frame was stored (compressed, unsynchronised, with a data length indicator)
+/// and the tag's unsynchronisation flag, but writes every frame plain: with the flags left, the frames would not read
+/// back as they were. An encrypted frame keeps its flags (lofty does not read it; it would be found lost). lofty also
+/// writes a WXXX frame's URL in the encoding of its description, where it must be Latin-1: a UTF-16 one is written
+/// in UTF-8, the same bytes as Latin-1 for an ASCII URL (any other is found lost).
+fn id3_plain(tag: &mut Id3v2Tag) {
+    let mut flags = *tag.flags();
+    flags.unsynchronisation = false;
+    tag.set_flags(flags);
+    tag.retain_mut(|f| {
+        let mut flags = f.flags();
+        if flags.encryption.is_none() {
+            flags.compression = false;
+            flags.data_length_indicator = None;
+            flags.unsynchronisation = false;
+            f.set_flags(flags);
+        }
+        if let Frame::UserUrl(u) = f
+            && matches!(u.encoding, TextEncoding::UTF16 | TextEncoding::UTF16BE)
+        {
+            u.encoding = TextEncoding::UTF8;
+        }
+        true
+    });
 }
 
 /// Takes the frames of a name out of an ID3v2 tag and gives them back, in order.

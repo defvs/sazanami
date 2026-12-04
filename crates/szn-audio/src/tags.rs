@@ -155,9 +155,9 @@ fn lofty_err(e: lofty::error::FileParseError) -> szn_model::Error {
     enc(msg)
 }
 
-/// The Vorbis comment name of an ID3v2 frame (SPEC §12), or `None` for a frame that carries no text.
-pub(crate) fn id3_name(frame: &Frame<'_>) -> Option<String> {
-    let mapped = match frame.id().as_str() {
+/// The Vorbis comment name of the ID3v2 frames of an ID (SPEC §12) that carry text, but for `TXXX`.
+pub(crate) fn id3_mapped(id: &str) -> String {
+    match id {
         "TIT2" => "TITLE",
         "TPE1" => "ARTIST",
         "TALB" => "ALBUM",
@@ -170,7 +170,12 @@ pub(crate) fn id3_name(frame: &Frame<'_>) -> Option<String> {
         "COMM" => "COMMENT",
         other => other,
     }
-    .to_ascii_uppercase();
+    .to_ascii_uppercase()
+}
+
+/// The Vorbis comment name of an ID3v2 frame (SPEC §12), or `None` for a frame that carries no text.
+pub(crate) fn id3_name(frame: &Frame<'_>) -> Option<String> {
+    let mapped = id3_mapped(frame.id().as_str());
     match frame {
         Frame::Text(_) | Frame::Comment(_) | Frame::UnsynchronizedText(_) | Frame::Timestamp(_) | Frame::Url(_) => {
             Some(mapped)

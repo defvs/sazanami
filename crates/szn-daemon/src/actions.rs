@@ -28,7 +28,7 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
     let mut out = Vec::new();
     for k in node.store.follows()? {
         let q = quotas.iter().find(|q| q.author == k);
-        let mut v = author(node, &k, &t);
+        let mut v = listed(node, &k, &t)?;
         if let Some(q) = q {
             v["entries"] = json!(q.entries);
             v["blob_bytes"] = json!(q.blob_bytes);
@@ -42,29 +42,37 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
         .iter()
         .filter(|q| q.class == szn_store::AuthorClass::Trusted)
         .map(|q| {
-            let mut v = author(node, &q.author, &t);
+            let mut v = listed(node, &q.author, &t)?;
             v["by"] = json!(t.trusted_by.get(&q.author).map(|b| b.iter().map(root_text).collect::<Vec<_>>()));
             v["entries"] = json!(q.entries);
             v["blob_bytes"] = json!(q.blob_bytes);
             v["quota"] = quota_json(q);
-            v
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let blocked: Vec<Value> = t
         .blocked
         .iter()
         .map(|k| {
-            let mut v = author(node, k, &t);
+            let mut v = listed(node, k, &t)?;
             v["by"] = json!(t.blocked_by.get(k).map(|b| b.iter().map(root_text).collect::<Vec<_>>()));
-            v
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let own = json!({
         "key": root_text(&me),
         "trusts": node.store.active_registers(&me, false)?.iter().map(|k| author(node, k, &t)).collect::<Vec<_>>(),
         "blocks": node.store.active_registers(&me, true)?.iter().map(|k| author(node, k, &t)).collect::<Vec<_>>(),
     });
     Ok(json!({ "following": out, "trusted": trusted, "blocked": blocked, "own": own }))
+}
+
+/// An author of the follows lists, with its picture and how many visible records it has (the app's tables show both).
+fn listed(node: &Node, k: &PublicKey, t: &szn_store::TrustSets) -> Result<Value> {
+    let mut v = author(node, k, t);
+    v["avatar"] = json!(node.store.profile(k)?.and_then(|(_, p)| p.avatar).map(|a| a.to_hex()));
+    v["records"] = json!(node.store.records_by(k)?.len());
+    Ok(v)
 }
 
 /// What the node knows of an identity (`GET /api/key/{key}`): its class, profile and follow link; whether the user

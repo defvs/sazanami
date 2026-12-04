@@ -4,6 +4,7 @@ import net.sazanami.app
 // A table cell. Kinds and their values:
 //   text, muted   a string
 //   num           a number or string, right-aligned, figures of one width
+//   path          a string, cut in the middle when it does not fit (a folder or file path)
 //   link          {text, target} or a string (its own target); no target: plain text
 //   parts         [[text, target or null], …]: links and text on one line (artists of a credit)
 //   progress      {frac 0–1, color, text}
@@ -39,7 +40,7 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: 6
         anchors.rightMargin: 6
-        sourceComponent: ({ text: plain, muted: plain, num: plain, link: linkC, parts: partsC, progress: progressC,
+        sourceComponent: ({ text: plain, muted: plain, num: plain, path: plain, link: linkC, parts: partsC, progress: progressC,
             mark: markC, cover: coverC, avatar: avatarC, state: stateC, custom: c.component })[c.kind] || plain
         onLoaded: {
             if (c.kind !== "custom" || !item) return;
@@ -58,6 +59,7 @@ Item {
             verticalAlignment: Text.AlignVCenter
             horizontalAlignment: c.hAlign
             color: c.kind === "muted" && !c.selected ? Theme.muted : c.fg
+            elide: c.kind === "path" ? Text.ElideMiddle : Text.ElideRight
             font.features: c.kind === "num" ? { "tnum": 1 } : {}
         }
     }
@@ -105,6 +107,8 @@ Item {
         id: progressC
         Item {
             readonly property var v: c.value || ({})
+            // No bar for a row without a value (an upload has nothing to measure against).
+            visible: c.value !== null && typeof c.value === "object"
             Rectangle {
                 anchors.fill: parent
                 anchors.topMargin: 3
@@ -112,21 +116,35 @@ Item {
                 color: Theme.base
                 border.color: Theme.frame
                 Rectangle {
+                    id: bar
                     x: 1
                     y: 1
                     height: parent.height - 2
                     width: Math.max(0, Math.min(1, Number(parent.parent.v.frac) || 0)) * (parent.width - 2)
                     color: parent.parent.v.color || Theme.barRun
                 }
+                // The text in the window's colour over the empty part, in white over the bar.
                 PText {
+                    id: label
                     objectName: "cell-progress"
                     anchors.centerIn: parent
                     text: parent.parent.v.text || ""
-                    color: "#ffffff"
-                    style: Text.Outline
-                    styleColor: "#30000000"
                     font.pixelSize: Theme.small
                     font.features: { "tnum": 1 }
+                }
+                Item {
+                    x: bar.x
+                    y: bar.y
+                    width: bar.width
+                    height: bar.height
+                    clip: true
+                    PText {
+                        x: label.x - parent.x
+                        y: label.y - parent.y
+                        text: label.text
+                        color: "#ffffff"
+                        font: label.font
+                    }
                 }
             }
         }

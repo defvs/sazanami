@@ -36,11 +36,17 @@ Item {
         };
         return walk(root());
     }
+    // The shell's separate windows, and the Settings tab's (a folder to add, a device to revoke).
+    function separate(s) {
+        const list = [s.review, s.download, s.importer, s.text, s.msgBox, s.addIdentity];
+        if (s.settings) list.push(s.settings.prompt, s.settings.revoke);
+        return list.filter((w) => !!w);
+    }
     // The app's windows that are shown: the main one, then the others (review, download, import, questions …).
     function windows() {
         const out = [win];
         const s = shell();
-        if (s) for (const w of [s.review, s.download, s.importer, s.text, s.msgBox, s.addIdentity]) if (w && w.visible) out.push(w);
+        if (s) for (const w of separate(s)) if (w.visible) out.push(w);
         return out;
     }
     // The window an item is in.
@@ -50,8 +56,12 @@ Item {
         for (const w of windows()) if (root(w) === r) return w;
         return win;
     }
-    // The window keys go to.
-    function focusWin() { return windows().find((w) => w.active) || win; }
+    // The window keys go to: the last shown one with an item that has the focus. (A window of the app reads `active`
+    // whenever any of them is: windows with a parent window answer for it.)
+    function focusWin() {
+        const ws = windows().filter((w) => w.active && !!w.activeFocusItem && w.activeFocusItem.activeFocus);
+        return ws.length ? ws[ws.length - 1] : win;
+    }
     // Every item of every shown window (or below `from`), popups included.
     function all(from) {
         const out = [];
@@ -87,7 +97,7 @@ Item {
     function closePopups() {
         for (let i = 0; i < 6 && openPopups() > 0; i++) ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1);
         const s = shell();
-        if (s) for (const w of [s.review, s.download, s.importer, s.text, s.msgBox, s.addIdentity]) if (w && w.visible) w.close();
+        if (s) for (const w of separate(s)) if (w.visible) w.close();
         return openPopups();
     }
     function openPopups() {

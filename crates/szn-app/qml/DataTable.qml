@@ -44,6 +44,8 @@ FocusScope {
     signal menuRequested(var row, int index, Item at, real x, real y)
     signal toggled(string key, bool on)
     signal sortRequested(string key, bool desc)
+    // The user made a row current (a click, a key): for lists whose rows move, to follow the row by its key.
+    signal picked(int index)
 
     activeFocusOnTab: true
     implicitWidth: 400
@@ -159,6 +161,7 @@ FocusScope {
         if (count === 0) { current = -1; return; }
         current = Math.max(0, Math.min(count - 1, i));
         lv.positionViewAtIndex(current, ListView.Contain);
+        picked(current);
     }
     function pageRows() { return Math.max(1, Math.floor(lv.height / rowHeight) - 1); }
     Keys.onUpPressed: select(current < 0 ? 0 : current - 1)
@@ -336,7 +339,7 @@ FocusScope {
             MouseArea {
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
-                onPressed: (m) => { t.forceActiveFocus(); t.current = r.index; }
+                onPressed: (m) => { t.forceActiveFocus(); t.current = r.index; t.picked(r.index); }
                 onDoubleClicked: (m) => { if (m.button === Qt.LeftButton) t.activated(r.row, r.index); }
                 onClicked: (m) => { if (m.button === Qt.RightButton) t.menuRequested(r.row, r.index, r, m.x, m.y); }
             }

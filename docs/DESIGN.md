@@ -329,6 +329,21 @@ Default order, with the reasons shown to the user:
   narrow it to one kind, a filter pane (by mark, type, format and years) and pages for a release, an artist and a
   user, with back and forward. Reviews, downloads, imports and text files open in their own windows. A folder or ZIP
   dropped on the window is imported and its review opens.
+- The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made,
+  one request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then
+  it reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most
+  serious first. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
+  restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
+  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds
+  other files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it),
+  signs as the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with
+  the draft as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes
+  into my files" is on, and its row in the tracks list shows the warning mark even after an edit; the record takes
+  the fix all the same. A file found only on signing to take no tags (its ID3v2 tag would lose a frame) is left as
+  it is, and the status line says so after "Signed …" (from the files the sign answer's `rewritten` leaves out). A
+  log, cue or playlist of an import opens in the text window from the import's `texts`, since an import's files are
+  not stored before signing. In a short window the findings box gives up rows (one at least) so that the Release
+  tab still shows its fields and a two-line comment.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
   only a daemon it started. With "Keep sharing when the window is closed" on, closing the window leaves the node
@@ -350,6 +365,25 @@ Default order, with the reasons shown to the user:
   `preload` decodes the next track right after the current one, so it starts without a gap; when it starts by
   itself `ended` fires and opening it changes nothing. At the end of the last track the player stops at 0 with the
   track kept (`play` plays it again); `stop` forgets the track. The volume slider's gain is its cube.
+- The Downloads tab is one table of downloads and uploads, a Rust list model keyed `d:<job>` and `u:<upload>` that
+  updates rows in place every second; the filter by state, its counts and the sort are done in the app. Resume is
+  offered for a paused download only, Pause for a running one, and Cancel asks first. An upload row has no progress
+  bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
+  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
+  below the release folder they all share; until the download is written, "Saved to" is that folder in the download
+  folder.
+- The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
+  example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
+  a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
+  extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
+  /api/files/fetch`) when the node does not hold it.
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
+  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
+  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
+  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
+  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
+  once the node has its profile).
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security

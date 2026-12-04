@@ -156,7 +156,11 @@ class App:
     def fill(self, name, text, index=0):
         """Focuses a field, clears it and types into it."""
         self.cmd({"cmd": "focus", "name": name, "index": index})
-        self.js("const f = d.focusWin().activeFocusItem; if (f && f.selectAll) { f.selectAll(); f.remove(0, f.length); } return true;")
+        # A window of its own takes the focus a moment after it is asked to: typing waits for it. (Every window of the
+        # app reads `active` while one of them is, so the window's own focus item tells.)
+        at = f"d.find({json.dumps(name)}, {index})"
+        self.wait(f"{name} focused", f"const f = {at}; return !!f && f.activeFocus && d.windowOf(f).activeFocusItem === f && d.focusWin() === d.windowOf(f);", 10)
+        self.js(f"const f = {at}; if (f.selectAll) {{ f.selectAll(); f.remove(0, f.length); }} return true;")
         self.type(text)
 
     def key(self, key, mods=0):

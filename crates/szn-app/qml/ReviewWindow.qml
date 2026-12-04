@@ -669,7 +669,8 @@ Win {
                         Layout.column: 1
                         Layout.fillWidth: true
                         Layout.maximumWidth: 640
-                        Layout.preferredHeight: 70
+                        // Shorter in a short window, so that it fits when it can.
+                        Layout.preferredHeight: Math.max(44, Math.min(70, fieldsPane.availableHeight - 20 - y))
                         onTextChanged: if (activeFocus && text !== w.fieldNow("comment")) w.fieldEdited("comment", text)
                         onActiveFocusChanged: if (!activeFocus) w.flushFields()
                         background: Rectangle {

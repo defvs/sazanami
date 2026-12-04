@@ -54,13 +54,13 @@ folder (only when the bytes differ, so a newer AppImage replaces it) and starts 
   the first time the node listens, Windows asks whether `szn` may accept connections, and allowing it needs an
   administrator's consent. Refused, the node still connects out and downloads, but peers cannot connect in, so it
   shares less.
-- Portable: unpack the zip anywhere on an NTFS drive (a USB stick too, once formatted NTFS). On a FAT or exFAT
-  drive, as most USB sticks come, Windows keeps no access lists, so the node's keys could not be private and it
-  refuses to start (SPEC §10, private files). The file named `portable` beside `sazanami.exe` keeps everything
-  in that folder: the node in `data`, its settings in `data\config.toml`, the app's settings in `data\app`, the
-  download folder in `data\downloads` by default, and the root key file written at setup beside the programs (move
-  it offline, as always). No shortcut, no `PATH`, no firewall rule. Delete `portable` to use the user's profile
-  instead (SPEC §10).
+- Portable: unpack the zip anywhere, a USB stick too. On a FAT or exFAT drive, as most USB sticks come, Windows
+  keeps no access lists, so whoever has the drive can read the node's keys; the node takes them as they are and says
+  so once in `data\daemon.log` (SPEC §10, private files). The file named `portable` beside `sazanami.exe` keeps
+  everything in that folder: the node in `data`, its settings in `data\config.toml`, the app's settings in
+  `data\app`, the download folder in `data\downloads` by default, and the root key file written at setup beside the
+  programs (move it offline, as always). No shortcut, no `PATH`, no firewall rule. Delete `portable` to use the
+  user's profile instead (SPEC §10).
 - `szn.exe` runs in a terminal; the app starts it without a window.
 
 ### macOS

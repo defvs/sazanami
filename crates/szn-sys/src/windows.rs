@@ -27,7 +27,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_ALWAYS, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_READ_DATA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumePathNameW,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
 };
 use windows_sys::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, CONSOLE_MODE, ENABLE_ECHO_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
@@ -39,6 +39,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
 const DRIVE_REMOTE: u32 = 4;
+const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
 /// SECURITY_MAX_SID_SIZE bytes, 4-byte aligned as a SID must be.
 type SidBuf = [u32; 17];
 
@@ -291,21 +292,42 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
-/// The volume holding `path` when it is a network drive (a mapped drive letter or a `\\server\share` path).
-pub fn network_drive(path: &Path) -> Option<String> {
-    let name = wide_path(path).ok()?;
+/// The root of the volume holding `path` (`C:\`, `\\server\share\`, a folder a drive is mounted on), NUL-terminated.
+fn volume_root(path: &Path) -> io::Result<Vec<u16>> {
+    let name = wide_path(path)?;
     let mut root = vec![0u16; name.len() + 1];
     // SAFETY: `root` has room for the whole path, the longest a volume path can be.
     if unsafe { GetVolumePathNameW(name.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
+    let n = root.iter().position(|&c| c == 0).unwrap_or(root.len() - 1);
+    root.truncate(n + 1);
+    root[n] = 0;
+    Ok(root)
+}
+
+/// The volume holding `path` when it is a network drive (a mapped drive letter or a `\\server\share` path).
+pub fn network_drive(path: &Path) -> Option<String> {
+    let root = volume_root(path).ok()?;
     // SAFETY: a NUL-terminated volume path.
     if unsafe { GetDriveTypeW(root.as_ptr()) } != DRIVE_REMOTE {
         return None;
     }
-    let n = root.iter().position(|&c| c == 0).unwrap_or(root.len());
-    let shown = PathBuf::from(OsString::from_wide(&root[..n]));
+    let shown = PathBuf::from(OsString::from_wide(&root[..root.len() - 1]));
     Some(format!("a network drive, {}", shown.display()))
+}
+
+/// Whether the volume holding `path` keeps access lists (NTFS and ReFS do; FAT and exFAT do not).
+pub fn persistent_acls(path: &Path) -> io::Result<bool> {
+    let root = volume_root(path)?;
+    let mut flags = 0u32;
+    // SAFETY: a NUL-terminated volume path; the outputs not wanted are null, with zero sizes for the buffers.
+    if unsafe { GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
 }
 
 /// Turns the console's echo of typed characters off or on; gives the previous mode.

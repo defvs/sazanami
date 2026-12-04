@@ -40,9 +40,33 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a key file other users can read.
+/// Whether key files at `path` are taken as they are, whoever can read them: in a portable install on a drive that
+/// cannot keep files private (FAT, exFAT), where whoever holds the drive can read them anyway (SPEC §10).
+pub fn open_drive(path: &Path) -> bool {
+    crate::config::portable_dir().is_some() && !szn_sys::private::keeps_private(path)
+}
+
+/// The rule for a key file (SPEC §10, private files): refused when other users can read it, unless the install is
+/// portable and its file system cannot keep files private. Each question is asked only when the answer matters.
+fn key_file_ok(
+    portable: bool,
+    keeps_private: impl FnOnce() -> bool,
+    readable_by_others: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if portable && !keeps_private() {
+        return Ok(true);
+    }
+    Ok(!readable_by_others()?)
+}
+
+/// Refuses a key file other users can read (but see [`key_file_ok`]).
 fn check_private(path: &Path) -> Result<()> {
-    if szn_sys::private::readable_by_others(path).with_context(|| format!("reading {}", path.display()))? {
+    let ok = key_file_ok(
+        crate::config::portable_dir().is_some(),
+        || szn_sys::private::keeps_private(path),
+        || szn_sys::private::readable_by_others(path).with_context(|| format!("reading {}", path.display())),
+    )?;
+    if !ok {
         bail!("{} can be read by other users; {}", path.display(), szn_sys::private::FIX);
     }
     Ok(())
@@ -120,6 +144,25 @@ pub fn load_root(path: &Path, passphrase: impl FnOnce() -> Result<String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_file_rule() {
+        let never = || -> bool { panic!("not asked outside a portable install") };
+        let unread = || -> Result<bool> { panic!("not asked on a FAT drive in a portable install") };
+        // Outside a portable install: refused when others can read it, whatever the drive.
+        assert!(!key_file_ok(false, never, || Ok(true)).unwrap());
+        assert!(key_file_ok(false, never, || Ok(false)).unwrap());
+        // Portable, on a drive that keeps files private (NTFS, ext4, APFS): the same.
+        assert!(!key_file_ok(true, || true, || Ok(true)).unwrap());
+        assert!(key_file_ok(true, || true, || Ok(false)).unwrap());
+        // Portable, on FAT or exFAT: taken as it is.
+        assert!(key_file_ok(true, || false, unread).unwrap());
+        // A file that cannot be read is an error, not a pass.
+        assert!(key_file_ok(true, || true, || Err(anyhow!("gone"))).is_err());
+        // The tests run outside a portable install.
+        assert!(crate::config::portable_dir().is_none());
+        assert!(!open_drive(&std::env::temp_dir()));
+    }
 
     #[test]
     fn round_trips() {

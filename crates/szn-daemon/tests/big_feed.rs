@@ -1,6 +1,7 @@
 //! A big feed syncs from nothing through the daemon's quota store and the real `/szn/feed/1` code, in process: 25,000
 //! releases of one followed author over 17 days (one in ten with a log), with the session limits of SPEC §9 (rounds,
-//! time, `Get` batches, response size) in force. A second round has nothing to do.
+//! time, `Get` batches, response size) in force. A second round has nothing to do. It takes minutes, so it runs only
+//! when asked (`--ignored`).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -62,6 +63,7 @@ fn round(rt: &tokio::runtime::Runtime, quota: &Arc<QuotaEntries>, mine: &Arc<Sto
 }
 
 #[test]
+#[ignore = "about 5 minutes in a debug build: cargo test -p szn-daemon --test big_feed -- --ignored --nocapture"]
 fn big_feed_from_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

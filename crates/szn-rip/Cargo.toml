@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+szn-sys = { workspace = true }
 szn-model = { workspace = true }
 szn-audio = { workspace = true }
 blake3 = { workspace = true }

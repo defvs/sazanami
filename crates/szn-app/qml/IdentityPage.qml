@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import net.sazanami.app
 
 // The identity acted as: the node's identities (and which one signing actions act as), its follow link, profile and
 // devices; and the node.
@@ -290,8 +291,8 @@ Page {
         }
         FolderDialog {
             id: dirDlg
-            currentFolder: "file://" + dirField.text
-            onAccepted: dirField.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
+            currentFolder: Backend.fileUrl(dirField.text)
+            onAccepted: dirField.text = Backend.localPath(selectedFolder)
         }
     }
 }

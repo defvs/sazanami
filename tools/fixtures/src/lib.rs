@@ -531,7 +531,8 @@ fn write_audio(
                     };
                     cmd.arg("-w").arg(format!("{key}={v}"));
                 }
-                cmd.arg("-o").arg(&path).arg(&tmp);
+                // The input first: WavPack on Windows ignores `-o` and takes the first name as the input.
+                cmd.arg(&tmp).arg("-o").arg(&path);
             }
             Codec::Wav | Codec::FlacInternal => unreachable!(),
         }

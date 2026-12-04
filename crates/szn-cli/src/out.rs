@@ -1,7 +1,5 @@
 //! Text output of the `szn` commands (the `--json` output is the API's answer as is).
 
-use std::io::IsTerminal;
-
 use serde_json::Value;
 
 pub fn s(v: &Value) -> &str {
@@ -14,7 +12,7 @@ pub fn short(v: &Value) -> String {
 }
 
 fn color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    std::env::var_os("NO_COLOR").is_none() && szn_sys::term::stdout_colours()
 }
 
 /// Marks text: reverse video on a terminal, `[[…]]` elsewhere.

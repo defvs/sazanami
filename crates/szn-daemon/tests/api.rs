@@ -201,13 +201,13 @@ fn access_checks() {
 #[test]
 fn download_folder_setting() {
     let d = Daemon::start("");
-    let first = std::fs::canonicalize(d.tmp.path().join("downloads")).unwrap();
+    let first = szn_sys::path::canonical(d.tmp.path().join("downloads")).unwrap();
     assert_eq!(d.get("/api/status")["download_dir"], json!(first));
     assert_eq!(folder(&d, &first)["shared"], true);
 
     let second = d.tmp.path().join("music").join("Sazanami");
     let v = d.post("/api/settings", json!({ "download_dir": second }));
-    let second = std::fs::canonicalize(&second).unwrap();
+    let second = szn_sys::path::canonical(&second).unwrap();
     assert_eq!(v, json!({ "download_dir": second, "download_dir_shared": true }));
     assert_eq!(d.get("/api/status")["download_dir"], json!(second));
     assert_eq!(folder(&d, &second)["shared"], true);
@@ -224,7 +224,7 @@ fn download_folder_setting() {
     let third = d.dir("third");
     d.post("/api/settings", json!({ "download_dir": third }));
     assert!(!folder(&d, &second).is_null());
-    assert!(!folder(&d, &std::fs::canonicalize(&third).unwrap()).is_null());
+    assert!(!folder(&d, &szn_sys::path::canonical(&third).unwrap()).is_null());
 
     for bad in [
         json!({ "download_dir": "relative/folder" }),
@@ -236,7 +236,7 @@ fn download_folder_setting() {
     ] {
         assert!(d.client.post("/api/settings", &bad).is_err(), "{bad}");
     }
-    assert_eq!(d.get("/api/status")["download_dir"], json!(std::fs::canonicalize(&third).unwrap()));
+    assert_eq!(d.get("/api/status")["download_dir"], json!(szn_sys::path::canonical(&third).unwrap()));
 }
 
 #[test]
@@ -247,7 +247,7 @@ fn library_import_and_record() {
     let d = Daemon::start("");
     let lib = d.dir("lib");
     let rip = write_rip(&lib.join(ALBUM), &tidewater(Layout::Tracks, Codec::Flac { level: 8 })).unwrap();
-    let lib = std::fs::canonicalize(&lib).unwrap();
+    let lib = szn_sys::path::canonical(&lib).unwrap();
     let rip_dir = lib.join(ALBUM);
     assert_eq!(rip.files.len(), 6, "{:?}", rip.files);
 
@@ -501,7 +501,7 @@ fn import_sharing() {
     let spec = RipSpec { log: None, cue: false, ..tidewater(Layout::Tracks, Codec::FlacInternal) };
     let incoming = d.dir("incoming");
     write_rip(&incoming.join(ALBUM), &spec).unwrap();
-    let incoming = std::fs::canonicalize(&incoming).unwrap();
+    let incoming = szn_sys::path::canonical(&incoming).unwrap();
     let rip_dir = incoming.join(ALBUM);
     let zip = incoming.join(format!("{ALBUM}.zip"));
     szn_fixtures::zip_dir(&rip_dir, &zip, Some(ALBUM)).unwrap();

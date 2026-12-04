@@ -414,7 +414,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         }
         if let Some((hash, size)) = f.blob {
             n_files += 1;
-            if job.zip || !same_file(&job.out_dir.join(&f.path), &hash) {
+            if job.zip || !same_file(&szn_sys::path::join_rel(&job.out_dir, &f.path), &hash) {
                 need(hash, Some(size))?;
             }
         }

@@ -16,7 +16,7 @@ Rectangle {
     border.color: Theme.border
     radius: 8
 
-    readonly property string name: (cand.path || "").split("/").filter((s) => s).pop() || cand.path || ""
+    readonly property string name: App.baseName(cand.path)
     readonly property string info: {
         const kind = cand.kind === "rip" ? "CD rip" : cand.kind === "store" ? (cand.store ? cand.store + " download" : "Store download") : "";
         const parts = [kind, App.plural(cand.tracks || 0, "track", "tracks")].filter((s) => s);

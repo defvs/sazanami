@@ -10,7 +10,7 @@
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -94,7 +94,7 @@ pub struct Made {
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
 pub fn default_root_file() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = szn_daemon::config::default_root_key_dir().unwrap_or_default();
     (1..1000)
         .map(|n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
         .find(|p| !p.exists())
@@ -152,7 +152,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
         bail!("no root key file");
     }
     let p = match p.strip_prefix("~") {
-        Ok(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        Ok(rest) => dirs::home_dir().unwrap_or_default().join(rest),
         Err(_) => p.to_path_buf(),
     };
     Ok(std::path::absolute(&p)?)
@@ -162,7 +162,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 /// environment (empty for none), so `szn` never asks at a terminal; the words go to its standard input.
 fn run_szn(local: &Local, args: &[OsString], passphrase: &Secret, words: Option<&Secret>) -> Result<Value> {
     let szn = szn_binary().ok_or_else(|| anyhow!("no `szn` beside this app or on PATH"))?;
-    let mut cmd = Command::new(&szn);
+    let mut cmd = crate::conn::command(&szn);
     cmd.arg("--json");
     if local.given {
         cmd.arg("--data-dir").arg(&local.data_dir);
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(Source::parse("words").unwrap(), Source::Words);
         assert!(Source::parse("other").is_err());
         assert!(absolute(Path::new("")).is_err());
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = dirs::home_dir().unwrap();
         assert_eq!(absolute(Path::new("~/k.key")).unwrap(), home.join("k.key"));
         assert!(default_root_file().starts_with(&home));
     }

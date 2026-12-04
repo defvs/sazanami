@@ -6,6 +6,8 @@ pub mod qobject {
     unsafe extern "C++" {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
+        include!("cxx-qt-lib/qurl.h");
+        type QUrl = cxx_qt_lib::QUrl;
     }
 
     unsafe extern "C++" {
@@ -14,7 +16,7 @@ pub mod qobject {
         #[cxx_name = "grabWindow"]
         fn grab_window(path: &QString) -> bool;
         #[namespace = "szn"]
-        fn setup();
+        fn setup(settings_dir: &QString);
     }
 
     extern "RustQt" {
@@ -75,6 +77,27 @@ pub mod qobject {
         #[cxx_name = "rootFileLocked"]
         fn root_file_locked(self: &Backend, file: &QString) -> bool;
 
+        /// The local path of a file dialog's URL, with the system's separators (empty for another URL).
+        #[qinvokable]
+        #[cxx_name = "localPath"]
+        fn local_path(self: &Backend, url: &QUrl) -> QString;
+
+        /// The URL of a local path, for a file dialog (empty for an empty path).
+        #[qinvokable]
+        #[cxx_name = "fileUrl"]
+        fn file_url(self: &Backend, path: &QString) -> QUrl;
+
+        /// The URL of the folder holding a local path, for a file dialog (empty when it has none).
+        #[qinvokable]
+        #[cxx_name = "folderUrl"]
+        fn folder_url(self: &Backend, path: &QString) -> QUrl;
+
+        /// macOS: links the app's `szn` onto the `PATH` (`/usr/local/bin`), asking for an administrator's password.
+        /// The answer comes as `toolInstalled`.
+        #[qinvokable]
+        #[cxx_name = "installCommandLineTool"]
+        fn install_command_line_tool(self: Pin<&mut Backend>);
+
         /// Answers a control command (test mode).
         #[qinvokable]
         #[cxx_name = "controlReply"]
@@ -93,6 +116,11 @@ pub mod qobject {
         #[qsignal]
         fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
 
+        /// The answer to `installCommandLineTool`: an error or what was done (both empty: the user cancelled).
+        #[qsignal]
+        #[cxx_name = "toolInstalled"]
+        fn tool_installed(self: Pin<&mut Backend>, error: QString, message: QString);
+
         /// A control command (test mode): JSON text.
         #[qsignal]
         #[cxx_name = "controlCommand"]
@@ -107,7 +135,7 @@ use std::io::Write as _;
 use std::pin::Pin;
 
 use cxx_qt::{CxxQtType, Threading};
-use cxx_qt_lib::QString;
+use cxx_qt_lib::{QString, QUrl};
 
 use crate::conn::State;
 use crate::setup::{self, Secret};
@@ -213,8 +241,35 @@ impl qobject::Backend {
         setup::locked(std::path::Path::new(&file.to_string()))
     }
 
+    fn local_path(&self, url: &QUrl) -> QString {
+        url.to_local_file().map(|p| QString::from(&native_separators(&p.to_string()))).unwrap_or_default()
+    }
+
+    fn file_url(&self, path: &QString) -> QUrl {
+        if path.is_empty() { QUrl::default() } else { QUrl::from_local_file(path) }
+    }
+
+    fn folder_url(&self, path: &QString) -> QUrl {
+        let p = path.to_string();
+        match std::path::Path::new(&p).parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(d) => QUrl::from_local_file(&QString::from(&d.display().to_string())),
+            None => QUrl::default(),
+        }
+    }
+
     fn grab(&self, path: &QString) -> bool {
         qobject::grab_window(path)
+    }
+
+    fn install_command_line_tool(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let (error, message) = match crate::cli_tool::install() {
+                Ok(m) => (String::new(), m.unwrap_or_default()),
+                Err(e) => (format!("{e:#}"), String::new()),
+            };
+            let _ = thread.queue(move |b| b.tool_installed(QString::from(&error), QString::from(&message)));
+        });
     }
 
     fn control_reply(self: Pin<&mut Self>, text: &QString) {
@@ -222,6 +277,11 @@ impl qobject::Backend {
         let _ = writeln!(out, "{}", text.to_string().replace('\n', " "));
         let _ = out.flush();
     }
+}
+
+/// A path from Qt (always `/` separators) with the system's: `\\` on Windows.
+fn native_separators(p: &str) -> String {
+    if cfg!(windows) { p.replace('/', "\\") } else { p.to_owned() }
 }
 
 /// Publishes a connection state to QML.

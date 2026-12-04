@@ -55,6 +55,13 @@ ApplicationWindow {
     }
 
     Loader {
+        // macOS: the system's menu bar, for the app menu's "Install Command Line Tool…" (not offscreen, which has
+        // no native menus).
+        active: Qt.platform.pluginName === "cocoa"
+        source: active ? "MacMenu.qml" : ""
+    }
+
+    Loader {
         // Test mode only (--control): commands on stdin.
         active: Backend.control
         source: Backend.control ? "Driver.qml" : ""

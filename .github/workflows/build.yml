@@ -1,5 +1,10 @@
-# Builds szn and the desktop app for Linux x86_64 and uploads them as the artifact "linux".
-# Called by release.yml (tags on main) and nightly.yml (dev).
+# Builds the downloads and uploads them as the artifacts "linux", "windows" and "macos":
+#   linux    sazanami-<version>-x86_64.AppImage (the app, with szn inside), szn-<version>-x86_64-linux (static)
+#   windows  sazanami-<version>-x86_64-windows-setup.exe (installer), sazanami-<version>-x86_64-windows-portable.zip,
+#            szn-<version>-x86_64-windows.exe (static C runtime)
+#   macos    sazanami-<version>-arm64-macos.dmg (Sazanami.app, with szn inside)
+# Each is unpacked, installed or mounted and run once (tools/smoke/smoke.py) before it is uploaded. Nothing is signed.
+# Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the packages).
 name: build
 on:
   workflow_call:
@@ -9,44 +14,369 @@ on:
         required: true
         type: string
       version:
-        description: Goes into the archive's name.
+        description: Goes into the file names.
         required: true
         type: string
 
 permissions:
   contents: read
 
+env:
+  # Qt's own packages, on all three: the AppImage, the Windows packages and the .dmg carry it.
+  QT_VERSION: '6.8.3'
+
 jobs:
   linux:
     runs-on: ubuntu-latest
-    # Arch Linux: the Qt the app is built against is the Qt it runs with (see crates/szn-app/README.md).
-    container: archlinux:latest
+    # Ubuntu 22.04: the AppImage runs on systems with its glibc (2.35) or a later one. szn is static (musl).
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      # linuxdeploy and appimagetool are AppImages themselves; containers have no FUSE.
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - name: Install the build tools
-        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git pkg-config \
+            python3 python3-pip file musl-tools patchelf libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+            libxkbcommon-x11-0 libfontconfig1-dev libfreetype6-dev libdbus-1-3 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-xkb1 libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxcb-util1 libx11-xcb1 libwayland-client0 \
+            libwayland-cursor0 libwayland-egl1
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - uses: actions/cache@v6
+        id: qt
         with:
+          path: /opt/Qt
+          key: qt-${{ env.QT_VERSION }}-linux_gcc_64-ubuntu22.04
+      - name: Install Qt
+        if: steps.qt.outputs.cache-hit != 'true'
+        run: |
+          pip3 install aqtinstall==3.3.0
+          aqt install-qt linux desktop "$QT_VERSION" linux_gcc_64 -O /opt/Qt
+      - run: echo "/opt/Qt/$QT_VERSION/gcc_64/bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-u22
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked -p szn-app
+          cargo build --release --locked -p szn-cli --target x86_64-unknown-linux-musl
+          # szn must run on any distribution: no dynamic libraries at all.
+          file target/x86_64-unknown-linux-musl/release/szn | tee /dev/stderr | grep -q 'static'
+      - name: Get the AppImage tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSLO https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          curl -fsSLO https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage
+          curl -fsSLO https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          sha256sum -c <<EOF
+          c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage
+          15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724  linuxdeploy-plugin-qt-x86_64.AppImage
+          ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool-x86_64.AppImage
+          EOF
+          chmod +x *.AppImage
+      - name: Package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          mkdir -p dist
+          packaging/linux/appimage.sh target/release/sazanami target/x86_64-unknown-linux-musl/release/szn \
+            "$(command -v qmake)" "$RUNNER_TEMP/tools" "dist/sazanami-$VERSION-x86_64.AppImage"
+          cp target/x86_64-unknown-linux-musl/release/szn "dist/szn-$VERSION-x86_64-linux"
+          chmod +x dist/*
+          ls -l dist
+      - name: Run the packages
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python3 -I tools/smoke/smoke.py --appimage --app "dist/sazanami-$VERSION-x86_64.AppImage" \
+            --szn "dist/szn-$VERSION-x86_64-linux" --scratch "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: arch-${{ hashFiles('Cargo.lock') }}
-          restore-keys: arch-
+            dist/*.AppImage
+            dist/szn-*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --locked -p szn-app
+          if ($LASTEXITCODE -ne 0) { throw "the app does not build" }
+          # szn with the C runtime linked in: the bare szn.exe needs nothing installed. The app uses Qt's DLLs, which
+          # use the shared runtime, so it keeps it.
+          $env:RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --release --locked -p szn-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "szn does not build" }
+      - name: Get Inno Setup
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dl = "$env:RUNNER_TEMP\dl"
+          gh release download is-6_7_4 -R jrsoftware/issrc -p innosetup-6.7.4.exe -D $dl
+          $sum = (Get-FileHash "$dl\innosetup-6.7.4.exe" -Algorithm SHA256).Hash
+          if ($sum -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw "innosetup: $sum" }
+          Start-Process -Wait "$dl\innosetup-6.7.4.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+            '/SP-', "/DIR=$env:RUNNER_TEMP\inno"
+          if (-not (Test-Path "$env:RUNNER_TEMP\inno\ISCC.exe")) { throw "Inno Setup did not install" }
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $V = $env:VERSION
+          $dir = "$env:RUNNER_TEMP\app"
+          New-Item -ItemType Directory -Force $dir, dist | Out-Null
+          Copy-Item target/release/sazanami.exe, target/x86_64-pc-windows-msvc/release/szn.exe, README.md, LICENSE $dir
+          python -I packaging/windows/ico.py crates/szn-daemon/ui/icon.png "$dir\sazanami.ico"
+          # Qt's libraries, plugins and the QML modules the app imports.
+          windeployqt --release --qmldir crates/szn-app/qml --no-compiler-runtime "$dir\sazanami.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
+          # The Visual C++ runtime beside the programs (Qt and the app need it), so nothing has to be installed.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+            Where-Object { $_.Parent.Parent.Name -match '^\d' } | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "no Visual C++ runtime found under $vs" }
+          Copy-Item "$($crt.FullName)\*.dll" $dir
+          # szn.exe needs no C runtime DLL (it is linked in).
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $deps = & $dumpbin.FullName /dependents "$dir\szn.exe" | Out-String
+          Write-Output $deps
+          if ($deps -match '(?i)vcruntime|msvcp|api-ms-win-crt') { throw "szn.exe needs the C runtime DLLs" }
+
+          # The installer. Its version number is the programs' (Cargo.toml); its name carries the build's.
+          $num = (Select-String -Path Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          & "$env:RUNNER_TEMP\inno\ISCC.exe" /Q "/DSource=$dir" "/DAppVersion=$V" "/DNumVersion=$num" `
+            "/DOutputDir=$PWD\dist" "/DOutputName=sazanami-$V-x86_64-windows-setup" packaging\windows\sazanami.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed" }
+
+          # The portable zip: the same files and a file named `portable`.
+          $name = "sazanami-$V-x86_64-windows-portable"
+          $p = "$env:RUNNER_TEMP\portable\$name"
+          New-Item -ItemType Directory -Force $p | Out-Null
+          Copy-Item "$dir\*" $p -Recurse
+          Set-Content -Path "$p\portable" -Encoding ascii -Value @(
+            'This file makes Sazanami portable: the node, its settings, the app''s settings and the root key file',
+            'are kept in the "data" folder and this folder. Delete it to keep them in your user profile instead.')
+          Compress-Archive -Path $p -DestinationPath "dist\$name.zip"
+
+          Copy-Item "$dir\szn.exe" "dist\szn-$V-x86_64-windows.exe"
+          Get-ChildItem dist | Format-Table Name, Length
+      - name: Run the portable app
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "sazanami-$env:VERSION-x86_64-windows-portable"
+          Expand-Archive "dist\$name.zip" "$env:RUNNER_TEMP\unpacked"
+          $d = "$env:RUNNER_TEMP\unpacked\$name"
+          python -I tools/smoke/smoke.py --portable --app "$d\sazanami.exe" --szn "$d\szn.exe" --scratch "$env:RUNNER_TEMP\smoke1"
+          if ($LASTEXITCODE -ne 0) { throw "the portable app does not run" }
+          & "dist\szn-$env:VERSION-x86_64-windows.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "the bare szn.exe does not run" }
+      - name: Install, run and uninstall (for the current user)
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process -Wait "dist\sazanami-$env:VERSION-x86_64-windows-setup.exe" -ArgumentList '/VERYSILENT',
+            '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=addtopath,desktopicon', "/LOG=$env:RUNNER_TEMP\user.log"
+          $d = "$env:LOCALAPPDATA\Programs\Sazanami"
+          if (-not (Test-Path "$d\sazanami.exe")) { Get-Content "$env:RUNNER_TEMP\user.log"; throw "not installed in $d" }
+          # Every packaged file is installed, and nothing else but the uninstaller.
+          $files = { param($root) Get-ChildItem -Recurse -File $root | ForEach-Object { $_.FullName.Substring($root.Length + 1) } }
+          $want = & $files "$env:RUNNER_TEMP\app" | Sort-Object
+          $got = & $files $d | Where-Object { $_ -notmatch '^unins000\.(exe|dat)$' } | Sort-Object
+          $diff = Compare-Object $want $got
+          if ($diff) { $diff | Format-Table | Out-String | Write-Output; throw "the installed files are not the packaged ones" }
+          Write-Output "$($got.Count) files installed, as packaged"
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (-not (($path -split ';') -contains $d)) { throw "szn is not on the user's PATH: $path" }
+          $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sazanami.lnk"
+          $desk = "$([Environment]::GetFolderPath('Desktop'))\Sazanami.lnk"
+          foreach ($l in $menu, $desk) { if (-not (Test-Path $l)) { throw "no shortcut $l" } }
+          # A new shell finds szn (the user's PATH comes after the system's).
+          $env:Path = "$env:Path;$path"
+          $szn = (Get-Command szn).Source
+          if ($szn -ne "$d\szn.exe") { throw "szn on the PATH is $szn" }
+          python -I tools/smoke/smoke.py --app "$d\sazanami.exe" --szn $szn --scratch "$env:RUNNER_TEMP\smoke2"
+          if ($LASTEXITCODE -ne 0) { throw "the installed app does not run" }
+          Start-Process -Wait "$d\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          # The uninstaller goes on from a copy of itself; wait for it.
+          for ($i = 0; $i -lt 120 -and (Test-Path "$d\sazanami.exe"); $i++) { Start-Sleep -Milliseconds 500 }
+          for ($i = 0; $i -lt 20 -and (Test-Path $menu); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path "$d\sazanami.exe") { throw "not uninstalled" }
+          foreach ($l in $menu, $desk) { if (Test-Path $l) { throw "shortcut $l left" } }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if (($path -split ';') -contains $d) { throw "left on the user's PATH: $path" }
+          Write-Output "installed for the current user, ran, uninstalled"
+      - name: Install and uninstall (for all users)
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Process -Wait "dist\sazanami-$env:VERSION-x86_64-windows-setup.exe" -ArgumentList '/VERYSILENT',
+            '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', '/TASKS=addtopath', "/LOG=$env:RUNNER_TEMP\all.log"
+          $d = "$env:ProgramFiles\Sazanami"
+          if (-not (Test-Path "$d\szn.exe")) { Get-Content "$env:RUNNER_TEMP\all.log"; throw "not installed in $d" }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          if (-not (($path -split ';') -contains $d)) { throw "szn is not on the system's PATH" }
+          $menu = "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Sazanami.lnk"
+          if (-not (Test-Path $menu)) { throw "no shortcut $menu" }
+          $rule = Get-NetFirewallRule -DisplayName 'Sazanami (szn)'
+          $prog = ($rule | Get-NetFirewallApplicationFilter).Program
+          $rule | Format-List DisplayName, Direction, Action, Enabled, Profile
+          if ($prog -ne "$d\szn.exe" -or $rule.Action -ne 'Allow' -or $rule.Direction -ne 'Inbound') { throw "firewall rule: $prog" }
+          & "$d\szn.exe" --version
+          Start-Process -Wait "$d\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          for ($i = 0; $i -lt 120 -and (Test-Path "$d\szn.exe"); $i++) { Start-Sleep -Milliseconds 500 }
+          for ($i = 0; $i -lt 20 -and (Get-NetFirewallRule -DisplayName 'Sazanami (szn)' -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Milliseconds 500 }
+          if (Test-Path "$d\szn.exe") { throw "not uninstalled" }
+          if (Test-Path $menu) { throw "shortcut $menu left" }
+          if (Get-NetFirewallRule -DisplayName 'Sazanami (szn)' -ErrorAction SilentlyContinue) { throw "firewall rule left" }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          if (($path -split ';') -contains $d) { throw "left on the system's PATH" }
+          Write-Output "installed for all users with the firewall rule, uninstalled"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          cache: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
       - name: Build
         run: cargo build --release --locked -p szn-cli -p szn-app
       - name: Package
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          name="sazanami-$VERSION-x86_64-linux"
-          mkdir -p "dist/$name"
-          cp target/release/szn target/release/sazanami README.md LICENSE "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          set -euo pipefail
+          num=$(sed -n 's/^version = "\([0-9.]*\)"/\1/p' Cargo.toml | head -1)
+          stage="$RUNNER_TEMP/dmg"
+          app="$stage/Sazanami.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          # szn inside the app: Contents/MacOS/szn (the app menu's Install Command Line Tool links it onto the PATH).
+          cp target/release/sazanami target/release/szn "$app/Contents/MacOS/"
+          cp README.md LICENSE "$app/Contents/Resources/"
+          # The icon, from the app's 64-pixel picture.
+          set="$RUNNER_TEMP/sazanami.iconset"
+          mkdir -p "$set"
+          for s in 16 32 64; do sips -z $s $s crates/szn-daemon/ui/icon.png --out "$set/$s.png" >/dev/null; done
+          mv "$set/16.png" "$set/icon_16x16.png"
+          cp "$set/32.png" "$set/icon_16x16@2x.png"
+          mv "$set/32.png" "$set/icon_32x32.png"
+          mv "$set/64.png" "$set/icon_32x32@2x.png"
+          iconutil -c icns "$set" -o "$app/Contents/Resources/sazanami.icns"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>sazanami</string>
+            <key>CFBundleIdentifier</key><string>net.sazanami.app</string>
+            <key>CFBundleName</key><string>Sazanami</string>
+            <key>CFBundleDisplayName</key><string>Sazanami</string>
+            <key>CFBundleIconFile</key><string>sazanami</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$num</string>
+            <key>CFBundleVersion</key><string>$num</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          plutil -lint "$app/Contents/Info.plist"
+          # Qt's frameworks, plugins and the QML modules the app imports.
+          macdeployqt "$app" -qmldir=crates/szn-app/qml -verbose=1
+          # SQL drivers come with QtQuick.LocalStorage, which the app does not use; some load libraries from
+          # outside the bundle (ODBC, PostgreSQL).
+          rm -rf "$app/Contents/PlugIns/sqldrivers"
+          # Not signed with a developer ID: an ad-hoc signature, which Apple silicon needs to run the code at all.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          # The disk image opens on the app and a shortcut to Applications, to drag it into.
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Sazanami -srcfolder "$stage" -fs HFS+ -format UDZO -ov \
+            "dist/sazanami-$VERSION-arm64-macos.dmg"
+          ls -l dist
+      - name: Run the package
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mnt="$RUNNER_TEMP/mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "dist/sazanami-$VERSION-arm64-macos.dmg"
+          ls -la "$mnt"
+          test "$(readlink "$mnt/Applications")" = /Applications
+          mkdir -p "$RUNNER_TEMP/Applications"
+          ditto "$mnt/Sazanami.app" "$RUNNER_TEMP/Applications/Sazanami.app"
+          hdiutil detach "$mnt"
+          a="$RUNNER_TEMP/Applications/Sazanami.app"
+          codesign --verify --deep --strict "$a"
+          python3 -I tools/smoke/smoke.py --app "$a/Contents/MacOS/sazanami" --szn "$a/Contents/MacOS/szn" \
+            --scratch "$RUNNER_TEMP/smoke"
+      - name: Look at the app menu
+        # Information only: reading another program's menus needs the accessibility permission, which the runner may
+        # not give.
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          a="$RUNNER_TEMP/Applications/Sazanami.app"
+          "$a/Contents/MacOS/sazanami" --data-dir "$RUNNER_TEMP/menu-node" &
+          pid=$!
+          trap 'kill $pid' EXIT
+          sleep 20
+          osascript -e "tell application \"System Events\" to tell (first process whose unix id is $pid) to get name of every menu item of menu 1 of menu bar item 2 of menu bar 1"
       - uses: actions/upload-artifact@v7
         with:
-          name: linux
-          path: dist/*.tar.gz
+          name: macos
+          path: dist/*.dmg
           if-no-files-found: error

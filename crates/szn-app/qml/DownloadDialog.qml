@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import net.sazanami.app
 
 // Downloading a release: where to, the name template, which extras and tracks, the cover embedded, corrections, or
 // one ZIP as published. `start(record, rec, status)` opens it with the node's defaults.
@@ -212,6 +213,6 @@ Dlg {
 
     FolderDialog {
         id: pick
-        onAccepted: to.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
+        onAccepted: to.text = Backend.localPath(selectedFolder)
     }
 }

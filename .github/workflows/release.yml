@@ -1,4 +1,5 @@
-# A tag v* on main: build and publish a GitHub release. Tags with a hyphen (v0.2.0-alpha.1) are prereleases.
+# A tag v* on main: build for Linux, Windows and macOS and publish a GitHub release. Tags with a hyphen
+# (v0.2.0-alpha.1) are prereleases.
 name: release
 on:
   push:
@@ -28,15 +29,22 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # The release notes start with the list of downloads.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: packaging
+      # The downloads, from the artifacts linux, windows and macos.
       - uses: actions/download-artifact@v8
         with:
-          name: linux
           path: dist
+          merge-multiple: true
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ls -l dist
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --generate-notes $pre
+          # The notes given come first, then GitHub's list of changes.
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes-file packaging/release-notes.md --generate-notes $pre

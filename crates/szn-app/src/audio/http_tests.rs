@@ -1,6 +1,6 @@
 //! The engine against a node over HTTP: an in-process server answering `/api/play` as the contract says (a held
-//! track at once; a previewed one as its bytes arrive, waiting and then 204 when none have; 416 past the end), read
-//! through the app's connection.
+//! track at once; a previewed one as its bytes arrive, waiting and then 204 when none have; 416 past the end), behind
+//! the daemon's own access checks (request and answer proofs), read through the app's connection.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde_json::json;
+use szn_daemon::api::auth::{Auth, guard};
 
 use super::net::{Fail, Node, Range, Source};
 use super::testing::{Harness, decoded, ended, id, noise_wav, same_samples};
@@ -21,6 +22,7 @@ use super::{Event, PlayState};
 use crate::conn::Conn;
 
 const TOKEN: &str = "test-token";
+const INSTANCE: &str = "test-instance";
 
 struct Track {
     data: Vec<u8>,
@@ -47,18 +49,11 @@ impl Node1 {
     }
 }
 
-fn authorized(h: &HeaderMap) -> bool {
-    h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {TOKEN}"))
-}
-
 fn error(status: StatusCode, msg: &str) -> Response {
     (status, axum::Json(json!({ "error": msg }))).into_response()
 }
 
-async fn state(State(n): State<Arc<Node1>>, Path(id): Path<String>, h: HeaderMap) -> Response {
-    if !authorized(&h) {
-        return error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+async fn state(State(n): State<Arc<Node1>>, Path(id): Path<String>) -> Response {
     let Some(t) = n.tracks.get(&id) else {
         return axum::Json(json!({"held": false, "size": 0, "ready": 0, "seconds": 0.0, "state": "none", "error": ""}))
             .into_response();
@@ -76,15 +71,7 @@ async fn state(State(n): State<Arc<Node1>>, Path(id): Path<String>, h: HeaderMap
     .into_response()
 }
 
-async fn play(
-    State(n): State<Arc<Node1>>,
-    Path(id): Path<String>,
-    Query(q): Query<HashMap<String, u64>>,
-    h: HeaderMap,
-) -> Response {
-    if !authorized(&h) {
-        return error(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
+async fn play(State(n): State<Arc<Node1>>, Path(id): Path<String>, Query(q): Query<HashMap<String, u64>>) -> Response {
     let Some(t) = n.tracks.get(&id) else { return error(StatusCode::NOT_FOUND, "no such track") };
     let (offset, len) = (q.get("offset").copied().unwrap_or(0), q.get("len").copied().unwrap_or(1 << 20));
     if len == 0 || len > 4 << 20 {
@@ -113,15 +100,18 @@ async fn play(
 /// Serves the tracks on a port of its own; the node and its address.
 fn serve(tracks: HashMap<String, Track>, wait: Duration) -> (Arc<Node1>, SocketAddr) {
     let node = Arc::new(Node1 { tracks, wait, not_yet: AtomicU64::new(0) });
+    let auth = Arc::new(Auth::new(TOKEN.into(), INSTANCE.into(), vec![]));
     let app = Router::new()
         .route("/api/play/{id}", get(play))
         .route("/api/play/{id}/state", get(state))
-        .with_state(node.clone());
+        .with_state(node.clone())
+        .layer(axum::middleware::from_fn_with_state(auth.clone(), guard));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         rt.block_on(async move {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            auth.set_port(l.local_addr().unwrap().port());
             tx.send(l.local_addr().unwrap()).unwrap();
             axum::serve(l, app).await.unwrap();
         });
@@ -130,7 +120,7 @@ fn serve(tracks: HashMap<String, Track>, wait: Duration) -> (Arc<Node1>, SocketA
 }
 
 fn node_source(addr: SocketAddr, token: &str) -> Arc<dyn Source> {
-    let conn: &'static Conn = Box::leak(Box::new(Conn::for_test(addr, token)));
+    let conn: &'static Conn = Box::leak(Box::new(Conn::for_test(addr, INSTANCE, token)));
     Arc::new(Node(conn))
 }
 

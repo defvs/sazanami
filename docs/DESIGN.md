@@ -384,10 +384,15 @@ Default order, with the reasons shown to the user:
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
   case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
   ZIP members with absolute paths or `..`.
-- The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
-  page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
-  call it. A LAN option exists for headless machines such as a NAS. The `szn` command and the app talk to it
-  directly, never through a proxy set in the environment.
+- The local API listens on 127.0.0.1 by default, needs the token on every request (no cookie, no login link, no
+  web page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser
+  cannot call it. The `szn` command and the app never send the token: each request carries a one-time proof made
+  with it, bound to the running daemon, and they take no answer without the daemon's own proof. A program that takes
+  the port of a daemon that died learns nothing it can use and cannot answer in the daemon's name; a daemon removes
+  the `api.json` such a daemon left when it starts, and `szn identity join` signs only the device key it reads from
+  the data folder itself. Other clients may send the token itself in a header. A LAN option exists for headless
+  machines such as a NAS. The `szn` command and the app talk to it directly, never through a proxy set in the
+  environment.
 - Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
   that lets nothing load or run, and `nosniff`.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force

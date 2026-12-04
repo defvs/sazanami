@@ -33,6 +33,10 @@ pub struct ApiFile {
     pub addr: SocketAddr,
     /// The daemon's process ID.
     pub pid: u32,
+    /// A random value made at each start, in the clients' request proofs (SPEC §10, Local API): a proof made for one
+    /// daemon is no use with the next. Empty from a daemon of a version without it.
+    #[serde(default)]
+    pub instance: String,
 }
 
 /// The network layer factory: given the node, starts the network and returns what the API asks of it. `None` runs
@@ -51,6 +55,8 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         .open(paths.lock())
         .with_context(|| format!("{}", paths.lock().display()))?;
     lock.try_lock().map_err(|_| anyhow!("a daemon runs on {} already", paths.data.display()))?;
+    // Left by a daemon that did not stop cleanly: no client may take its address for this daemon's.
+    remove_stale_api_file(&paths.api())?;
     if keys::open_drive(&paths.data) {
         tracing::warn!(
             "{} is on a FAT or exFAT drive, which keeps no permissions: the keys there are readable by anyone with \
@@ -84,8 +90,9 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
         }
         None => None,
     };
+    let instance = crate::state::random_hex(16)?;
     let app = Arc::new(App {
-        auth: api::auth::Auth::new(token, node.config.api_host_names.clone()),
+        auth: api::auth::Auth::new(token, instance.clone(), node.config.api_host_names.clone()),
         node: node.clone(),
         addr: std::sync::OnceLock::new(),
         net,
@@ -94,7 +101,7 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
     app.auth.set_port(addr.port());
     let _ = app.addr.set(addr);
     let api_file = node.paths.api();
-    write_api_file(&api_file, &ApiFile { addr, pid: std::process::id() })?;
+    write_api_file(&api_file, &ApiFile { addr, pid: std::process::id(), instance })?;
     let _watcher = crate::library::Watcher::start(node.library.clone())?;
     let workers = Workers::start(node.clone());
     tracing::info!("node {} API on http://{addr}", node.identity_fp());
@@ -138,6 +145,18 @@ async fn sigterm() {
         _ = brk.recv() => {}
         _ = close.recv() => {}
         _ = shutdown.recv() => {}
+    }
+}
+
+/// Removes the `api.json` of a daemon that died without removing it (the caller holds the data dir's lock).
+fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            tracing::info!("removed {} left by a daemon that did not stop cleanly", path.display());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("removing {} left by an earlier daemon: {e}", path.display())),
     }
 }
 
@@ -222,5 +241,5 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
 
 /// The JSON of `api.json`, for tests.
 pub fn api_file_json(f: &ApiFile) -> serde_json::Value {
-    json!({ "addr": f.addr, "pid": f.pid })
+    json!({ "addr": f.addr, "pid": f.pid, "instance": f.instance })
 }

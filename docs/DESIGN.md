@@ -339,8 +339,8 @@ Default order, with the reasons shown to the user:
   signs as the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with
   the draft as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes
   into my files" is on, and its row in the tracks list shows the warning mark even after an edit; the record takes
-  the fix all the same. A log, cue or playlist of an import opens in the text
-  window from the import's `texts`, since an import's files are not stored before signing.
+  the fix all the same. A log, cue or playlist of an import opens in the text window from the import's `texts`,
+  since an import's files are not stored before signing.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
   only a daemon it started. With "Keep sharing when the window is closed" on, closing the window leaves the node

@@ -41,6 +41,8 @@ Win {
     property string snapOf: ""
     // Opened and not read yet.
     property bool fresh: false
+    // The import whose values the fields show.
+    property string fieldsOf: ""
     // Field values typed and not sent yet, by key.
     property var pendingSet: ({})
     // Tags changed here, by path: [[name, value], …]; and the paths not sent yet.
@@ -201,7 +203,9 @@ Win {
     onVChanged: {
         const paths = w.v ? (w.v.files || []).filter((f) => !!f.path).map((f) => f.path) : [];
         if (JSON.stringify(paths) !== JSON.stringify(w.filePaths)) w.filePaths = paths;
-        w.loadFields();
+        const id = w.v ? String(w.v.id) : "";
+        w.loadFields(id !== w.fieldsOf);
+        w.fieldsOf = id;
     }
     onTvChanged: {
         const paths = w.tv ? (w.tv.files || []).filter((f) => !!f.path).map((f) => f.path) : [];
@@ -284,13 +288,14 @@ Win {
             done(false);
         });
     }
-    // The fields show the node's values, except one being typed in or not sent yet.
-    function loadFields() {
+    // The fields show the node's values, except one being typed in or not sent yet (`all`: every one, for another
+    // import).
+    function loadFields(all) {
         for (let i = 0; i < inputs.count; i++) {
             const it = inputs.itemAt(i);
-            if (it && !it.activeFocus && w.pendingSet[it.key] === undefined) it.text = w.relField(it.key);
+            if (it && (all || (!it.activeFocus && w.pendingSet[it.key] === undefined))) it.text = w.relField(it.key);
         }
-        if (!comment.activeFocus && w.pendingSet.comment === undefined) comment.text = w.relField("comment");
+        if (all || (!comment.activeFocus && w.pendingSet.comment === undefined)) comment.text = w.relField("comment");
     }
     Timer {
         id: fieldTimer
@@ -588,9 +593,9 @@ Win {
             objectName: "review-tabs"
             Layout.fillWidth: true
             visible: w.ready
-            Tab { objectName: "review-tab-release"; text: "Release"; width: implicitWidth + 16 }
-            Tab { objectName: "review-tab-files"; text: "Files"; width: implicitWidth + 16 }
-            Tab { objectName: "review-tab-tags"; text: "Tags"; width: implicitWidth + 16 }
+            Tab { objectName: "review-tab-release"; text: "Release" }
+            Tab { objectName: "review-tab-files"; text: "Files" }
+            Tab { objectName: "review-tab-tags"; text: "Tags" }
         }
         StackLayout {
             Layout.fillWidth: true
@@ -938,7 +943,7 @@ Win {
             T { text: "Sign as" }
             Combo {
                 objectName: "review-sign-as"
-                Layout.preferredWidth: 220
+                Layout.preferredWidth: 180
                 choices: w.choices
                 value: w.signAs
                 enabled: !w.editing && !w.signing

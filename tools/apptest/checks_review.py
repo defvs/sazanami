@@ -260,7 +260,8 @@ def check_review_tags(t):
     i = next(k for k, x in enumerate(shown) if x[0].upper() == "TITLE")
     app.fill("review-tag-value", TITLE_FIX, index=i)
     settle(app)
-    need(value_of(node_tags(t, iid, first), "TITLE") == [TITLE_FIX], "TITLE on the node")
+    got = value_of(node_tags(t, iid, first), "TITLE")
+    need(got == [TITLE_FIX], f"TITLE on the node: {got}")
     flag = app.js(f"const t = d.shell().review.tagsTable; return t.cell({js_str(first)}, 'flag').icon || '';")
     need(flag == "edit", f"flag {flag!r}")
 
@@ -331,11 +332,14 @@ def check_review_blocked(t):
 
 
 def make_zip(t):
-    """A store download: a ZIP of tagged FLAC files and a cover, alone in its folder."""
+    """A store download: a ZIP of tagged FLAC files (with the store's comment, which makes it digital) and a cover,
+    alone in its folder."""
     z = work(t) / "store" / "Lumen Field - Glass Season.zip"
     if not z.exists():
         src = work(t) / "zipsrc"
         tracks = seed.synth_tracks(src, "Lumen Field", "Glass Season", ["Thaw", "Glass Season", "Low Sun"], 93, 4, "2025")
+        for f in tracks:
+            subprocess.run(["metaflac", "--set-tag=COMMENT=Visit https://lumenfield.bandcamp.com", str(f)], check=True)
         seed.save_jpeg(seed.abstract_image(600, 600, 94), src / "cover.jpg")
         z.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(z, "w") as f:
@@ -352,8 +356,10 @@ def check_review_zip(t):
     iid = open_review(t, f"Nav.importPath({js_str(str(z))})")
     v = t.api(f"/api/import/{iid}")
     need(v["release"]["kind"] == "digital", f"kind {v['release']['kind']}")
-    need(app.js("return d.find('review-facts').text;").startswith("Digital · 3 tracks"), "facts")
-    need(app.has(name="review-field-store"), "the Store field")
+    facts = app.js("return d.find('review-facts').text;")
+    need(facts.startswith("Digital · 3 tracks"), f"facts {facts!r}")
+    store = app.js("const f = d.find('review-field-store'); return f ? f.text : null;")
+    need(store == v["release"]["digital"]["store"], f"Store field {store!r}, node {v['release']['digital']}")
     share = app.js("const c = d.find('review-share'); return c ? [c.text, c.checked] : null;")
     need(share == [f"Add {z.parent} to the library and share it", True], f"share box {share}")
     app.fill("review-field-store", "Example Store")
@@ -467,7 +473,8 @@ def check_review_edit(t):
     need(review(app, "return r.signAs;") == app.js("return App.mainKey();"), "signed as the author")
     signed = app.js("return d.find('review-signed').text;")
     need(signed.startswith("Signed by Bob · 20"), f"signed line {signed!r}")
-    need(app.js("return d.find('review-field-label').text;") == LABEL, "label filled in")
+    label = app.js("return d.find('review-field-label').text;")
+    need(label == LABEL, f"label field {label!r}, node {v['release'].get('label')!r}")
     need(not app.has(name="review-discard"), "no Discard in Edit")
     # The record carries the DATE the file could not take.
     f = node_tags(t, iid, rip["bad"])

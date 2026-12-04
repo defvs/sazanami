@@ -24,6 +24,15 @@ QtObject {
     readonly property real buffered: audio ? audio.buffered : 0
     readonly property bool hasOutput: audio ? audio.hasOutput : false
     readonly property string outputName: audio ? audio.outputName : ""
+    // No audio device plays (the tracks go to a null sink). The engine reads none for a moment as it starts: only
+    // a second of it counts.
+    property bool noOutput: false
+    onHasOutputChanged: if (hasOutput) noOutput = false
+    property Timer outputWait: Timer {
+        interval: 1000
+        running: p.audio !== null && !p.hasOutput
+        onTriggered: p.noOutput = true
+    }
     property string error: ""
     // Waiting for the node to start fetching the track.
     property bool fetching: false

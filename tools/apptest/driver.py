@@ -28,6 +28,8 @@ class App:
             "QT_FORCE_STDERR_LOGGING": "1",
             "XDG_CONFIG_HOME": str(config_dir),
             "LANG": "C.UTF-8",
+            # The player's null sink: tracks play at real time, to no device.
+            "SZN_AUDIO_OUTPUT": "none",
         })
         e.pop("SZN_DATA_DIR", None)
         e.update(env or {})

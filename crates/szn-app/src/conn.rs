@@ -273,20 +273,27 @@ pub fn error_text(status: u16, v: &Value) -> String {
 
 /// `szn` beside this binary, else on `PATH`.
 pub fn szn_binary() -> Option<PathBuf> {
+    let name = format!("szn{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let p = dir.join("szn");
+        let p = dir.join(&name);
         if is_executable(&p) {
             return Some(p);
         }
     }
-    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join("szn")).find(|p| is_executable(p))
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&name)).find(|p| is_executable(p))
 }
 
+#[cfg(unix)]
 fn is_executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(p: &Path) -> bool {
+    p.is_file()
 }
 
 /// The last lines of a log file, for an error message.

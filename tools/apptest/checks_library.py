@@ -2,6 +2,7 @@
 artist and user pages, Home/Back/Forward, context menus, notes, follow/trust/block, and peer-controlled text shown as
 plain text. What the app shows is compared with what bob's node answers (`/api/browse` and the pages' routes)."""
 
+import time
 import urllib.parse
 
 from driver import Fail, need
@@ -23,6 +24,19 @@ def home(app):
            "Nav.filtersShown = true; return true;")
     app.wait("the start screen", "return Nav.atHome && !!d.find('results-all') && !d.find('results').loading;", 30)
     app.idle()
+
+
+def hover_tip(app, name, index=0, timeout=30):
+    """Hovers an item and waits for its hover text. On a loaded machine the text can take seconds to show, so the
+    pointer is moved there again every 2 s until it does."""
+    end = time.time() + timeout
+    while True:
+        app.cmd({"cmd": "hover", "name": name, "index": index})
+        try:
+            return app.wait("the hover text", "return d.findAll('tip').length > 0;", 2)
+        except Fail:
+            if time.time() >= end:
+                raise
 
 
 def in_section(app, section, kind, field):
@@ -201,9 +215,8 @@ def check_marks(t):
     for i, (cls, has_tip) in enumerate(marks):
         if not has_tip or cls in seen:
             continue
-        app.cmd({"cmd": "hover", "name": "mark", "index": i})
         try:
-            app.wait("the hover text", "return d.findAll('tip').length > 0;", 5)
+            hover_tip(app, "mark", i)
         except Fail as e:
             raise Fail(f"{e}; {mark_state(app, i)}") from e
         tip = app.js("return d.findAll('tip').map((x) => x.text);")
@@ -211,17 +224,15 @@ def check_marks(t):
         seen[cls] = tip[0]
         if len(seen) == 1:
             t.shoot("mark-tip", views=[("light", (1440, 900)), ("dark", (1440, 900))],
-                    prepare=lambda a, i=i: (a.cmd({"cmd": "hover", "name": "mark", "index": i}),
-                                            a.wait("tip", "return d.findAll('tip').length > 0;", 5)))
+                    prepare=lambda a, i=i: hover_tip(a, "mark", i))
         app.cmd({"cmd": "hover", "name": "chip-releases"})
-        app.wait("gone", "return d.findAll('tip').length === 0;", 5)
+        app.wait("gone", "return d.findAll('tip').length === 0;", 30)
     # A tool button shown as an icon only says its name the same way.
-    app.cmd({"cmd": "hover", "name": "nav-home"})
-    app.wait("the button's hover text", "return d.findAll('tip').length > 0;", 5)
+    hover_tip(app, "nav-home")
     tip = app.js("return d.findAll('tip').map((x) => x.text);")
     need(tip == ["Home"], f"Home button: hover text {tip}")
     app.cmd({"cmd": "hover", "name": "chip-releases"})
-    app.wait("gone", "return d.findAll('tip').length === 0;", 5)
+    app.wait("gone", "return d.findAll('tip').length === 0;", 30)
     # The filter pane shows the same words beside the same marks.
     pane = app.js("return ['net', 'local', 'shared', 'unshared', 'own'].map((c) => d.find('filter-' + c).text);")
     need(pane == [words[c] for c in ("net", "local", "shared", "unshared", "own")], f"filter pane {pane}")

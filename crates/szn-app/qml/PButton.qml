@@ -3,9 +3,11 @@ import QtQuick.Controls
 import net.sazanami.app
 
 // A push button: plain text, with a drawn icon before it when `iconName` is set. `highlighted` for the default
-// action (Fusion draws it with a highlighted frame; the text stays as it is).
+// action (Fusion draws it with a highlighted frame; the text stays as it is). A little more room on the sides than
+// Fusion's 4 px, so a longer label ("Stop trusting") does not touch the frame.
 Button {
     id: b
+    horizontalPadding: 10
     property string iconName: ""
     property color iconColor: Theme.windowText
     property real iconSize: 14

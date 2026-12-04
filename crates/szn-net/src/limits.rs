@@ -42,6 +42,12 @@ pub const TYPE_NAME_MAX: usize = 64;
 pub const SESSIONS_PER_PEER: usize = 8;
 /// A feed session ends this long after its last message (§9).
 pub const SESSION_TTL: Duration = Duration::from_secs(60);
+/// Feed sessions a responder keeps, all peers together; more are answered `busy` (§9). A peer holds about 3 at
+/// a time (one per kind of session, each for a minute after its last message, every 5 minutes).
+pub const FEED_SESSIONS_MAX: usize = 1_024;
+/// Bytes of the sets a responder's feed sessions hold, all together (40 bytes an entry); a session whose set would
+/// pass it is answered `busy` (§9).
+pub const FEED_SETS_MAX_BYTES: u64 = 256 * MIB;
 /// Reconcile rounds an initiator runs in one feed session (§9). A fresh sync of 200,000 entries takes 108, of
 /// 1,000,000 entries 536; two sets of 200,000 with nothing in common, 262.
 pub const SYNC_ROUNDS_MAX: u32 = 10_000;

@@ -815,3 +815,105 @@ fn h5_a_slow_peer_holds_up_nothing() {
     assert_eq!(third[0], json!({ "peer": slow.to_string(), "stored": 2 }));
     assert_eq!(third[1], json!({ "peer": fast.to_string(), "stored": 3 }));
 }
+
+fn rss() -> u64 {
+    let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    s.split_whitespace().nth(1).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) * 4096
+}
+
+/// A Negentropy opening message: one range over everything, with a fingerprint that matches nothing.
+fn opening() -> Vec<u8> {
+    let mut open = vec![0x61, 0x00, 0x00, 0x01];
+    open.extend([0x55; 16]);
+    open
+}
+
+/// Security review H7: the review's 800 sessions of 100 peer IDs over one author's 20,001 entries (before: 606 MiB
+/// held, 29.8 s to build, still held an hour later) now share one set of 800 KB; past 1,024 sessions in all a
+/// peer is answered `busy`; and once the sessions have ended, the sweep frees them and the set.
+#[test]
+fn h7_sessions_share_one_set_and_are_swept() {
+    use szn_net::limits::{FEED_SESSIONS_MAX, SESSION_TTL};
+    const ENTRIES: u64 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (srv, x) = victim(dir.path(), ENTRIES);
+    assert_eq!(srv.sync_items(&[x.key()]).unwrap().len() as u64, ENTRIES + 1);
+    let (open, authors) = (opening(), [Fixed(x.key().0)]);
+    let sessions = FeedSessions::default();
+    let t0 = Instant::now();
+    let peers: Vec<PeerId> = (0..130).map(|_| PeerId::random()).collect();
+    let before = rss();
+    let started = Instant::now();
+    let (mut answered, mut busy) = (0, 0);
+    for p in &peers {
+        for s in 0..8u64 {
+            match sessions.reconcile_typed(&*srv, *p, s, &authors, None, &open, t0) {
+                FeedResponse::Reconcile { .. } => answered += 1,
+                FeedResponse::Busy => busy += 1,
+                r => panic!("{r:?}"),
+            }
+        }
+    }
+    let built = started.elapsed();
+    let grew = rss().saturating_sub(before);
+    let (held, bytes) = sessions.held();
+    println!(
+        "H7: {} sessions asked of {} peer IDs over a set of {} entries: {answered} answered, {busy} busy, {held} \
+         held with {bytes} bytes of sets, +{} MiB resident, in {built:?}",
+        peers.len() * 8,
+        peers.len(),
+        ENTRIES + 1,
+        grew / MIB as u64
+    );
+    assert_eq!((answered, busy), (FEED_SESSIONS_MAX, peers.len() * 8 - FEED_SESSIONS_MAX));
+    assert_eq!((held, bytes), (FEED_SESSIONS_MAX, (ENTRIES + 1) * 40), "one set for all");
+
+    // A minute after their last message the sessions have ended: the sweep frees them and the set, and another peer
+    // is answered.
+    sessions.sweep(t0 + SESSION_TTL);
+    assert_eq!(sessions.held(), (0, 0));
+    let r = sessions.reconcile_typed(&*srv, PeerId::random(), 0, &authors, None, &open, t0 + SESSION_TTL);
+    assert!(matches!(r, FeedResponse::Reconcile { .. }), "{r:?}");
+    assert_eq!(sessions.held(), (1, (ENTRIES + 1) * 40));
+}
+
+/// Security review H7: the sets of all sessions together stay under a size. A session whose set would pass it is
+/// answered `busy` and not kept; once the others have ended, it is answered. Sessions over the same authors share a
+/// set built in the last 10 s, and a session over other types has a set of its own.
+#[test]
+fn h7_sets_are_capped_in_bytes() {
+    use szn_net::limits::SESSION_TTL;
+    const ENTRIES: u64 = 2_000;
+    let dir = tempfile::tempdir().unwrap();
+    let srv = store_in(dir.path(), "responder.sqlite");
+    let ids: Vec<TestIdentity> = (0..3).map(|i| TestIdentity::new(90 + i)).collect();
+    for x in &ids {
+        srv.insert(&x.device_entry(T0)).unwrap();
+        let list: Vec<SignedEntry> = (0..ENTRIES).map(|i| x.sign(T0 + 1 + i, profile(&format!("{i}")))).collect();
+        srv.insert_all(&list).unwrap();
+    }
+    let set = (ENTRIES + 1) * 40;
+    let sessions = FeedSessions::with_limits(1_024, 2 * set + set / 2);
+    let open = opening();
+    let of = |x: &TestIdentity| [Fixed(x.key().0)];
+    let t0 = Instant::now();
+    let (p, q) = (PeerId::random(), PeerId::random());
+    let ask = |peer, s, x: &TestIdentity, types: Option<&[String]>, at| {
+        sessions.reconcile_typed(&*srv, peer, s, &of(x), types, &open, at)
+    };
+    assert!(matches!(ask(p, 0, &ids[0], None, t0), FeedResponse::Reconcile { .. }));
+    assert!(matches!(ask(q, 0, &ids[0], None, t0), FeedResponse::Reconcile { .. }), "shares the set");
+    assert_eq!(sessions.held(), (2, set));
+    let later = t0 + std::time::Duration::from_secs(30);
+    assert!(matches!(ask(q, 1, &ids[1], None, later), FeedResponse::Reconcile { .. }));
+    assert_eq!(sessions.held(), (3, 2 * set));
+    assert_eq!(ask(q, 2, &ids[2], None, later), FeedResponse::Busy);
+    assert_eq!(sessions.held(), (3, 2 * set), "a busy session is not kept");
+    let keys = ["device".to_string(), "revoke".to_string()];
+    assert!(matches!(ask(q, 3, &ids[0], Some(&keys), later), FeedResponse::Reconcile { .. }));
+    assert_eq!(sessions.held(), (4, 2 * set + 40), "a typed session has a set of its own (one `device` entry)");
+    // The sessions over the first author end a minute after their last message; the third author's set then fits.
+    let end = t0 + SESSION_TTL;
+    assert!(matches!(ask(q, 2, &ids[2], None, end), FeedResponse::Reconcile { .. }));
+    assert_eq!(sessions.held(), (3, 2 * set + 40));
+}

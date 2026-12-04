@@ -726,6 +726,9 @@ impl Task {
         cache.tick().await;
         let mut reach = tokio::time::interval(REACH_TICK);
         reach.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Ended feed sessions of every peer are removed, with their sets (SPEC §9).
+        let mut sessions = tokio::time::interval(crate::limits::SESSION_TTL);
+        sessions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.update_reach();
         loop {
             tokio::select! {
@@ -743,6 +746,7 @@ impl Task {
                 _ = announce.tick() => self.start_announce(),
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
+                _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
             }
         }
     }

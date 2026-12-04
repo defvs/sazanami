@@ -15,8 +15,8 @@
 //! | `/szn/audio/1` | `outboard {id, offset, len}`, `piece_audio {pcm_id, k}`, `piece_blob {hash, k}` | `outboard {size, data}`, `piece_audio {first_frame, flac}`, `piece_blob {data}` |
 //! | `/szn/blob/1` | `get {hash}` | `blob {data}` |
 //!
-//! Every response may instead be `"busy"` (the peer's inbound or upload limits are full: try later), `"not_found"`
-//! where something is looked up, or `{"refused": <reason>}`.
+//! Every response may instead be `"busy"` (the peer's inbound, upload or feed session limits are full: try later),
+//! `"not_found"` where something is looked up, or `{"refused": <reason>}`.
 
 use std::fmt;
 use std::io;

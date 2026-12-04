@@ -12,11 +12,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
-use negentropy::{Id, Negentropy, NegentropyStorageVector};
+use negentropy::{Bound, Id, Item, Negentropy, NegentropyStorageBase, NegentropyStorageVector};
 use szn_model::codec::blob_hash;
 use szn_model::store::{FindQuery, PendingReason};
 use szn_model::validity::KEY_TYPES;
@@ -26,9 +26,9 @@ use szn_model::{
 };
 
 use crate::limits::{
-    AUTHORS_PER_SESSION, FIND_PAGE, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER, RESPONSE_MAX, SESSION_TTL,
-    SESSIONS_PER_PEER, SMALL_BLOB_MAX, SYNC_NEED_MAX, SYNC_ROUNDS_MAX, SYNC_SESSION_MAX, TYPE_NAME_MAX,
-    TYPES_PER_SESSION,
+    AUTHORS_PER_SESSION, FEED_SESSIONS_MAX, FEED_SETS_MAX_BYTES, FIND_PAGE, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER,
+    RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX, SYNC_NEED_MAX, SYNC_ROUNDS_MAX, SYNC_SESSION_MAX,
+    TYPE_NAME_MAX, TYPES_PER_SESSION,
 };
 use crate::wire::{
     Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry, blob_wire_len, entry_wire_len,
@@ -68,10 +68,47 @@ pub fn storage(items: &[SyncItem]) -> Result<NegentropyStorageVector, negentropy
     Ok(s)
 }
 
-struct Session {
+/// A sealed set, shared by the sessions over the same authors and types built within [`SET_MAX_AGE`] of each other.
+struct Snapshot {
+    set: NegentropyStorageVector,
     digest: [u8; 32],
-    neg: Option<Negentropy<'static, NegentropyStorageVector>>,
     built: Instant,
+    bytes: u64,
+}
+
+/// A shared [`Snapshot`] as Negentropy's storage.
+struct Shared(Arc<Snapshot>);
+
+impl NegentropyStorageBase for Shared {
+    fn size(&self) -> Result<usize, negentropy::Error> {
+        self.0.set.size()
+    }
+
+    fn get_item(&self, i: usize) -> Result<Option<Item>, negentropy::Error> {
+        self.0.set.get_item(i)
+    }
+
+    fn iterate(
+        &self,
+        begin: usize,
+        end: usize,
+        cb: &mut dyn FnMut(Item, usize) -> Result<bool, negentropy::Error>,
+    ) -> Result<(), negentropy::Error> {
+        self.0.set.iterate(begin, end, cb)
+    }
+
+    fn find_lower_bound(&self, first: usize, last: usize, value: &Bound) -> usize {
+        self.0.set.find_lower_bound(first, last, value)
+    }
+}
+
+/// Bytes a set of `n` items holds: a timestamp and an ID each.
+fn set_bytes(n: usize) -> u64 {
+    n as u64 * 40
+}
+
+struct Session {
+    neg: Option<(Negentropy<'static, Shared>, Arc<Snapshot>)>,
     last: Instant,
 }
 
@@ -83,18 +120,75 @@ const SET_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
 /// A peer's sessions by session ID.
 type PeerSessions = HashMap<u64, Arc<Mutex<Session>>>;
 
-/// The responder's sessions.
 #[derive(Default)]
+struct Table {
+    peers: HashMap<PeerId, PeerSessions>,
+    /// The sets in use, each counted once.
+    sets: Vec<Weak<Snapshot>>,
+    /// Bytes of sets being built.
+    building: u64,
+}
+
+impl Table {
+    /// Removes the sessions that ended before `now` (a session busy answering stays), and the sets no session uses.
+    fn sweep(&mut self, now: Instant) {
+        for mine in self.peers.values_mut() {
+            mine.retain(|_, s| s.try_lock().map_or(true, |s| now.saturating_duration_since(s.last) < SESSION_TTL));
+        }
+        self.peers.retain(|_, m| !m.is_empty());
+        self.sets.retain(|w| w.strong_count() > 0);
+    }
+
+    fn sessions(&self) -> usize {
+        self.peers.values().map(HashMap::len).sum()
+    }
+
+    fn bytes(&self) -> u64 {
+        self.sets.iter().filter_map(Weak::upgrade).map(|s| s.bytes).sum::<u64>() + self.building
+    }
+}
+
+/// The responder's sessions (SPEC §9): at most 8 per peer, [`FEED_SESSIONS_MAX`] in all, and sets of at most
+/// [`FEED_SETS_MAX_BYTES`] in all, one shared by the sessions over the same authors and types; more is `busy`. A
+/// session ends 60 s after its last message; [`FeedSessions::sweep`] removes the ended ones of every peer.
 pub struct FeedSessions {
-    table: Mutex<HashMap<PeerId, PeerSessions>>,
+    table: Mutex<Table>,
+    max_sessions: usize,
+    max_bytes: u64,
+}
+
+impl Default for FeedSessions {
+    fn default() -> Self {
+        Self::with_limits(FEED_SESSIONS_MAX, FEED_SETS_MAX_BYTES)
+    }
 }
 
 impl FeedSessions {
-    /// Number of live sessions of a peer at `now`.
+    /// Sessions with other limits than SPEC §9's, for tests.
+    pub fn with_limits(max_sessions: usize, max_bytes: u64) -> Self {
+        Self { table: Mutex::new(Table::default()), max_sessions, max_bytes }
+    }
+
+    /// Number of live sessions of a peer at `now` (one busy answering is live).
     pub fn count(&self, peer: &PeerId, now: Instant) -> usize {
         let t = self.table.lock().unwrap();
-        t.get(peer)
-            .map_or(0, |m| m.values().filter(|s| now.duration_since(s.lock().unwrap().last) < SESSION_TTL).count())
+        t.peers.get(peer).map_or(0, |m| {
+            m.values()
+                .filter(|s| s.try_lock().map_or(true, |s| now.saturating_duration_since(s.last) < SESSION_TTL))
+                .count()
+        })
+    }
+
+    /// The sessions held, of every peer, and the bytes of their sets.
+    pub fn held(&self) -> (usize, u64) {
+        let t = self.table.lock().unwrap();
+        (t.sessions(), t.bytes())
+    }
+
+    /// Removes the sessions of every peer that ended before `now`, and the sets no session uses. The node runs it
+    /// every minute.
+    pub fn sweep(&self, now: Instant) {
+        self.table.lock().unwrap().sweep(now);
     }
 
     /// Answers one `reconcile` message of an untyped session at `now`. Blocks (builds the set from the store).
@@ -111,7 +205,7 @@ impl FeedSessions {
     }
 
     /// Answers one `reconcile` message at `now`; `types` makes it a typed session. Blocks (builds the set from the
-    /// store).
+    /// store, unless a set over the same authors and types built in the last 10 s is in use).
     #[allow(clippy::too_many_arguments)]
     pub fn reconcile_typed(
         &self,
@@ -133,53 +227,104 @@ impl FeedSessions {
             return FeedResponse::Refused(Refusal::BadRequest);
         }
         let digest = session_digest(authors, types);
-        let slot = {
+        let fresh = |set: &Snapshot| set.digest == digest && now.saturating_duration_since(set.built) < SET_MAX_AGE;
+        let (slot, shared) = {
             let mut t = self.table.lock().unwrap();
-            let mine = t.entry(peer).or_default();
-            mine.retain(|_, s| s.try_lock().map_or(true, |s| now.duration_since(s.last) < SESSION_TTL));
-            match mine.get(&session) {
+            t.sweep(now);
+            let total = t.sessions();
+            let mine = t.peers.entry(peer).or_default();
+            let slot = match mine.get(&session) {
                 Some(s) => s.clone(),
                 None => {
                     if mine.len() >= SESSIONS_PER_PEER {
                         return FeedResponse::Refused(Refusal::SessionLimit);
                     }
-                    let s = Arc::new(Mutex::new(Session { digest, neg: None, built: now, last: now }));
+                    if total >= self.max_sessions {
+                        return FeedResponse::Busy;
+                    }
+                    let s = Arc::new(Mutex::new(Session { neg: None, last: now }));
                     mine.insert(session, s.clone());
                     s
                 }
-            }
+            };
+            (slot, t.sets.iter().filter_map(Weak::upgrade).find(|s| fresh(s)))
         };
         let mut s = slot.lock().unwrap();
         s.last = now;
-        if s.neg.is_none() || s.digest != digest || now.saturating_duration_since(s.built) >= SET_MAX_AGE {
-            let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
-            let items = match types {
-                Some(t) => store.sync_items_typed(&authors, t),
-                None => store.sync_items(&authors),
+        if !s.neg.as_ref().is_some_and(|(_, set)| fresh(set)) {
+            s.neg = None;
+            let set = match shared {
+                Some(set) => set,
+                None => match self.build(store, authors, types, digest, now) {
+                    Ok(set) => set,
+                    Err(r) => {
+                        drop(s);
+                        self.forget(peer, session, &slot);
+                        return r;
+                    }
+                },
             };
-            let items = match items {
-                Ok(i) => i,
-                Err(e) => {
-                    tracing::warn!("feed: sync_items: {e}");
-                    return FeedResponse::Refused(Refusal::Internal);
-                }
-            };
-            match storage(&items).and_then(|st| Negentropy::owned(st, FRAME_SIZE_LIMIT)) {
-                Ok(n) => {
-                    s.neg = Some(n);
-                    s.digest = digest;
-                    s.built = now;
-                }
+            match Negentropy::owned(Shared(set.clone()), FRAME_SIZE_LIMIT) {
+                Ok(n) => s.neg = Some((n, set)),
                 Err(e) => {
                     tracing::warn!("feed: building the set: {e}");
                     return FeedResponse::Refused(Refusal::Internal);
                 }
             }
         }
-        match s.neg.as_mut().unwrap().reconcile(msg) {
+        match s.neg.as_mut().unwrap().0.reconcile(msg) {
             Ok(reply) => FeedResponse::Reconcile { session, msg: Bytes(reply) },
             Err(_) => FeedResponse::Refused(Refusal::BadRequest),
         }
+    }
+
+    /// Removes a session left without a set, unless a later message replaced it.
+    fn forget(&self, peer: PeerId, session: u64, slot: &Arc<Mutex<Session>>) {
+        let mut t = self.table.lock().unwrap();
+        if let Some(mine) = t.peers.get_mut(&peer)
+            && mine.get(&session).is_some_and(|s| Arc::ptr_eq(s, slot))
+        {
+            mine.remove(&session);
+        }
+    }
+
+    /// Builds the set of `authors` (of `types`) and shares it, if it fits in the bytes left.
+    fn build(
+        &self,
+        store: &dyn EntryStore,
+        authors: &[H32],
+        types: Option<&[String]>,
+        digest: [u8; 32],
+        now: Instant,
+    ) -> Result<Arc<Snapshot>, FeedResponse> {
+        let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
+        let items = match types {
+            Some(t) => store.sync_items_typed(&authors, t),
+            None => store.sync_items(&authors),
+        };
+        let items = items.map_err(|e| {
+            tracing::warn!("feed: sync_items: {e}");
+            FeedResponse::Refused(Refusal::Internal)
+        })?;
+        let bytes = set_bytes(items.len());
+        {
+            let mut t = self.table.lock().unwrap();
+            if t.bytes() + bytes > self.max_bytes {
+                return Err(FeedResponse::Busy);
+            }
+            t.building += bytes;
+        }
+        let set = storage(&items);
+        drop(items);
+        let mut t = self.table.lock().unwrap();
+        t.building -= bytes;
+        let set = set.map_err(|e| {
+            tracing::warn!("feed: building the set: {e}");
+            FeedResponse::Refused(Refusal::Internal)
+        })?;
+        let set = Arc::new(Snapshot { set, digest, built: now, bytes });
+        t.sets.push(Arc::downgrade(&set));
+        Ok(set)
     }
 }
 

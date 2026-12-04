@@ -521,6 +521,10 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     copy of its set up to 10 s old, so an initiator starting a reconciliation takes the session ID it used least
     recently.
     `frame_size_limit` = 60,000.
+  - The responder keeps at most 1,024 sessions of all peers together, and their sets take at most 256 MiB together
+    (40 bytes an entry); sessions over the same authors and `types` share one copy of the set while it is fresh. A
+    new session past either limit is answered `busy` and not kept; the initiator tries again at its next round.
+    Every minute the responder removes the sessions that have ended, and the sets no session uses.
   - A typed session: a message may also carry `types`, at most 16 entry `type` names of at most 64 bytes each
     (more is a bad request). The set is then only the authors' entries of those types. Nodes use it for authors over
     their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an
@@ -596,6 +600,7 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | requests in flight to one peer | 4 per protocol |
 | inbound requests served at once per peer | 8; more are refused as busy |
 | `Get` | 1,000 entry IDs |
+| feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
 | feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
 | one peer's feed syncs of a round | 30 minutes |
 

@@ -2,6 +2,7 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod library;
 pub mod play;
 pub mod prefs;
 pub mod transfers;
@@ -160,6 +161,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/image/{hash}", get(image_get))
         .route("/api/text/{hash}", get(text_get))
         .route("/api/releases", get(releases))
+        // Library browsing.
+        .route("/api/browse", get(library::browse))
+        .route("/api/release/{id}", get(library::release))
+        .route("/api/artist", get(library::artist))
         .route("/api/files/fetch", post(files_fetch))
         .route("/api/lookup", post(lookup))
         .route("/api/get", post(get_route))

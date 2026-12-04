@@ -31,7 +31,7 @@ pub struct ReleasesQuery {
 }
 
 /// How `get` ranks a version's records by author (own, followed in priority order, trusted, the rest).
-fn author_rank(t: &TrustSets, k: &PublicKey) -> usize {
+pub(crate) fn author_rank(t: &TrustSets, k: &PublicKey) -> usize {
     match t.class(k) {
         AuthorClass::Own => 0,
         AuthorClass::Followed => 1 + t.priority(k).unwrap_or(0),

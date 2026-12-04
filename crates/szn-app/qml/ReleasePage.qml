@@ -88,14 +88,14 @@ Flickable {
     }
     function setShared(on) {
         App.send("/api/library/add", { path: pg.folder.path, shared: on, scan: false }, () => { pg.load(true); Nav.changed(); },
-            (m) => App.say(m));
+            (m) => App.fail(m));
     }
 
     contentWidth: width
     contentHeight: col.implicitHeight + 2 * margin
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.vertical: ScrollBar { visible: size < 1 }
 
     BusyIndicator {
         x: (pg.width - width) / 2
@@ -269,7 +269,7 @@ Flickable {
                         visible: !!pg.r && !!pg.r.path
                         text: "Open folder"
                         iconName: "folder"
-                        onClicked: if (!Backend.openFolder(pg.r.path)) App.say("Could not open " + pg.r.path)
+                        onClicked: if (!Backend.openFolder(pg.r.path)) App.fail("Could not open " + pg.r.path)
                     }
                     TButton {
                         id: moreB
@@ -389,7 +389,7 @@ Flickable {
                     case "title": return x.title || "";
                     case "kind": return Fmt.kind(x.kind);
                     case "date": return x.date || "";
-                    case "version": return x.current ? "Shown" : x.version === pg.r.version ? "Same audio" : "Other master";
+                    case "version": return x.current ? "Shown" : x.version === pg.r.version ? "Same as shown" : "Other master";
                     }
                     return "";
                 }
@@ -414,13 +414,12 @@ Flickable {
                 keyField: "path"
                 model: pg.r ? pg.r.files || [] : []
                 columns: [{ key: "path", title: "File", w: 300, stretch: true, min: 200 }, { key: "role", title: "Type", w: 90 },
-                    { key: "size", title: "Size", kind: "num", w: 90 }, { key: "held", title: "", kind: "muted", w: 70, sortable: false }]
+                    { key: "size", title: "Size", kind: "num", w: 90 }]
                 cell: function (f, key) {
                     if (!f) return "";
                     if (key === "path") return f.path;
                     if (key === "role") return Fmt.role(f.role);
                     if (key === "size") return Fmt.size(f.size);
-                    if (key === "held") return f.held || pg.cls !== "net" ? "" : "Not here";
                     return "";
                 }
                 sortValue: function (f, key) { return key === "size" ? Number(f.size) || 0 : undefined; }

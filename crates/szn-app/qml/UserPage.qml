@@ -52,7 +52,7 @@ Flickable {
     function act(path, body) {
         busy = true;
         App.send(path, App.withAs(body), () => { pg.busy = false; pg.load(true); Nav.changed(); },
-            (m) => { pg.busy = false; App.say(m); });
+            (m) => { pg.busy = false; App.fail(m); });
     }
 
     // The releases they signed, a page at a time.
@@ -67,7 +67,7 @@ Flickable {
     contentHeight: col.implicitHeight + 2 * margin
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.vertical: ScrollBar { visible: size < 1 }
     // The releases load on as the page scrolls down to them.
     onContentYChanged: if (relModel.paged && contentHeight - contentY - height < 2 * pg.tile) relModel.fetchNext()
 

@@ -80,19 +80,22 @@ Item {
     Component {
         id: partsC
         Row {
+            id: partsRow
             readonly property var parts: Array.isArray(c.value) ? c.value : []
             clip: true
             Repeater {
-                model: parent.parts
+                model: partsRow.parts
+                // The part that reaches the cell's edge is cut with "…".
                 delegate: Link {
                     required property var modelData
                     objectName: "cell-part"
+                    width: Math.max(0, Math.min(implicitWidth, partsRow.width - x))
                     height: c.height
                     verticalAlignment: Text.AlignVCenter
                     text: modelData[0]
                     active: modelData[1] !== null && modelData[1] !== undefined && modelData[1] !== ""
                     color: c.selected ? c.fg : active ? Theme.link : c.fg
-                    elide: Text.ElideNone
+                    elide: Text.ElideRight
                     onClicked: c.link(modelData[1])
                 }
             }
@@ -134,7 +137,9 @@ Item {
             Mark {
                 anchors.centerIn: parent
                 cls: typeof c.value === "string" ? c.value : ""
+                onCover: false
                 size: 14
+                color: c.fg
             }
         }
     }

@@ -53,6 +53,9 @@ pub mod qobject {
         // The last request's error ("" when it went well) and its HTTP status (0: the node did not answer).
         #[qproperty(QString, error)]
         #[qproperty(i32, status)]
+        // The last answer's other fields beside its list, as JSON text of an object (`/api/browse`: `formats`,
+        // `reading`); "{}" when there are none.
+        #[qproperty(QString, extra)]
         type PagedModel = super::PagedModelRust;
 
         /// Loads the rows held again and changes them in place.
@@ -205,6 +208,7 @@ pub struct PagedModelRust {
     ready: bool,
     error: QString,
     status: i32,
+    extra: QString,
     rows: Vec<Row>,
     /// Bumped when the list starts again: answers to older requests are dropped.
     generation: u64,
@@ -230,6 +234,7 @@ impl Default for PagedModelRust {
             ready: false,
             error: QString::default(),
             status: 0,
+            extra: QString::from("{}"),
             rows: Vec::new(),
             generation: 0,
             next: None,
@@ -244,6 +249,8 @@ struct Page {
     rows: Vec<Value>,
     total: Option<usize>,
     next: Option<usize>,
+    /// The answer's other fields (of the last request), without `total` and `next`.
+    extra: serde_json::Map<String, Value>,
 }
 
 /// A failed request: the message and the HTTP status.
@@ -387,6 +394,8 @@ impl qobject::PagedModel {
                         m.as_mut().rust_mut().next = if paged { page.next } else { None };
                         let total = page.total.unwrap_or(held).max(held);
                         m.as_mut().set_total(i32::try_from(total).unwrap_or(i32::MAX));
+                        let extra = Value::Object(page.extra).to_string();
+                        m.as_mut().set_extra(QString::from(&extra));
                         m.as_mut().sync_count();
                         m.as_mut().set_ready(true);
                         m.as_mut().loaded();
@@ -628,18 +637,33 @@ fn list_of(v: &Value, items: &str) -> Vec<Value> {
     }
 }
 
+/// The fields of an answer beside its list (`items` dotted), without `total` and `next`.
+fn others(v: &Value, items: &str) -> serde_json::Map<String, Value> {
+    let (parent, last) = match items.rsplit_once('.') {
+        Some((p, last)) => (at(v, p), last),
+        None => (Some(v), items),
+    };
+    let mut m = parent.and_then(Value::as_object).cloned().unwrap_or_default();
+    for k in [last, "total", "next"] {
+        m.remove(k);
+    }
+    m
+}
+
 /// Every row of a route that does not page.
 fn one(path: &str, items: &str) -> Result<Page, Failure> {
     let v = ask(path)?;
     let rows = list_of(&v, items);
     let total = Some(rows.len());
-    Ok(Page { rows, total, next: None })
+    let extra = others(&v, items);
+    Ok(Page { rows, total, next: None, extra })
 }
 
 /// `limit` rows from `offset`, in requests of at most `MAX_LIMIT`.
 fn pages(path: &str, items: &str, offset: usize, limit: usize) -> Result<Page, Failure> {
     let mut rows = Vec::new();
     let mut total = None;
+    let mut extra = serde_json::Map::new();
     let mut next = Some(offset);
     while let Some(from) = next {
         let want = limit.saturating_sub(rows.len());
@@ -648,6 +672,7 @@ fn pages(path: &str, items: &str, offset: usize, limit: usize) -> Result<Page, F
         }
         let v = ask(&with_page(path, from, want.min(MAX_LIMIT)))?;
         let got = list_of(&v, items);
+        extra = others(&v, items);
         // The answer's `total` and `next` sit beside its list.
         let parent = items.rsplit_once('.').and_then(|(p, _)| at(&v, p)).unwrap_or(&v);
         total = parent.get("total").and_then(Value::as_u64).map(|t| t as usize).or(total);
@@ -666,7 +691,7 @@ fn pages(path: &str, items: &str, offset: usize, limit: usize) -> Result<Page, F
             next = None;
         }
     }
-    Ok(Page { rows, total, next })
+    Ok(Page { rows, total, next, extra })
 }
 
 /// A JSON value as a QVariant: objects as QVariantMap, arrays as QVariantList (JS objects and arrays in QML), null as
@@ -715,5 +740,14 @@ mod tests {
     fn page_query() {
         assert_eq!(with_page("/api/browse?kind=tracks", 100, 50), "/api/browse?kind=tracks&offset=100&limit=50");
         assert_eq!(with_page("/api/downloads", 0, 10), "/api/downloads?offset=0&limit=10");
+    }
+
+    #[test]
+    fn fields_beside_the_list() {
+        let v = json!({"items": [1], "total": 1, "next": null, "formats": ["16/44.1"], "reading": true});
+        assert_eq!(Value::Object(others(&v, "items")), json!({"formats": ["16/44.1"], "reading": true}));
+        let v = json!({"name": "A", "tracks": {"items": [], "total": 0, "next": null, "more": 1}});
+        assert_eq!(Value::Object(others(&v, "tracks.items")), json!({"more": 1}));
+        assert_eq!(Value::Object(others(&json!([1, 2]), "items")), json!({}));
     }
 }

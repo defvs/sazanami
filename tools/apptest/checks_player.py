@@ -1,4 +1,4 @@
-"""Checks of the player: a release held here plays (on the null sink when the machine has no audio device), pauses,
+"""Checks of the player: a release held here plays (on the null sink, SZN_AUDIO_OUTPUT=none), says so, pauses,
 moves on and back, seeks; a release on the network is fetched first (`POST /api/preview`), shows Buffering, then
 plays."""
 
@@ -35,9 +35,11 @@ def check_play_held(t):
     playing(app, "playing", 30)
     s = state(app)
     need(app.js("return d.find('player-title').text;") == s["title"], "the player's title")
-    out = "a device" if s["out"] else "the null sink"
-    if not s["out"]:
-        need(app.has(name="player-no-output"), "no output not shown")
+    # apptest runs the app with SZN_AUDIO_OUTPUT=none: the null sink, shown plainly after a second.
+    need(not s["out"], f"a device with SZN_AUDIO_OUTPUT=none: {s}")
+    app.wait("no output shown", "return Player.noOutput && d.find('player-no-output').visible;", 5)
+    need("No sound output" in app.texts(), "the words No sound output")
+    out = "the null sink (No sound output shown)"
     p0 = s["pos"]
     time.sleep(1.5)
     p1 = state(app)["pos"]

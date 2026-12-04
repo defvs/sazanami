@@ -89,30 +89,33 @@ QtObject {
     }
 
     function same(a, b) { return (!a && !b) || (!!a && !!b && a.kind === b.kind && a.id === b.id); }
+    // Called before the page or the search changes: a page made by the change asks for its data at once, and its
+    // answer must not count as one for the page left.
     function moved() { App.gen++; }
     function open(kind, id) {
         const to = { kind: kind, id: id };
         tab = 0;
         if (same(page, to)) return;
+        moved();
         back = back.concat([page]);
         forward = [];
         page = to;
-        moved();
     }
     // The results (the search, the chips) instead of a page.
     function results() {
         tab = 0;
         if (page === null) return;
+        moved();
         back = back.concat([page]);
         forward = [];
         page = null;
-        moved();
     }
     // The start screen: no page, no search, no chip. Back returns to the page left.
     readonly property bool atHome: page === null && query === "" && category === "all"
     function home() {
         tab = 0;
         if (atHome) return;
+        moved();
         if (page !== null) {
             back = back.concat([page]);
             forward = [];
@@ -120,43 +123,42 @@ QtObject {
         page = null;
         query = "";
         category = "all";
-        moved();
     }
     function goBack() {
         if (!back.length) return;
         tab = 0;
+        moved();
         forward = [page].concat(forward);
         page = back[back.length - 1];
         back = back.slice(0, -1);
-        moved();
     }
     function goForward() {
         if (!forward.length) return;
         tab = 0;
+        moved();
         back = back.concat([page]);
         page = forward[0];
         forward = forward.slice(1);
-        moved();
     }
     function search(q) {
+        moved();
         query = q;
         results();
-        moved();
     }
     function showCategory(c) {
+        moved();
         category = category === c ? "all" : c;
         results();
-        moved();
     }
     // Clears the history (another node, another identity).
     function reset() {
+        moved();
         page = null;
         back = [];
         forward = [];
         query = "";
         category = "all";
         tab = 0;
-        moved();
     }
 
     // ---- Windows and menus (the shell opens them) ----

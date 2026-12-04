@@ -887,6 +887,9 @@ The desktop app (`sazanami`):
   daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
   stops the daemon the app started or left running, then ends the app; so does closing the window with the setting
   off. A daemon started another way (a service, `szn daemon` in a terminal) is never stopped by the app.
+- File → Sync Now (F5) asks `POST /api/sync` (one sync round with the connected peers and the feeds' providers, the
+  same as `szn sync`); the status line then says with how many peers and how many new entries, or that there are no
+  peers to sync with. The node also syncs every `sync_interval_secs` and at once after a follow or a connect.
 - macOS: File → Install Command Line Tool… links `/usr/local/bin/szn` to the `szn` inside the app bundle, asking for
   an administrator's password; the menu bar is the system's there. Other systems have no such item.
 - The Library asks `/api/browse` with `kind=all&limit=24` for the start screen and a search, and with a chip for that

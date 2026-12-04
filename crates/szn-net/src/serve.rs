@@ -16,7 +16,9 @@ use szn_model::{
 
 use crate::dstore::DownloadStore;
 use crate::feed::{FeedSessions, fit};
-use crate::limits::{AUDIO_DATA_MAX, FIND_PAGE, HAVE_PEERS, PIECE, RESPONSE_MAX, SMALL_BLOB_MAX};
+use crate::limits::{
+    AUDIO_DATA_MAX, FIND_PAGE, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, RESPONSE_MAX, SMALL_BLOB_MAX,
+};
 use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
 use crate::served::ServeLog;
@@ -402,19 +404,25 @@ impl Uploads {
         self.state.lock().unwrap().release(peer, served, Instant::now());
     }
 
-    /// Waits until `bytes` may be sent under the upload rate.
-    pub async fn pace(&self, bytes: u64) {
+    /// Waits until `bytes` may be sent under the upload rate. With `refusable`, `false` at once instead if the
+    /// answers already waiting take more than [`PACE_BACKLOG_MAX`] (the asker would rather hear `busy` than time out).
+    pub async fn pace(&self, bytes: u64, refusable: bool) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
         if bytes == 0 || rate == 0 {
-            return;
+            return true;
         }
         let done = {
             let mut next = self.next_free.lock().await;
-            let start = (*next).max(Instant::now());
+            let now = Instant::now();
+            let start = (*next).max(now);
+            if refusable && start > now + PACE_BACKLOG_MAX {
+                return false;
+            }
             *next = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
             *next
         };
         tokio::time::sleep_until(done.into()).await;
+        true
     }
 }
 
@@ -444,6 +452,8 @@ pub struct ServeStats {
     /// Audio requests answered `busy` because every upload slot was taken (requests for what this node does not
     /// hold take no slot).
     pub busy_slots: AtomicU64,
+    /// Audio and blob requests answered `busy` because the answers waiting for the upload rate already took 30 s.
+    pub busy_rate: AtomicU64,
     /// Requests that failed after they were read (the answer could not be sent, or timed out).
     pub inbound_failures: AtomicU64,
     /// Requests refused while reading: over 1 MiB, undecodable, or the stream failed (libp2p resets the stream).
@@ -480,6 +490,7 @@ impl Server {
         let key = self.origins.get(&peer).map_or(AddrKey::Peer(peer), |o| o.key);
         let s = self.clone();
         let fallback = req.refused(Refusal::Internal);
+        let busy = req.busy();
         let resp = tokio::task::spawn_blocking(move || {
             // An audio request takes an upload slot only for what this node holds; the others are answered (not
             // found) without one.
@@ -508,7 +519,11 @@ impl Server {
         })
         .await
         .unwrap_or(fallback);
-        self.uploads.pace(resp.payload_len()).await;
+        let refusable = matches!(resp, Response::Audio(_) | Response::Blob(_));
+        if !self.uploads.pace(resp.payload_len(), refusable).await {
+            self.stats.busy_rate.fetch_add(1, Ordering::Relaxed);
+            return busy;
+        }
         if let Some(id) = piece_of
             && matches!(
                 resp,
@@ -664,9 +679,16 @@ impl Server {
         if let Some(v) = version {
             let v = VersionId(v.0);
             self.pex.note_asked(peer, v);
+            // Only addresses the asker keeps (SPEC §9): no private ones, loopback ones only to this machine.
+            let via = self.origins.get(&peer).map(|o| o.via);
             let book = self.book.lock().unwrap();
             for p in self.pex.peers(&v, &[peer, self.local], HAVE_PEERS * 2) {
-                let addrs = book.get(&p);
+                let addrs: Vec<Multiaddr> = book
+                    .get(&p)
+                    .into_iter()
+                    .filter(|a| crate::reach::keep_from_have(a, via.as_ref()))
+                    .take(HAVE_PEER_ADDRS)
+                    .collect();
                 if addrs.is_empty() {
                     continue;
                 }

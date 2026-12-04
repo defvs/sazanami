@@ -41,7 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::announce::{self, AnnouncePlan, Announcer};
-use crate::download::{self, Ctx, DownloadError, DownloadStats, Stop};
+use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
 use crate::keys::DhtKey;
@@ -151,6 +151,9 @@ pub struct NodeConfig {
     /// Bytes of answers not yet sent, all peers together, past which requests are answered `busy` (SPEC §9;
     /// [`UNSENT_BUDGET`], lower in tests).
     pub unsent_budget: u64,
+    /// Request timeout of `/szn/audio/1` ([`AUDIO_TIMEOUT`], lower in tests); a download backs a peer off a quarter
+    /// of it after a timeout (SPEC §9).
+    pub audio_timeout: Duration,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
     /// Resume running downloads at start.
@@ -185,6 +188,7 @@ impl NodeConfig {
             upload_slots: DEFAULT_UPLOAD_SLOTS,
             upload_rate: None,
             unsent_budget: UNSENT_BUDGET,
+            audio_timeout: AUDIO_TIMEOUT,
             have_interval: Duration::from_secs(5),
             resume: true,
         }
@@ -208,7 +212,8 @@ pub enum NodeError {
     Stopped,
 }
 
-/// Why a request failed without an answer. None of these count against the peer.
+/// Why a request failed without an answer. None of these mark the peer's data as bad; a download backs the peer off
+/// after them, and drops it after repeated ones (SPEC §9).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     /// No answer within the protocol's timeout.
@@ -232,7 +237,7 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    /// A timeout (SPEC §9: never counted as a failure).
+    /// A timeout (SPEC §9: a download backs the peer off, and drops it after three rounds of them).
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout)
     }
@@ -601,6 +606,7 @@ struct Task {
     unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
     unsent_bytes: u64,
     unsent_budget: u64,
+    audio_timeout: Duration,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
     /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
     origins: Arc<Origins>,
@@ -1073,7 +1079,8 @@ impl Task {
         }
         // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
         // out, which can reach us before our timer does. A stream failing once the timeout has passed is a timeout.
-        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= proto.timeout() {
+        let timeout = if proto == Proto::Audio { self.audio_timeout } else { proto.timeout() };
+        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= timeout {
             r = Err(RequestError::Timeout);
         }
         let _ = reply.send(r);
@@ -1725,6 +1732,7 @@ fn build_swarm(
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, data_relay, kad_mode, dcutr_on) =
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.data_relay, cfg.kad_server, cfg.hole_punching);
+    let audio_timeout = cfg.audio_timeout;
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
@@ -1785,7 +1793,7 @@ fn build_swarm(
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
                 have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused),
-                audio: rr_behaviour(crate::wire::AUDIO, AUDIO_TIMEOUT, &refused),
+                audio: rr_behaviour(crate::wire::AUDIO, audio_timeout, &refused),
                 blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused),
             })
         })
@@ -1863,6 +1871,9 @@ struct Inner {
     uploads: Arc<Uploads>,
     served: Arc<ServeLog>,
     have_interval: Duration,
+    audio_timeout: Duration,
+    origins: Arc<Origins>,
+    dials: Arc<DialBudget>,
     downloads: Mutex<HashMap<DownloadId, Running>>,
     sessions: SessionIds,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -1974,6 +1985,7 @@ impl Node {
             unsent: HashMap::new(),
             unsent_bytes: 0,
             unsent_budget: cfg.unsent_budget,
+            audio_timeout: cfg.audio_timeout,
             conns: HashMap::new(),
             origins: origins.clone(),
             dials: HashMap::new(),
@@ -2006,6 +2018,9 @@ impl Node {
                 uploads,
                 served,
                 have_interval: cfg.have_interval,
+                audio_timeout: cfg.audio_timeout,
+                origins,
+                dials: Arc::default(),
                 downloads: Mutex::default(),
                 sessions: SessionIds::default(),
                 status,
@@ -2275,6 +2290,9 @@ impl Node {
             book: self.inner.book.clone(),
             local: self.peer_id,
             have_interval: self.inner.have_interval,
+            audio_timeout: self.inner.audio_timeout,
+            origins: self.inner.origins.clone(),
+            dials: self.inner.dials.clone(),
         }
     }
 

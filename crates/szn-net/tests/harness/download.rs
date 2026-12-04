@@ -24,7 +24,7 @@ over_all_nets!(cancel, cancel_scenario);
 over_all_nets!(pause_resume, pause_scenario);
 over_all_nets!(preview_in_order, preview_scenario);
 over_all_nets!(no_space, no_space_scenario);
-over_all_nets!(timeout_not_failure, timeout_scenario);
+over_all_nets!(one_timeout_keeps_peer, timeout_scenario);
 
 async fn finish(n: &TestNode, id: DownloadId, within: Duration) -> DownloadState {
     tokio::time::timeout(within, n.node.wait_download(id)).await.expect("the download ends in time").unwrap()
@@ -398,8 +398,8 @@ async fn no_space_scenario(net: Net) {
     d.stop().await;
 }
 
-/// A piece request that times out (120 s) is not a failure: the peer is not dropped and the download completes from
-/// it.
+/// A piece request that times out (120 s) backs the peer off but does not drop it: the download completes from it
+/// (SPEC §9: a peer is dropped after three timeout rounds with no data in between).
 async fn timeout_scenario(net: Net) {
     let r = Release::new(17, &[600_000], 2 << 20);
     let s = TestNode::start(net, "timeout-s").await;

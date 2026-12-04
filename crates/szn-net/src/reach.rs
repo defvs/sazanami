@@ -105,6 +105,24 @@ pub fn kad_worthy(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
     scope(addr) != Scope::Relayed && keep_reported(addr, via)
 }
 
+/// Whether an address of another peer passed on in a `Have` answer (SPEC §9) is kept, given the remote address of
+/// the connection to the peer that answered. Stricter than [`keep_reported`]: public addresses and names, and relay
+/// circuits through a relay at one, are kept; loopback ones (and circuits through a relay on loopback) only from a
+/// peer connected directly over loopback (this machine); private network addresses never (peers on one LAN find each
+/// other through mDNS).
+pub fn keep_from_have(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
+    let relay_part = |a: &Multiaddr| a.iter().take_while(|p| !matches!(p, Protocol::P2pCircuit)).collect::<Multiaddr>();
+    let s = match scope(addr) {
+        Scope::Relayed => scope(&relay_part(addr)),
+        s => s,
+    };
+    match s {
+        Scope::Global | Scope::Dns => true,
+        Scope::Loopback => via.is_some_and(|v| scope(v) == Scope::Loopback),
+        Scope::Relayed | Scope::Lan | Scope::Unusable => false,
+    }
+}
+
 /// The kind of path a connection takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -251,6 +269,16 @@ mod tests {
         assert!(keep_reported(&lo, Some(&lo)) && keep_reported(&lan, Some(&lo)) && kad_worthy(&lo, Some(&lo)));
         assert!(!keep_reported(&m("/ip6/fe80::1/tcp/1"), Some(&lan)));
         assert!(!keep_reported(&lan, None) && keep_reported(&wan, None));
+        // Addresses passed on in `Have` answers: never a private one, loopback only from this machine.
+        assert!(keep_from_have(&wan, Some(&wan)) && keep_from_have(&wan, None));
+        assert!(!keep_from_have(&lan, Some(&lan)) && !keep_from_have(&lan, Some(&lo)));
+        assert!(keep_from_have(&lo, Some(&lo)) && !keep_from_have(&lo, Some(&wan)) && !keep_from_have(&lo, None));
+        assert!(keep_from_have(&circuit, Some(&wan)));
+        assert!(!keep_from_have(
+            &m(&format!("/ip4/192.168.1.2/tcp/1/p2p/{}/p2p-circuit", libp2p::PeerId::random())),
+            Some(&wan)
+        ));
+        assert!(!keep_from_have(&m("/ip6/fe80::1/tcp/1"), Some(&lo)));
     }
 
     #[test]

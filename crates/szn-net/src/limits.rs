@@ -24,6 +24,13 @@ pub const SMALL_BLOB_MAX: u64 = MIB;
 pub const AUDIO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Request timeout of every other protocol (§9).
 pub const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout rounds in a row, with no data from the peer in between, after which a download drops the peer (§9).
+/// Requests that were in flight together count as one round. After a round the peer is backed off a quarter of the
+/// audio timeout, doubled after each further round.
+pub const TIMEOUT_ROUNDS_DROP: u32 = 3;
+/// The longest an answer waits for the upload rate; a request whose answer would wait longer is answered `busy`
+/// (§9), rather than answered after the asker's timeout.
+pub const PACE_BACKLOG_MAX: Duration = Duration::from_secs(30);
 
 /// Requests in flight to one peer, per protocol (§9).
 pub const OUTBOUND_PER_PEER_PER_PROTOCOL: usize = 4;
@@ -63,6 +70,17 @@ pub const SESSION_TTL: Duration = Duration::from_secs(60);
 pub const FIND_PAGE: u32 = 200;
 /// Other peers in a `Have` response (§9).
 pub const HAVE_PEERS: usize = 30;
+/// Addresses taken per peer of a `Have` response (§9).
+pub const HAVE_PEER_ADDRS: usize = 16;
+/// Peers learned from `Have` responses that one download keeps, not counting those it dropped (§9).
+pub const HAVE_PEERS_KEPT: usize = 200;
+/// First contacts with peers learned from `Have` responses, all downloads together: this many at once (§9).
+pub const HAVE_DIAL_BURST: f64 = 16.0;
+/// First contacts with peers learned from `Have` responses past the burst, per second (§9).
+pub const HAVE_DIALS_PER_SEC: f64 = 2.0;
+/// Failed attempts to reach a peer learned from a `Have` response that never answered, after which a download drops
+/// it (§9).
+pub const HAVE_DIAL_FAILS_DROP: u32 = 3;
 
 /// Piece size (§4).
 pub const PIECE: u64 = MIB;

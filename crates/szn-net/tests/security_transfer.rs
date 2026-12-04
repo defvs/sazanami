@@ -462,3 +462,367 @@ mod unread {
         s.stop().await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// H11: providers that never deliver
+
+mod stalls {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use libp2p::PeerId;
+    use szn_model::mem::{MemAnnounceSource, MemEntryStore};
+    use szn_model::{ContentId, OutboardSlice, OutboardStore};
+    use szn_net::{DownloadState, Node, Stores, outboard};
+
+    use super::common::*;
+    use super::piece;
+
+    /// How long the stalling node takes over every outboard and piece; the downloaders' audio timeout is 2 s.
+    const STALL_MS: u64 = 6_000;
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// Outboards answered after `STALL_MS`.
+    struct SlowOutboards(Arc<FakeLibrary>);
+
+    impl OutboardStore for SlowOutboards {
+        fn outboard(&self, id: &ContentId, offset: u64, len: u32) -> szn_model::Result<Option<OutboardSlice>> {
+            std::thread::sleep(Duration::from_millis(STALL_MS));
+            self.0.outboard(id, offset, len)
+        }
+
+        fn put_outboard(&self, id: &ContentId, size: u64, outboard: &[u8]) -> szn_model::Result<()> {
+            self.0.put_outboard(id, size, outboard)
+        }
+    }
+
+    /// A node that holds the tracks of `r` and answers `Have` at once, but stalls every outboard and piece; its peer
+    /// ID sorts before `before`, so that a downloader asks it first.
+    async fn staller(r: &Release, before: PeerId) -> (Node, tempfile::TempDir) {
+        let t = tempdir("h11-staller");
+        let mut cfg = TestNode::builder(Net::Tcp4, "h11-staller").cfg;
+        cfg.data_dir = t.path().to_path_buf();
+        cfg.keypair = Some(loop {
+            let k = libp2p::identity::Keypair::generate_ed25519();
+            if k.public().to_peer_id() < before {
+                break k;
+            }
+        });
+        let lib = Arc::new(FakeLibrary::default());
+        for tr in &r.tracks {
+            lib.add_track(tr, None);
+        }
+        lib.piece_delay_ms.store(STALL_MS, Ordering::Relaxed);
+        let stores = Stores {
+            entries: Arc::new(SlowEntries { inner: MemEntryStore::new(standin_meta), delay_ms: AtomicU64::new(0) }),
+            blobs: Arc::new(SlowBlobs::default()),
+            outboards: Arc::new(SlowOutboards(lib.clone())),
+            library: lib,
+            decoder: Arc::new(FakeDecoder),
+            announces: Arc::new(MemAnnounceSource::default()),
+        };
+        (Node::start(cfg, stores).await.expect("the stalling node starts"), t)
+    }
+
+    fn downloader(name: &str) -> Builder {
+        let mut b = TestNode::builder(Net::Tcp4, name);
+        b.cfg.audio_timeout = TIMEOUT;
+        b
+    }
+
+    /// Security review H11: a provider that answers `Have` but never delivers is dropped for the download after
+    /// three timeout rounds, and what timed out goes to the honest provider. Before the fix (audio timeout 120 s),
+    /// such a provider whose peer ID sorts first kept a download at 0 of 12 pieces, or 22 of 27, for 262 s and more,
+    /// with 8 timeouts and never dropped, while the honest seeder alone served it in 2 to 4 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn h11_stalling_provider_is_dropped_and_bypassed() {
+        let r = Release::new(61, &[6_000_000, 6_000_000, 6_000_000], 2 << 20);
+        let good = TestNode::start(Net::Tcp4, "h11-seeder").await;
+        r.seed(&good);
+        let (bad, _tb) = staller(&r, good.id()).await;
+        let bad_addr = loop {
+            if let Some(mut a) = bad.listen_addrs().await.unwrap().into_iter().next() {
+                if matches!(a.iter().last(), Some(libp2p::multiaddr::Protocol::P2p(_))) {
+                    a.pop();
+                }
+                break a;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // The honest seeder answers `Have` after the stalling node, which is then given every outboard.
+        good.lib.holding_delay_ms.store(300, Ordering::Relaxed);
+        good.lib.piece_delay_ms.store(600, Ordering::Relaxed);
+        let d = downloader("h11-downloader").start().await;
+        let t0 = Instant::now();
+        let id = d.node.download(r.spec(vec![(bad.peer_id(), vec![bad_addr]), good.as_peer()])).await.unwrap();
+        let st = tokio::time::timeout(Duration::from_secs(90), d.node.wait_download(id))
+            .await
+            .expect("the download ends")
+            .unwrap();
+        let took = t0.elapsed();
+        let stats = d.node.download_stats(id).unwrap();
+        let b = stats.peers.get(&bad.peer_id()).cloned().unwrap_or_default();
+        let g = stats.peers.get(&good.id()).cloned().unwrap_or_default();
+        eprintln!(
+            "H11: with a stalling provider asked first: {st:?} in {:.1} s ({} pieces); stalling provider: {} timeouts, \
+             {} pieces, dropped {:?}; honest seeder: {} pieces",
+            took.as_secs_f64(),
+            r.pieces() + 1,
+            b.timeouts,
+            b.pieces,
+            b.dropped,
+            g.pieces
+        );
+        assert_eq!(st, DownloadState::Complete);
+        r.check_complete(&d);
+        assert_eq!((b.pieces, b.outboard_bytes), (0, 0));
+        assert!(b.dropped.as_deref().is_some_and(|w| w.contains("timeouts in a row")), "{b:?}");
+        assert_eq!(g.pieces, r.pieces() + 1, "every piece and the small blob from the honest seeder");
+        d.stop().await;
+        bad.shutdown().await;
+        good.stop().await;
+    }
+
+    /// Security review H11: a lone provider whose requests time out now and then is backed off, not dropped, and
+    /// the download completes from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn h11_lone_provider_with_stalls_completes() {
+        let r = Release::new(62, &[6_000_000, 6_000_000], 2 << 20);
+        let s = TestNode::start(Net::Tcp4, "h11-lone-seeder").await;
+        r.seed(&s);
+        s.lib.piece_delay_ms.store(200, Ordering::Relaxed);
+        let d = downloader("h11-lone-downloader").start().await;
+        let lib = s.lib.clone();
+        // Two stalls: the pieces asked during them take 3 s, past the 2 s timeout.
+        let stalls = tokio::spawn(async move {
+            for (at, len) in [(200u64, 800u64), (3_000, 400)] {
+                tokio::time::sleep(Duration::from_millis(at)).await;
+                lib.piece_delay_ms.store(3_000, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(len)).await;
+                lib.piece_delay_ms.store(200, Ordering::Relaxed);
+            }
+        });
+        let t0 = Instant::now();
+        let id = d.node.download(r.spec(vec![s.as_peer()])).await.unwrap();
+        let st = tokio::time::timeout(Duration::from_secs(90), d.node.wait_download(id))
+            .await
+            .expect("the download ends")
+            .unwrap();
+        stalls.await.unwrap();
+        let p = d.node.download_stats(id).unwrap().peers[&s.id()].clone();
+        eprintln!(
+            "H11: a lone provider with two stalls: {st:?} in {:.1} s; {} timeouts, {} pieces, dropped {:?}",
+            t0.elapsed().as_secs_f64(),
+            p.timeouts,
+            p.pieces,
+            p.dropped
+        );
+        assert_eq!(st, DownloadState::Complete);
+        r.check_complete(&d);
+        assert!(p.timeouts >= 1, "a stall timed out: {p:?}");
+        assert!(p.dropped.is_none());
+        d.stop().await;
+        s.stop().await;
+    }
+
+    /// Security review H11: an uploader under its upload rate answers `busy` at once, rather than late, when the
+    /// answers waiting for the rate already take 30 s, so that downloaders do not count its answers as timeouts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn h11_rate_limited_uploader_answers_busy_not_late() {
+        let r = Release::new(63, &[2_000_000], 2 << 20);
+        let s = TestNode::builder(Net::Tcp4, "h11-rate-seeder").upload_rate(32 << 10).start().await;
+        r.seed(&s);
+        let pcm = r.tracks[0].shape.pcm_id.0;
+        let h = TestNode::start(Net::Tcp4, "h11-rate-asker").await;
+        h.connect(&s).await;
+        // Four pieces of about 1 MiB at 32 KiB/s: the first is sent within 32 s, the others would wait longer.
+        let answers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut asks = Vec::new();
+        for k in 0..4 {
+            let (rq, to, answers) = (h.node.requester(), s.id(), answers.clone());
+            asks.push(tokio::spawn(async move {
+                let a = rq.request(to, piece(pcm, k)).await;
+                answers.lock().unwrap().push(a.map(|a| a.is_busy()));
+            }));
+        }
+        until("three busy answers", Duration::from_secs(10), || async {
+            s.node.serve_stats().busy_rate.load(Ordering::Relaxed) >= 3
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let got = answers.lock().unwrap().clone();
+        eprintln!("H11: four piece requests to an uploader at 32 KiB/s: answers within seconds {got:?}");
+        assert_eq!(got, vec![Ok(true); 3]);
+        asks.iter().for_each(|a| a.abort());
+        h.stop().await;
+        s.stop().await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// M13: peers listed in `Have` answers
+
+mod have_peers {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use futures::StreamExt;
+    use libp2p::request_response as rr;
+    use libp2p::swarm::SwarmEvent;
+    use libp2p::{Multiaddr, PeerId, noise, tcp, yamux};
+    use szn_net::wire::{self, Bytes, Codec, HaveRequest, HaveResponse, WireHolding, WirePeer};
+
+    use super::common::*;
+
+    type Peers = Arc<dyn Fn() -> Vec<WirePeer> + Send + Sync>;
+
+    /// A peer that answers every `Have` with "nothing held" and the peers `peers` makes; returns its peer ID and
+    /// address.
+    async fn liar(peers: Peers) -> (PeerId, Multiaddr) {
+        let mut sw = libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|_| {
+                rr::Behaviour::with_codec(
+                    Codec::<HaveRequest, HaveResponse>::for_protocol(&wire::HAVE),
+                    [(wire::HAVE, rr::ProtocolSupport::Inbound)],
+                    rr::Config::default(),
+                )
+            })
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
+            .build();
+        sw.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = sw.select_next_some().await {
+                break address;
+            }
+        };
+        let id = *sw.local_peer_id();
+        tokio::spawn(async move {
+            loop {
+                if let SwarmEvent::Behaviour(rr::Event::Message {
+                    message: rr::Message::Request { request: HaveRequest::Have { pcm_ids, blobs, .. }, channel, .. },
+                    ..
+                }) = sw.select_next_some().await
+                {
+                    let resp = HaveResponse::Have {
+                        tracks: vec![WireHolding::None; pcm_ids.len()],
+                        blobs: vec![false; blobs.map_or(0, |b| b.len())],
+                        peers: peers(),
+                    };
+                    let _ = sw.behaviour_mut().send_response(channel, resp);
+                }
+            }
+        });
+        (id, addr)
+    }
+
+    fn wire_peer(id: PeerId, addrs: &[Multiaddr]) -> WirePeer {
+        WirePeer { id: Bytes(id.to_bytes()), addrs: addrs.iter().map(|a| Bytes(a.to_vec())).collect() }
+    }
+
+    /// A TCP listener that is not a node: counts the connections it gets.
+    fn victim() -> (Multiaddr, Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("/ip4/127.0.0.1/tcp/{}", l.local_addr().unwrap().port()).parse().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                h.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+            }
+        });
+        (addr, hits)
+    }
+
+    /// Per peer of a download: (failed tries, dropped).
+    fn tries(d: &TestNode, id: szn_net::DownloadId) -> HashMap<PeerId, (u32, bool)> {
+        let st = d.node.download_stats(id).unwrap();
+        st.peers.iter().map(|(p, s)| (*p, (s.unreachable, s.dropped.is_some()))).collect()
+    }
+
+    /// Security review M13: the peers of a `Have` answer are taken within limits. Private addresses are refused,
+    /// the address of a peer already known is not replaced, a peer that cannot be reached is dropped after three
+    /// tries, and first contacts follow the node's dial budget (16 at once, then 2 a second). Before the fix, the six
+    /// made-up peers below were dialled again and again (54 connections at the victim in 46 s, still rising), the LAN
+    /// peers were taken, the known peer's address was replaced, and a liar listing 100 new peers in every answer made
+    /// the downloader open 200 connections in 1 s and 900 in 6 s.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn m13_have_peers_are_limited() {
+        let r = Release::new(71, &[600_000], 2 << 20);
+        let (vaddr, hits) = victim();
+        // A peer the downloader knows, listed with the victim's address.
+        let known = TestNode::start(Net::Tcp4, "m13-known").await;
+        let fakes: Vec<PeerId> = (0..6).map(|_| PeerId::random()).collect();
+        let lan: Vec<PeerId> = (0..10).map(|_| PeerId::random()).collect();
+        let lan_addrs: Vec<Multiaddr> =
+            ["/ip4/10.1.2.3/tcp/4001", "/ip4/192.168.77.7/tcp/4001", "/ip6/fd00::7/tcp/4001"]
+                .iter()
+                .map(|a| a.parse().unwrap())
+                .collect();
+        let list = {
+            let (fakes, lan, lan_addrs, vaddr, known) =
+                (fakes.clone(), lan.clone(), lan_addrs.clone(), vaddr.clone(), known.id());
+            move || {
+                let mut out: Vec<WirePeer> = lan.iter().map(|p| wire_peer(*p, &lan_addrs)).collect();
+                out.extend(fakes.iter().map(|p| wire_peer(*p, &[vaddr.clone()])));
+                out.push(wire_peer(known, &[vaddr.clone()]));
+                out
+            }
+        };
+        let (lid, laddr) = liar(Arc::new(list)).await;
+        let d = TestNode::start(Net::Tcp4, "m13-downloader").await;
+        d.connect(&known).await;
+        let id = d.node.download(r.spec(vec![(lid, vec![laddr])])).await.unwrap();
+        until("every made-up peer tried three times", Duration::from_secs(40), || async {
+            let t = tries(&d, id);
+            fakes.iter().all(|p| t.get(p).is_some_and(|x| x.0 >= 3))
+        })
+        .await;
+        let at_drop = hits.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let t = tries(&d, id);
+        eprintln!(
+            "M13: six made-up peers at a victim address: {at_drop} connections there until all were dropped, {} after \
+             6 s more; tries {:?}",
+            hits.load(Ordering::Relaxed),
+            fakes.iter().map(|p| t[p]).collect::<Vec<_>>()
+        );
+        assert!(fakes.iter().all(|p| t[p] == (3, true)), "three tries each, then dropped: {t:?}");
+        assert_eq!(hits.load(Ordering::Relaxed), at_drop, "no connection once they are dropped");
+        assert!(
+            lan.iter().all(|p| !t.contains_key(p) && d.node.addresses_of(p).is_empty()),
+            "LAN addresses are refused"
+        );
+        assert!(!d.node.addresses_of(&known.id()).contains(&vaddr), "a known peer's addresses are not replaced");
+        d.node.cancel(id).await.unwrap();
+        d.stop().await;
+
+        // Made-up peers that change with every answer: first contacts follow the dial budget.
+        let (vaddr2, hits2) = victim();
+        let fresh = move || (0..100).map(|_| wire_peer(PeerId::random(), &[vaddr2.clone()])).collect();
+        let (lid, laddr) = liar(Arc::new(fresh)).await;
+        let d = TestNode::start(Net::Tcp4, "m13-downloader2").await;
+        let t0 = Instant::now();
+        let id = d.node.download(r.spec(vec![(lid, vec![laddr])])).await.unwrap();
+        let mut seen = Vec::new();
+        for at in [1u64, 6] {
+            tokio::time::sleep(Duration::from_secs(at).saturating_sub(t0.elapsed())).await;
+            let n: u32 = tries(&d, id).iter().filter(|(p, _)| **p != lid).map(|(_, x)| x.0).sum();
+            seen.push((at, n, hits2.load(Ordering::Relaxed)));
+        }
+        eprintln!("M13: a liar listing 100 new peers in every answer: (s, tries, connections) {seen:?}");
+        // 16 at once, then 2 a second (one tick of slack).
+        assert!(seen[0].1 <= 16 + 2 + 2, "{seen:?}");
+        assert!(seen[1].1 <= 16 + 12 + 2, "{seen:?}");
+        d.node.cancel(id).await.unwrap();
+        d.stop().await;
+        known.stop().await;
+    }
+}

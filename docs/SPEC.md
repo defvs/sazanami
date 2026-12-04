@@ -527,7 +527,8 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 - **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
   - per track, complete or a bitmap of the pieces the peer can serve;
   - per blob, held or not;
-  - when `version` is given, up to 30 other peers known to serve it (peer ID and addresses).
+  - when `version` is given, up to 30 other peers known to serve it (peer ID and at most 16 addresses, only those
+    the asker keeps under the rules for peers from `Have` answers below).
 - **`/szn/audio/1`**:
   - `Outboard {id, offset, len}`, with `id` a `pcm_id` or blob hash and `len` ≤ 4 MiB, returns `{size, data}`:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
@@ -552,8 +553,21 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   that version.
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
-- A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
-  failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
+- A peer that sends data failing verification is dropped for the rest of the download.
+- A stream that fails once the request's timeout has passed (the responder gave up first) is a timeout. Requests to
+  a peer that time out together count as one round. After a round the peer is backed off a quarter of the timeout
+  (30 s for `/szn/audio/1`), doubled after each further round, and takes fewer `/szn/audio/1` and `/szn/blob/1`
+  requests at a time (2, then 1). Data from it that passes its checks starts its count over; the third round in a
+  row drops it for the download. What timed out is not asked of that peer again while another peer holds it. A
+  resumed or restarted download gives dropped peers a new chance.
+- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
+  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
+- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
+  first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
+  address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
+  private ones (peers on one LAN find each other through mDNS). An address goes into the address book only for a
+  peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and then 2 a
+  second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the download.
 
 **Limits** (fixed, not settings):
 
@@ -563,7 +577,11 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
-| requests in flight to one peer | 4 per protocol |
+| requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
+| timeout rounds in a row before a peer is dropped for a download | 3 |
+| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
+| first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |
 | inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
 | answers not yet sent, all peers together | 256 MiB; requests are refused as busy once less than 4 MiB of it is left, and an answer that would go over it is replaced by `busy` |

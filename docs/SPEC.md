@@ -840,6 +840,8 @@ Local file names, the same rules on Linux, macOS and Windows, so that the same f
 - Requests that change state must have a JSON content type.
 - The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
   headers.
+- The `szn` command and the app reach the API directly: they ignore the proxy settings of the environment
+  (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY` and the like), which are for the internet.
 
 Details:
 - The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.

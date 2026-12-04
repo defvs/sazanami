@@ -386,7 +386,8 @@ Default order, with the reasons shown to the user:
   ZIP members with absolute paths or `..`.
 - The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
   page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
-  call it. A LAN option exists for headless machines such as a NAS.
+  call it. A LAN option exists for headless machines such as a NAS. The `szn` command and the app talk to it
+  directly, never through a proxy set in the environment.
 - Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
   that lets nothing load or run, and `nosniff`.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force

@@ -164,11 +164,13 @@ impl Client {
     }
 }
 
-/// An agent that reports statuses as answers, follows no redirect and waits as long as a route takes.
+/// An agent that reports statuses as answers, follows no redirect, waits as long as a route takes, and goes through
+/// no proxy (the proxy settings of the environment are for the internet, not for this computer's daemon).
 fn agent(user_agent: &str) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
+        .proxy(None)
         .user_agent(user_agent)
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(5)))

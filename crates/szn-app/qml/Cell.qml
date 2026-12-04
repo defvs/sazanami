@@ -134,7 +134,9 @@ Item {
             Mark {
                 anchors.centerIn: parent
                 cls: typeof c.value === "string" ? c.value : ""
+                onCover: false
                 size: 14
+                color: c.fg
             }
         }
     }

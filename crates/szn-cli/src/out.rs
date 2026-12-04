@@ -250,8 +250,13 @@ pub fn sync(v: &Value) {
         return;
     }
     for p in v["peers"].as_array().into_iter().flatten() {
+        if p["running"] == true {
+            println!("{}  still syncing", s(&p["peer"]));
+            continue;
+        }
+        let more = if p["more"] == true { ", more at the next round" } else { "" };
         let err = p["error"].as_str().map(|e| format!("  ! {e}")).unwrap_or_default();
-        println!("{}  {} new entries{err}", s(&p["peer"]), p["stored"]);
+        println!("{}  {} new entries{more}{err}", s(&p["peer"]), p["stored"]);
     }
     if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
         println!("No peers to sync with.");

@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use libp2p::PeerId;
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
@@ -27,7 +27,8 @@ use szn_model::{
 
 use crate::limits::{
     AUTHORS_PER_SESSION, FIND_PAGE, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER, RESPONSE_MAX, SESSION_TTL,
-    SESSIONS_PER_PEER, SMALL_BLOB_MAX, TYPE_NAME_MAX, TYPES_PER_SESSION,
+    SESSIONS_PER_PEER, SMALL_BLOB_MAX, SYNC_NEED_MAX, SYNC_ROUNDS_MAX, SYNC_SESSION_MAX, TYPE_NAME_MAX,
+    TYPES_PER_SESSION,
 };
 use crate::wire::{
     Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry, blob_wire_len, entry_wire_len,
@@ -443,6 +444,36 @@ pub struct SyncReport {
     pub gets: u32,
     /// Blobs received.
     pub blobs: usize,
+    /// Set when the session stopped at one of its limits: the next sync goes on from what was stored.
+    pub cut: Option<Cut>,
+}
+
+/// The limit an initiator's feed session stopped at (SPEC §9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// [`SyncLimits::rounds`] reconcile rounds: the session fetched what it had learned.
+    Rounds,
+    /// [`SyncLimits::need`] entry IDs to fetch learned: the session stopped reconciling and fetched them.
+    Need,
+    /// [`SyncLimits::time`] passed.
+    Time,
+}
+
+/// The limits of an initiator's feed session (SPEC §9).
+#[derive(Clone, Copy, Debug)]
+pub struct SyncLimits {
+    /// Reconcile rounds.
+    pub rounds: u32,
+    /// Entry IDs to fetch learned before the session stops reconciling.
+    pub need: usize,
+    /// How long the session runs.
+    pub time: Duration,
+}
+
+impl Default for SyncLimits {
+    fn default() -> Self {
+        SyncLimits { rounds: SYNC_ROUNDS_MAX, need: SYNC_NEED_MAX, time: SYNC_SESSION_MAX }
+    }
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, SyncError> {
@@ -473,12 +504,33 @@ pub async fn sync_typed<F, Fut>(
     authors: Vec<PublicKey>,
     types: Option<Vec<String>>,
     session: u64,
+    request: F,
+) -> Result<SyncReport, SyncError>
+where
+    F: FnMut(FeedRequest) -> Fut,
+    Fut: Future<Output = Result<FeedResponse, String>>,
+{
+    sync_limited(entries, blobs, authors, types, session, SyncLimits::default(), request).await
+}
+
+/// [`sync_typed`] within `limits` (SPEC §9). The session stops reconciling after `limits.rounds` rounds or once it
+/// has learned `limits.need` IDs to fetch, and fetches what it has learned; it stops with what it has stored once
+/// `limits.time` has passed, and when a `Get` answer holds none of the entries asked for. [`SyncReport::cut`] says
+/// which limit it stopped at.
+pub async fn sync_limited<F, Fut>(
+    entries: Arc<dyn EntryStore>,
+    blobs: Arc<dyn BlobStore>,
+    authors: Vec<PublicKey>,
+    types: Option<Vec<String>>,
+    session: u64,
+    limits: SyncLimits,
     mut request: F,
 ) -> Result<SyncReport, SyncError>
 where
     F: FnMut(FeedRequest) -> Fut,
     Fut: Future<Output = Result<FeedResponse, String>>,
 {
+    let deadline = tokio::time::Instant::now() + limits.time;
     if authors.len() > AUTHORS_PER_SESSION {
         return Err(SyncError::Refused(Refusal::AuthorsLimit));
     }
@@ -501,15 +553,22 @@ where
     let mut msg = neg.initiate().map_err(|e| SyncError::Store(e.to_string()))?;
     let (mut have, mut need) = (Vec::new(), Vec::new());
     loop {
+        if report.rounds >= limits.rounds {
+            report.cut = Some(Cut::Rounds);
+            break;
+        }
         report.max_sent = report.max_sent.max(msg.len());
-        let resp = request(FeedRequest::Reconcile {
+        let req = request(FeedRequest::Reconcile {
             session,
             authors: wire_authors.clone(),
             msg: Bytes(msg),
             types: types.clone(),
-        })
-        .await
-        .map_err(SyncError::Request)?;
+        });
+        let Ok(resp) = tokio::time::timeout_at(deadline, req).await else {
+            report.cut = Some(Cut::Time);
+            return Ok(report);
+        };
+        let resp = resp.map_err(SyncError::Request)?;
         report.rounds += 1;
         let reply = match resp {
             FeedResponse::Reconcile { session: s, msg } if s == session => msg.0,
@@ -521,15 +580,26 @@ where
         if reply.len() as u64 > FRAME_SIZE_LIMIT {
             return Err(SyncError::Dropped(format!("message of {} bytes over frame_size_limit", reply.len())));
         }
-        match neg.reconcile_with_ids(&reply, &mut have, &mut need) {
-            Ok(Some(next)) => msg = next,
-            Ok(None) => break,
+        let next = match neg.reconcile_with_ids(&reply, &mut have, &mut need) {
+            Ok(next) => next,
             Err(e) => return Err(SyncError::Dropped(format!("bad Negentropy message: {e}"))),
+        };
+        // Only counted: a responder can make the initiator list its own set again at every round.
+        report.have += have.len();
+        have.clear();
+        if need.len() >= limits.need {
+            report.cut = Some(Cut::Need);
+            break;
+        }
+        match next {
+            Some(next) => msg = next,
+            None => break,
         }
     }
+    let mut seen = HashSet::with_capacity(need.len());
+    let need: Vec<EntryId> = need.iter().map(|i| EntryId(**i)).filter(|i| seen.insert(*i)).collect();
+    drop(seen);
     report.need = need.len();
-    report.have = have.len();
-    let need: Vec<EntryId> = need.iter().map(|i| EntryId(**i)).collect();
     let store = entries.clone();
     let wanted: Vec<EntryId> = blocking(move || {
         need.into_iter().filter(|id| matches!(store.state(id), Ok(EntryState::Unknown))).collect::<Vec<_>>()
@@ -539,9 +609,12 @@ where
     let mut pending: Vec<EntryId> = wanted;
     while !pending.is_empty() {
         let batch: Vec<EntryId> = pending.iter().take(GET_BATCH).copied().collect();
-        let resp = request(FeedRequest::Get { ids: batch.iter().map(|i| Fixed(i.0)).collect() })
-            .await
-            .map_err(SyncError::Request)?;
+        let req = request(FeedRequest::Get { ids: batch.iter().map(|i| Fixed(i.0)).collect() });
+        let Ok(resp) = tokio::time::timeout_at(deadline, req).await else {
+            report.cut = Some(Cut::Time);
+            break;
+        };
+        let resp = resp.map_err(SyncError::Request)?;
         report.gets += 1;
         let (got, key_entries, got_blobs) = match resp {
             FeedResponse::Entries { entries, key_entries, blobs } => (entries, key_entries, blobs),
@@ -578,10 +651,9 @@ where
             return Err(SyncError::Dropped(why));
         }
         if received.is_empty() {
-            // The responder no longer holds the rest of the batch.
-            report.missing += batch.len();
-            pending.drain(..batch.len());
-            continue;
+            // The responder sent none of what it said it holds: the next sync starts again from its set.
+            report.missing += pending.len();
+            break;
         }
         pending.retain(|id| !received.contains(id));
     }

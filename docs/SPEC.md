@@ -531,6 +531,14 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     keep lists and avatars, each at most 1 MiB. The responder builds the answer entry by entry in the order asked,
     each with what it needs that the answer does not carry yet, and stops before the response size; a first entry
     that does not fit with its blobs goes with those that fit. The initiator asks again for the rest.
+  - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
+    fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
+    for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
+    at a limit after storing entries.
+  - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
+    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
+    `more: true` when a session stopped at a limit, `error`, or only `running: true` for a peer still syncing.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
@@ -587,6 +595,9 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol |
 | inbound requests served at once per peer | 8; more are refused as busy |
+| `Get` | 1,000 entry IDs |
+| feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
+| one peer's feed syncs of a round | 30 minutes |
 
 Upload slots (default 8 peers) and the upload rate are settings.
 

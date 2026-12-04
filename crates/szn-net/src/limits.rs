@@ -42,6 +42,14 @@ pub const TYPE_NAME_MAX: usize = 64;
 pub const SESSIONS_PER_PEER: usize = 8;
 /// A feed session ends this long after its last message (§9).
 pub const SESSION_TTL: Duration = Duration::from_secs(60);
+/// Reconcile rounds an initiator runs in one feed session (§9). A fresh sync of 200,000 entries takes 108, of
+/// 1,000,000 entries 536; two sets of 200,000 with nothing in common, 262.
+pub const SYNC_ROUNDS_MAX: u32 = 10_000;
+/// Entry IDs to fetch an initiator learns in one feed session before it stops reconciling and fetches them (§9):
+/// twice a followed author's default quota.
+pub const SYNC_NEED_MAX: usize = 400_000;
+/// How long an initiator's feed session runs before it stops with what it has stored (§9).
+pub const SYNC_SESSION_MAX: Duration = Duration::from_secs(10 * 60);
 
 /// Entries per `Find` response (§9).
 pub const FIND_PAGE: u32 = 200;

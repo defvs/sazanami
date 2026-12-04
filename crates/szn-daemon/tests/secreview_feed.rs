@@ -646,3 +646,172 @@ fn h6_find_pages_follow_the_answer_size() {
     assert_eq!(pages, 3);
     assert_eq!(counting.gets.load(Ordering::SeqCst), 25);
 }
+
+fn var_int(mut n: u64) -> Vec<u8> {
+    let mut o = vec![(n & 0x7F) as u8];
+    n >>= 7;
+    while n > 0 {
+        o.push((n & 0x7F) as u8 | 0x80);
+        n >>= 7;
+    }
+    o.reverse();
+    o
+}
+
+/// A Negentropy reply that keeps an exchange open for ever: a range up to ts 0 with a fingerprint that cannot match,
+/// and the rest as a list of `ids` IDs.
+fn endless_reply(ids: u64) -> Vec<u8> {
+    let mut reply = vec![0x61, 0x01, 0x00, 0x01];
+    reply.extend([0xFF; 16]);
+    reply.extend([0x00, 0x00, 0x02]);
+    reply.extend(var_int(ids));
+    reply.extend(noise(99, ids as usize * 32));
+    assert!(reply.len() < 60_000);
+    reply
+}
+
+/// A node whose set holds `n` profiles of its own.
+fn victim(dir: &std::path::Path, n: u64) -> (Arc<Store>, TestIdentity) {
+    let me = TestIdentity::new(60);
+    let mine = store_in(dir, "victim.sqlite");
+    mine.insert(&me.device_entry(T0)).unwrap();
+    mine.set_identity(&me.key()).unwrap();
+    let own: Vec<SignedEntry> = (0..n).map(|i| me.sign(T0 + 1 + i, profile(&format!("{i}")))).collect();
+    mine.insert_all(&own).unwrap();
+    (mine, me)
+}
+
+/// Syncs `mine` with a responder that answers every `Reconcile` with `reply` (after `delay`) and every `Get` with
+/// nothing; counts the reconcile rounds it answered.
+fn endless_sync(
+    rt: &tokio::runtime::Runtime,
+    mine: &Arc<Store>,
+    author: PublicKey,
+    reply: Vec<u8>,
+    delay: std::time::Duration,
+    limits: feed::SyncLimits,
+) -> (Result<SyncReport, SyncError>, usize, std::time::Duration) {
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let seen = rounds.clone();
+    let entries: Arc<dyn EntryStore> = mine.clone();
+    let blobs: Arc<dyn BlobStore> = mine.clone();
+    let started = Instant::now();
+    let r = rt.block_on(feed::sync_limited(entries, blobs, vec![author], None, 1, limits, move |req| {
+        let (reply, seen) = (reply.clone(), seen.clone());
+        async move {
+            match req {
+                FeedRequest::Reconcile { session, .. } => {
+                    tokio::time::sleep(delay).await;
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Ok(FeedResponse::Reconcile { session, msg: Bytes(reply) })
+                }
+                FeedRequest::Get { .. } => {
+                    Ok(FeedResponse::Entries { entries: Vec::new(), key_entries: Vec::new(), blobs: Vec::new() })
+                }
+            }
+        }
+    }));
+    (r, rounds.load(Ordering::SeqCst), started.elapsed())
+}
+
+/// Security review H5: the review's endless responder (the same 1,850 IDs at every round; before: 3,000 rounds and
+/// 354 MiB with no end) now ends the session once 400,000 IDs to fetch are listed; the IDs are fetched once, the
+/// empty answer ends the session, and the node's own set is only counted at each round, not listed again.
+#[test]
+fn h5_reconcile_ends_at_the_need_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (mine, me) = victim(dir.path(), 2000);
+    let (r, rounds, took) =
+        endless_sync(&rt, &mine, me.key(), endless_reply(1850), Default::default(), Default::default());
+    let r = r.unwrap();
+    println!("H5: endless responder: {rounds} rounds in {took:?}: {r:?}");
+    assert_eq!(r.cut, Some(feed::Cut::Need));
+    assert_eq!(r.rounds as usize, rounds);
+    assert_eq!(rounds, 400_000usize.div_ceil(1850));
+    assert_eq!((r.need, r.wanted, r.gets, r.missing), (1850, 1850, 1, 1850), "each ID once, one empty answer");
+}
+
+/// Security review H5: a responder that lists no IDs but never lets the fingerprints match stops at 10,000 rounds.
+#[test]
+fn h5_reconcile_rounds_are_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (mine, me) = victim(dir.path(), 10);
+    let (r, rounds, took) =
+        endless_sync(&rt, &mine, me.key(), endless_reply(0), Default::default(), Default::default());
+    let r = r.unwrap();
+    println!("H5: endless responder listing no IDs: {rounds} rounds in {took:?}: {r:?}");
+    assert_eq!(r.cut, Some(feed::Cut::Rounds));
+    assert_eq!((rounds, r.rounds), (10_000, 10_000));
+    assert_eq!((r.need, r.gets), (0, 0));
+}
+
+/// Security review H5: a responder that answers slowly (each answer within the request timeout) is left when the
+/// session's time is up, with what was stored.
+#[test]
+fn h5_session_time_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime();
+    let (mine, me) = victim(dir.path(), 10);
+    let limits = feed::SyncLimits { time: std::time::Duration::from_millis(1500), ..Default::default() };
+    let delay = std::time::Duration::from_millis(400);
+    let (r, rounds, took) = endless_sync(&rt, &mine, me.key(), endless_reply(10), delay, limits);
+    let r = r.unwrap();
+    println!("H5: slow responder: {rounds} rounds in {took:?}: {r:?}");
+    assert_eq!(r.cut, Some(feed::Cut::Time));
+    assert_eq!(r.rounds, 3);
+    assert!(took < std::time::Duration::from_millis(1900), "{took:?}");
+}
+
+/// Security review H5: a sync round's peers each sync in a task of their own. A peer that never answers holds up
+/// neither the round (it reports within its wait, with the peer `running`), nor the next round, nor the other peers;
+/// its sync is stopped at the peer limit, and the round after that syncs with it again. Before, one lock and a join
+/// with no timeout made every later round, and `/api/sync`, wait for it.
+#[test]
+fn h5_a_slow_peer_holds_up_nothing() {
+    use serde_json::{Value, json};
+    use std::time::Duration;
+    use szn_daemon::net::rounds::{PeerSyncs, RoundTimes};
+    let rt = runtime();
+    let times = RoundTimes { wait: Duration::from_millis(800), peer_max: Duration::from_millis(2500) };
+    let (slow, fast) = (PeerId::random(), PeerId::random());
+    let calls = Arc::new(Mutex::new(HashMap::<PeerId, u64>::new()));
+    let syncs = PeerSyncs::default();
+    let round = |n: u64| {
+        let calls = calls.clone();
+        let sync = move |peer: PeerId| {
+            let calls = calls.clone();
+            async move {
+                let call = {
+                    let mut c = calls.lock().unwrap();
+                    *c.entry(peer).or_default() += 1;
+                    c[&peer]
+                };
+                if peer == slow && call == 1 {
+                    std::future::pending::<()>().await;
+                }
+                json!({ "peer": peer.to_string(), "stored": call })
+            }
+        };
+        let started = Instant::now();
+        let out: Vec<Value> = rt.block_on(syncs.round(&[slow, fast], times, sync, |t| tokio::spawn(t)));
+        let took = started.elapsed();
+        println!("H5: round {n} in {took:?}: {out:?}");
+        (out, took)
+    };
+    let started = Instant::now();
+    let (first, took) = round(1);
+    assert!(took < Duration::from_millis(1200), "{took:?}");
+    assert_eq!(first[0], json!({ "peer": slow.to_string(), "stored": 0, "running": true }));
+    assert_eq!(first[1], json!({ "peer": fast.to_string(), "stored": 1 }));
+    let (second, took) = round(2);
+    assert!(took < Duration::from_millis(1200), "{took:?}");
+    assert_eq!(second[0]["running"], true, "the slow peer's first sync still holds its lock");
+    assert_eq!(second[1], json!({ "peer": fast.to_string(), "stored": 2 }));
+    // The first sync with the slow peer is stopped 2.5 s after it began.
+    std::thread::sleep(Duration::from_millis(2700).saturating_sub(started.elapsed()));
+    let (third, _) = round(3);
+    assert_eq!(third[0], json!({ "peer": slow.to_string(), "stored": 2 }));
+    assert_eq!(third[1], json!({ "peer": fast.to_string(), "stored": 3 }));
+}

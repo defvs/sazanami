@@ -13,7 +13,7 @@ settings; `--scratch` the generated releases, downloads and the app's logs; `--s
 (`NN-screen-theme-WxH.png`, emptied first). `--only a,b` runs some steps (the world is still seeded fresh);
 `--no-shots` skips screenshots; `--scale 2` runs the app at device pixel ratio 2. Every node and app is stopped at the
 end, also on failure. Runs with the system Python (seed.py needs Pillow); the app runs with QT_QPA_PLATFORM=offscreen
-and Qt Quick's software renderer.
+(a 2560 × 1600 screen, set in driver.py) and Qt Quick's software renderer.
 
 The steps live in the `checks_*.py` modules beside this file: each has `ORDER` (modules run by it, then by name),
 `STEPS` (its step names, in order) and a function `check_<step>(t)` per step, returning a line for the log. A new

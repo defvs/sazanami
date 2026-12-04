@@ -316,6 +316,8 @@ def check_review_tags(t):
     select_file(app, "tagsTable", bad)
     why = app.js("const x = d.find('review-unwritable-why'); return x ? x.text : null;")
     need(why == UNWRITABLE, f"shown {why!r}")
+    flag = app.js(f"const t = d.shell().review.tagsTable; return t.cell({js_str(bad)}, 'flag').icon || '';")
+    need(flag == "warning", f"{bad}: flag {flag!r} after its DATE edit")
     select_file(app, "tagsTable", first)
     need(not app.has(name="review-unwritable"), "no fact on a file the node can write")
     t.guard(app)
@@ -498,6 +500,7 @@ def check_review_edit(t):
     label = app.js("return d.find('review-field-label').text;")
     need(label == LABEL, f"label field {label!r}, node {v['release'].get('label')!r}")
     need(not app.has(name="review-discard"), "no Discard in Edit")
+    need(not app.js("const c = d.find('review-share'); return !!c && c.visible;"), "no share box in Edit")
     # The record carries the DATE the file could not take.
     f = node_tags(t, iid, rip["bad"])
     need(value_of(f, "DATE") == [DATE_ALL] and f["edited"], f"{rip['bad']}: DATE {value_of(f, 'DATE')}, edited {f['edited']}")

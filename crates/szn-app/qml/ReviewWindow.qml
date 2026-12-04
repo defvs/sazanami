@@ -191,7 +191,7 @@ Win {
                 if (w.old && w.old.author && w.old.author.key) w.signAs = w.old.author.key;
             }, () => {});
         }
-        shareBox.checked = !!x.sharing && !x.edit && !(x.sharing.others > 0);
+        shareBox.checked = !!x.sharing && !(x.sharing.others > 0);
     }
     function tookTags(t) {
         w.tv = t;
@@ -767,9 +767,9 @@ Win {
                         if (key === "title") return w.tagValue(p, "TITLE") || (f.image ? w.tagValue(p, "ALBUM") || w.baseName(p) : "");
                         if (key === "artist") return w.tagValue(p, "ARTIST");
                         if (key === "flag") {
-                            if (f.edited || w.tagDirty[p]) return { icon: "edit", color: Theme.link, text: "" };
                             if ((w.writeFixes && f.writable === false) || w.findings.some((x) => x.file === p && (x.severity === "blocking" || x.severity === "warning")))
                                 return { icon: "warning", color: Theme.warn, text: "" };
+                            if (f.edited || w.tagDirty[p]) return { icon: "edit", color: Theme.link, text: "" };
                             return "";
                         }
                         return "";
@@ -920,7 +920,7 @@ Win {
             id: shareBox
             objectName: "review-share"
             Layout.fillWidth: true
-            visible: w.ready && !!w.v.sharing
+            visible: w.ready && !!w.v.sharing && !w.v.edit
             enabled: !w.signing
             text: {
                 const s = w.v ? w.v.sharing : null;

@@ -334,11 +334,12 @@ Default order, with the reasons shown to the user:
   it reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most
   serious first. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
   restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
-  Signing shares first when the share box is ticked; it is ticked by default, except in Edit (the folder was left
-  unshared on purpose) and when the folder to add holds other files and folders (the box then says how many). Edit
+  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds
+  other files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it),
   signs as the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with
   the draft as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes
-  into my files" is on; the record takes the fix all the same. A log, cue or playlist of an import opens in the text
+  into my files" is on, and its row in the tracks list shows the warning mark even after an edit; the record takes
+  the fix all the same. A log, cue or playlist of an import opens in the text
   window from the import's `texts`, since an import's files are not stored before signing.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops

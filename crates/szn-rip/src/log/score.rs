@@ -12,6 +12,8 @@
 //! - Logchecker's HTML rewriting is not reproduced; where it changes what later checks see, the effect is noted at
 //!   the check.
 
+use std::collections::{HashMap, HashSet};
+
 use super::lang::find_ci;
 use super::parse::{field_in, starts_ci, track_header, track_listing};
 use super::{RipLog, Ripper};
@@ -64,6 +66,9 @@ struct TrackOut {
 struct Scorer {
     score: i32,
     details: Vec<Deduction>,
+    /// The lines of `details` (what Logchecker compares), so that a check for a line already there takes constant
+    /// time whatever the number of lines (a log of many sessions has many).
+    seen: HashSet<String>,
     combined: Option<usize>,
     curr: usize,
 }
@@ -75,19 +80,30 @@ impl Scorer {
         if incl_combined && let Some(_) = self.combined {
             message.push_str(&format!(" ({})", self.curr));
         }
-        let d = Deduction { message, points, notice };
-        if !self.details.iter().any(|x| x.detail() == d.detail()) {
-            self.details.push(d);
+        if self.push(Deduction { message, points, notice }) {
             self.score -= points as i32;
         }
     }
 
     fn set_zero(&mut self, msg: &str) {
-        let d = Deduction { message: msg.to_owned(), points: 100, notice: false };
-        if !self.details.iter().any(|x| x.detail() == d.detail()) {
-            self.details.push(d);
+        if self.push(Deduction { message: msg.to_owned(), points: 100, notice: false }) {
             self.score = 0;
         }
+    }
+
+    /// Adds a line unless the same line is already there; whether it was added.
+    fn push(&mut self, d: Deduction) -> bool {
+        if !self.seen.insert(d.detail()) {
+            return false;
+        }
+        self.details.push(d);
+        true
+    }
+
+    /// Replaces every line.
+    fn reset(&mut self, details: Vec<Deduction>) {
+        self.seen = details.iter().map(Deduction::detail).collect();
+        self.details = details;
     }
 
     fn track_msg(&self, num: &str, msg: &str, points: u32) -> Deduction {
@@ -140,7 +156,7 @@ fn word_after(v: Option<&str>) -> Option<&str> {
 
 /// Scores a parsed log.
 pub fn score(log: &RipLog) -> LogScore {
-    let mut s = Scorer { score: 100, details: Vec::new(), combined: None, curr: 0 };
+    let mut s = Scorer { score: 100, details: Vec::new(), seen: HashSet::new(), combined: None, curr: 0 };
     let Some(ripper) = log.ripper else {
         s.score = 0;
         s.account("Unknown log file, could not determine ripper.", 0, false, false);
@@ -165,6 +181,8 @@ pub fn score(log: &RipLog) -> LogScore {
     let mut range = false;
     let mut xld_secure_ripper = false;
     let mut tracks: Vec<TrackOut> = Vec::new();
+    // Where each track key sits in `tracks`.
+    let mut track_at: HashMap<String, usize> = HashMap::new();
     for (k, session) in log.sessions.iter().enumerate() {
         s.curr = k + 1;
         let lines: Vec<&str> = session.text.split('\n').collect();
@@ -193,14 +211,14 @@ pub fn score(log: &RipLog) -> LogScore {
         let xld = has_header(&lines, "XLD extraction logfile from ");
         if !eac && !xld {
             if let Some(n) = s.combined {
-                s.details = vec![
+                s.reset(vec![
                     Deduction { message: format!("Combined Log ({n})"), points: 0, notice: false },
                     Deduction {
                         message: format!("Unrecognized log file ({})! Feel free to report for manual review.", s.curr),
                         points: 0,
                         notice: false,
                     },
-                ];
+                ]);
             } else {
                 s.details.push(Deduction {
                     message: "Unrecognized log file! Feel free to report for manual review.".into(),
@@ -218,6 +236,7 @@ pub fn score(log: &RipLog) -> LogScore {
                     points: 0,
                     notice: false,
                 });
+                s.seen.insert(s.details[s.details.len() - 1].detail());
             } else {
                 s.account("Invalid Log (MP3)", 100, false, false);
             }
@@ -713,27 +732,28 @@ pub fn score(log: &RipLog) -> LogScore {
                     } else {
                         "Rip was not done with Secure Ripper / in CDParanoia mode, and T+C was not used - as a result, we cannot verify the authenticity of the rip (-40 points)"
                     };
-                    if !s.details.iter().any(|d| d.detail() == msg) {
+                    if s.push(Deduction { message: msg.into(), points: 0, notice: false }) {
                         s.score -= 40;
-                        s.details.push(Deduction { message: msg.into(), points: 0, notice: false });
                     }
                 }
             }
             // FinalTracks: a later session's track with the same number replaces the earlier one in its place.
-            if let Some(slot) = tracks.iter_mut().find(|x| x.key == t.key) {
-                *slot = t;
-            } else {
-                tracks.push(t);
+            match track_at.get(&t.key) {
+                Some(&i) => tracks[i] = t,
+                None => {
+                    track_at.insert(t.key.clone(), tracks.len());
+                    tracks.push(t);
+                }
             }
         }
         if session_tracks == 0 {
-            s.details = match s.combined {
+            s.reset(match s.combined {
                 Some(n) => vec![
                     Deduction { message: format!("Combined Log ({n})"), points: 0, notice: false },
                     Deduction { message: format!("Invalid log ({}), no tracks!", s.curr), points: 0, notice: false },
                 ],
                 None => vec![Deduction { message: "Invalid log, no tracks!".into(), points: 0, notice: false }],
-            };
+            });
             s.score = 0;
         }
         if let Some(m) = non_secure {
@@ -859,10 +879,11 @@ fn track_bodies(lines: &[&str], eac_range: bool) -> Vec<(String, String)> {
 fn filename_ok(body: &str) -> bool {
     let Some((i, n)) = find_ci(body, "Filename ", 0) else { return false };
     let rest = &body[i + n..];
+    // Every line but the last ends with a line end (the lines are counted once, not again for each line).
+    let last = rest.split('\n').count() - 1;
     rest.split('\n').enumerate().any(|(k, l)| {
-        let ended = rest.split('\n').count() > k + 1;
         let l = l.to_ascii_lowercase();
-        ended && [".wav", ".flac", ".ape"].iter().any(|e| l.ends_with(e) && (k > 0 || l.len() > e.len()))
+        k < last && [".wav", ".flac", ".ape"].iter().any(|e| l.ends_with(e) && (k > 0 || l.len() > e.len()))
     })
 }
 

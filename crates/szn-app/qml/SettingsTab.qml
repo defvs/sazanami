@@ -5,7 +5,7 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // Tab 3: library folders, following and trusts, identity, node and app settings. The node's settings
-// (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value)` (sent at once), `pending(key)`
+// (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value, fail)` (sent at once), `pending(key)`
 // (changed, used from the next start).
 Item {
     id: st
@@ -26,10 +26,11 @@ Item {
     function value(key) { return loaded ? conf.settings[key] : undefined; }
     function pending(key) { return loaded && (conf.pending || []).indexOf(key) >= 0; }
     function load() { App.fetch("/api/settings", (v) => st.conf = v, (m) => App.say(m)); }
-    function set(key, v) {
+    // `fail(message)`, when given, takes a refusal instead of the status line.
+    function set(key, v, fail) {
         const b = {};
         b[key] = v;
-        App.send("/api/settings", b, (a) => st.conf = a, (m) => { App.say(m); st.load(); });
+        App.send("/api/settings", b, (a) => st.conf = a, (m) => { if (fail) fail(m); else App.say(m); st.load(); });
     }
 
     // Shows a section: "folders", "follow", "identity" or "node".
@@ -39,6 +40,8 @@ Item {
         if (section === 1) followPane.focusLink();
     }
 
+    // Each section shows from its top.
+    onSectionChanged: if (sv.contentItem && sv.contentItem.contentY !== undefined) sv.contentItem.contentY = 0
     onVisibleChanged: if (visible) load()
     Component.onCompleted: if (visible) load()
 
@@ -89,6 +92,21 @@ Item {
             SplitView.fillWidth: true
             clip: true
             contentWidth: availableWidth
+            // Scrolls an item of the shown pane into view (the one with keyboard focus); one taller than the view only
+            // when none of it shows.
+            function reveal(item) {
+                const f = sv.contentItem;
+                if (!item || !item.visible || !f || f.contentY === undefined) return;
+                let p = item;
+                while (p && p.parent !== stack) p = p.parent;
+                if (!p || p !== stack.children[stack.currentIndex]) return;
+                const y = item.mapToItem(stack, 0, 0).y + stack.y;
+                const h = f.height;
+                const top = f.contentY;
+                if (item.height > h - 16 && y < top + h && y + item.height > top) return;
+                if (y < top + 8) f.contentY = Math.max(0, y - 24);
+                else if (y + item.height > top + h - 8) f.contentY = Math.min(Math.max(0, f.contentHeight - h), y + item.height - h + 24);
+            }
             StackLayout {
                 id: stack
                 x: 14
@@ -102,6 +120,11 @@ Item {
                 NodePane { id: nodePane; settings: st }
             }
         }
+    }
+
+    Connections {
+        target: st.Window.window
+        function onActiveFocusItemChanged() { if (st.visible) sv.reveal(st.Window.window.activeFocusItem); }
     }
 
     PromptWindow { id: promptWin; transientParent: st.Window.window }

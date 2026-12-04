@@ -42,8 +42,10 @@ Item {
         if (table.current !== i) table.current = i;
         rev++;
         if (!sel) detail = null;
-        else if (sel.dir === "up") detail = sel.upload;
+        else if (sel.dir === "up") detail = plain(sel.upload);
     }
+    // An upload as the model holds it, as plain JavaScript (its lists are not arrays otherwise).
+    function plain(v) { return v === undefined || v === null ? null : JSON.parse(JSON.stringify(v)); }
     function refresh() {
         tm.refresh();
         loadDetail();
@@ -132,7 +134,7 @@ Item {
         onTriggered: dl.refresh()
     }
     onSelKeyChanged: {
-        detail = sel && sel.dir === "up" ? sel.upload : null;
+        detail = sel && sel.dir === "up" ? plain(sel.upload) : null;
         loadDetail();
     }
 
@@ -285,14 +287,14 @@ Item {
                     empty: tm.error
                     columns: [
                         { key: "name", title: "Name", kind: "state", w: 300, stretch: true, min: 180, sortable: true },
-                        { key: "size", title: "Size", kind: "num", w: 80, sortable: true, desc: true },
+                        { key: "size", title: "Size", kind: "num", align: "right", w: 80, sortable: true, desc: true },
                         { key: "progress", title: "Progress", kind: "progress", w: 130, sortable: true, desc: true },
                         { key: "state", title: "State", w: 100, sortable: true },
-                        { key: "down", title: "Down speed", kind: "num", w: 96, sortable: true, desc: true },
-                        { key: "up", title: "Up speed", kind: "num", w: 90, sortable: true, desc: true },
-                        { key: "sent", title: "Uploaded", kind: "num", w: 90, sortable: true, desc: true },
+                        { key: "down", title: "Down speed", kind: "num", align: "right", w: 96, sortable: true, desc: true },
+                        { key: "up", title: "Up speed", kind: "num", align: "right", w: 90, sortable: true, desc: true },
+                        { key: "sent", title: "Uploaded", kind: "num", align: "right", w: 90, sortable: true, desc: true },
                         { key: "peers", title: "Peers", w: 70, sortable: true, desc: true },
-                        { key: "eta", title: "ETA", kind: "num", w: 84, sortable: true },
+                        { key: "eta", title: "ETA", kind: "num", align: "right", w: 84, sortable: true },
                         { key: "added", title: "Added", w: 128, sortable: true, desc: true }
                     ]
                     cell: function (r, key) {
@@ -368,9 +370,9 @@ Item {
                                 { key: "address", title: "Address", w: 250, sortable: true },
                                 { key: "key", title: "Key", kind: "link", w: 200, stretch: true, min: 140 },
                                 { key: "peer", title: "Peer ID", w: 170, sortable: true },
-                                { key: "pieces", title: "Pieces", kind: "num", w: 70, sortable: true, desc: true },
-                                { key: "down", title: "Down speed", kind: "num", w: 96, sortable: true, desc: true },
-                                { key: "up", title: "Up speed", kind: "num", w: 90, sortable: true, desc: true }
+                                { key: "pieces", title: "Pieces", kind: "num", align: "right", w: 70, sortable: true, desc: true },
+                                { key: "down", title: "Down speed", kind: "num", align: "right", w: 96, sortable: true, desc: true },
+                                { key: "up", title: "Up speed", kind: "num", align: "right", w: 90, sortable: true, desc: true }
                             ]
                             cell: function (p, key) {
                                 if (!p) return "";
@@ -388,7 +390,7 @@ Item {
                             model: filesModel
                             columns: [
                                 { key: "path", title: "File", w: 300, stretch: true, min: 180, sortable: true },
-                                { key: "size", title: "Size", kind: "num", w: 84, sortable: true, desc: true },
+                                { key: "size", title: "Size", kind: "num", align: "right", w: 84, sortable: true, desc: true },
                                 { key: "frac", title: "Progress", kind: "progress", w: 140, sortable: true, desc: true },
                                 { key: "state", title: "", w: 90 }
                             ]

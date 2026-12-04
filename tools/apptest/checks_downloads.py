@@ -76,7 +76,8 @@ def check_download_window(t):
     following(t, "alice", "carol")
     rel = ready(t, "harbor_alice")
     conf = t.api("/api/settings")["settings"]
-    app.js(f"d.closePopups(); Nav.downloadRequested({js_str(rel['id'])}, []); return true;")
+    # From the library (the Settings tab has a name template field of its own).
+    app.js(f"d.closePopups(); Nav.reset(); Nav.downloadRequested({js_str(rel['id'])}, []); return true;")
     window(app)
     n = rel["tracks"]
     need(app.js("return d.find('download-tracks').count;") == n, "tracks listed")
@@ -144,7 +145,7 @@ def check_download_tracks(t):
     first = harbor["discs"][0]["tracks"][0]
     other = next(x for d in tides["discs"] for x in d["tracks"] if x["pcm_id"] != first["pcm_id"])
     rows = [first, other]
-    app.js(f"d.closePopups(); Nav.downloadTracks({json.dumps(rows)}); return true;")
+    app.js(f"d.closePopups(); Nav.reset(); Nav.downloadTracks({json.dumps(rows)}); return true;")
     window(app)
     need(app.js("return d.find('download-heading').text;") == "Download 2 tracks", "heading")
     need(not app.js("return !!d.find('download-zip');"), "a ZIP is offered for several releases")
@@ -216,7 +217,8 @@ def check_downloads_tab(t):
     app.click("dl-cancel")
     app.wait("the question", "return !!d.find('msgbox-ok');", 10)
     q = app.js("return d.find('msgbox-heading').text;")
-    need(q == f"Cancel the download of {rel['title']}?", f"question {q!r}")
+    title = t.api(f"/api/downloads/{jid}")["title"]
+    need(q == f"Cancel the download of {title}?", f"question {q!r}")
     t.shoot("downloads-cancel-question", window="msgbox", views=[("light", (1440, 900)), ("dark", (1440, 900))])
     app.click("msgbox-ok")
     wait_api("cancelled", lambda: t.api(f"/api/downloads/{jid}")["state"] == "cancelled", 30)

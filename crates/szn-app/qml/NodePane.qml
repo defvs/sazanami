@@ -55,7 +55,11 @@ ColumnLayout {
                 id: template
                 readonly property string want: np.text("download_name")
                 onWantChanged: if (!field.activeFocus) text = want
-                onEdited: if (np.settings && text !== want) np.settings.set("download_name", text)
+                onEdited: {
+                    error = "";
+                    if (!np.settings || text === want) return;
+                    np.settings.set("download_name", text, (m) => template.error = m);
+                }
                 Component.onCompleted: text = want
             }
             Name { text: "Extras" }

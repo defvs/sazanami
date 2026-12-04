@@ -314,8 +314,9 @@ FocusScope {
         cacheBuffer: 400
         currentIndex: t.current
         highlightFollowsCurrentItem: false
-        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-        ScrollBar.horizontal: ScrollBar { id: hbar; policy: ScrollBar.AsNeeded }
+        // Hidden when nothing scrolls: an idle bar still takes the clicks on the rows under it.
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; visible: size < 1 }
+        ScrollBar.horizontal: ScrollBar { id: hbar; policy: ScrollBar.AsNeeded; visible: size < 1 }
         // Loads the next page before the end is reached.
         onContentYChanged: if (t.paged && contentHeight - contentY - height < 6 * t.rowHeight) t.model.fetchNext()
         onCountChanged: if (t.current >= count) t.current = count - 1

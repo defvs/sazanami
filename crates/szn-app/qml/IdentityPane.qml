@@ -111,7 +111,7 @@ ColumnLayout {
             { key: "name", title: "Name", w: 220, stretch: true, min: 140 },
             { key: "fp", title: "Fingerprint", w: 190 },
             { key: "role", title: "", w: 130 },
-            { key: "records", title: "Records", kind: "num", w: 70 }
+            { key: "records", title: "Records", kind: "num", align: "right", w: 70 }
         ]
         cell: function (x, key) {
             if (!x) return "";

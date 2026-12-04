@@ -24,6 +24,11 @@ def section(app, name):
     app.idle()
 
 
+def to_end(app):
+    """The Settings pane scrolled to its end."""
+    app.js("const f = d.find('settings-scroll').contentItem; f.contentY = Math.max(0, f.contentHeight - f.height); return true;")
+
+
 def rows(app, table, field):
     """A field of every row of a table, in the table's order."""
     return app.js(f"""const t = d.find({js_str(table)}); if (!t) return null;
@@ -157,7 +162,13 @@ def check_settings_follow(t):
     need(nodes["alice"]["key"] in keys and nodes["carol"]["key"] in keys, f"not followed: {keys}")
     app.wait("the followed table", f"return d.find('followed-table').count === {len(keys)};", 15)
     need(rows(app, "followed-table", "key") == keys, "the followed table is not in the node's order")
-    names = app.js("const t = d.find('followed-table'); const out = []; for (let i = 0; i < t.count; i++) out.push(t.cell(t.rowAt(i), 'name').text); return out;")
+    # A key just followed shows its fingerprint until the node has its profile.
+    names_js = "const t = d.find('followed-table'); const out = []; for (let i = 0; i < t.count; i++) out.push(t.cell(t.rowAt(i), 'name').text); return out;"
+    try:
+        app.wait("Alice's name", names_js.replace("return out;", "return out.indexOf('Alice') >= 0;"), 60, 0.5)
+    except Fail:
+        pass
+    names = app.js(names_js)
     need("Alice" in names, f"names {names}")
     # Order: the last one up.
     last = keys[-1]
@@ -191,13 +202,15 @@ def check_settings_follow(t):
     f = follows(t)
     need(any(x["key"] == dave for x in f["own"]["trusts"]) and any(x["key"] == mallory for x in f["own"]["blocks"]),
          f"own trusts and blocks: {f['own']}")
-    t.shoot("settings-follow-trusts", prepare=lambda a: a.js("d.find('settings-scroll').contentItem.contentY = 100000; return true;"))
+    t.shoot("settings-follow-trusts", prepare=to_end)
+    # Undone: carol (followed) trusts dave and blocks mallory too, so their rows stay, without "You".
+    mine = "const t = d.find('{table}'); for (let i = 0; i < t.count; i++) {{ const r = t.rowAt(i); if (r.key === {key}) return t.cell(r, 'by').indexOf('You') < 0; }} return true;"
     pick(app, "trusted-table", "key", dave)
     app.click("trusted-untrust")
-    app.wait("untrusted", f"const t = d.find('trusted-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).key === {js_str(dave)}) return false; return true;", 20)
+    app.wait("untrusted", mine.format(table="trusted-table", key=js_str(dave)), 20)
     pick(app, "blocked-table", "key", mallory)
     app.click("blocked-unblock")
-    app.wait("unblocked", f"const t = d.find('blocked-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).key === {js_str(mallory)}) return false; return true;", 20)
+    app.wait("unblocked", mine.format(table="blocked-table", key=js_str(mallory)), 20)
     f = follows(t)
     need(not f["own"]["trusts"] and not f["own"]["blocks"], f"left: {f['own']}")
     return f"a bad link refused ({bad!r}); followed {len(keys)} in the node's order, moved up and down, limit raised and back; dave trusted, mallory blocked, both undone"
@@ -291,7 +304,7 @@ def check_settings_node(t):
     need(not missing or missing == ["p2p_port"] and s["p2p_port"] is None, f"settings not shown: {missing}")
     need(app.js("return d.find('template-field').text;") == (s["download_name"] or ""), "the name template")
     t.shoot("settings-node")
-    t.shoot("settings-node-end", prepare=lambda a: a.js("d.find('settings-scroll').contentItem.contentY = 100000; return true;"))
+    t.shoot("settings-node-end", prepare=to_end)
     # A number: upload slots.
     slots = s["upload_slots"]
     app.js(f"const b = d.find('set-upload_slots'); b.value = {slots + 1}; b.valueModified(); return true;")
@@ -316,13 +329,15 @@ def check_settings_node(t):
     need(got == "%artist%/%album%/%tracknum%", f"the template is {got!r}")
     app.fill("template-field", "nonsense %bogus%")
     app.key("Return")
-    app.idle()
-    msg = app.js("return App.message;")
-    need(t.api("/api/settings")["settings"]["download_name"] == got and msg, f"a bad template was taken ({msg!r})")
+    app.wait("the template's error", "const e = d.find('template-error'); return !!e && e.text !== '';", 10)
+    msg = app.js("return d.find('template-error').text;")
+    need(t.api("/api/settings")["settings"]["download_name"] == got, f"a bad template was taken ({msg!r})")
+    t.shoot("settings-node-template-error", views=[("light", (1440, 900))])
     app.fill("template-field", "")
     app.key("Return")
     app.idle()
     need(t.api("/api/settings")["settings"]["download_name"] == "", "the template is not cleared")
+    need(not app.js("return !!d.find('template-error');"), "the template's error stays")
     # The app's own.
     was = app.js("return App.keepSharing;")
     app.click("keep-sharing")

@@ -75,8 +75,8 @@ ColumnLayout {
         columns: [
             { key: "path", title: "Folder", w: 320, stretch: true, min: 200, sortable: true },
             { key: "shared", title: "Shared", kind: "custom", w: 64, component: sharedCell, sortable: true, desc: true },
-            { key: "tracks", title: "Tracks", kind: "num", w: 70, sortable: true, desc: true },
-            { key: "bytes", title: "Size", kind: "num", w: 84, sortable: true, desc: true },
+            { key: "tracks", title: "Tracks", kind: "num", align: "right", w: 70, sortable: true, desc: true },
+            { key: "bytes", title: "Size", kind: "num", align: "right", w: 84, sortable: true, desc: true },
             { key: "last_scan_ms", title: "Scanned", w: 150, sortable: true, desc: true }
         ]
         cell: function (f, key) {

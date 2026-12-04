@@ -210,7 +210,7 @@ Win {
                     muted: true
                     elide: Text.ElideRight
                     text: w.multi ? w.releaseIds.map((x) => { const rel = w.rels[x]; if (rel) return rel.title; const t = w.all.find((y) => y.release && y.release.id === x); return t ? t.release.title : ""; }).join(" · ")
-                        : w.r ? [w.r.artist, Fmt.kind(w.r.kind), w.r.format, Fmt.size(w.r.size)].filter((x) => !!x).join(" · ") : ""
+                        : w.r ? [w.r.artist, Fmt.kind(w.r.kind), w.r.format ? "FLAC " + w.r.format : "", Fmt.size(w.r.size)].filter((x) => !!x).join(" · ") : ""
                 }
             }
         }
@@ -237,6 +237,7 @@ Win {
             T { text: "Name template"; enabled: !w.zip; Layout.alignment: Qt.AlignTop; Layout.topMargin: 6 }
             TemplateField {
                 id: template
+                maxWidth: Number.POSITIVE_INFINITY
                 enabled: !w.zip
                 onTextChanged: name.restart()
             }
@@ -337,12 +338,12 @@ Win {
             model: w.all
             keyField: "pcm_id"
             empty: w.loading ? "" : w.error
-            columns: (w.multi ? [] : [{ key: "n", title: "#", kind: "num", w: 44, sortable: true }]).concat([
+            columns: (w.multi ? [] : [{ key: "n", title: "#", kind: "num", align: "right", w: 44, sortable: true }]).concat([
                 { key: "title", title: "Title", w: 240, stretch: true, min: 140, sortable: true },
                 { key: "artist", title: "Artist", w: 170, sortable: true }])
                 .concat(w.multi ? [{ key: "release.title", title: "Release", w: 180, sortable: true }] : []).concat([
-                { key: "seconds", title: "Length", kind: "num", w: 64, sortable: true },
-                { key: "size", title: "Size", kind: "num", w: 80, sortable: true }])
+                { key: "seconds", title: "Length", kind: "num", align: "right", w: 64, sortable: true },
+                { key: "size", title: "Size", kind: "num", align: "right", w: 80, sortable: true }])
             cell: function (t, key) {
                 if (!t) return "";
                 if (key === "n") return w.trackNo(t);

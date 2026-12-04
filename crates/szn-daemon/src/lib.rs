@@ -22,5 +22,6 @@ pub mod run;
 pub mod settings;
 pub mod show;
 pub mod state;
+pub mod tagfix;
 pub mod views;
 pub mod whois;

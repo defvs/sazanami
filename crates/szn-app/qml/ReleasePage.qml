@@ -379,16 +379,19 @@ Flickable {
                 model: pg.r ? pg.r.versions || [] : []
                 columns: [{ key: "who", kind: "avatar", w: 30, sortable: false },
                     { key: "by", title: "Signed by", kind: "link", w: 200, stretch: true, min: 140 },
-                    { key: "title", title: "Title", w: 220 }, { key: "kind", title: "Type", w: 80 },
-                    { key: "date", title: "Released", w: 100 }, { key: "version", title: "Audio", w: 140 }]
+                    { key: "signed", title: "Signed", w: 100 }, { key: "kind", title: "Type", w: 80 },
+                    { key: "log", title: "Log", kind: "num", w: 60 }, { key: "ar", title: "AccurateRip", w: 100 },
+                    { key: "version", title: "Audio", w: 140 }]
                 cell: function (x, key) {
                     if (!x) return "";
                     switch (key) {
                     case "who": return x.signer;
                     case "by": return { text: x.signer ? Fmt.userName(x.signer) : "Not signed", target: x.signer ? x.signer.key : "" };
-                    case "title": return x.title || "";
+                    case "signed": return x.signed_ms ? Fmt.day(x.signed_ms) : "";
                     case "kind": return Fmt.kind(x.kind);
-                    case "date": return x.date || "";
+                    case "log": return x.log && x.log.score !== null && x.log.score !== undefined ? x.log.score + " %" : "";
+                    case "ar": return !x.log || x.log.accuraterip === null || x.log.accuraterip === undefined ? ""
+                        : x.log.accuraterip ? "Match" : "No match";
                     case "version": return x.current ? "Shown" : x.version === pg.r.version ? "Same as shown" : "Other master";
                     }
                     return "";

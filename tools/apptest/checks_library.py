@@ -321,6 +321,14 @@ def check_release_page(t):
         app.wait(tab, f"return !!d.find({js_str(table)});")
         got = app.js(f"return d.find({js_str(table)}).count;")
         need(got == n, f"{tab}: {got} rows, {n} on the page")
+        if tab == "versions":
+            # The shown version's row: signed when the page says, with the page's log score.
+            shown = app.js("""const v = d.find('release-versions'); const x = v.model.find((r) => r.current);
+                return x ? {signed: v.cell(x, 'signed'), log: v.cell(x, 'log'), want: Fmt.day(%d)} : null;"""
+                           % (page.get("signed_ms") or 0))
+            need(shown and shown["signed"] == shown["want"], f"versions: the shown row's Signed {shown}")
+            log_score = (page.get("log") or {}).get("score")
+            need(shown["log"] == (f"{log_score} %" if log_score is not None else ""), f"versions: Log {shown}")
         t.shoot(f"release-{tab}", views=[("light", (1440, 900)), ("dark", (800, 600))])
         out.append(f"{n} {tab}")
     app.click("release-tab-notes")

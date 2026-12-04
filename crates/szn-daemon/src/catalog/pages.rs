@@ -216,7 +216,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
                     o,
                     rv.version == version,
                     (rv.version == version).then_some(record),
-                ));
+                )?);
             }
             for m in &g.members {
                 if let std::collections::hash_map::Entry::Vacant(e) = members.entry(m.entry)
@@ -226,7 +226,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
                 }
             }
         }
-        None => versions.push(version_json(node, c, i, true, Some(record))),
+        None => versions.push(version_json(node, c, i, true, Some(record))?),
     }
     v["versions"] = json!(versions);
     let mut can: HashMap<PublicKey, bool> = HashMap::new();
@@ -293,10 +293,23 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
 }
 
 /// A version of the album group.
-fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Option<EntryId>) -> Value {
+fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Option<EntryId>) -> Result<Value> {
     let r = &c.rels[i];
-    json!({
-        "record": record.or(r.record).map(|e| e.to_hex()),
+    let record = record.or(r.record);
+    // When its record was signed, and, for a CD rip, its log's score and AccurateRip match (as on the page).
+    let (mut signed_ms, mut log) = (Value::Null, Value::Null);
+    if let (Some(e), Some(version)) = (record, r.version)
+        && let Some((_, ts, rel)) = show::release(node, &e)?
+    {
+        signed_ms = json!(ts);
+        if matches!(rel.kind, szn_model::ReleaseKind::Cd)
+            && let Some(f) = node.store.facts_of(&e, &version)?
+        {
+            log = json!({ "score": f.log_score, "accuraterip": f.accurate_rip });
+        }
+    }
+    Ok(json!({
+        "record": record.map(|e| e.to_hex()),
         "version": r.version.map(|v| v.to_hex()),
         "title": r.title,
         "artist": r.artist,
@@ -305,7 +318,9 @@ fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Optio
         "signer": r.signer.map(|k| signer_row(node, c, &k)),
         "class": r.class.name(),
         "current": current,
-    })
+        "signed_ms": signed_ms,
+        "log": log,
+    }))
 }
 
 /// Other releases holding one of its numbered tracks, in the catalog's order.

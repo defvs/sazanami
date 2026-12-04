@@ -1187,7 +1187,7 @@ title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
 - `files`: `[{path, role, size, blob, held}]`, the original audio files (`role` `audio`; `held` when all their
   tracks are) and the record's other files, in name order;
 - `versions`: the album group's versions in ranking order, `[{record, version, title, artist, kind, date, signer,
-  class, current}]`;
+  class, current, signed_ms, log}]` (`signed_ms` and `log` of the record listed, as for the page);
 - `also_on`: release rows of the other releases holding one of its numbered tracks; `more_by`: up to 60 other
   releases of its first credited artist, newest first;
 - `notes`: as `show` gives them for every record of the group, each with `retractable` (its author is an identity

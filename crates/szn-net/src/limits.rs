@@ -56,6 +56,14 @@ pub const SYNC_ROUNDS_MAX: u32 = 10_000;
 pub const SYNC_NEED_MAX: usize = 400_000;
 /// How long an initiator's feed session runs before it stops with what it has stored (§9).
 pub const SYNC_SESSION_MAX: Duration = Duration::from_secs(10 * 60);
+/// Most items in a list of a message: IDs, entries, key entries, blobs, holdings (§9). Far above what is sent there:
+/// 1,000 authors per feed session and IDs per `Get`, 200 entries per `Find` page, the tracks and files of one release
+/// (a record holds at most about 7,900 32-byte hashes). A longer list makes the message undecodable; an answer stops
+/// before it.
+pub const LIST_MAX: usize = 10_000;
+/// Most items in a short list: a session's `types` (16 allowed), a `Have` response's `peers` (30 sent) and each
+/// peer's `addrs` (16 sent) (§9).
+pub const SHORT_LIST_MAX: usize = 64;
 
 /// Entries per `Find` response (§9).
 pub const FIND_PAGE: u32 = 200;

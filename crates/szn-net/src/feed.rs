@@ -27,8 +27,8 @@ use szn_model::{
 
 use crate::limits::{
     AUTHORS_PER_SESSION, FEED_SESSIONS_MAX, FEED_SETS_MAX_BYTES, FIND_PAGE, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER,
-    RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX, SYNC_NEED_MAX, SYNC_ROUNDS_MAX, SYNC_SESSION_MAX,
-    TYPE_NAME_MAX, TYPES_PER_SESSION,
+    LIST_MAX, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX, SYNC_NEED_MAX, SYNC_ROUNDS_MAX,
+    SYNC_SESSION_MAX, TYPE_NAME_MAX, TYPES_PER_SESSION,
 };
 use crate::wire::{
     Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry, blob_wire_len, entry_wire_len,
@@ -357,9 +357,10 @@ impl Part {
     }
 }
 
-/// An answer to a `Get` or a `Find`, built entry by entry up to a size.
+/// An answer to a `Get` or a `Find`, built entry by entry up to a size, and up to `items` in each list.
 struct Answer {
     max: u64,
+    items: usize,
     len: u64,
     entries: Vec<SignedEntry>,
     key_entries: Vec<SignedEntry>,
@@ -369,9 +370,10 @@ struct Answer {
 }
 
 impl Answer {
-    fn new(max: u64) -> Self {
+    fn new(max: u64, items: usize) -> Self {
         Answer {
             max,
+            items,
             len: ANSWER_BASE,
             entries: Vec::new(),
             key_entries: Vec::new(),
@@ -405,6 +407,9 @@ impl Answer {
     fn fits(&self, p: &Part) -> bool {
         let blobs: u64 = p.blobs.iter().map(|(_, n)| blob_wire_len(*n as usize)).sum();
         self.len + p.entries_len() + blobs <= self.max
+            && self.entries.len() + p.entries.len() <= self.items
+            && self.key_entries.len() + p.key_entries.len() <= self.items
+            && self.blobs.len() + p.blobs.len() <= self.items
     }
 
     fn add_entries(&mut self, p: &mut Part) {
@@ -432,12 +437,12 @@ impl Answer {
     /// The first entry of an answer when it does not fit whole: the entry, its key entries if they fit (else none:
     /// the receiver gets them through its next sync of key entries), and the blobs that fit, in order.
     fn add_cut(&mut self, mut p: Part) {
-        if self.len + p.entries_len() > self.max {
+        if self.len + p.entries_len() > self.max || self.key_entries.len() + p.key_entries.len() > self.items {
             p.key_entries.clear();
         }
         self.add_entries(&mut p);
         for (h, n) in p.blobs {
-            if self.len + blob_wire_len(n as usize) <= self.max {
+            if self.blobs.len() < self.items && self.len + blob_wire_len(n as usize) <= self.max {
                 self.add_blob(h, n);
             }
         }
@@ -456,15 +461,27 @@ impl Answer {
 
 /// Builds one answer of at most `max` bytes from the held entries among `ids`, in order (SPEC §9): each entry with
 /// the key entries and small blobs it needs that the answer does not carry yet, until the next entry would pass
-/// `max`. Blobs are sized from the store's index and only those sent are read. A first entry that does not fit with
-/// its blobs goes with those that fit. Returns the answer and how many of `ids` it covers.
+/// `max` or [`LIST_MAX`] key entries or blobs. Blobs are sized from the store's index and only those sent are read.
+/// A first entry that does not fit with its blobs goes with those that fit. Returns the answer and how many of `ids`
+/// it covers.
 pub fn build(
     store: &dyn EntryStore,
     blobs: &dyn BlobStore,
     ids: &[EntryId],
     max: u64,
 ) -> szn_model::Result<(Fitted, usize)> {
-    let mut answer = Answer::new(max);
+    build_capped(store, blobs, ids, max, LIST_MAX)
+}
+
+/// [`build`] with at most `items` in each list.
+fn build_capped(
+    store: &dyn EntryStore,
+    blobs: &dyn BlobStore,
+    ids: &[EntryId],
+    max: u64,
+    items: usize,
+) -> szn_model::Result<(Fitted, usize)> {
+    let mut answer = Answer::new(max, items);
     let mut done = 0;
     for chunk in ids.chunks(ANSWER_CHUNK) {
         let part = answer.part(blobs, store.bundle(chunk)?);
@@ -1214,5 +1231,44 @@ mod tests {
         assert!(matches!(err, SyncError::Dropped(_)), "{err}");
         assert_eq!(a.state(&invalid_id).unwrap(), EntryState::Invalid);
         assert!(a.len() <= 4);
+    }
+
+    /// Security review M9: an answer stops before a list would pass its cap, as it stops at its size, so that it
+    /// always decodes; the entries left out are asked for again.
+    #[test]
+    fn answers_stop_at_the_list_cap() {
+        use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
+        use szn_model::mem::entry_meta;
+        use szn_model::{EntryBody, FileRole, PcmId};
+
+        // Three releases of three authors, each with its device entry and two logs.
+        let store = MemEntryStore::new(entry_meta);
+        let blobs = MemBlobStore::new();
+        let mut ids = Vec::new();
+        for i in 0..3u8 {
+            let x = TestIdentity::new(40 + i);
+            store.insert(&x.device_entry(T0)).unwrap();
+            let logs: Vec<_> = (0..2u8)
+                .map(|k| {
+                    let log = vec![i * 2 + k; 100];
+                    (FileRole::Log, blobs.put(&log).unwrap(), log.len() as u64)
+                })
+                .collect();
+            let rel = test_release("Capped", &[PcmId([i; 32])], None, &logs);
+            let e = x.sign(T0 + 1, EntryBody::Release(Box::new(rel)));
+            store.insert(&e).unwrap();
+            ids.push(id_of(&e));
+        }
+        let counts = |items: usize| {
+            let (f, done) = build_capped(&store, &blobs, &ids, RESPONSE_MAX, items).unwrap();
+            (done, f.entries.len(), f.key_entries.len(), f.blobs.len())
+        };
+        assert_eq!(counts(LIST_MAX), (3, 3, 3, 6));
+        assert_eq!(counts(5), (2, 2, 2, 4), "a third release would make 6 blobs");
+        assert_eq!(counts(3), (1, 1, 1, 2));
+        // A first entry over the cap goes with what fits.
+        assert_eq!(counts(1), (1, 1, 1, 1));
+        let (f, _) = build(&store, &blobs, &ids, RESPONSE_MAX).unwrap();
+        assert_eq!((f.entries.len(), f.key_entries.len(), f.blobs.len()), (3, 3, 6));
     }
 }

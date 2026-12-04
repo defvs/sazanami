@@ -394,7 +394,9 @@ impl Net {
         let p2p = self.p2p()?;
         // Runs on the caller's blocking thread (NetApi::lookup), so the store can be read here.
         let before = self.unknown_tracks(&pcm_ids);
-        let first = self.node.store.trust_sets()?.followed;
+        // Followed authors in order; a `Find` names at most 10,000 (SPEC §9).
+        let mut first = self.node.store.trust_sets()?.followed;
+        first.truncate(szn_net::limits::LIST_MAX);
         let mut steps = Vec::new();
         if before == 0 {
             return Ok(json!({ "tracks": pcm_ids.len(), "unknown_before": 0, "unknown_after": 0, "steps": steps }));

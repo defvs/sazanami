@@ -506,7 +506,9 @@ close of a relayed connection to it, counts as hole punched.
 
 ## 9. Peer protocols
 
-libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`; semantics:
+libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`. A message
+over its size, or with a list longer than its cap (Limits, below), is undecodable: the receiver resets the stream.
+Semantics:
 
 - **`/szn/feed/1`**: Negentropy set reconciliation.
   - Items are `(ts, entry_id)`.
@@ -533,8 +535,9 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   - Then `Get {entry_ids}` (at most 1,000 IDs; more is a bad request) returns the entries, with the device and
     revoke entries they need (§5), and the small blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`,
     keep lists and avatars, each at most 1 MiB. The responder builds the answer entry by entry in the order asked,
-    each with what it needs that the answer does not carry yet, and stops before the response size; a first entry
-    that does not fit with its blobs goes with those that fit. The initiator asks again for the rest.
+    each with what it needs that the answer does not carry yet, and stops before the response size or a list's cap;
+    a first entry that does not fit with its blobs goes with those that fit. The initiator asks again for the
+    rest.
   - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
     fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
     for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
@@ -549,12 +552,13 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     does not know. Anything else in an answer is left out.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
   mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
-  `authors_first` come first, then the responder's own trusted authors. The answer is built as for `Get`, and the
-  cursor follows the last entry sent. Receivers keep only the entries that mention an asked `pcm_id` or `toc_id`, with
-  what they need, as for `Get`, and count them like synced ones (§6). They keep entries by authors outside their
-  replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them (follow,
-  download, import). The cache counts its entries' bytes and stored small blobs, and 128 bytes per recorded invalid
-  ID; it is pruned to its size after each peer's answers.
+  `authors_first` come first, then the responder's own trusted authors; a node sends its first 10,000 followed
+  authors there. The answer is built as for `Get`, and the cursor follows the last entry sent. Receivers keep only
+  the entries that mention an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like
+  synced ones (§6). They keep entries by authors outside their replicated feeds in a cache (LRU, 30 days, size
+  setting) and keep them only when the user acts on them (follow, download, import). The cache counts its entries'
+  bytes and stored small blobs, and 128 bytes per recorded invalid ID; it is pruned to its size after each peer's
+  answers.
 - **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
   since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
   included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.
@@ -603,6 +607,7 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
 | feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
 | one peer's feed syncs of a round | 30 minutes |
+| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
 
 Upload slots (default 8 peers) and the upload rate are settings.
 

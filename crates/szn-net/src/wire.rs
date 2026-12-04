@@ -4,8 +4,9 @@
 //! or a bare text string for a message without fields: `{"reconcile": {"session": 7, "authors": [h'…'], "msg":
 //! h'…'}}`, `"busy"`. Byte fields are byte strings, IDs and keys 32-byte byte strings, peer IDs and multiaddrs their
 //! binary forms, and an entry is the array `[entry_bytes, sig]` of SPEC §5, passed through unchanged. Optional fields
-//! are left out when absent. Decoders ignore unknown fields and refuse unknown messages, oversize messages and
-//! trailing bytes.
+//! are left out when absent. Decoders ignore unknown fields and refuse unknown messages, oversize messages, trailing
+//! bytes and lists over their caps ([`LIST_MAX`] items, [`SHORT_LIST_MAX`] for `types`, `peers` and `addrs`), so that
+//! a message never decodes to much more than its size.
 //!
 //! | Protocol | Request | Response |
 //! |---|---|---|
@@ -31,7 +32,7 @@ use serde::ser::SerializeTuple;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use szn_model::{Signature, SignedEntry};
 
-use crate::limits::{AUDIO_RESPONSE_MAX, REQUEST_MAX, RESPONSE_MAX};
+use crate::limits::{AUDIO_RESPONSE_MAX, LIST_MAX, REQUEST_MAX, RESPONSE_MAX, SHORT_LIST_MAX};
 
 /// `/szn/feed/1`.
 pub const FEED: StreamProtocol = StreamProtocol::new("/szn/feed/1");
@@ -156,6 +157,52 @@ impl<'de> Deserialize<'de> for WireEntry {
     }
 }
 
+/// Decodes a list of at most `N` items (SPEC §9 Limits). A longer list is refused while it is read, before more than
+/// `N` items are held, and nothing is reserved from the length the peer claims.
+fn list<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(d: D) -> Result<Vec<T>, D::Error> {
+    d.deserialize_seq(ListVisitor::<T, N>(PhantomData))
+}
+
+/// [`list`] for an optional field.
+fn opt_list<'de, D: Deserializer<'de>, T: Deserialize<'de>, const N: usize>(d: D) -> Result<Option<Vec<T>>, D::Error> {
+    struct Listed<T, const N: usize>(Vec<T>);
+    impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for Listed<T, N> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            list::<_, _, N>(d).map(Listed)
+        }
+    }
+    Ok(Option::<Listed<T, N>>::deserialize(d)?.map(|l| l.0))
+}
+
+struct ListVisitor<T, const N: usize>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for ListVisitor<T, N> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "a list of at most {N} items")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        if let Some(n) = seq.size_hint()
+            && n > N
+        {
+            return Err(de::Error::invalid_length(n, &self));
+        }
+        let mut out = Vec::new();
+        while out.len() < N {
+            match seq.next_element()? {
+                Some(x) => out.push(x),
+                None => return Ok(out),
+            }
+        }
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_length(N + 1, &self));
+        }
+        Ok(out)
+    }
+}
+
 /// Why a request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,17 +232,23 @@ pub enum FeedRequest {
         /// Chosen by the initiator, per peer.
         session: u64,
         /// The authors whose entries are reconciled, at most 1,000.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         authors: Vec<H32>,
         /// The Negentropy message, at most `frame_size_limit` bytes.
         msg: Bytes,
         /// A typed session: only the authors' entries of these `type`s are reconciled (at most 16, each at most 64
         /// bytes). Absent: every entry.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "opt_list::<_, _, SHORT_LIST_MAX>"
+        )]
         types: Option<Vec<String>>,
     },
     /// The entries with these IDs.
     Get {
-        /// Entry IDs.
+        /// Entry IDs, at most 1,000.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         ids: Vec<H32>,
     },
 }
@@ -215,10 +268,13 @@ pub enum FeedResponse {
     /// entries they need, and the small blobs they reference.
     Entries {
         /// Entries asked for.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         entries: Vec<WireEntry>,
         /// Key entries they need.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         key_entries: Vec<WireEntry>,
         /// Small blobs (at most 1 MiB each), raw bytes.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         blobs: Vec<Bytes>,
     },
     /// Try later.
@@ -234,13 +290,13 @@ pub enum RecsRequest {
     /// Entries of any author that mention these tracks or TOCs; exactly one of `pcm_ids` and `toc_ids`.
     Find {
         /// Tracks.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "opt_list::<_, _, LIST_MAX>")]
         pcm_ids: Option<Vec<H32>>,
         /// TOCs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "opt_list::<_, _, LIST_MAX>")]
         toc_ids: Option<Vec<H32>>,
         /// Entries by these authors first.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "opt_list::<_, _, LIST_MAX>")]
         authors_first: Option<Vec<H32>>,
         /// The previous page's cursor.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,10 +311,13 @@ pub enum RecsResponse {
     /// At most 200 entries, with the key entries and small blobs they need.
     Found {
         /// Entries found.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         entries: Vec<WireEntry>,
         /// Key entries they need.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         key_entries: Vec<WireEntry>,
         /// Small blobs, raw bytes.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         blobs: Vec<Bytes>,
         /// Present when more results follow.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,9 +339,10 @@ pub enum HaveRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<H32>,
         /// Tracks.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         pcm_ids: Vec<H32>,
         /// Blobs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "opt_list::<_, _, LIST_MAX>")]
         blobs: Option<Vec<H32>>,
     },
 }
@@ -310,6 +370,7 @@ pub struct WirePeer {
     /// Peer ID (binary).
     pub id: Bytes,
     /// Multiaddrs (binary).
+    #[serde(deserialize_with = "list::<_, _, SHORT_LIST_MAX>")]
     pub addrs: Vec<Bytes>,
 }
 
@@ -320,10 +381,13 @@ pub enum HaveResponse {
     /// One holding per requested track, one flag per requested blob, and up to 30 other peers serving the version.
     Have {
         /// Per track, in request order.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         tracks: Vec<WireHolding>,
         /// Per blob, in request order.
+        #[serde(deserialize_with = "list::<_, _, LIST_MAX>")]
         blobs: Vec<bool>,
         /// Other peers known to serve the version (empty without `version`).
+        #[serde(deserialize_with = "list::<_, _, SHORT_LIST_MAX>")]
         peers: Vec<WirePeer>,
     },
     /// Try later.
@@ -655,8 +719,9 @@ mod tests {
         let mut audio: Codec<AudioRequest, AudioResponse> = Codec::for_protocol(&AUDIO);
         // A request of just over 1 MiB is refused; one just under passes.
         let ids = |n| FeedRequest::Get { ids: vec![Fixed([9; 32]); n] };
-        let under = encode(&ids(30_000));
-        let over = encode(&ids(31_000));
+        let msg = |n| FeedRequest::Reconcile { session: 1, authors: vec![], msg: Bytes(vec![7; n]), types: None };
+        let under = encode(&msg((1 << 20) - 64));
+        let over = encode(&msg(1 << 20));
         assert!(under.len() as u64 <= REQUEST_MAX && over.len() as u64 > REQUEST_MAX);
         assert!(block_on(feed.read_request(&FEED, &mut futures::io::Cursor::new(under))).is_ok());
         assert!(block_on(feed.read_request(&FEED, &mut futures::io::Cursor::new(over))).is_err());
@@ -680,5 +745,67 @@ mod tests {
             block_on(feed.read_request(&FEED, &mut futures::io::Cursor::new(out.into_inner()))).unwrap(),
             ids(3)
         );
+    }
+
+    /// Security review M9: every list of every message is capped while it is decoded. A list at its cap decodes; one
+    /// item more, or a length claimed over the cap, makes the message undecodable before the items are held.
+    #[test]
+    fn lists_are_capped() {
+        fn at_cap<M: Message + PartialEq + std::fmt::Debug>(what: &str, cap: usize, make: impl Fn(usize) -> M) {
+            let full = make(cap);
+            assert_eq!(decode::<M>(&encode(&full)).unwrap(), full, "{what}: {cap} items");
+            let err = decode::<M>(&encode(&make(cap + 1))).unwrap_err();
+            assert!(err.to_string().contains(&format!("at most {cap} items")), "{what}: {err}");
+        }
+        let id = |i: usize| Fixed(*blake3::hash(&(i as u64).to_le_bytes()).as_bytes());
+        let ids = |n: usize| (0..n).map(id).collect::<Vec<H32>>();
+        let entry = |i: usize| WireEntry(SignedEntry { entry_bytes: vec![i as u8], sig: Signature([1; 64]) });
+        let entries = |n: usize| (0..n).map(entry).collect::<Vec<_>>();
+        let blobs = |n: usize| (0..n).map(|i| Bytes(vec![i as u8])).collect::<Vec<_>>();
+        let reconcile = |authors, types| FeedRequest::Reconcile { session: 1, authors, msg: Bytes(vec![]), types };
+        at_cap("reconcile authors", LIST_MAX, |n| reconcile(ids(n), None));
+        at_cap("reconcile types", SHORT_LIST_MAX, |n| reconcile(vec![], Some(vec!["release".to_string(); n])));
+        at_cap("get ids", LIST_MAX, |n| FeedRequest::Get { ids: ids(n) });
+        let found = |e, k, b| FeedResponse::Entries { entries: e, key_entries: k, blobs: b };
+        at_cap("entries", LIST_MAX, |n| found(entries(n), vec![], vec![]));
+        at_cap("key entries", LIST_MAX, |n| found(vec![], entries(n), vec![]));
+        at_cap("blobs", LIST_MAX, |n| found(vec![], vec![], blobs(n)));
+        let find = |p, t, a| RecsRequest::Find { pcm_ids: p, toc_ids: t, authors_first: a, cursor: None };
+        at_cap("find pcm_ids", LIST_MAX, |n| find(Some(ids(n)), None, None));
+        at_cap("find toc_ids", LIST_MAX, |n| find(None, Some(ids(n)), None));
+        at_cap("find authors_first", LIST_MAX, |n| find(Some(ids(1)), None, Some(ids(n))));
+        let page = |e, k, b| RecsResponse::Found { entries: e, key_entries: k, blobs: b, cursor: None };
+        at_cap("found entries", LIST_MAX, |n| page(entries(n), vec![], vec![]));
+        at_cap("found key entries", LIST_MAX, |n| page(vec![], entries(n), vec![]));
+        at_cap("found blobs", LIST_MAX, |n| page(vec![], vec![], blobs(n)));
+        let have = |p, b| HaveRequest::Have { version: None, pcm_ids: p, blobs: b };
+        at_cap("have pcm_ids", LIST_MAX, |n| have(ids(n), None));
+        at_cap("have blobs", LIST_MAX, |n| have(vec![], Some(ids(n))));
+        let held = |t, b, p| HaveResponse::Have { tracks: t, blobs: b, peers: p };
+        at_cap("held tracks", LIST_MAX, |n| held(vec![WireHolding::None; n], vec![], vec![]));
+        at_cap("held blobs", LIST_MAX, |n| held(vec![], vec![true; n], vec![]));
+        let peer = |addrs| WirePeer { id: Bytes(vec![1; 38]), addrs };
+        at_cap("peers", SHORT_LIST_MAX, |n| held(vec![], vec![], vec![peer(vec![]); n]));
+        at_cap("addrs", SHORT_LIST_MAX, |n| held(vec![], vec![], vec![peer(blobs(n))]));
+
+        // A list of unknown length is cut once past its cap, before the rest is read.
+        let mut get = encode(&FeedRequest::Get { ids: vec![] });
+        assert_eq!(get.pop(), Some(0x80));
+        get.push(0x9f);
+        for i in 0..LIST_MAX + 1 {
+            get.extend(encode(&id(i)));
+        }
+        get.push(0xff);
+        assert!(decode::<FeedRequest>(&get).is_err());
+        get.truncate(get.len() - 1 - 34);
+        get.push(0xff);
+        assert!(decode::<FeedRequest>(&get).is_ok());
+        // An optional list may be left out or null.
+        assert_eq!(decode::<RecsRequest>(&encode(&find(None, None, None))).unwrap(), find(None, None, None));
+        let null = encode(&std::collections::BTreeMap::from([(
+            "find",
+            std::collections::BTreeMap::from([("pcm_ids", ciborium::Value::Null)]),
+        )]));
+        assert_eq!(decode::<RecsRequest>(&null).unwrap(), find(None, None, None));
     }
 }

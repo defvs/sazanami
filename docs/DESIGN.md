@@ -403,7 +403,8 @@ Default order, with the reasons shown to the user:
 - A node stores only what it asked a peer for, with what that needs. Entries anyone can sign in an author's name
   (unknown signer, invalid) count in the author's quota within a small budget of their own and are forgotten after a
   week; blobs nothing references are deleted.
-- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+- Message sizes and the items of each list in a message are capped, so a message never decodes to much more than
+  its size; so are request counts per peer. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)
 

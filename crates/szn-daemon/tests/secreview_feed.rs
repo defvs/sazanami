@@ -917,3 +917,63 @@ fn h7_sets_are_capped_in_bytes() {
     assert!(matches!(ask(q, 2, &ids[2], None, end), FeedResponse::Reconcile { .. }));
     assert_eq!(sessions.held(), (3, 2 * set + 40));
 }
+
+/// A message of `prefix` (a message whose last byte is an empty list) followed by a list of `fill` items claimed
+/// `size` bytes long in all: with a definite length, or of unknown length (`0x9f` … `0xff`).
+fn of_empty_items(prefix: Vec<u8>, size: usize, item: u8, definite: bool) -> Vec<u8> {
+    let mut wire = prefix;
+    assert_eq!(wire.pop(), Some(0x80), "the empty list is the last byte");
+    if definite {
+        let count = (size - wire.len() - 5) as u32;
+        wire.push(0x9a);
+        wire.extend_from_slice(&count.to_be_bytes());
+    } else {
+        wire.push(0x9f);
+    }
+    wire.resize(size - usize::from(!definite), item);
+    if !definite {
+        wire.push(0xff);
+    }
+    assert_eq!(wire.len(), size);
+    wire
+}
+
+/// Security review M9: the review's messages of empty items (before: a 1 MiB request decoded to 1,048,530 type
+/// names, +26 MiB resident, in 1.03 s; a 10 MiB response to 10,485,717 blobs, +274 MiB, in 6.5 s) are refused while
+/// they are read: a list claimed longer than its cap at once, one of unknown length once past its cap.
+#[test]
+fn m9_lists_are_capped_while_decoding() {
+    use szn_net::limits::{LIST_MAX, SHORT_LIST_MAX};
+    use szn_net::wire::{decode, encode};
+    let request =
+        encode(&FeedRequest::Reconcile { session: 1, authors: vec![], msg: Bytes(vec![]), types: Some(vec![]) });
+    let response = encode(&FeedResponse::Entries { entries: vec![], key_entries: vec![], blobs: vec![] });
+    for definite in [true, false] {
+        let wire = of_empty_items(request.clone(), MIB, 0x60, definite);
+        let (before, t) = (rss(), Instant::now());
+        let err = decode::<FeedRequest>(&wire).unwrap_err();
+        let (took, grew) = (t.elapsed(), rss().saturating_sub(before));
+        println!(
+            "M9: a {} B request of empty type names ({} length): refused in {took:?}, +{} KiB resident: {err}",
+            wire.len(),
+            if definite { "definite" } else { "unknown" },
+            grew >> 10
+        );
+        assert!(err.to_string().contains(&format!("at most {SHORT_LIST_MAX} items")), "{err}");
+        let wire = of_empty_items(response.clone(), 10 * MIB, 0x40, definite);
+        let (before, t) = (rss(), Instant::now());
+        let err = decode::<FeedResponse>(&wire).unwrap_err();
+        let (took, grew) = (t.elapsed(), rss().saturating_sub(before));
+        println!(
+            "M9: a {} B response of empty blobs ({} length): refused in {took:?}, +{} KiB resident: {err}",
+            wire.len(),
+            if definite { "definite" } else { "unknown" },
+            grew >> 10
+        );
+        assert!(err.to_string().contains(&format!("at most {LIST_MAX} items")), "{err}");
+    }
+    // At the cap, the same messages decode, to a few times their size at most.
+    let wire = of_empty_items(response.clone(), LIST_MAX + response.len() + 4, 0x40, true);
+    let FeedResponse::Entries { blobs, .. } = decode::<FeedResponse>(&wire).unwrap() else { panic!() };
+    assert_eq!(blobs.len(), LIST_MAX);
+}

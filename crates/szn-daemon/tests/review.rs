@@ -237,6 +237,26 @@ fn fixes_go_into_the_record_only_when_the_setting_is_off() {
     d.stop();
 }
 
+/// The setting changed through `POST /api/settings` holds at once: a daemon started with it on and turned off before
+/// signing leaves the files as they were.
+#[test]
+fn the_setting_changes_without_a_restart() {
+    let d = Daemon::start("");
+    let rip = write_rip(&d.dir("rips").join(ALBUM), &cd(Layout::Tracks)).unwrap();
+    let before = hashes(&rip.dir);
+    let (id, _) = d.import(&rip.dir);
+    let fix = json!({ "all": { "name": "GENRE", "value": "Ambient" } });
+    assert_eq!(d.post(&format!("/api/import/{id}/tags"), fix.clone())["write_tag_fixes"], true);
+    d.post("/api/settings", json!({ "write_tag_fixes": false }));
+    assert_eq!(d.get(&format!("/api/import/{id}/tags"))["write_tag_fixes"], false);
+    let s = d.post(&format!("/api/import/{id}/sign"), json!({}));
+    assert_eq!(s["rewritten"], json!([]));
+    assert_eq!(hashes(&rip.dir), before, "the files are untouched");
+    let rt = record_tags(&d, s["entry"].as_str().unwrap());
+    assert!(rt.values().all(|c| c.contains(&"GENRE=Ambient".to_owned())), "{rt:?}");
+    d.stop();
+}
+
 /// A store download in a ZIP: an edit rewrites the ZIP (setting on) or leaves it as it is (off); either way the
 /// record is no longer "as downloaded".
 #[test]

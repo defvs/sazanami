@@ -62,8 +62,8 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
     let listen = opts.listen.unwrap_or(node.config.api_listen);
     if !listen.ip().is_loopback() {
         tracing::warn!(
-            "the API listens on {listen}, not only on this computer: anyone who can reach it and has the token or a \
-             login link controls this node"
+            "the API listens on {listen}, not only on this computer: anyone who can reach it and has the token \
+             controls this node"
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }

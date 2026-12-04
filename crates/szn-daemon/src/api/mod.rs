@@ -1,19 +1,19 @@
-//! The local HTTP API (SPEC §10, Local API): JSON over HTTP on 127.0.0.1, the routes the `szn` CLI and the web UI
+//! The local HTTP API (SPEC §10, Local API): JSON over HTTP on 127.0.0.1, the routes the `szn` CLI and the app
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod headers;
 mod library;
 pub mod play;
 pub mod prefs;
 mod review;
 pub mod transfers;
-pub mod ui;
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -132,11 +132,7 @@ fn net(app: &App) -> Result<Arc<dyn NetApi>, ApiError> {
 /// The router with every route and the access checks.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/", get(ui::index))
-        .route("/ui/{file}", get(ui::asset))
-        .route("/login", get(login))
         .route("/api/status", get(status))
-        .route("/api/ui/login", post(login_code))
         .route("/api/shutdown", post(shutdown))
         .route("/api/peers", get(peers))
         .route("/api/peers/connect", post(connect))
@@ -195,7 +191,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(play::routes())
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
-        .layer(axum::middleware::from_fn(ui::headers))
+        .layer(axum::middleware::from_fn(headers::headers))
         .with_state(app)
 }
 
@@ -232,33 +228,6 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
         }
     }
     out
-}
-
-#[derive(Deserialize)]
-struct LoginQuery {
-    t: String,
-}
-
-async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginQuery>) -> Response {
-    match app.auth.login(&q.t) {
-        Some(s) => (
-            [(header::SET_COOKIE, format!("{}={s}; HttpOnly; SameSite=Strict; Path=/", auth::COOKIE))],
-            Redirect::to("/"),
-        )
-            .into_response(),
-        None => ui::login_failed(),
-    }
-}
-
-async fn login_code(State(app): State<Arc<App>>, Json(_): Json<Value>) -> R {
-    let code = app.auth.new_code()?;
-    let addr = app.addr.get().copied().ok_or_else(|| anyhow::anyhow!("not listening"))?;
-    let host = if addr.ip().is_unspecified() || addr.ip().is_loopback() {
-        format!("127.0.0.1:{}", addr.port())
-    } else {
-        addr.to_string()
-    };
-    Ok(Json(json!({ "url": format!("http://{host}/login?t={code}") })))
 }
 
 async fn shutdown(State(app): State<Arc<App>>, Json(_): Json<Value>) -> R {
@@ -526,7 +495,7 @@ async fn blob_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Resu
         node.blobs.get(&h)?.ok_or_else(|| anyhow::anyhow!("blob not held"))
     })
     .await?;
-    Ok(match ui::image_type(&bytes) {
+    Ok(match headers::image_type(&bytes) {
         Some(mime) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
         None => {
             ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment")], bytes)
@@ -552,7 +521,7 @@ async fn image_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Res
     })
     .await?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not held".into()))?;
-    let mime = ui::image_type(&bytes)
+    let mime = headers::image_type(&bytes)
         .ok_or_else(|| ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "not a JPEG or PNG".into()))?;
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes)
         .into_response())

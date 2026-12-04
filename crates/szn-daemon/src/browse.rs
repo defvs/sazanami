@@ -1,4 +1,4 @@
-//! What the web UI lists (SPEC §10, Local API): releases one per version with the record `get` would rebuild from,
+//! What the app lists (SPEC §10, Local API): releases one per version with the record `get` would rebuild from,
 //! thumbnails of search hits, and which release files the node holds.
 
 use std::collections::HashMap;

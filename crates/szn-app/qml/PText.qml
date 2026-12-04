@@ -11,6 +11,6 @@ Text {
     font.pixelSize: Theme.px
     linkColor: color
     elide: Text.ElideNone
-    // Right-to-left text lays out by its own direction, as `<bdi>` does on the web page.
+    // Right-to-left text lays out by its own direction.
     horizontalAlignment: Text.AlignLeft
 }

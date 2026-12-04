@@ -15,7 +15,7 @@ trap 'rm -rf "$work"' EXIT
 dir="$work/AppDir"
 install -Dm755 "$app" "$dir/usr/bin/sazanami"
 install -Dm644 packaging/linux/sazanami.desktop "$dir/usr/share/applications/sazanami.desktop"
-install -Dm644 crates/szn-daemon/ui/icon.png "$dir/usr/share/icons/hicolor/64x64/apps/sazanami.png"
+install -Dm644 crates/szn-app/res/icon.png "$dir/usr/share/icons/hicolor/64x64/apps/sazanami.png"
 install -Dm644 README.md "$dir/usr/share/doc/sazanami/README.md"
 install -Dm644 LICENSE "$dir/usr/share/doc/sazanami/LICENSE"
 

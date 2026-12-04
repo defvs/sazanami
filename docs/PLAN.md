@@ -32,9 +32,9 @@ In:
 - Downloads: resume after restart (persistent piece state), disk-space check, list and cancel, written files
   checked against `pcm_id`.
 - Local search (SQLite FTS5 trigram, one normalisation for Japanese, Latin fields from folder names).
-- Security: strict CBOR, entry validity rules, path rules, local API token with cookie login and Host check, pure-Rust
+- Security: strict CBOR, entry validity rules, path rules, local API token and Host check, pure-Rust
   decoding of peer data with panic isolation and size caps, fuzzed parsers.
-- Daemon with a local HTTP API; CLI on top; web UI on top of the same API (last).
+- Daemon with a local HTTP API; CLI on top; the desktop app on top of the same API (last).
 
 v2: private groups (DESIGN, Privacy and private groups). No friend-to-friend mode.
 
@@ -100,7 +100,7 @@ crates/szn-model      keys, entries, CBOR, validity rules, record types, path ru
 crates/szn-store      SQLite: library index, entries, blobs, FTS search, groups, trust, ranking, quotas
 crates/szn-net        libp2p swarm, record store, bootstrap, DHT keys, peer protocols, download scheduler,
                       partial seeding, resume
-crates/szn-daemon     daemon, local HTTP API, later the web UI
+crates/szn-daemon     daemon, local HTTP API
 crates/szn-cli        the `szn` binary
 crates/szn-app        the `sazanami` binary: the desktop app (Qt 6 and QML through cxx-qt); README.md lists the
                       packages it needs and how to build and run it on Linux, Windows and macOS
@@ -110,7 +110,7 @@ crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); it
                       against third-party crates
 crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
-tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
+tools/uitest          seed.py, the seeded world the app's tests use
 tools/apptest         tests of the desktop app (the real app, offscreen)
 tools/smoke           one run of a built package's programs (CI: the AppImage, the Windows packages, the .dmg)
 packaging             the Linux AppImage and the Windows installer (Inno Setup); built by .github/workflows/build.yml
@@ -140,7 +140,6 @@ szn identity words <root key file> the 24 recovery words of a root key
 szn device add|revoke|list|entries (add and revoke need the root key file; add shows the device's fingerprint and
                                    asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
-szn ui                             print a one-time login link for the web page the daemon serves at /
 szn library add <dir> --share|--no-share | list | remove | scan | status   (add on a library folder sets its sharing)
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
            [--share|--no-share]    share its folder when it is not shared, or not (else asks y/n, or warns)
@@ -367,7 +366,7 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 ### Phase B: integration (one or two agents)
 
-`szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
+`szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
 `tools/e2e/e2e.py` runs acceptance checks 1–17 and 29 below (13–17 from Phase B2) with local daemons driven through
 `szn` (its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
@@ -422,12 +421,14 @@ review asks the share question, the download dialog offers the choices of `szn g
 identity for actions that sign (`--as`). `crates/szn-daemon/tests/ui.rs` tests the headers, the login and the
 picture and text routes; `tools/uitest/uitest.py` drives the page in a headless Chromium against local nodes seeded
 by `tools/uitest/seed.py` (made-up releases, some with markup and odd Unicode in every peer field), through every
-page and the main actions, and saves screenshots in both themes at desktop and phone widths.
+page and the main actions, and saves screenshots in both themes at desktop and phone widths. The page, its login
+links and session cookies were removed once the desktop app's new UI (Phase D2) replaced it: the API takes only the
+token.
 
 ### Phase D2: native app
 
 The owner asked for the UI as a native desktop app, not a web page: `sazanami` (`crates/szn-app`). It has every
-page and action of the Phase D web page, which stays as it is: library and search with thumbnails, the first-run
+page and action of the Phase D web page (since removed): library and search with thumbnails, the first-run
 view, release pages (versions, records, ranking reasons, cover and scans, the log viewer with check results,
 suggested corrections, "also on", notes), import review with the share question, downloads (with the choices of `szn
 get`, progress and cancel), follows and curators (with the feed quota warnings and "Double the limit"), identity
@@ -436,8 +437,7 @@ get`, progress and cancel), follows and curators (with the feed quota warnings a
 
 Toolkit: Qt 6 from Rust through cxx-qt (KDAB), with QML and Qt Quick Controls (Fusion style, the system's fonts,
 light and dark from the system with a switch); every crate pinned; the system's Qt linked dynamically. The app is a
-client of the local API only, through `szn-daemon`'s client (the folder's token, or a `szn ui` login link to a node
-on another machine); it starts the node's daemon when asked and stops only a daemon it started. Building `szn` alone
+client of the local API only, through `szn-daemon`'s client (the folder's token); it starts the node's daemon when asked and stops only a daemon it started. Building `szn` alone
 (`-p szn-cli -p szn-fixtures`) needs no Qt.
 
 Peer data is shown only as plain text: text goes only through the app's components that force `Text.PlainText`,
@@ -462,7 +462,7 @@ renderer) against the world `tools/uitest/seed.py` seeds, driving it through a t
 one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers the
 first-start setup from an empty data folder (every way to the identity, every step done and skipped, the words compared
 with `szn identity words`, no word or passphrase in any log or file), every page and the main actions (connecting,
-starting and stopping the daemon, a login link, follow, the quota warnings and their buttons, import review and sign
+starting and stopping the daemon, follow, the quota warnings and their buttons, import review and sign
 with the share question, start and cancel a download, act as a second identity), walks the live item tree for any text
 element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in light and dark
 at 800×600 and 1440×900, at device pixel ratio 1 and 2.

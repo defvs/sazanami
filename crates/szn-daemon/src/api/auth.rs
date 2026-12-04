@@ -1,11 +1,7 @@
-//! Local API access (SPEC §10, Local API): the token from the data dir in an `Authorization: Bearer` header, or a
-//! session cookie set by a one-time login link (`szn ui`); a Host header naming the API; a JSON content type on
-//! every request that changes state. No CORS headers are ever sent.
+//! Local API access (SPEC §10, Local API): the token from the data dir in an `Authorization: Bearer` header; a Host
+//! header naming the API; a JSON content type on every request that changes state. No CORS headers are ever sent.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -14,18 +10,11 @@ use axum::response::{IntoResponse, Response};
 
 use super::App;
 
-/// Session cookie name.
-pub const COOKIE: &str = "szn_session";
-/// How long a login code stays usable.
-pub const CODE_LIFETIME: Duration = Duration::from_secs(300);
-
-/// Tokens, login codes and sessions.
+/// The token, and the names the API answers to.
 pub struct Auth {
     token: String,
     port: AtomicU16,
     names: Vec<String>,
-    codes: Mutex<HashMap<String, Instant>>,
-    sessions: Mutex<HashSet<String>>,
 }
 
 /// Compares in time independent of where the first difference is.
@@ -36,7 +25,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 impl Auth {
     /// Access with `token`; `names` are extra Host names.
     pub fn new(token: String, names: Vec<String>) -> Self {
-        Self { token, port: AtomicU16::new(0), names, codes: Default::default(), sessions: Default::default() }
+        Self { token, port: AtomicU16::new(0), names }
     }
 
     /// Sets the port the API listens on (for the Host check).
@@ -55,42 +44,13 @@ impl Auth {
             })
     }
 
-    /// Whether the request carries the token or a live session cookie.
+    /// Whether the request carries the token.
     pub fn authorised(&self, headers: &HeaderMap) -> bool {
-        if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-            && let Some(t) = v.strip_prefix("Bearer ")
-            && same(t.trim().as_bytes(), self.token.as_bytes())
-        {
-            return true;
-        }
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .filter_map(|c| c.trim().strip_prefix(&format!("{COOKIE}=")).map(str::to_owned))
-            .any(|s| sessions.iter().any(|x| same(x.as_bytes(), s.as_bytes())))
-    }
-
-    /// A new single-use login code.
-    pub fn new_code(&self) -> anyhow::Result<String> {
-        let code = crate::state::random_hex(16)?;
-        let mut codes = self.codes.lock().unwrap_or_else(|e| e.into_inner());
-        codes.retain(|_, t| t.elapsed() < CODE_LIFETIME);
-        codes.insert(code.clone(), Instant::now());
-        Ok(code)
-    }
-
-    /// Uses up a login code; returns a new session ID when it was valid.
-    pub fn login(&self, code: &str) -> Option<String> {
-        let t = self.codes.lock().unwrap_or_else(|e| e.into_inner()).remove(code)?;
-        if t.elapsed() >= CODE_LIFETIME {
-            return None;
-        }
-        let s = crate::state::random_hex(32).ok()?;
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(s.clone());
-        Some(s)
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|t| same(t.trim().as_bytes(), self.token.as_bytes()))
     }
 }
 
@@ -104,17 +64,8 @@ pub async fn check(State(app): State<std::sync::Arc<App>>, req: Request, next: N
     if !app.auth.host_ok(host) {
         return refuse(StatusCode::MISDIRECTED_REQUEST, "the Host header does not name this node's API");
     }
-    let path = req.uri().path();
-    let read = matches!(*req.method(), Method::GET | Method::HEAD);
-    // The login link, and the page's script, style sheet and icon (the same for everyone).
-    if path == "/login" || (read && path.starts_with("/ui/")) {
-        return next.run(req).await;
-    }
     if !app.auth.authorised(req.headers()) {
-        if path == "/" && read {
-            return super::ui::login_needed();
-        }
-        return refuse(StatusCode::UNAUTHORIZED, "a token or session is needed");
+        return refuse(StatusCode::UNAUTHORIZED, "the API token is needed");
     }
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         let json =
@@ -133,7 +84,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hosts_tokens_codes() {
+    fn hosts_and_tokens() {
         let a = Auth::new("t0k".into(), vec!["nas.lan".into()]);
         a.set_port(7740);
         assert!(a.host_ok("127.0.0.1:7740"));
@@ -150,13 +101,10 @@ mod tests {
         assert!(a.authorised(&h));
         h.insert(header::AUTHORIZATION, "Bearer t0x".parse().unwrap());
         assert!(!a.authorised(&h));
-        let code = a.new_code().unwrap();
-        let s = a.login(&code).unwrap();
-        assert!(a.login(&code).is_none(), "single use");
-        let mut c = HeaderMap::new();
-        c.insert(header::COOKIE, format!("x=1; {COOKIE}={s}").parse().unwrap());
-        assert!(a.authorised(&c));
-        c.insert(header::COOKIE, format!("{COOKIE}=nope").parse().unwrap());
-        assert!(!a.authorised(&c));
+        h.insert(header::AUTHORIZATION, "t0k".parse().unwrap());
+        assert!(!a.authorised(&h), "Bearer only");
+        h.remove(header::AUTHORIZATION);
+        h.insert(header::COOKIE, "szn_session=t0k".parse().unwrap());
+        assert!(!a.authorised(&h), "no cookies");
     }
 }

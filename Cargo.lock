@@ -5354,6 +5354,7 @@ dependencies = [
  "crc32fast",
  "encoding_rs",
  "flacenc",
+ "flate2",
  "image",
  "lofty",
  "md-5 0.11.0",

@@ -351,8 +351,9 @@ async fn preview_scenario(net: Net) {
     let order: Vec<_> = spec.tracks.iter().map(|t| t.shape.pcm_id).collect();
     let id = d.node.download(spec).await.unwrap();
     assert_eq!(finish(&d, id, Duration::from_secs(120)).await, DownloadState::Complete);
-    let served = s.lib.served.lock().unwrap().clone();
-    // With at most 4 requests in flight, a piece is asked before every piece 4 places after it in order.
+    let arrived = s.lib.asked.lock().unwrap().clone();
+    // With at most 4 requests in flight, a piece is asked before every piece 4 places after it in order. Requests on
+    // separate streams may overtake each other on the way, so the seeder may see one up to 2 places later still.
     let place: HashMap<(szn_model::PcmId, u32), usize> = order
         .iter()
         .flat_map(|p| {
@@ -362,9 +363,9 @@ async fn preview_scenario(net: Net) {
         .enumerate()
         .map(|(i, x)| (x, i))
         .collect();
-    let asked: Vec<usize> = served.iter().map(|x| place[x]).collect();
+    let asked: Vec<usize> = arrived.iter().map(|x| place[x]).collect();
     for (i, a) in asked.iter().enumerate() {
-        assert!(asked[i..].iter().all(|b| *b + 4 > *a), "in order: {asked:?}");
+        assert!(asked[i..].iter().all(|b| *b + 6 > *a), "in order: {asked:?}");
     }
     assert!(d.node.download_store().versions_with_pieces().unwrap().is_empty(), "previews are not announced");
     assert!(d.node.downloads().await.unwrap()[0].preview);

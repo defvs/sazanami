@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use szn_audio::rebuild::Corrections;
-use szn_model::{Entry, EntryBody, EntryId, NoteKind, NoteTarget, PublicKey, Release, VersionId, version_id};
+use szn_model::{Entry, EntryBody, EntryId, NoteKind, NoteTarget, PcmId, PublicKey, Release, VersionId, version_id};
 use szn_store::{EdgeReason, RankReason, Resolved, Status, TrustSets};
 
 use crate::state::Node;
@@ -56,6 +56,19 @@ pub fn author(node: &Node, k: &PublicKey, t: &TrustSets) -> Value {
 /// priority order, its latest note. Album fields from notes on the record or its version; track fields from notes
 /// on the track.
 pub fn corrections(node: &Node, id: &EntryId, r: &Release, t: &TrustSets) -> Result<(Corrections, Vec<EntryId>)> {
+    corrections_by(node, id, r, t).map(|(c, used, _)| (c, used))
+}
+
+/// Who set each correction: album fields by name (no track), track fields by track and name.
+pub type CorrectionAuthors = HashMap<(Option<PcmId>, String), PublicKey>;
+
+/// [`corrections`], with who set each one.
+pub fn corrections_by(
+    node: &Node,
+    id: &EntryId,
+    r: &Release,
+    t: &TrustSets,
+) -> Result<(Corrections, Vec<EntryId>, CorrectionAuthors)> {
     let version = version_id(r);
     let tracks: Vec<_> = r.discs.iter().flat_map(|d| &d.tracks).map(|t| t.pcm_id).collect();
     let mut targets = vec![NoteTarget::Entry(*id), NoteTarget::Version(version)];
@@ -68,12 +81,13 @@ pub fn corrections(node: &Node, id: &EntryId, r: &Release, t: &TrustSets) -> Res
         }
         let Some(e) = node.store.entry(&n.id)? else { continue };
         let EntryBody::Note(note) = e.body else { continue };
-        notes.push((prio, std::cmp::Reverse((e.ts, n.id)), note));
+        notes.push((prio, std::cmp::Reverse((e.ts, n.id)), note, e.author));
     }
     notes.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut c = Corrections::default();
     let mut used = Vec::new();
-    for (_, std::cmp::Reverse((_, nid)), note) in &notes {
+    let mut by = CorrectionAuthors::new();
+    for (_, std::cmp::Reverse((_, nid)), note, author) in &notes {
         let Some(fields) = &note.fields else { continue };
         let mut took = false;
         match note.target {
@@ -81,6 +95,7 @@ pub fn corrections(node: &Node, id: &EntryId, r: &Release, t: &TrustSets) -> Res
                 for (k, v) in fields.iter().filter(|(k, _)| ALBUM_FIELDS.contains(&k.as_str())) {
                     if !c.album.contains_key(k) {
                         c.album.insert(k.clone(), v.clone());
+                        by.insert((None, k.clone()), *author);
                         took = true;
                     }
                 }
@@ -90,6 +105,7 @@ pub fn corrections(node: &Node, id: &EntryId, r: &Release, t: &TrustSets) -> Res
                 for (k, v) in fields.iter().filter(|(k, _)| !ALBUM_FIELDS.contains(&k.as_str())) {
                     if !slot.contains_key(k) {
                         slot.insert(k.clone(), v.clone());
+                        by.insert((Some(p), k.clone()), *author);
                         took = true;
                     }
                 }
@@ -101,7 +117,7 @@ pub fn corrections(node: &Node, id: &EntryId, r: &Release, t: &TrustSets) -> Res
         }
     }
     c.tracks.retain(|_, m| !m.is_empty());
-    Ok((c, used))
+    Ok((c, used, by))
 }
 
 fn reason_text(node: &Node, r: &RankReason) -> Value {
@@ -276,42 +292,7 @@ pub fn page(node: &Node, record: &EntryId) -> Result<Value> {
             "edges": g.edges.iter().map(|e| json!({"a": e.a.to_hex(), "b": e.b.to_hex(), "reason": edge_reason(&e.reason)})).collect::<Vec<_>>(),
         })
     });
-    // Notes on the records, their versions, tracks and TOCs.
-    let mut targets = Vec::new();
-    for (id, r) in &releases {
-        targets.push(NoteTarget::Entry(*id));
-        targets.push(NoteTarget::Version(version_id(r)));
-        for d in &r.discs {
-            targets.extend(d.tracks.iter().map(|t| NoteTarget::Track(t.pcm_id)));
-            if let Some(cd) = &d.cd
-                && let Some(toc) = szn_model::toc_id(&cd.toc, cd.leadout)
-            {
-                targets.push(NoteTarget::Toc(toc));
-            }
-        }
-    }
-    let mut applied = HashSet::new();
-    for (id, r) in &releases {
-        applied.extend(corrections(node, id, r, &t)?.1);
-    }
-    let decisions = node.store.note_decisions(&releases.values().map(version_id).collect::<Vec<_>>())?;
-    let deciding: HashSet<EntryId> = decisions.values().map(|(_, n, _)| *n).collect();
-    let mut notes = Vec::new();
-    for n in node.store.notes_on(&targets)? {
-        let Some(e) = node.store.entry(&n.id)? else { continue };
-        let EntryBody::Note(note) = &e.body else { continue };
-        let mut v = views::body_json(&e.body);
-        v["id"] = json!(n.id.to_hex());
-        v["ts"] = json!(e.ts);
-        v["author"] = author(node, &e.author, &t);
-        v["applied"] = json!(match note.kind {
-            NoteKind::Metadata => applied.contains(&n.id),
-            NoteKind::Preferred | NoteKind::BadRip => deciding.contains(&n.id),
-            NoteKind::SameRelease => t.is_trusted(&e.author),
-            NoteKind::Comment => false,
-        });
-        notes.push(v);
-    }
+    let notes: Vec<Value> = notes_json(node, &releases, &t)?.into_iter().map(|n| n.0).collect();
     // "Also on": other records holding a track of the shown record.
     let mut also = Vec::new();
     if let Some(r) = releases.get(record) {
@@ -344,4 +325,44 @@ pub fn page(node: &Node, record: &EntryId) -> Result<Value> {
         "notes": notes,
         "also_on": also,
     }))
+}
+
+/// The notes on some records, their versions, tracks and TOCs, each with whether it is applied, and its author.
+pub fn notes_json(node: &Node, releases: &HashMap<EntryId, Release>, t: &TrustSets) -> Result<Vec<(Value, PublicKey)>> {
+    let mut targets = Vec::new();
+    for (id, r) in releases {
+        targets.push(NoteTarget::Entry(*id));
+        targets.push(NoteTarget::Version(version_id(r)));
+        for d in &r.discs {
+            targets.extend(d.tracks.iter().map(|t| NoteTarget::Track(t.pcm_id)));
+            if let Some(cd) = &d.cd
+                && let Some(toc) = szn_model::toc_id(&cd.toc, cd.leadout)
+            {
+                targets.push(NoteTarget::Toc(toc));
+            }
+        }
+    }
+    let mut applied = HashSet::new();
+    for (id, r) in releases {
+        applied.extend(corrections(node, id, r, t)?.1);
+    }
+    let decisions = node.store.note_decisions(&releases.values().map(version_id).collect::<Vec<_>>())?;
+    let deciding: HashSet<EntryId> = decisions.values().map(|(_, n, _)| *n).collect();
+    let mut notes = Vec::new();
+    for n in node.store.notes_on(&targets)? {
+        let Some(e) = node.store.entry(&n.id)? else { continue };
+        let EntryBody::Note(note) = &e.body else { continue };
+        let mut v = views::body_json(&e.body);
+        v["id"] = json!(n.id.to_hex());
+        v["ts"] = json!(e.ts);
+        v["author"] = author(node, &e.author, t);
+        v["applied"] = json!(match note.kind {
+            NoteKind::Metadata => applied.contains(&n.id),
+            NoteKind::Preferred | NoteKind::BadRip => deciding.contains(&n.id),
+            NoteKind::SameRelease => t.is_trusted(&e.author),
+            NoteKind::Comment => false,
+        });
+        notes.push((v, e.author));
+    }
+    Ok(notes)
 }

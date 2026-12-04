@@ -13,15 +13,17 @@ pub mod dstore;
 pub mod feed;
 pub mod keys;
 pub mod limits;
+pub mod meter;
 pub mod node;
 pub mod outboard;
 pub mod pieces;
 pub mod reach;
 pub mod records;
 pub mod serve;
+pub mod served;
 pub mod wire;
 
-pub use download::{DownloadError, DownloadStats, PeerStats};
+pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats};
 pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
 pub use keys::DhtKey;
 pub use node::{
@@ -30,3 +32,4 @@ pub use node::{
 };
 pub use reach::{PathKind, Reachability};
 pub use serve::{Request, Response, Stores};
+pub use served::{UPLOAD_GAP, Upload};

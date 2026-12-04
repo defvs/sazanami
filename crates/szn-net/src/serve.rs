@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use crate::dstore::DownloadStore;
 use crate::feed::{FeedSessions, fit};
 use crate::limits::{AUDIO_DATA_MAX, FIND_PAGE, HAVE_PEERS, PIECE, RESPONSE_MAX, SMALL_BLOB_MAX};
 use crate::pieces::piece_count;
+use crate::served::ServeLog;
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, FeedRequest, FeedResponse, HaveRequest,
     HaveResponse, RecsRequest, RecsResponse, Refusal, WireHolding, WirePeer,
@@ -238,10 +239,11 @@ impl Pex {
     }
 }
 
-/// Upload slots (peers served audio at once) and the upload rate (SPEC §9 settings).
+/// Upload slots (peers served audio at once) and the upload rate (SPEC §9 settings), changeable while the node runs.
 pub struct Uploads {
-    slots: usize,
-    rate: Option<u64>,
+    slots: AtomicUsize,
+    /// Bytes per second; 0: unlimited.
+    rate: AtomicU64,
     active: Mutex<HashMap<PeerId, (usize, Instant)>>,
     next_free: tokio::sync::Mutex<Instant>,
 }
@@ -253,7 +255,18 @@ const SLOT_LINGER: Duration = Duration::from_secs(3);
 impl Uploads {
     /// `slots` peers at once; `rate` bytes per second (`None`: unlimited).
     pub fn new(slots: usize, rate: Option<u64>) -> Self {
-        Self { slots, rate, active: Mutex::default(), next_free: tokio::sync::Mutex::new(Instant::now()) }
+        Self {
+            slots: AtomicUsize::new(slots),
+            rate: AtomicU64::new(rate.unwrap_or(0)),
+            active: Mutex::default(),
+            next_free: tokio::sync::Mutex::new(Instant::now()),
+        }
+    }
+
+    /// Changes the slots and the rate. Peers holding a slot keep it; fewer slots apply as they leave.
+    pub fn set(&self, slots: usize, rate: Option<u64>) {
+        self.slots.store(slots, Ordering::Relaxed);
+        self.rate.store(rate.unwrap_or(0), Ordering::Relaxed);
     }
 
     /// Takes a slot for `peer`; `false` if every slot is held by other peers.
@@ -265,7 +278,7 @@ impl Uploads {
             *n += 1;
             return true;
         }
-        if a.len() >= self.slots {
+        if a.len() >= self.slots.load(Ordering::Relaxed) {
             return false;
         }
         a.insert(peer, (1, now));
@@ -282,7 +295,7 @@ impl Uploads {
 
     /// Waits until `bytes` may be sent under the upload rate.
     pub async fn pace(&self, bytes: u64) {
-        let Some(rate) = self.rate else { return };
+        let rate = self.rate.load(Ordering::Relaxed);
         if bytes == 0 || rate == 0 {
             return;
         }
@@ -318,9 +331,10 @@ pub struct Server {
     pub(crate) sessions: FeedSessions,
     pub(crate) pex: Arc<Pex>,
     pub(crate) book: Arc<Mutex<AddressBook>>,
-    pub(crate) uploads: Uploads,
+    pub(crate) uploads: Arc<Uploads>,
     pub(crate) local: PeerId,
     pub(crate) stats: Arc<ServeStats>,
+    pub(crate) log: Arc<ServeLog>,
 }
 
 impl Server {
@@ -331,6 +345,13 @@ impl Server {
             self.stats.busy_slots.fetch_add(1, Ordering::Relaxed);
             return req.busy();
         }
+        let piece_of = match &req {
+            Request::Audio(AudioRequest::PieceAudio { pcm_id, .. }) => Some(pcm_id.0),
+            Request::Audio(AudioRequest::PieceBlob { hash, .. }) | Request::Blob(BlobRequest::Get { hash }) => {
+                Some(hash.0)
+            }
+            _ => None,
+        };
         let s = self.clone();
         let fallback = req.refused(Refusal::Internal);
         let resp = tokio::task::spawn_blocking(move || s.answer(peer, req)).await.unwrap_or(fallback);
@@ -338,6 +359,15 @@ impl Server {
             self.uploads.release(peer);
         }
         self.uploads.pace(resp.payload_len()).await;
+        if let Some(id) = piece_of
+            && matches!(
+                resp,
+                Response::Audio(AudioResponse::PieceAudio { .. } | AudioResponse::PieceBlob { .. })
+                    | Response::Blob(BlobResponse::Blob { .. })
+            )
+        {
+            self.log.sent(peer, id, resp.payload_len());
+        }
         resp
     }
 
@@ -453,10 +483,13 @@ impl Server {
             });
         }
         let mut held = Vec::new();
-        for h in blobs.unwrap_or_default() {
+        let blobs = blobs.unwrap_or_default();
+        let held_ids: Vec<[u8; 32]> = blobs.iter().map(|h| h.0).collect();
+        for h in blobs {
             let h = BlobHash(h.0);
             held.push(matches!(self.stores.blobs.size(&h), Ok(Some(_))) || self.dstore.has_blob(&h).unwrap_or(false));
         }
+        self.log.asked(peer, version.map(|v| VersionId(v.0)), pcm_ids.iter().map(|i| i.0).collect(), held_ids);
         let mut peers = Vec::new();
         if let Some(v) = version {
             let v = VersionId(v.0);
@@ -569,6 +602,9 @@ mod tests {
         u.release(b);
         assert!(!u.acquire(c), "b keeps its slot for a moment after its last request");
         assert!(u.acquire(b));
+        u.set(3, Some(1000));
+        assert!(u.acquire(c), "a third slot");
+        assert_eq!(u.rate.load(Ordering::Relaxed), 1000);
     }
 
     #[test]

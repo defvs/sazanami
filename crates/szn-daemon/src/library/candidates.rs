@@ -10,10 +10,10 @@ use super::walk;
 use super::{Candidate, CandidateKind, Library};
 
 /// Comment text that names a store, and the store's name.
-const STORES: &[(&str, &str)] = &[("bandcamp.com", "Bandcamp"), ("qobuz", "Qobuz"), ("ototoy", "OTOTOY")];
+pub(crate) const STORES: &[(&str, &str)] = &[("bandcamp.com", "Bandcamp"), ("qobuz", "Qobuz"), ("ototoy", "OTOTOY")];
 
 /// A disc folder of a multi-disc release: `Disc 1`, `CD2`, `disk_3`...
-fn is_disc_folder(name: &str) -> bool {
+pub(crate) fn is_disc_folder(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     ["disc", "disk", "cd"]
         .iter()
@@ -22,7 +22,7 @@ fn is_disc_folder(name: &str) -> bool {
 }
 
 /// The release folder of a plain file: its folder, or the folder above a disc folder.
-fn release_dir(rel: &Path) -> PathBuf {
+pub(crate) fn release_dir(rel: &Path) -> PathBuf {
     let dir = rel.parent().unwrap_or(Path::new(""));
     match dir.file_name() {
         Some(n) if is_disc_folder(&n.to_string_lossy()) => dir.parent().unwrap_or(Path::new("")).to_path_buf(),

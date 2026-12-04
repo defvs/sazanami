@@ -21,7 +21,7 @@ fn path_bytes(p: &Path) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn bytes_path(b: &[u8]) -> PathBuf {
+pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
     PathBuf::from(std::ffi::OsStr::from_bytes(b))
 }
@@ -32,7 +32,7 @@ fn path_bytes(p: &Path) -> Vec<u8> {
 }
 
 #[cfg(not(unix))]
-fn bytes_path(b: &[u8]) -> PathBuf {
+pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(b).into_owned())
 }
 
@@ -85,7 +85,7 @@ pub struct TrackLocation {
     pub frames: u64,
 }
 
-fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
+pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
     let opt32 = |v: Option<Vec<u8>>| v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     Ok((
         r.get(0)?,
@@ -103,9 +103,9 @@ fn file_from_row(r: &Row<'_>) -> rusqlite::Result<(i64, LibraryFile)> {
     ))
 }
 
-const FILE_COLUMNS: &str = "id, root, path, member, name, size, mtime, crc32, blake3, audio_hash";
+pub(crate) const FILE_COLUMNS: &str = "id, root, path, member, name, size, mtime, crc32, blake3, audio_hash";
 
-fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
+pub(crate) fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
     let pcm: Vec<u8> = r.get(2)?;
     Ok(TrackLocation {
         start: u(r.get(0)?),
@@ -116,7 +116,7 @@ fn track_from_row(r: &Row<'_>) -> rusqlite::Result<TrackLocation> {
     })
 }
 
-const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
+pub(crate) const TRACK_COLUMNS: &str = "start, stop, pcm_id, rate, bits, channels, frames";
 
 /// Track counts of a library folder.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

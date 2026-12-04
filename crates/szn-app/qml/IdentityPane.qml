@@ -144,10 +144,7 @@ ColumnLayout {
                 text: "Copy"
                 iconName: "copy"
                 enabled: ip.link !== ""
-                onClicked: {
-                    Backend.copy(ip.link);
-                    App.say("Copied the follow link of " + (ip.me ? ip.me.name || Fmt.groups(String(ip.me.fp).slice(0, 16)) : "") + ".");
-                }
+                onClicked: Backend.copy(ip.link)
             }
         }
     }

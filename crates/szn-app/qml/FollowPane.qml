@@ -17,6 +17,12 @@ ColumnLayout {
     property alias trusted: trusted
     property alias blocked: blocked
     readonly property var own: follows && follows.own ? follows.own : { key: "", trusts: [], blocks: [] }
+    // Each followed key's place in the order, from 1 (the node's `priority` counts the user's own identities too).
+    readonly property var places: {
+        const m = {};
+        if (follows) (follows.following || []).forEach((x, i) => { m[x.key] = i + 1; });
+        return m;
+    }
     spacing: 10
 
     function focusLink() { link.forceActiveFocus(); }
@@ -146,7 +152,7 @@ ColumnLayout {
                 ]
                 cell: function (u, key) {
                     if (!u) return "";
-                    if (key === "priority") return u.priority;
+                    if (key === "priority") return fp.places[u.key] || "";
                     if (key === "who") return u;
                     if (key === "name") return { text: fp.nameOf(u), target: u.key };
                     if (key === "records") return u.records;

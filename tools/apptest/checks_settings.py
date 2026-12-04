@@ -81,15 +81,22 @@ def check_settings_folders(t):
 
     # Sharing, from the check box of the folder that is not shared.
     inbox = next(f for f in lib if not f["shared"] and f["path"] != conf["download_dir"])
-    flip = f"""const b = d.findAll('folder-shared').find((x) => x.parent.row && x.parent.row.path === {js_str(inbox['path'])});
-        if (!b) return false; d.click(b); return true;"""
-    need(app.js(flip), "no check box for the folder not shared")
+    at = f"return d.findAll('folder-shared').findIndex((x) => x.parent.row && x.parent.row.path === {js_str(inbox['path'])});"
+
+    def flip():
+        i = app.js(at)
+        if i is None or i < 0:
+            return False
+        app.click("folder-shared", index=i)
+        return True
+
+    need(flip(), "no check box for the folder not shared")
     end = time.time() + 15
     while time.time() < end and not next(f for f in t.api("/api/library")["folders"] if f["path"] == inbox["path"])["shared"]:
         time.sleep(0.2)
     need(next(f for f in t.api("/api/library")["folders"] if f["path"] == inbox["path"])["shared"], "sharing did not change")
     app.idle()
-    need(app.js(flip), "no check box for the folder")
+    need(flip(), "no check box for the folder")
     end = time.time() + 15
     while time.time() < end and next(f for f in t.api("/api/library")["folders"] if f["path"] == inbox["path"])["shared"]:
         time.sleep(0.2)
@@ -144,7 +151,7 @@ def check_settings_follow(t):
             continue
         app.fill("follow-link", nodes[who]["link"])
         app.click("follow-follow")
-        app.wait(f"{who} followed", f"return d.find('follow-link').text === '' && d.find('follow-error').text === '';", 20)
+        app.wait(f"{who} followed", "return d.find('follow-link').text === '' && !d.find('follow-error');", 20)
     f = follows(t)
     keys = [x["key"] for x in f["following"]]
     need(nodes["alice"]["key"] in keys and nodes["carol"]["key"] in keys, f"not followed: {keys}")
@@ -208,7 +215,6 @@ def check_settings_identity(t):
     app.wait("the link", f"return d.find('identity-link').text === {js_str(link)};", 15)
     app.click("identity-copy")
     need(app.js("return Backend.clipboard();") == link, "Copy did not put the link on the clipboard")
-    need(app.js("return App.message;").startswith("Copied the follow link of"), "no message after Copy")
     # A second device of bob's main identity, to revoke.
     bob_dir = Path(t.bob["data_dir"])
     other = t.data / "old-laptop"
@@ -279,9 +285,11 @@ def check_settings_node(t):
     section(app, "node")
     conf = t.api("/api/settings")
     s = conf["settings"]
-    keys = [k for k in s if k not in ("p2p_listen",)] + ["p2p_listen"]
+    # Shown elsewhere: the name template (its own field) and the folders' scanning (Library folders).
+    keys = [k for k in s if k not in ("download_name", "watch", "rescan_minutes")]
     missing = app.js(f"return {json.dumps(keys)}.filter((k) => !d.find('set-' + k));")
     need(not missing or missing == ["p2p_port"] and s["p2p_port"] is None, f"settings not shown: {missing}")
+    need(app.js("return d.find('template-field').text;") == (s["download_name"] or ""), "the name template")
     t.shoot("settings-node")
     t.shoot("settings-node-end", prepare=lambda a: a.js("d.find('settings-scroll').contentItem.contentY = 100000; return true;"))
     # A number: upload slots.

@@ -35,6 +35,8 @@ pub mod qobject {
         #[qproperty(QString, sort_key, cxx_name = "sortKey")]
         #[qproperty(bool, sort_desc, cxx_name = "sortDesc")]
         #[qproperty(i32, count)]
+        // Always false: the rows are given, not fetched (tables ask every model).
+        #[qproperty(bool, loading)]
         type RowsModel = super::RowsModelRust;
 
         /// Makes the rows these (JSON text of an array of objects), changing what differs only.
@@ -268,6 +270,7 @@ pub struct RowsModelRust {
     sort_key: QString,
     sort_desc: bool,
     count: i32,
+    loading: bool,
     /// The rows as given (before sorting).
     given: Vec<Value>,
     rows: Vec<Row>,
@@ -280,6 +283,7 @@ impl Default for RowsModelRust {
             sort_key: QString::default(),
             sort_desc: false,
             count: 0,
+            loading: false,
             given: Vec::new(),
             rows: Vec::new(),
         }

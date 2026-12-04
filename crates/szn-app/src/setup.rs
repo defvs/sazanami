@@ -94,11 +94,19 @@ pub struct Made {
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
 pub fn default_root_file() -> PathBuf {
+    root_file_names().find(|p| !p.exists()).unwrap_or_else(|| root_file_names().next().unwrap_or_default())
+}
+
+/// The first of the default root key file names that is a file.
+pub fn found_root_file() -> Option<PathBuf> {
+    root_file_names().find(|p| p.is_file())
+}
+
+/// `~/sazanami-root.key`, `~/sazanami-root-2.key`, … up to 999.
+fn root_file_names() -> impl Iterator<Item = PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     (1..1000)
-        .map(|n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| home.join("sazanami-root.key"))
+        .map(move |n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
 }
 
 /// Whether a root key file has a passphrase (only its first bytes are read).

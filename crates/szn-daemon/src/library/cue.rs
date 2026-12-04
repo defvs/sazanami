@@ -4,9 +4,12 @@ use std::io::Read;
 
 use szn_audio::Analyzer;
 use szn_audio::decode::Kind;
-use szn_model::{AudioAnalyzer, FileRef, Result, TrackSlice};
+use szn_model::{AudioAnalyzer, FileRef, OrigFile, Result, TrackSlice};
 use szn_rip::cue::{self, CueSheet};
 use szn_store::TrackLocation;
+
+/// The bytes of a cue sheet read.
+const CUE_MAX: u64 = 16 << 20;
 
 /// One track of a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,20 +81,22 @@ fn image(sheet: &CueSheet, from: &str, notes: &mut Vec<String>) -> Vec<Slice> {
 /// The tracks of audio file `file` (named `name`, of format `kind`) in `folder`: the slices of the first image cue
 /// sheet of the folder whose audio file is this one (as `szn_rip::cue::match_file` finds it among the folder's audio
 /// files), else of an image cue sheet embedded in the file (FLAC CUESHEET block, else a `CUESHEET` tag), else the
-/// whole file. Notes say why a cue sheet was not used.
+/// whole file. Notes say why a cue sheet was not used. A cue sheet a download wrote besides the release's tracks
+/// (`extra` says so by its BLAKE3 and size) is not used.
 pub(crate) fn slices_for(
     analyzer: &Analyzer,
     file: &FileRef,
     kind: Kind,
     name: &str,
     folder: &Folder,
+    extra: &dyn Fn(&[u8; 32], u64) -> Result<bool>,
 ) -> Result<(Vec<Slice>, Vec<String>)> {
     let mut notes = Vec::new();
     let names: Vec<&str> = folder.audio.iter().map(String::as_str).collect();
     for (cue_name, cue_file) in &folder.cues {
         let bytes = match szn_audio::source::read_with(cue_file, |r| {
             let mut b = Vec::new();
-            r.take(16 << 20).read_to_end(&mut b)?;
+            r.take(CUE_MAX).read_to_end(&mut b)?;
             Ok(b)
         }) {
             Ok(b) => b,
@@ -100,6 +105,20 @@ pub(crate) fn slices_for(
                 continue;
             }
         };
+        let whole = if (bytes.len() as u64) < CUE_MAX {
+            OrigFile { size: bytes.len() as u64, blake3: *blake3::hash(&bytes).as_bytes() }
+        } else {
+            match szn_audio::source::hash_file(cue_file) {
+                Ok(h) => h,
+                Err(e) => {
+                    notes.push(format!("cannot read {cue_name}: {e}"));
+                    continue;
+                }
+            }
+        };
+        if extra(&whole.blake3, whole.size)? {
+            continue;
+        }
         let sheet = CueSheet::parse(&bytes);
         if !sheet.is_image() {
             continue;

@@ -11,7 +11,7 @@ use szn_model::Result;
 use crate::Db;
 
 /// Schema version in `PRAGMA user_version`.
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -168,9 +168,12 @@ CREATE INDEX track_locations_pcm ON track_locations (pcm_id);
 const BASE_VERSION: i64 = 2;
 
 /// The changes from each version to the next, from [`BASE_VERSION`] on.
-const MIGRATIONS: [&str; 1] = [
+const MIGRATIONS: [&str; 2] = [
     // 3: the per-author limits the user sets (SPEC §6), in bytes of small blobs.
     "CREATE TABLE author_limits (key BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;",
+    // 4: the files downloads wrote besides the releases' tracks (SPEC §10): the library scan never decodes them.
+    "CREATE TABLE download_extras (blake3 BLOB PRIMARY KEY, size INTEGER NOT NULL, added INTEGER NOT NULL) WITHOUT ROWID;
+     CREATE INDEX download_extras_size ON download_extras (size);",
 ];
 
 /// Sets the connection up, creates the schema in a new database and brings an older one up to date.

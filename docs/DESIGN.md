@@ -398,7 +398,9 @@ Default order, with the reasons shown to the user:
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
-  would decode wrongly without saying so.
+  would decode wrongly without saying so. The files a download writes besides the release's tracks (logs, scans,
+  other files, whatever their names) are listed by hash, and the library scan only hashes them: they never reach a
+  decoder and never become tracks.
 - Message sizes, request counts per peer and decoded sizes are capped. A peer gets one whole decode at a time (a
   track that cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read
   by ranges is inflated once into a cache. Parsers of peer and file data are fuzzed.

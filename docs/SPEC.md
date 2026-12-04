@@ -744,6 +744,15 @@ once.
   `--skip <glob>` (repeatable) leaves out the extras whose release path matches: a glob without `/` (`*.m3u`,
   `Cover.jpg`, `Scans`) is matched against each name in the path, one with `/` (`Scans/*`) against the path and each
   of its folders; `*` and `?` stay within a name, `**` crosses folders, case is ignored.
+- The node keeps a list of the extras downloads write (their BLAKE3 and size, in the store; recorded before they are
+  written, by every download: any layout, `--to`, `--replace`, `--zip`, some tracks only, and files added when
+  missing ones arrive). The library scan indexes a file with those bytes as a non-audio file, hashed only, whatever
+  its name and wherever it is in the library (moved, renamed, or a ZIP member): it is never read as audio (no
+  format detection, tag reading, cue matching or decoding, so no external decoder), never sliced, and never becomes
+  a track, and a cue sheet among the extras is not used to slice other files. A file changed afterwards (other
+  bytes) is the user's own and is read as usual. Bytes the library already holds as an audio file with tracks are
+  not added to the list, so that a record cannot hide the user's own files. The download's tracks are FLAC the node
+  wrote and checked, and are read as usual.
 - `--embed-cover` (default: the `download_embed_cover` setting; `--no-embed-cover`) embeds the release's cover (the
   first file of role `cover`) as a front-cover PICTURE (type 3, MIME type from its bytes, width and height read from
   the image, first among the pictures) in each audio file that has no front cover of its own; those that have one

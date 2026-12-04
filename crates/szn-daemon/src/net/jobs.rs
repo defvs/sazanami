@@ -611,6 +611,14 @@ impl TrackAudio for ChainAudio<'_> {
     }
 }
 
+/// Records the files a rebuild writes besides the release's tracks (extras), before they are written, so that the
+/// library scan never reads them as audio (SPEC §10).
+pub fn record_extras(node: &Node, release: &Release, tags: Option<&TagsSnapshot>, opts: &Options) -> Result<()> {
+    let planned = szn_audio::rebuild::plan_files(release, tags, opts)?;
+    let extras: Vec<([u8; 32], u64)> = planned.files.iter().filter_map(|f| f.blob).map(|(h, s)| (h.0, s)).collect();
+    Ok(node.store.add_download_extras(&extras)?)
+}
+
 /// Rebuilds a job's release into its folder.
 pub fn rebuild(
     node: &Node,
@@ -623,6 +631,7 @@ pub fn rebuild(
     let blobs = RebuildBlobs { store: &*node.store, downloads };
     let tags = load_tags(&blobs, &release)?;
     let opts = options(node, job, &record, &release)?;
+    record_extras(node, &release, tags.as_ref(), &opts)?;
     let decoder = szn_audio::pieces::FlacPieceDecoder;
     let from_library = PieceAudioSource { pieces: library, decoder: &decoder, outboards: None };
     let obs = StoreOutboards(downloads);

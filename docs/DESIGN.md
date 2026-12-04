@@ -331,8 +331,10 @@ Default order, with the reasons shown to the user:
 - One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
   download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
   narrow it to one kind, a filter pane (by mark, type, format and years) and pages for a release, an artist and a
-  user, with back and forward. Reviews, downloads, imports and text files open in their own windows. A folder or ZIP
-  dropped on the window is imported and its review opens.
+  user, with back and forward. The status the app polls names a version of the library (`catalog`): when it changes
+  (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
+  text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
+  and its review opens.
 - The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made,
   one request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then
   it reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most

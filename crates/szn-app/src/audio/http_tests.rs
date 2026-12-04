@@ -140,8 +140,14 @@ fn the_node_answers_as_the_contract_says() {
     assert!(st.held && st.complete() && st.size == file.len() as u64);
     assert_eq!(src.state(&id('b')).unwrap().state, "waiting");
     assert_eq!(src.range(&id('c'), 0, 50), Err(Fail::Refused(404, "no such track".into())));
+    // A client with another token cannot tell the node's refusal from any other program's answer (the answer's proof
+    // is made with the token): the node is as good as not there, and the app connects again, reading the token anew.
     let wrong = node_source(addr, "nope");
-    assert!(matches!(wrong.range(&id('a'), 0, 50), Err(Fail::Refused(401, _))));
+    assert!(
+        matches!(wrong.range(&id('a'), 0, 50), Err(Fail::Unreachable(m)) if m.contains("not this node's daemon")),
+        "{:?}",
+        wrong.range(&id('a'), 0, 50)
+    );
     // Nothing listens there.
     let gone = node_source("127.0.0.1:9".parse().unwrap(), TOKEN);
     assert!(matches!(gone.range(&id('a'), 0, 50), Err(Fail::Unreachable(_))));

@@ -1,6 +1,9 @@
 #include "helpers.h"
 
+#include <QtCore/QDir>
+#include <QtCore/QFile>
 #include <QtCore/QFileInfo>
+#include <QtCore/QSettings>
 #include <QtCore/QUrl>
 #include <QtGui/QDesktopServices>
 #include <QtGui/QClipboard>
@@ -12,8 +15,15 @@
 
 namespace szn {
 
-void setup()
+void setup(const QString& settingsDir)
 {
+    if (!settingsDir.isEmpty()) {
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, settingsDir);
+        // The compiled QML cache too, which otherwise goes to the user's cache folder.
+        if (!qEnvironmentVariableIsSet("QML_DISK_CACHE_PATH"))
+            qputenv("QML_DISK_CACHE_PATH", QFile::encodeName(settingsDir + QStringLiteral("/qmlcache")));
+    }
     QCoreApplication::setOrganizationName(QStringLiteral("sazanami"));
     QCoreApplication::setApplicationName(QStringLiteral("sazanami"));
     QGuiApplication::setApplicationDisplayName(QStringLiteral("Sazanami"));
@@ -41,8 +51,9 @@ void quitOnLastWindow(bool on)
 
 QString localPath(const QString& url)
 {
+    // With the system's separators (`\` on Windows).
     const QUrl u(url);
-    return u.isLocalFile() ? u.toLocalFile() : QString();
+    return u.isLocalFile() ? QDir::toNativeSeparators(u.toLocalFile()) : QString();
 }
 
 QString fileUrl(const QString& path)

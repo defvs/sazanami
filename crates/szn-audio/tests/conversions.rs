@@ -221,11 +221,12 @@ fn convert(a: &Analyzer, zip: &Path, raw: &[u8]) {
     c.keeps("alac.m4a", Some(EmbeddedChecksum::Absent));
     ffmpeg(&["-i", s(&c.path("src.wav")), "-c:a", "tta", s(&c.path("ff.tta"))]);
     c.keeps("ff.tta", Some(EmbeddedChecksum::Absent));
-    run(Command::new("wavpack").args(["-q", "-m", "-o", s(&c.path("md5.wv")), s(&c.path("src.wav"))]));
+    // Input before `-o`: WavPack on Windows ignores `-o` and takes the first name as the input.
+    run(Command::new("wavpack").args(["-q", "-m", s(&c.path("src.wav")), "-o", s(&c.path("md5.wv"))]));
     c.keeps("md5.wv", Some(EmbeddedChecksum::Match));
-    run(Command::new("wavpack").args(["-q", "-hh", "-x3", "-o", s(&c.path("hh.wv")), s(&c.path("src.wav"))]));
+    run(Command::new("wavpack").args(["-q", "-hh", "-x3", s(&c.path("src.wav")), "-o", s(&c.path("hh.wv"))]));
     c.keeps("hh.wv", Some(EmbeddedChecksum::Absent));
-    run(Command::new("wvunpack").args(["-q", "-o", s(&c.path("back.wav")), s(&c.path("md5.wv"))]));
+    run(Command::new("wvunpack").args(["-q", s(&c.path("md5.wv")), "-o", s(&c.path("back.wav"))]));
     c.keeps("back.wav", None);
     run(Command::new("flac").args(["-s", "-o", s(&c.path("back.flac")), s(&c.path("back.wav"))]));
     c.keeps("back.flac", Some(EmbeddedChecksum::Match));
@@ -243,9 +244,9 @@ fn convert(a: &Analyzer, zip: &Path, raw: &[u8]) {
     c.refuses("w20.wav", "20-bit");
     run(Command::new("flac").args(["-s", "-o", s(&c.path("b20.flac")), s(&c.path("w20.wav"))]));
     c.refuses("b20.flac", "20-bit");
-    run(Command::new("wavpack").args(["-q", "-b384", "-o", s(&c.path("hybrid.wv")), s(&c.path("src.wav"))]));
+    run(Command::new("wavpack").args(["-q", "-b384", s(&c.path("src.wav")), "-o", s(&c.path("hybrid.wv"))]));
     c.refuses("hybrid.wv", "hybrid");
-    run(Command::new("wavpack").args(["-q", "-b384", "-c", "-o", s(&c.path("hybridc.wv")), s(&c.path("src.wav"))]));
+    run(Command::new("wavpack").args(["-q", "-b384", "-c", s(&c.path("src.wav")), "-o", s(&c.path("hybridc.wv"))]));
     c.refuses("hybridc.wv", "hybrid");
     ffmpeg(&["-i", s(&src), "-c:a", "pcm_f32le", s(&c.path("float.wav"))]);
     c.refuses("float.wav", "float");
@@ -264,7 +265,7 @@ fn convert(a: &Analyzer, zip: &Path, raw: &[u8]) {
     c.refuses("3ch.wav", "3 channels");
     ffmpeg(&["-i", s(&src), "-af", pan, "-c:a", "flac", s(&c.path("3ch.flac"))]);
     c.refuses("3ch.flac", "3 channels");
-    run(Command::new("wavpack").args(["-q", "-o", s(&c.path("3ch.wv")), s(&c.path("3ch.wav"))]));
+    run(Command::new("wavpack").args(["-q", s(&c.path("3ch.wav")), "-o", s(&c.path("3ch.wv"))]));
     c.refuses("3ch.wv", "3 channels");
     ffmpeg(&["-i", s(&src), "-c:a", "pcm_s32le", s(&c.path("s32.wav"))]);
     c.refuses("s32.wav", "32-bit");

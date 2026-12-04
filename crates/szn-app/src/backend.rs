@@ -14,7 +14,7 @@ pub mod qobject {
         #[cxx_name = "grabWindow"]
         fn grab_window(path: &QString, name: &QString) -> bool;
         #[namespace = "szn"]
-        fn setup();
+        fn setup(settings_dir: &QString);
         #[namespace = "szn"]
         #[cxx_name = "quitOnLastWindow"]
         fn quit_on_last_window(on: bool);
@@ -128,6 +128,17 @@ pub mod qobject {
         #[qinvokable]
         fn clipboard(self: &Backend) -> QString;
 
+        /// The file URL of the folder holding a local path, for a file dialog ("" when it has none).
+        #[qinvokable]
+        #[cxx_name = "folderUrl"]
+        fn folder_url(self: &Backend, path: &QString) -> QString;
+
+        /// macOS: links the app's `szn` onto the `PATH` (`/usr/local/bin`), asking for an administrator's password.
+        /// The answer comes as `toolInstalled`.
+        #[qinvokable]
+        #[cxx_name = "installCommandLineTool"]
+        fn install_command_line_tool(self: Pin<&mut Backend>);
+
         /// Answers a control command (test mode).
         #[qinvokable]
         #[cxx_name = "controlReply"]
@@ -150,6 +161,11 @@ pub mod qobject {
         /// The answer to `revokeDevice`: the error, "" when the device is revoked.
         #[qsignal]
         fn revoked(self: Pin<&mut Backend>, error: QString);
+
+        /// The answer to `installCommandLineTool`: an error or what was done (both empty: the user cancelled).
+        #[qsignal]
+        #[cxx_name = "toolInstalled"]
+        fn tool_installed(self: Pin<&mut Backend>, error: QString, message: QString);
 
         /// A control command (test mode): JSON text.
         #[qsignal]
@@ -296,6 +312,14 @@ impl qobject::Backend {
         qobject::file_url(path)
     }
 
+    fn folder_url(&self, path: &QString) -> QString {
+        let p = path.to_string();
+        match std::path::Path::new(&p).parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(d) => qobject::file_url(&QString::from(&d.display().to_string())),
+            None => QString::default(),
+        }
+    }
+
     fn show_folder(&self, path: &QString) -> bool {
         qobject::open_folder(path)
     }
@@ -306,6 +330,17 @@ impl qobject::Backend {
 
     fn clipboard(&self) -> QString {
         qobject::clipboard_text()
+    }
+
+    fn install_command_line_tool(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let (error, message) = match crate::cli_tool::install() {
+                Ok(m) => (String::new(), m.unwrap_or_default()),
+                Err(e) => (format!("{e:#}"), String::new()),
+            };
+            let _ = thread.queue(move |b| b.tool_installed(QString::from(&error), QString::from(&message)));
+        });
     }
 
     fn control_reply(self: Pin<&mut Self>, text: &QString) {

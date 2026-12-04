@@ -1,11 +1,15 @@
 //! `sazanami`: the native desktop app, a client of the daemon's local API.
 
+// On Windows, a window program: no console window opens with it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod audio;
 // The code cxx-qt generates for the bridges is unsafe (FFI); the code written here is not.
 #[allow(unsafe_code)]
 mod audio_qml;
 #[allow(unsafe_code)]
 mod backend;
+mod cli_tool;
 mod conn;
 #[allow(unsafe_code)]
 mod images;
@@ -40,7 +44,9 @@ pub fn control_enabled() -> bool {
 
 const USAGE: &str = "Usage: sazanami [--data-dir DIR] [--config FILE]
 
-  --data-dir DIR  the node's data folder [default: $XDG_DATA_HOME/sazanami; env SZN_DATA_DIR]
+  --data-dir DIR  the node's data folder [env SZN_DATA_DIR; default: $XDG_DATA_HOME/sazanami; macOS:
+                  ~/Library/Application Support/sazanami; Windows: %LOCALAPPDATA%\\sazanami; with a file named
+                  `portable` beside the app: the `data` folder beside it]
   --config FILE   the settings file the daemon is started with [env SZN_CONFIG]
 ";
 
@@ -81,10 +87,12 @@ fn main() {
     let opts = match parse(std::env::args().skip(1)) {
         Ok(o) => o,
         Err(e) if e.is_empty() => {
+            szn_sys::term::attach_parent_console();
             print!("{USAGE}");
             return;
         }
         Err(e) => {
+            szn_sys::term::attach_parent_console();
             eprint!("sazanami: {e}\n\n{USAGE}");
             std::process::exit(2);
         }
@@ -95,7 +103,10 @@ fn main() {
     let _ = CONTROL.set(opts.control);
 
     let mut app = QGuiApplication::new();
-    backend::qobject::setup();
+    // A portable install keeps the app's own settings beside it too.
+    let settings = szn_daemon::config::portable_dir().and_then(|_| szn_daemon::config::default_data_dir());
+    let settings = settings.map(|d| d.join("app")).unwrap_or_default();
+    backend::qobject::setup(&QString::from(&settings.display().to_string()));
     QQuickStyle::set_style(&QString::from("Fusion"));
     let mut engine = QQmlApplicationEngine::new();
     if let Some(mut engine) = engine.as_mut() {

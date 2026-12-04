@@ -6,8 +6,9 @@
 namespace szn {
 
 // Names the app (settings file, Wayland app id), sets its icon, and keeps Qt's own image readers (used only for the
-// app's icon, from its resources) to small pictures.
-void setup();
+// app's icon, from its resources) to small pictures. With a folder (a portable install), the app's settings go to an
+// INI file in it instead of the user's settings (the registry on Windows).
+void setup(const QString& settingsDir);
 
 // Grabs one of the app's windows (popups included) and saves it as a PNG: the visible window whose objectName is
 // `name`, or the first visible one when `name` is empty. False when there is no such window or the file could not be

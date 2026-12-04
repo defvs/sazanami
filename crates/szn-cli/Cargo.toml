@@ -14,6 +14,7 @@ name = "szn"
 path = "src/main.rs"
 
 [dependencies]
+szn-sys = { workspace = true }
 szn-model = { workspace = true }
 szn-daemon = { workspace = true }
 clap = { workspace = true }
@@ -22,3 +23,7 @@ serde_json = { workspace = true }
 hex = { workspace = true }
 dirs = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+# The static Linux build (musl): musl's own allocator is slow with many threads.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { workspace = true }

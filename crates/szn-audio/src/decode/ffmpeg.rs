@@ -37,7 +37,7 @@ fn file_arg(path: &Path) -> OsString {
 
 /// Runs ffprobe on a local file.
 pub fn probe(cfg: &AudioConfig, path: &Path) -> Result<FfProbe> {
-    let out = Command::new(&cfg.ffprobe)
+    let out = szn_sys::process::no_window(&mut Command::new(&cfg.ffprobe))
         .args(["-v", "error", "-protocol_whitelist", "file", "-select_streams", "a:0", "-show_entries"])
         .arg("stream=codec_name,sample_fmt,sample_rate,channels,bits_per_raw_sample")
         .args(["-of", "default=noprint_wrappers=1"])
@@ -69,7 +69,7 @@ pub fn probe(cfg: &AudioConfig, path: &Path) -> Result<FfProbe> {
 /// Decodes a local file with ffmpeg. `format` is the format of `S` already settled from ffprobe and the header.
 /// Returns the frames given to `sink`.
 pub fn decode(cfg: &AudioConfig, path: &Path, format: PcmFormat, sink: &mut dyn Sink) -> Result<u64> {
-    let mut child = Command::new(&cfg.ffmpeg)
+    let mut child = szn_sys::process::no_window(&mut Command::new(&cfg.ffmpeg))
         .args(["-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "file", "-i"])
         .arg(file_arg(path))
         .args(["-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "s32le", "pipe:1"])

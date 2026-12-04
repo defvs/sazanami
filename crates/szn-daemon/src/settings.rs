@@ -199,7 +199,7 @@ fn apply(node: &Node, old: &Config, new: &Config, new_dir: Option<PathBuf>) -> R
         let old_dir = node.download_dir();
         node.set_download_dir(dir.clone());
         add_download_dir(node)?;
-        if let Ok(old_dir) = std::fs::canonicalize(&old_dir)
+        if let Ok(old_dir) = szn_sys::path::canonical(&old_dir)
             && old_dir != dir
             && let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == old_dir)
             && node.store.files(r.id)?.is_empty()
@@ -215,11 +215,13 @@ fn apply(node: &Node, old: &Config, new: &Config, new_dir: Option<PathBuf>) -> R
 }
 
 /// The download folder is a library folder (shared unless the settings say not), so finished downloads are found and
-/// served like the rest of the library.
+/// served like the rest of the library. From here on the node names it by its canonical path, as the library does
+/// (on macOS the temporary folders, for one, are reached through a link: `/var` is `/private/var`).
 pub fn add_download_dir(node: &Node) -> Result<()> {
     let dir = node.download_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
-    let dir = std::fs::canonicalize(&dir)?;
+    let dir = szn_sys::path::canonical(&dir)?;
+    node.set_download_dir(dir.clone());
     let shared = node.settings().download_dir_shared;
     match node.store.roots()?.into_iter().find(|r| r.path == dir) {
         Some(r) if r.shared == shared => {}
@@ -241,7 +243,7 @@ fn check_download_dir(node: &Node, path: &Path) -> Result<PathBuf> {
         bail!("the download folder must be given as an absolute path");
     }
     let dir = resolve(path)?;
-    let data = &node.paths.data;
+    let data = &szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
     if data.starts_with(&dir) || (dir.starts_with(data) && dir != data.join("downloads")) {
         bail!("the download folder cannot hold the node's data folder or be inside it");
     }
@@ -259,7 +261,7 @@ fn resolve(path: &Path) -> Result<PathBuf> {
         rest.push(name);
         base = parent;
     }
-    let mut p = std::fs::canonicalize(base).with_context(|| format!("{}", base.display()))?;
+    let mut p = szn_sys::path::canonical(base).with_context(|| format!("{}", base.display()))?;
     p.extend(rest.iter().rev());
     Ok(p)
 }

@@ -121,7 +121,7 @@ fn strings(v: &Value) -> Vec<String> {
 #[test]
 fn fixes_go_into_the_record_and_the_files() {
     let d = Daemon::start("");
-    let lib = std::fs::canonicalize(d.dir("lib")).unwrap();
+    let lib = szn_sys::path::canonical(d.dir("lib")).unwrap();
     d.post("/api/library/add", json!({ "path": lib, "shared": false, "scan": false }));
     let rip = write_rip(&lib.join(ALBUM), &cd(Layout::Tracks)).unwrap();
     let before = hashes(&rip.dir);
@@ -265,7 +265,7 @@ fn zip_store_download() {
         let d = Daemon::start(&format!("write_tag_fixes = {on}\n"));
         let src = d.dir("src");
         let rip = write_rip(&src.join(ALBUM), &digital()).unwrap();
-        let zip = std::fs::canonicalize(d.dir("store")).unwrap().join(format!("{ALBUM}.zip"));
+        let zip = szn_sys::path::canonical(d.dir("store")).unwrap().join(format!("{ALBUM}.zip"));
         zip_dir(&rip.dir, &zip, Some(ALBUM)).unwrap();
         let zip_before = std::fs::read(&zip).unwrap();
         let set = json!({ "kind": "digital", "store": "Bandcamp", "as_downloaded": "true" });

@@ -33,22 +33,10 @@ pub fn passphrase(prompt: &str, confirm: bool) -> Result<String> {
 }
 
 fn read_hidden(prompt: &str) -> Result<String> {
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| anyhow!("no terminal to ask for the passphrase; set SZN_PASSPHRASE"))?;
-    let stty = |arg: &str| std::process::Command::new("stty").arg(arg).stdin(tty.try_clone()?).status();
-    let mut w = tty.try_clone()?;
-    write!(w, "{prompt}")?;
-    w.flush()?;
-    let _ = stty("-echo");
-    let mut line = String::new();
-    let r = std::io::BufReader::new(tty.try_clone()?).read_line(&mut line);
-    let _ = stty("echo");
-    writeln!(w)?;
-    r?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+    szn_sys::term::read_hidden(prompt).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow!("no terminal to ask for the passphrase; set SZN_PASSPHRASE"),
+        _ => e.into(),
+    })
 }
 
 /// Loads a root key file, asking for its passphrase when it is encrypted.
@@ -57,7 +45,8 @@ pub fn load_root(path: &Path) -> Result<SecretKey> {
 }
 
 fn default_root_out() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join("sazanami-root.key"))
 }
 
@@ -124,9 +113,10 @@ fn root_out(given: Option<PathBuf>, default: impl FnOnce() -> Result<PathBuf>) -
     }
 }
 
-/// `~/sazanami-<fingerprint>.key`, for identities other than the first.
+/// `~/sazanami-<fingerprint>.key` (a portable install: in its folder), for identities other than the first.
 fn default_identity_out(identity: &szn_model::PublicKey) -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join(format!("sazanami-{}.key", fingerprint(identity, KeyRole::Identity))))
 }
 

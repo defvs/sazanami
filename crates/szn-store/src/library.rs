@@ -14,26 +14,13 @@ use szn_model::{FileRef, PcmFormat, PcmId, Result};
 use crate::entries::{i, u};
 use crate::{Db, Store};
 
-#[cfg(unix)]
+/// A path as stored in the index: its bytes on Unix, WTF-8 on Windows (lossless both ways).
 fn path_bytes(p: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes().to_vec()
+    szn_sys::path::to_bytes(p.as_os_str())
 }
 
-#[cfg(unix)]
 pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
-    use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(std::ffi::OsStr::from_bytes(b))
-}
-
-#[cfg(not(unix))]
-fn path_bytes(p: &Path) -> Vec<u8> {
-    p.to_string_lossy().into_owned().into_bytes()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
-    PathBuf::from(String::from_utf8_lossy(b).into_owned())
+    szn_sys::path::from_bytes(b)
 }
 
 /// A library folder.

@@ -58,6 +58,14 @@ Item {
             Menu {
                 title: "&File"
                 MItem { objectName: "menu-import"; text: "&Import…"; shortcutText: "Ctrl+O"; onTriggered: Nav.importRequested() }
+                // macOS: links the app's szn onto the PATH (the menu bar is the system's there).
+                MItem {
+                    objectName: "menu-install-tool"
+                    text: "Install Command Line Tool…"
+                    visible: ["osx", "macos"].indexOf(Qt.platform.os) >= 0
+                    height: visible ? implicitHeight : 0
+                    onTriggered: Backend.installCommandLineTool()
+                }
                 MenuSeparator {}
                 MItem { objectName: "menu-quit"; text: "&Quit"; shortcutText: "Ctrl+Q"; onTriggered: shell.quit() }
             }
@@ -269,5 +277,14 @@ Item {
     ImportWindow { id: importWin; transientParent: shell.main }
     TextWindow { id: textWin; transientParent: shell.main }
     MsgBox { id: msgBox; transientParent: shell.main }
+
+    Connections {
+        target: Backend
+        function onToolInstalled(error, message) {
+            if (error === "" && message === "")
+                return;
+            msgBox.ask(error ? "The command was not installed" : "Command line tool installed", "OK", null, error || message);
+        }
+    }
     AddIdentityWindow { id: addIdentityWin; transientParent: shell.main }
 }

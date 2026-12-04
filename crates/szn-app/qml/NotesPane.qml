@@ -25,7 +25,8 @@ ColumnLayout {
     function focusNote() { noteField.forceActiveFocus(); }
     function who(u) { return typeof u === "object" && u ? u : { key: String(u || "") }; }
     function noteText(x) {
-        const f = x.fields ? Object.keys(x.fields).map((k) => k + ": " + x.fields[k]) : [];
+        const label = (k) => (n.fieldNames.find((p) => p[0] === k) || [k, k])[1];
+        const f = x.fields ? Object.keys(x.fields).map((k) => label(k) + ": " + x.fields[k]) : [];
         return f.concat(x.text ? [x.text] : []).join(" · ");
     }
 

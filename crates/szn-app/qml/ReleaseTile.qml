@@ -57,6 +57,6 @@ Item {
     }
     TapHandler {
         acceptedButtons: Qt.RightButton
-        onTapped: Nav.releaseMenu(t.r, null, 0, 0)
+        onTapped: (point) => Nav.releaseMenu(t.r, t, point.position.x, point.position.y)
     }
 }

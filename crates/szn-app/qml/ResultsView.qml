@@ -144,7 +144,7 @@ Item {
             contentHeight: col.implicitHeight + 2 * v.margin
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.vertical: ScrollBar { visible: size < 1 }
             readonly property real inner: width - 2 * v.margin - 12
             function perRow(size) { return Math.max(1, Math.floor((inner + v.gap) / (size + v.gap))); }
 
@@ -310,12 +310,6 @@ Item {
                     onClicked: Nav.downloadTracks(table.checkedRows())
                 }
                 Item { Layout.fillWidth: true }
-                T {
-                    objectName: "tracks-total"
-                    visible: chipModel.total > 0
-                    text: Fmt.plural(chipModel.total, "track", "tracks")
-                    muted: true
-                }
             }
             TrackTable {
                 id: table
@@ -356,7 +350,7 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             reuseItems: true
             cacheBuffer: 2 * cellHeight
-            ScrollBar.vertical: ScrollBar {}
+            ScrollBar.vertical: ScrollBar { visible: size < 1 }
             onContentYChanged: if (contentHeight - contentY - height < 3 * cellHeight) chipModel.fetchNext()
             delegate: Loader {
                 required property var model

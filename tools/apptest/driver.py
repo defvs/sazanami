@@ -30,6 +30,8 @@ class App:
             "LANG": "C.UTF-8",
             # The player's null sink: tracks play at real time, to no device.
             "SZN_AUDIO_OUTPUT": "none",
+            # The controls' hover on, as on a desktop (the offscreen platform's style hint can leave it off).
+            "QT_QUICK_CONTROLS_HOVER_ENABLED": "1",
         })
         e.pop("SZN_DATA_DIR", None)
         e.update(env or {})

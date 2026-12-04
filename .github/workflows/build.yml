@@ -214,6 +214,13 @@ jobs:
             '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=addtopath,desktopicon', "/LOG=$env:RUNNER_TEMP\user.log"
           $d = "$env:LOCALAPPDATA\Programs\Sazanami"
           if (-not (Test-Path "$d\sazanami.exe")) { Get-Content "$env:RUNNER_TEMP\user.log"; throw "not installed in $d" }
+          # Every packaged file is installed, and nothing else but the uninstaller.
+          $files = { param($root) Get-ChildItem -Recurse -File $root | ForEach-Object { $_.FullName.Substring($root.Length + 1) } }
+          $want = & $files "$env:RUNNER_TEMP\app" | Sort-Object
+          $got = & $files $d | Where-Object { $_ -notmatch '^unins000\.(exe|dat)$' } | Sort-Object
+          $diff = Compare-Object $want $got
+          if ($diff) { $diff | Format-Table | Out-String | Write-Output; throw "the installed files are not the packaged ones" }
+          Write-Output "$($got.Count) files installed, as packaged"
           $path = [Environment]::GetEnvironmentVariable('Path', 'User')
           if (-not (($path -split ';') -contains $d)) { throw "szn is not on the user's PATH: $path" }
           $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Sazanami.lnk"

@@ -233,6 +233,8 @@ QtObject {
     }
     function day(ms) { return Fmt.day(ms); }
     function plural(n, one, many) { return Fmt.plural(n, one, many); }
+    // The last name of a local path (on Windows, `\` separates names too).
+    function baseName(path) { return (path || "").split(Qt.platform.os === "windows" ? /[\/\\]/ : "/").filter((s) => s).pop() || path || ""; }
 
     readonly property var kinds: ({ cd: "CD", digital: "Digital", vinyl: "Vinyl", cassette: "Cassette" })
     readonly property var roles: ({ log: "Log", cue: "Cue", playlist: "Playlist", cover: "Cover", scan: "Scan", booklet: "Booklet", other: "Other", audio: "Audio", tags: "Tags", thumb: "Thumbnail" })

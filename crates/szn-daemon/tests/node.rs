@@ -14,7 +14,7 @@ use szn_model::{PcmFormat, PcmId};
 
 /// Adds `dir` as a shared library folder and waits for its scan to index `tracks` tracks.
 fn add_scanned(d: &Daemon, dir: &Path, tracks: u64) {
-    let dir = std::fs::canonicalize(dir).unwrap();
+    let dir = szn_sys::path::canonical(dir).unwrap();
     d.post("/api/library/add", json!({ "path": dir, "shared": true }));
     let done = || {
         let all = d.get("/api/library");

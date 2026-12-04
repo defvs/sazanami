@@ -45,9 +45,14 @@ pub fn rip_ids(r: &Rip) -> BTreeSet<PcmId> {
     r.tracks.iter().map(|t| t.pcm_id.unwrap()).collect()
 }
 
-/// The row of a plain file by its path relative to the folder.
-pub fn row(store: &Store, root: i64, rel: &str) -> (i64, LibraryFile) {
-    store.file(root, Path::new(rel), None).unwrap().unwrap_or_else(|| panic!("{rel} is not indexed"))
+/// A path relative to a folder, from its `/` form (the index keeps local paths: `\` separators on Windows).
+pub fn rel(rel: &str) -> PathBuf {
+    rel.split('/').collect()
+}
+
+/// The row of a plain file by its path relative to the folder (`/` separators).
+pub fn row(store: &Store, root: i64, path: &str) -> (i64, LibraryFile) {
+    store.file(root, &rel(path), None).unwrap().unwrap_or_else(|| panic!("{path} is not indexed"))
 }
 
 /// The pcm_ids of an indexed file, by start.

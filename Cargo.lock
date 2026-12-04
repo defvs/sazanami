@@ -2853,6 +2853,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libp2p"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3449,6 +3458,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "mime"
@@ -5337,10 +5355,13 @@ dependencies = [
  "cxx-qt",
  "cxx-qt-build",
  "cxx-qt-lib",
+ "dirs",
  "image",
  "serde_json",
  "symphonia",
  "szn-daemon",
+ "szn-sys",
+ "tempfile",
  "tokio",
 ]
 
@@ -5356,14 +5377,17 @@ dependencies = [
  "flacenc",
  "flate2",
  "image",
+ "libm",
  "lofty",
  "md-5 0.11.0",
  "symphonia",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5374,9 +5398,11 @@ dependencies = [
  "clap",
  "dirs",
  "hex",
+ "mimalloc",
  "serde_json",
  "szn-daemon",
  "szn-model",
+ "szn-sys",
  "tracing-subscriber",
 ]
 
@@ -5401,6 +5427,7 @@ dependencies = [
  "szn-net",
  "szn-rip",
  "szn-store",
+ "szn-sys",
  "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
@@ -5454,9 +5481,9 @@ dependencies = [
  "negentropy",
  "rand 0.10.4",
  "rusqlite",
- "rustix",
  "serde",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
@@ -5476,6 +5503,7 @@ dependencies = [
  "serde_json",
  "szn-audio",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
@@ -5492,10 +5520,21 @@ dependencies = [
  "icu_normalizer",
  "rusqlite",
  "szn-model",
+ "szn-sys",
  "szn-vectors",
  "tempfile",
  "thiserror 2.0.21",
  "zstd",
+]
+
+[[package]]
+name = "szn-sys"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "rustix",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

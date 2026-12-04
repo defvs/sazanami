@@ -98,8 +98,7 @@ impl DownloadSpec {
 
 /// Free bytes for unprivileged users on the file system of `path`.
 pub fn free_space(path: &Path) -> Result<u64> {
-    let st = rustix::fs::statvfs(path).map_err(|e| Error::Io(e.into()))?;
-    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+    szn_sys::disk::free_space(path).map_err(Error::Io)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -618,11 +617,7 @@ impl DownloadStore {
         };
         for c in gone {
             if let Ok(id) = <[u8; 32]>::try_from(c.as_slice()) {
-                // A piece write racing the cancel may remove the directory first (see `commit_file`).
-                match fs::remove_dir_all(self.content_dir(&id)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
-                }
+                remove_dir_racing(&self.content_dir(&id))?;
             }
         }
         Ok(())
@@ -694,6 +689,24 @@ impl PieceSource for DownloadStore {
             return Err(Error::Invalid(format!("piece file of {} bytes", b.len())));
         }
         Ok(Some(PieceAudio { first_frame: u64::from_le_bytes(b[..8].try_into().unwrap()), flac: b[8..].to_vec() }))
+    }
+}
+
+/// Removes a content directory that piece writes may still be racing (see `commit_file`): a write that lands while
+/// it is being emptied makes the last step fail ("directory not empty", or on Windows a file still open), and the
+/// writer then removes its file, and maybe the directory, itself. So it tries again for a while; gone is done.
+fn remove_dir_racing(dir: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if tries >= 100 => return Err(e.into()),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }
 

@@ -1,10 +1,10 @@
 //! Key files (SPEC §5, §10): the device key in the data dir, and the root key in a separate file the user moves
-//! offline, optionally encrypted with a passphrase (age v1, scrypt recipient). Both are mode 0600.
+//! offline, optionally encrypted with a passphrase (age v1, scrypt recipient). Both are private: mode 0600, or on
+//! Windows an access list for the user, SYSTEM and the Administrators only (`szn_sys::private`).
 //!
 //! The plain form of both is two lines: a header naming the key's role, then the 32-byte ed25519 seed in hex.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -34,23 +34,23 @@ fn decode(header: &str, text: &[u8]) -> Result<SecretKey> {
 
 /// Writes a new file readable only by the user; refuses to overwrite one.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
+    let mut f = szn_sys::private::create_new(path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
 }
 
+/// Refuses a key file other users can read.
+fn check_private(path: &Path) -> Result<()> {
+    if szn_sys::private::readable_by_others(path).with_context(|| format!("reading {}", path.display()))? {
+        bail!("{} can be read by other users; {}", path.display(), szn_sys::private::FIX);
+    }
+    Ok(())
+}
+
 /// Reads a key file, refusing one other users can read.
 fn read_private(path: &Path) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        bail!("{} can be read by other users; run chmod 600 on it", path.display());
-    }
+    check_private(path)?;
     std::fs::read(path).with_context(|| format!("reading {}", path.display()))
 }
 
@@ -89,10 +89,7 @@ pub fn save_root(path: &Path, key: &SecretKey, passphrase: Option<&str>) -> Resu
 /// Whether a root key file is passphrase-encrypted.
 pub fn root_is_encrypted(path: &Path) -> Result<bool> {
     // Only the start of the file is read: the key itself stays out of memory.
-    let meta = std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
-    if meta.permissions().mode() & 0o077 != 0 {
-        bail!("{} can be read by other users; run chmod 600 on it", path.display());
-    }
+    check_private(path)?;
     let mut head = Vec::with_capacity(AGE_MAGIC.len());
     std::fs::File::open(path)
         .and_then(|f| f.take(AGE_MAGIC.len() as u64).read_to_end(&mut head))
@@ -130,7 +127,12 @@ mod tests {
         let k = SecretKey::generate().unwrap();
         let p = d.path().join("device.key");
         save_device(&p, &k).unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!szn_sys::private::readable_by_others(&p).unwrap());
         assert_eq!(load_device(&p).unwrap().public(), k.public());
         assert!(save_device(&p, &k).is_err(), "never overwrites");
 
@@ -147,7 +149,16 @@ mod tests {
         assert!(load_root(&e, || Ok("wrong".into())).is_err());
         assert!(load_device(&r).is_err(), "a root key is not a device key");
 
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_device(&p).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("icacls").arg(&p).args(["/grant", "*S-1-5-32-545:R"]).status();
+            assert!(ok.unwrap().success());
+        }
+        assert!(load_device(&p).is_err(), "other users can read it");
     }
 }

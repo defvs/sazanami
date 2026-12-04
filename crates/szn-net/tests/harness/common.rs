@@ -20,8 +20,21 @@ use szn_model::{
 };
 use szn_net::{BlobSpec, DownloadSpec, Node, NodeConfig, Stores, TrackSpec, outboard, pieces};
 
-/// Where node data dirs go (local disk).
-pub const BASE: &str = "/home/dev/.cache/sazanami/a4";
+/// Where node data dirs go on the dev machine (local disk).
+const DEV_BASE: &str = "/home/dev/.cache/sazanami/a4";
+
+/// Where node data dirs go: `SZN_TEST_DIR`, else `DEV_BASE` where its parent exists, else the system's temp folder
+/// (CI runners; macOS has no `/home/dev`).
+fn base() -> PathBuf {
+    if let Some(d) = std::env::var_os("SZN_TEST_DIR").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
+    let dev = Path::new(DEV_BASE);
+    if dev.parent().is_some_and(|p| p.is_dir()) {
+        return dev.to_path_buf();
+    }
+    std::env::temp_dir().join("szn-harness")
+}
 
 /// A transport and IP version: every scenario runs over all four.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,8 +117,9 @@ pub fn init_log() {
 }
 
 pub fn tempdir(name: &str) -> tempfile::TempDir {
-    std::fs::create_dir_all(BASE).unwrap();
-    tempfile::Builder::new().prefix(&format!("{name}-")).tempdir_in(BASE).unwrap()
+    let base = base();
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new().prefix(&format!("{name}-")).tempdir_in(base).unwrap()
 }
 
 /// Polls `f` every 20 ms until it returns true; panics after `timeout`.

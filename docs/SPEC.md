@@ -276,7 +276,10 @@ The avatar is a JPEG or PNG of at most 256 KiB and travels with the profile.
   copied as raw bytes, even when they are not UTF-8 or have no `=`. PICTURE fields are copied verbatim, never
   recomputed (the CD samples have 0×0). FLAC comments named `METADATA_BLOCK_PICTURE` or `COVERART` stay in
   `comments`. Non-FLAC tags map to Vorbis comment names (§12).
-- The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover.
+- The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover the same way on
+  every system, so that the same cover gives the same bytes: the cover is decoded (a JPEG without processor-specific
+  code), shrunk with a Lanczos3 filter when a side is over 256 px (the image crate's resampling, with a portable
+  sine), put on white where it is transparent, and encoded at quality 85.
 
 A release is invalid unless:
 - `discs[].n` are strictly increasing, starting at 1; at most 99 discs;
@@ -562,12 +565,25 @@ Upload slots (default 8 peers) and the upload rate are settings.
 ## 10. Local files, downloads and API
 
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device keys, blobs,
-  outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
-  local nodes; with it, the config is `config.toml` in that folder (or `--config <file>`).
-- The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
-  NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
+  outboard cache, materialised track cache, download store). On macOS both are in `~/Library/Application
+  Support/sazanami/`. On Windows the config is `%APPDATA%\sazanami\config.toml` and the data
+  `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). Every command
+  takes `--data-dir` for tests and multiple local nodes; with it, the config is `config.toml` in that folder (or
+  `--config <file>`).
+- **Portable**: when a file named `portable` is beside the running program (`szn` or `sazanami`, its folder as the
+  system reports the running executable), the default data folder is `data` in that folder, the config is
+  `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
+  that folder (not the home folder), and the desktop app keeps its own settings in `data/app/` (INI files, with Qt's
+  compiled QML cache in `data/app/qmlcache/`). `--data-dir`, `--config` and their variables still win. The Windows
+  portable zip has the file. Its folder must keep access lists (NTFS, not FAT or exFAT), as key files are private
+  (below).
+- The data dir must be on a local file system. At start the daemon checks and refuses to run on a network file
+  system: on Linux NFS, SMB/CIFS or a FUSE network file system (the type in `/proc/mounts`), on macOS a file system
+  not marked local, on Windows a network drive (a mapped drive letter or a `\\server\share` path). Library folders
+  may be on network mounts.
 - `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
-  §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are mode 0600.
+  §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are private
+  (below).
   `szn init --recover` writes the root key file back from the words and sets the node up with it; `szn init
   --root-key <file>` sets it up as one more device of an existing identity.
 - **Identities**: the identity `szn init` set up is the node's main identity (`meta` key `identity` in the store); it
@@ -586,8 +602,8 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | File | What |
 |---|---|
 | `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache (SQLite in WAL mode, with `store.sqlite-wal` and `store.sqlite-shm` next to it while the daemon runs) |
-| `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (mode 0600) |
-| `api.token` | the API token (mode 0600) |
+| `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (private) |
+| `api.token` | the API token (private) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
 | `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
 | `daemon.log` | the output of a daemon the desktop app started (appended) |
@@ -595,6 +611,13 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
 | `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
 | `tmp/` | work files |
+
+**Private** files (key files, the root key file `szn init` writes, `api.token`) and folders (the data folder and the
+folders it makes in it) are created so that only their owner can read them: on Unix mode 0600 for files and 0700 for
+folders; on Windows a protected access list (nothing inherited from above) giving full access to the user, SYSTEM and
+the Administrators group, inherited by what a folder holds (what a user's profile folder has). A key file other
+users can read is refused with a message saying how to fix it: on Unix any group or other permission bit; on Windows
+an access list entry for anyone else, or no access list at all (a FAT or exFAT drive, such as most USB sticks).
 
 Settings (`config.toml`, every key optional; an unknown key is an error):
 
@@ -612,7 +635,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
@@ -788,6 +811,20 @@ they all are valid UTF-8, else Shift_JIS (CP932) when it decodes them all and th
 else the detected GBK, Big5, EUC-KR or EUC-JP when it decodes them all, else CP437. The member is read by its raw
 name.
 
+Local file names, the same rules on Linux, macOS and Windows, so that the same files give the same record anywhere:
+- A record path is joined to a local folder component by component, with the system's separator (`\` on Windows).
+  The rules above make every component a valid name on all three systems, and no two paths of a record the same
+  file on a file system that ignores case (Windows; macOS by default) or Unicode normalisation (macOS).
+- At import, local names are read as text, then mapped by the steps above. On Linux and macOS a name is bytes: the
+  names of a folder release are decoded like ZIP names without the UTF-8 flag (one encoding for the release, UTF-8
+  when they all are). macOS names stored decomposed (NFD, as HFS+ does) become NFC by step 2. On Windows a name is
+  UTF-16, taken as it is, except that a lone surrogate (which Windows allows) becomes U+FFFD; `\` and `/` both
+  separate folders.
+- The library index (local, never sent) keeps each local path exactly, so that any file is found again: its bytes on
+  Linux and macOS, WTF-8 (UTF-8 extended to lone surrogates) on Windows.
+- Windows' 260-character path limit does not apply to Sazanami: longer paths are opened with the `\\?\` prefix.
+  Other programs may not open them unless Windows' long paths are turned on (the `LongPathsEnabled` setting).
+
 ### Local API
 
 - HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
@@ -847,7 +884,10 @@ The desktop app (`sazanami`):
   connects to the local node only: no login link, and it opens no browser.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
-  `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
+  `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
+  AppImage (`APPIMAGE` and `APPDIR` set, and that `szn` inside `APPDIR`), it never runs the `szn` inside the image,
+  which goes away when the app quits: it copies it to `<data dir>/bin/szn` (written to a temporary name, then renamed;
+  not written when the bytes are the same) and runs that copy. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
 - "Keep sharing when the window is closed" (an app setting per data folder, kept in the app's settings file, off by
   default): closing the window leaves the local daemon running and notes in the app's settings that it did; the
@@ -855,6 +895,8 @@ The desktop app (`sazanami`):
   daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
   stops the daemon the app started or left running, then ends the app; so does closing the window with the setting
   off. A daemon started another way (a service, `szn daemon` in a terminal) is never stopped by the app.
+- macOS: File → Install Command Line Tool… links `/usr/local/bin/szn` to the `szn` inside the app bundle, asking for
+  an administrator's password; the menu bar is the system's there. Other systems have no such item.
 - The Library asks `/api/browse` with `kind=all&limit=24` for the start screen and a search, and with a chip for that
   kind a page at a time (`offset`, `limit` 60; tracks 200) as the view scrolls. What is shown is refreshed in place,
   matched by key (a release's `id`, a track's `pcm_id` with its release's `id`, a user's `key`, an artist's `name`),

@@ -259,7 +259,7 @@ impl Imports {
             }
             None => {
                 let p = given.ok_or_else(|| anyhow!("give the folder or ZIP to import (path), or a record to edit"))?;
-                (p.canonicalize().with_context(|| format!("{}", p.display()))?, req.set)
+                (szn_sys::path::canonical(p).with_context(|| format!("{}", p.display()))?, req.set)
             }
         };
         let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;

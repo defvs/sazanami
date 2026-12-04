@@ -89,7 +89,7 @@ fn retag_move_and_delete() {
     let lib = library(store.clone(), LibraryConfig::default());
     let root = lib.add(&lib_dir, true).unwrap();
     lib.scan(root).unwrap();
-    let lib_dir = std::fs::canonicalize(&lib_dir).unwrap();
+    let lib_dir = szn_sys::path::canonical(&lib_dir).unwrap();
     let before: Vec<Vec<PcmId>> =
         r.audio.iter().map(|a| ids_of(&store, row(&store, root, &format!("Rip/{a}")).0)).collect();
 
@@ -99,7 +99,7 @@ fn retag_move_and_delete() {
     metaflac(&["--add-padding=70000"], &retagged);
     assert_ne!(std::fs::metadata(&retagged).unwrap().len(), size);
     std::fs::create_dir(lib_dir.join("Moved")).unwrap();
-    std::fs::rename(lib_dir.join("Rip").join(&r.audio[2]), lib_dir.join("Moved/Renamed.flac")).unwrap();
+    std::fs::rename(lib_dir.join("Rip").join(&r.audio[2]), lib_dir.join("Moved").join("Renamed.flac")).unwrap();
 
     let decodes = lib.decodes();
     let rep = lib.scan(root).unwrap();
@@ -108,13 +108,13 @@ fn retag_move_and_delete() {
     assert_eq!((rep.decoded, rep.reused, rep.indexed, rep.removed), (0, 2, 2, 1));
     assert_eq!(ids_of(&store, row(&store, root, &format!("Rip/{}", r.audio[1])).0), before[1]);
     assert_eq!(ids_of(&store, row(&store, root, "Moved/Renamed.flac").0), before[2]);
-    assert_eq!(places(&store, &before[2][0]), [lib_dir.join("Moved/Renamed.flac").display().to_string()]);
+    assert_eq!(places(&store, &before[2][0]), [lib_dir.join("Moved").join("Renamed.flac").display().to_string()]);
 
     std::fs::remove_file(lib_dir.join("Rip").join(&r.audio[3])).unwrap();
     let rep = lib.scan(root).unwrap();
     assert_eq!((rep.removed, rep.files_read), (1, 0));
     assert!(places(&store, &before[3][0]).is_empty());
-    assert!(store.file(root, Path::new(&format!("Rip/{}", r.audio[3])), None).unwrap().is_none());
+    assert!(store.file(root, &rel(&format!("Rip/{}", r.audio[3])), None).unwrap().is_none());
 
     // A removed folder leaves the index; scanning it again does nothing.
     lib.remove(root).unwrap();
@@ -202,7 +202,7 @@ fn locator() {
 
     let shared = StoreLocator::new(store.clone(), true).locate(&pcm).unwrap();
     assert_eq!(shared.len(), 2);
-    assert_eq!(shared[0].file, FileRef::Path(std::fs::canonicalize(&track).unwrap()));
+    assert_eq!(shared[0].file, FileRef::Path(szn_sys::path::canonical(&track).unwrap()));
     assert!(matches!(&shared[1].file, FileRef::ZipMember { raw_name, .. } if raw_name == b"Deflated/track.flac"));
     let all = StoreLocator::new(store.clone(), false).locate(&pcm).unwrap();
     assert_eq!(all.len(), 3);
@@ -216,7 +216,7 @@ fn locator() {
     assert_eq!(store.locations(&pcm, false).unwrap().len(), 3, "the index is unchanged");
     let left = StoreLocator::new(store.clone(), false).locate(&pcm).unwrap();
     assert_eq!(left.len(), 1);
-    assert_eq!(left[0].file, FileRef::Path(std::fs::canonicalize(&track).unwrap()));
+    assert_eq!(left[0].file, FileRef::Path(szn_sys::path::canonical(&track).unwrap()));
     assert!(held(&store, &pcm).unwrap());
     std::fs::remove_file(&track).unwrap();
     assert!(StoreLocator::new(store.clone(), false).locate(&pcm).unwrap().is_empty());
@@ -367,7 +367,7 @@ fn candidates() {
     let lib = library(store.clone(), LibraryConfig::default());
     let root = lib.add(&lib_dir, true).unwrap();
     lib.scan(root).unwrap();
-    let lib_dir = std::fs::canonicalize(&lib_dir).unwrap();
+    let lib_dir = szn_sys::path::canonical(&lib_dir).unwrap();
     let mut c = lib.candidates().unwrap();
     c.sort_by(|a, b| a.path.cmp(&b.path));
     let got: Vec<_> = c

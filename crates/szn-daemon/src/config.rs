@@ -1,4 +1,4 @@
-//! The node's settings (SPEC §10, Local API): `config.toml` in `$XDG_CONFIG_HOME/sazanami/`, or in the data dir when
+//! The node's settings (SPEC §10, Local API): `config.toml` in the system's config folder ([`config_path`]), or in the data dir when
 //! `--data-dir` is given, so that several local nodes keep apart.
 
 use std::net::SocketAddr;
@@ -157,7 +157,7 @@ impl Config {
             return d.clone();
         }
         match dirs::audio_dir() {
-            Some(m) if !is_custom_data_dir(data) => m.join("Sazanami"),
+            Some(m) if !is_custom_data_dir(data) && portable_dir().is_none() => m.join("Sazanami"),
             _ => data.join("downloads"),
         }
     }
@@ -168,18 +168,41 @@ fn is_custom_data_dir(data: &Path) -> bool {
     default_data_dir().is_none_or(|d| d != data)
 }
 
-/// `$XDG_DATA_HOME/sazanami`.
-pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("sazanami"))
+/// The name of the file that makes a portable install (SPEC §10): beside the running program (`szn` or the app), it
+/// makes that folder hold the node's data (in `data`), its settings and new root key files, and nothing go to the
+/// user's profile. The Windows zip has one.
+pub const PORTABLE_MARKER: &str = "portable";
+
+/// The folder of the running program when it is a portable install.
+pub fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join(PORTABLE_MARKER).is_file().then(|| dir.to_path_buf())
 }
 
-/// Where the config of a node is: `<data dir>/config.toml` when a data dir is given, else
-/// `$XDG_CONFIG_HOME/sazanami/config.toml`.
+/// `$XDG_DATA_HOME/sazanami` (macOS: `~/Library/Application Support/sazanami`; Windows: `%LOCALAPPDATA%\sazanami`,
+/// not the roaming profile, which a domain copies at every logon); in a portable install, `data` beside the program.
+pub fn default_data_dir() -> Option<PathBuf> {
+    match portable_dir() {
+        Some(p) => Some(p.join("data")),
+        None => dirs::data_local_dir().map(|d| d.join("sazanami")),
+    }
+}
+
+/// Where the config of a node is: `<data dir>/config.toml` when a data dir is given or the install is portable, else
+/// `$XDG_CONFIG_HOME/sazanami/config.toml` (macOS: `~/Library/Application Support/sazanami/config.toml`; Windows:
+/// `%APPDATA%\sazanami\config.toml`).
 pub fn config_path(data_dir_given: Option<&Path>) -> Option<PathBuf> {
     match data_dir_given {
         Some(d) => Some(d.join("config.toml")),
+        None if portable_dir().is_some() => default_data_dir().map(|d| d.join("config.toml")),
         None => dirs::config_dir().map(|c| c.join("sazanami").join("config.toml")),
     }
+}
+
+/// The folder new root key files go to by default: the home folder, or the portable install's folder.
+pub fn default_root_key_dir() -> Option<PathBuf> {
+    portable_dir().or_else(dirs::home_dir)
 }
 
 #[cfg(test)]

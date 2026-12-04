@@ -135,7 +135,7 @@ pub fn open_record(
     let e = crate::show::valid_entry(node, &entry)?.ok_or_else(|| anyhow!("{text} is not a valid entry"))?;
     let EntryBody::Release(release) = e.body else { bail!("{text} is not a release") };
     let path = match path {
-        Some(p) => p.canonicalize().with_context(|| format!("{}", p.display()))?,
+        Some(p) => szn_sys::path::canonical(p).with_context(|| format!("{}", p.display()))?,
         None => record_path(node, &release)?,
     };
     let set = record_fields(&release, &entry);

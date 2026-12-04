@@ -349,7 +349,7 @@ impl Library {
 
     /// [`Library::add`]; with `scan` false, the [`Watcher`] leaves the new folder for the next full scan.
     pub fn add_with(&self, path: &Path, shared: bool, scan: bool) -> Result<i64> {
-        let path = std::fs::canonicalize(path)?;
+        let path = szn_sys::path::canonical(path)?;
         if !path.is_dir() {
             return Err(Error::Invalid(format!("{} is not a folder", path.display())));
         }
@@ -511,13 +511,13 @@ fn absolute(p: &Path) -> PathBuf {
         std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
     };
     let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
-        return std::fs::canonicalize(&abs).unwrap_or(abs);
+        return szn_sys::path::canonical(&abs).unwrap_or(abs);
     };
     // Resolve the deepest folder that exists and add the rest.
     let mut rest = vec![name.to_os_string()];
     let mut cur = parent;
     loop {
-        if let Ok(mut out) = std::fs::canonicalize(cur) {
+        if let Ok(mut out) = szn_sys::path::canonical(cur) {
             for r in rest.iter().rev() {
                 out.push(r);
             }

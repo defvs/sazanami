@@ -112,21 +112,38 @@ fn tracks_by_audio_hash() {
     assert_eq!(s.tracks_by_audio_hash(&[8; 32]).unwrap(), None);
 }
 
+/// A library folder and a file name in it that are not Unicode: bytes that are not UTF-8 on Unix, unpaired surrogates
+/// on Windows.
 #[cfg(unix)]
-#[test]
-fn non_utf8_paths() {
+fn odd_names() -> (PathBuf, PathBuf) {
     use std::os::unix::ffi::OsStrExt;
+    let root = std::ffi::OsStr::from_bytes(&[b'/', b'm', 0x83, 0x65, 0xff]);
+    let rel = std::ffi::OsStr::from_bytes(&[0x83, 0x58, b'.', b'f', b'l', b'a', b'c']);
+    (root.into(), rel.into())
+}
+
+#[cfg(windows)]
+fn odd_names() -> (PathBuf, PathBuf) {
+    use std::os::windows::ffi::OsStringExt;
+    let root = std::ffi::OsString::from_wide(&[b'C' as u16, b':' as u16, b'\\' as u16, b'm' as u16, 0xd800]);
+    let rel = std::ffi::OsString::from_wide(&[0xdc00, b'.' as u16, b'f' as u16, b'l' as u16, b'a' as u16, b'c' as u16]);
+    (root.into(), rel.into())
+}
+
+/// Paths are kept exactly, also when they are not Unicode.
+#[test]
+fn non_unicode_paths() {
     let s = TestStore::new();
-    let raw = std::ffi::OsStr::from_bytes(&[b'/', b'm', 0x83, 0x65, 0xff]);
-    let root = s.add_root(Path::new(raw), true).unwrap();
-    let rel = PathBuf::from(std::ffi::OsStr::from_bytes(&[0x83, 0x58, b'.', b'f', b'l', b'a', b'c']));
+    let (raw, rel) = odd_names();
+    assert!(raw.to_str().is_none() && rel.to_str().is_none());
+    let root = s.add_root(&raw, true).unwrap();
     let mut f = file(root, "x", None);
     f.path = rel.clone();
     let id = s.put_file(&f, 1).unwrap();
-    assert_eq!(s.roots().unwrap()[0].path, Path::new(raw));
+    assert_eq!(s.roots().unwrap()[0].path, raw);
     assert_eq!(s.file(root, &rel, None).unwrap().unwrap().0, id);
     s.set_tracks(id, &[track(1, 0, None)]).unwrap();
-    assert_eq!(s.locations(&PcmId([1; 32]), true).unwrap()[0].0, FileRef::Path(Path::new(raw).join(&rel)));
+    assert_eq!(s.locations(&PcmId([1; 32]), true).unwrap()[0].0, FileRef::Path(raw.join(&rel)));
 }
 
 /// A plain library file with a known BLAKE3 is served as that blob, as long as it has its indexed size.

@@ -1,12 +1,12 @@
 //! The node: its data dir, keys, store, library and signing (SPEC §5, §10).
 //!
-//! Data dir layout (`--data-dir`, default `$XDG_DATA_HOME/sazanami`), on a local file system:
+//! Data dir layout (`--data-dir`, default [`crate::config::default_data_dir`]), on a local file system:
 //!
 //! | Path | What |
 //! |---|---|
 //! | `store.sqlite` | entries, blobs, library index, follows, caches (szn-store) |
-//! | `identities/<szn1…>.key` | this node's device key for each identity it holds (0600) |
-//! | `api.token` | the local API token (0600) |
+//! | `identities/<szn1…>.key` | this node's device key for each identity it holds (private: 0600, or an owner-only access list on Windows) |
+//! | `api.token` | the local API token (private) |
 //! | `api.json` | the running daemon's API address and PID, for the CLI |
 //! | `daemon.lock` | held while a daemon runs |
 //! | `config.toml` | settings, when the data dir was given with `--data-dir` |
@@ -123,13 +123,8 @@ pub fn random_hex(n: usize) -> Result<String> {
 }
 
 fn make_dir_private(p: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     if !p.exists() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(p)
-            .with_context(|| format!("creating {}", p.display()))?;
+        szn_sys::private::create_dir_all(p).with_context(|| format!("creating {}", p.display()))?;
     }
     Ok(())
 }

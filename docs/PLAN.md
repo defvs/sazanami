@@ -36,7 +36,7 @@ In:
   decoding of peer data with panic isolation and size caps, fuzzed parsers.
 - Daemon with a local HTTP API; CLI on top; web UI on top of the same API (last).
 
-Right after the MVP: private groups and friend-to-friend.
+v2: private groups (DESIGN, Privacy and private groups). No friend-to-friend mode.
 
 Later:
 - curator topics; the domain check; the fake-lossless warning; mainline DHT bootstrap (with a daily-rotating key);
@@ -50,7 +50,6 @@ Later:
   of one album are separate releases, and only the release group links them (SPEC §7 rule 3 uses `mb_release` only);
 - our own Kademlia implementation (`/szn/kad/2`), batched providing;
 - seek checkpoints for deflated ZIP members;
-- Windows and macOS builds;
 - log signature checks (may slip in if cheap);
 - announcing single orphan tracks, tit-for-tat;
 - HTTP seeds: a version fetched from a URL of FLAC or WAV files (loose or in a ZIP) on a plain web server or bucket,
@@ -104,13 +103,17 @@ crates/szn-net        libp2p swarm, record store, bootstrap, DHT keys, peer prot
 crates/szn-daemon     daemon, local HTTP API, later the web UI
 crates/szn-cli        the `szn` binary
 crates/szn-app        the `sazanami` binary: the desktop app (Qt 6 and QML through cxx-qt); README.md lists the
-                      packages it needs
+                      packages it needs and how to build and run it on Linux, Windows and macOS
+crates/szn-sys        what differs by operating system (Linux, macOS, Windows): private files, free space, network
+                      file systems, file names as bytes, terminal input and colours, background programs
 crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); its tests cross-check every vector
                       against third-party crates
 crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
 tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
 tools/apptest         tests of the desktop app (the real app, offscreen)
+tools/smoke           one run of a built package's programs (CI: the AppImage, the Windows packages, the .dmg)
+packaging             the Linux AppImage and the Windows installer (Inno Setup); built by .github/workflows/build.yml
 tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
 tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)
@@ -464,7 +467,9 @@ with the share question, start and cancel a download, act as a second identity),
 element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in light and dark
 at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
-### Phase E: private groups (right after the MVP)
+### Phase E: private groups (v2)
+
+As DESIGN, Privacy and private groups, says.
 
 ## Acceptance checks (owner's view)
 

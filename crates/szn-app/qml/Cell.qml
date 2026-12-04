@@ -4,6 +4,7 @@ import net.sazanami.app
 // A table cell. Kinds and their values:
 //   text, muted   a string
 //   num           a number or string, right-aligned, figures of one width
+//   path          a string, cut in the middle when it does not fit (a folder or file path)
 //   link          {text, target} or a string (its own target); no target: plain text
 //   parts         [[text, target or null], …]: links and text on one line (artists of a credit)
 //   progress      {frac 0–1, color, text}
@@ -39,7 +40,7 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: 6
         anchors.rightMargin: 6
-        sourceComponent: ({ text: plain, muted: plain, num: plain, link: linkC, parts: partsC, progress: progressC,
+        sourceComponent: ({ text: plain, muted: plain, num: plain, path: plain, link: linkC, parts: partsC, progress: progressC,
             mark: markC, cover: coverC, avatar: avatarC, state: stateC, custom: c.component })[c.kind] || plain
         onLoaded: {
             if (c.kind !== "custom" || !item) return;
@@ -58,6 +59,7 @@ Item {
             verticalAlignment: Text.AlignVCenter
             horizontalAlignment: c.hAlign
             color: c.kind === "muted" && !c.selected ? Theme.muted : c.fg
+            elide: c.kind === "path" ? Text.ElideMiddle : Text.ElideRight
             font.features: c.kind === "num" ? { "tnum": 1 } : {}
         }
     }

@@ -155,7 +155,7 @@ ColumnLayout {
                     { key: "who", kind: "avatar", w: 30 },
                     { key: "name", title: "Name", kind: "link", w: 220, stretch: true, min: 140, sortable: true },
                     { key: "records", title: "Records", kind: "num", align: "right", w: 70, sortable: true, desc: true },
-                    { key: "feed", title: "Feed", kind: "state", w: 380 },
+                    { key: "feed", title: "Feed", kind: "state", w: 200 },
                     { key: "limit", title: "Limit", w: 70 }
                 ]
                 cell: function (u, key) {
@@ -198,8 +198,8 @@ ColumnLayout {
                 columns: [
                     { key: "who", kind: "avatar", w: 30 },
                     { key: "name", title: "Name", kind: "link", w: 220, stretch: true, min: 140, sortable: true },
-                    { key: "by", title: "Trusted by", w: 220 },
-                    { key: "feed", title: "Feed", w: 250 }
+                    { key: "by", title: "Trusted by", w: 200 },
+                    { key: "feed", title: "Feed", w: 200 }
                 ]
                 cell: function (u, key) {
                     if (!u) return "";
@@ -235,8 +235,8 @@ ColumnLayout {
                 columns: [
                     { key: "who", kind: "avatar", w: 30 },
                     { key: "name", title: "Name", w: 220, stretch: true, min: 140, sortable: true },
-                    { key: "by", title: "Blocked by", w: 220 },
-                    { key: "key", title: "Key", w: 250 }
+                    { key: "by", title: "Blocked by", w: 200 },
+                    { key: "key", title: "Key", w: 220 }
                 ]
                 cell: function (u, key) {
                     if (!u) return "";

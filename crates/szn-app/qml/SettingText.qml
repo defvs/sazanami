@@ -42,6 +42,8 @@ RowLayout {
         enabled: !!s.settings && s.settings.loaded
         font.family: s.mono && text !== "" ? Theme.mono : Theme.font.family
         onEditingFinished: s.send()
+        // A value from the node is shown from its start.
+        onTextChanged: if (!activeFocus) cursorPosition = 0
     }
     Connections {
         target: s.settings

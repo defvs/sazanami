@@ -138,6 +138,8 @@ ColumnLayout {
                 readOnly: true
                 font.family: Theme.mono
                 text: ip.link
+                // Shown from its start.
+                onTextChanged: cursorPosition = 0
             }
             PButton {
                 objectName: "identity-copy"

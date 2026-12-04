@@ -13,6 +13,11 @@ ColumnLayout {
     // The field's widest (the placeholders under it wrap at the same width).
     property real maxWidth: 520
     signal edited()
+    // The node's reason a template is refused, without the list of placeholders (they are shown under the field).
+    function reason(m) {
+        const r = String(m || "").replace(/^download_name: /, "").replace(/; the placeholders are .*$/, "");
+        return r.charAt(0).toUpperCase() + r.slice(1);
+    }
     readonly property var names: ["%artist%", "%albumartist%", "%album%", "%track%", "%tracknum%", "%disc%", "%label%", "%catalog%", "%date%", "%year%"]
     Layout.fillWidth: true
     spacing: 4

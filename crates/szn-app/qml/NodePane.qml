@@ -58,7 +58,7 @@ ColumnLayout {
                 onEdited: {
                     error = "";
                     if (!np.settings || text === want) return;
-                    np.settings.set("download_name", text, (m) => template.error = m);
+                    np.settings.set("download_name", text, (m) => template.error = template.reason(m));
                 }
                 Component.onCompleted: text = want
             }

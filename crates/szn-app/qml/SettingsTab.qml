@@ -92,6 +92,8 @@ Item {
             SplitView.fillWidth: true
             clip: true
             contentWidth: availableWidth
+            // The shown pane's height (a StackLayout's own is its tallest pane's).
+            contentHeight: stack.y + stack.height
             // Scrolls an item of the shown pane into view (the one with keyboard focus); one taller than the view only
             // when none of it shows.
             function reveal(item) {

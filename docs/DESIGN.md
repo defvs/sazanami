@@ -366,8 +366,9 @@ Default order, with the reasons shown to the user:
   every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
   effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
   (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
-  the node refuses shows its reason under the field. The followed, trusted and blocked lists are read again every
-  5 s while shown (a key just followed gets its name once the node has its profile).
+  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
+  once the node has its profile).
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security

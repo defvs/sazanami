@@ -402,7 +402,7 @@ Item {
                             objectName: "dl-files"
                             model: filesModel
                             columns: [
-                                { key: "path", title: "File", w: 300, stretch: true, min: 180, sortable: true },
+                                { key: "path", title: "File", kind: "path", w: 300, stretch: true, min: 180, sortable: true },
                                 { key: "size", title: "Size", kind: "num", align: "right", w: 84, sortable: true, desc: true },
                                 { key: "frac", title: "Progress", kind: "progress", w: 140, sortable: true, desc: true },
                                 { key: "state", title: "", w: 90 }

@@ -150,8 +150,8 @@ Win {
         const b = Object.assign(target(id), { template: zip ? "" : template.text.trim(), tracks: zip ? [] : chosen(id), zip: zip });
         App.send("/api/name", b, (v) => {
             w.example = v.example || "";
-            w.exampleError = v.error || "";
-        }, (m) => { w.example = ""; w.exampleError = m; });
+            w.exampleError = template.reason(v.error);
+        }, (m) => { w.example = ""; w.exampleError = template.reason(m); });
     }
     function start() {
         if (busy || picked.length === 0 || to.text.trim() === "") return;

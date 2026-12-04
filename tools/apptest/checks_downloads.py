@@ -4,6 +4,7 @@ details, Clear finished, an upload to a peer) and the text window. What the app 
 node answers."""
 
 import json
+import re
 import time
 
 from driver import Fail, need
@@ -95,6 +96,9 @@ def check_download_window(t):
     app.fill("template-field", "%bogus%")
     bad = name_answer(t, rel, "%bogus%")["error"]
     need(bad, "the node took a bad template")
+    # Shown without the list of placeholders (they are under the field).
+    bad = re.sub(r"; the placeholders are .*$", "", re.sub(r"^download_name: ", "", bad))
+    bad = bad[:1].upper() + bad[1:]
     app.wait("the error", f"return d.find('download-example').text === {js_str(bad)};", 15)
     app.fill("template-field", TEMPLATE)
     app.wait("the example", f"return d.find('download-example').text === {js_str(first)};", 15)

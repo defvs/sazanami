@@ -16,10 +16,12 @@ use szn_model::store::{
     EntryBundle, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, RejectReason, SyncItem,
 };
 use szn_model::{
-    BlobStore, Device, Entry, EntryBody, EntryId, FileRole, FindKeys, PcmId, Profile, PublicKey, Revoke, SignedEntry,
+    BlobHash, BlobStore, Device, Entry, EntryBody, EntryId, FileRole, FindKeys, PcmId, Profile, PublicKey, Revoke,
+    SignedEntry,
 };
 use szn_net::feed::{self, Asked, FeedSessions, SyncError, SyncReport};
-use szn_net::wire::{Bytes, FeedRequest, FeedResponse, H32, WireEntry};
+use szn_net::limits::RESPONSE_MAX;
+use szn_net::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry};
 use szn_store::cache::PENDING_TTL_MS;
 use szn_store::trust::{MAX_PENDING, MAX_PENDING_BYTES};
 use szn_store::{Status, Store};
@@ -518,4 +520,129 @@ fn h4_find_answers_keep_only_entries_that_mention_the_tracks() {
     }
     assert_eq!(mine.size(&blob_hash(&log)).unwrap(), Some(log.len() as u64));
     assert_eq!(mine.size(&blob_hash(&junk)).unwrap(), None);
+}
+
+/// Counts what an answer reads from the blob store.
+struct Counting {
+    inner: Arc<Store>,
+    gets: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl BlobStore for Counting {
+    fn size(&self, hash: &BlobHash) -> szn_model::Result<Option<u64>> {
+        BlobStore::size(&*self.inner, hash)
+    }
+    fn get(&self, hash: &BlobHash) -> szn_model::Result<Option<Vec<u8>>> {
+        let b = BlobStore::get(&*self.inner, hash)?;
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.bytes.fetch_add(b.as_ref().map_or(0, |b| b.len() as u64), Ordering::SeqCst);
+        Ok(b)
+    }
+    fn read(&self, hash: &BlobHash, offset: u64, len: u32) -> szn_model::Result<Option<Vec<u8>>> {
+        BlobStore::read(&*self.inner, hash, offset, len)
+    }
+    fn put(&self, data: &[u8]) -> szn_model::Result<BlobHash> {
+        BlobStore::put(&*self.inner, data)
+    }
+}
+
+/// A responder holding `n` releases of `x` on one track, each with a log of 1,000,000 bytes; their IDs.
+fn releases_with_logs(srv: &Store, x: &TestIdentity, n: usize) -> Vec<H32> {
+    srv.insert(&x.device_entry(T0)).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..n {
+        // The log compresses well, so the database stays small.
+        let mut log = vec![b'.'; 1_000_000];
+        log[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        let hash = srv.put(&log).unwrap();
+        let r = test_release(&format!("Release {i}"), &[PcmId([7; 32])], None, &[(FileRole::Log, hash, 1_000_000)]);
+        let e = x.sign(T0 + 1 + i as u64, EntryBody::Release(Box::new(r)));
+        add(srv, &e);
+        ids.push(Fixed(id_of(&e).0));
+    }
+    ids
+}
+
+/// Security review H6: a `Get` of more than 1,000 IDs is refused, and the answer is built entry by entry: the
+/// responder reads only the blobs it sends, never the whole list's (the review's 300 IDs made it read 589 blobs, 561
+/// MiB, to send 9 entries).
+#[test]
+fn h6_get_reads_only_what_it_sends() {
+    let dir = tempfile::tempdir().unwrap();
+    let x = TestIdentity::new(70);
+    let srv = store_in(dir.path(), "responder.sqlite");
+    let ids = releases_with_logs(&srv, &x, 300);
+    let counting = Counting { inner: srv.clone(), gets: AtomicU64::new(0), bytes: AtomicU64::new(0) };
+    let started = Instant::now();
+    let resp = feed::get(&*srv, &counting, &ids);
+    let took = started.elapsed();
+    let size = szn_net::wire::encode(&resp).len();
+    let FeedResponse::Entries { entries, key_entries, blobs } = resp else { panic!("{resp:?}") };
+    let (gets, read) = (counting.gets.load(Ordering::SeqCst), counting.bytes.load(Ordering::SeqCst));
+    println!(
+        "H6: a Get of 300 IDs read {gets} blobs / {read} bytes in {took:?} to send {} entries, {} key entries and {} \
+         blobs ({size} bytes)",
+        entries.len(),
+        key_entries.len(),
+        blobs.len()
+    );
+    assert_eq!(gets as usize, blobs.len(), "only the blobs sent are read");
+    assert!(read <= RESPONSE_MAX);
+    assert!(size as u64 <= RESPONSE_MAX);
+    assert_eq!((entries.len(), blobs.len(), key_entries.len()), (10, 10, 1));
+    for (e, id) in entries.iter().zip(&ids) {
+        assert_eq!(id_of(&e.0).0, id.0, "in the order asked");
+    }
+
+    // The initiator's own batch is 1,000 IDs: one more is a bad request.
+    let many: Vec<H32> = (0..1001u32).map(|i| Fixed(*blake3::hash(&i.to_le_bytes()).as_bytes())).collect();
+    assert_eq!(feed::get(&*srv, &counting, &many), FeedResponse::Refused(Refusal::BadRequest));
+    let resp = feed::get(&*srv, &*srv, &many[..1000]);
+    assert!(matches!(resp, FeedResponse::Entries { ref entries, .. } if entries.is_empty()), "{resp:?}");
+
+    // An ID asked twice is sent once.
+    let twice = [ids[0], ids[0], ids[1]];
+    let FeedResponse::Entries { entries, blobs, .. } = feed::get(&*srv, &*srv, &twice) else { panic!() };
+    assert_eq!((entries.len(), blobs.len()), (2, 2));
+}
+
+/// Security review H6: `Find` answers are built the same way; the cursor follows the last entry sent, so the pages
+/// together hold every match once.
+#[test]
+fn h6_find_pages_follow_the_answer_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let x = TestIdentity::new(71);
+    let srv = store_in(dir.path(), "responder.sqlite");
+    let ids = releases_with_logs(&srv, &x, 25);
+    let counting = Counting { inner: srv.clone(), gets: AtomicU64::new(0), bytes: AtomicU64::new(0) };
+    let keys = FindKeys::Tracks(vec![PcmId([7; 32])]);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let resp = feed::find(&*srv, &counting, keys.clone(), Vec::new(), cursor.take());
+        assert!(szn_net::wire::encode(&resp).len() as u64 <= RESPONSE_MAX);
+        let RecsResponse::Found { entries, blobs, cursor: next, .. } = resp else { panic!("{resp:?}") };
+        assert_eq!(entries.len(), blobs.len(), "each with its log");
+        seen.extend(entries.iter().map(|e| id_of(&e.0)));
+        pages += 1;
+        match next {
+            Some(c) => cursor = Some(c.0),
+            None => break,
+        }
+    }
+    println!(
+        "H6: 25 records with 1 MB logs found in {pages} pages; {} blobs read",
+        counting.gets.load(Ordering::SeqCst)
+    );
+    let mut want: Vec<EntryId> = ids.iter().map(|i| EntryId(i.0)).collect();
+    let n = seen.len();
+    seen.sort();
+    seen.dedup();
+    want.sort();
+    assert_eq!(n, 25, "no record twice");
+    assert_eq!(seen, want);
+    assert_eq!(pages, 3);
+    assert_eq!(counting.gets.load(Ordering::SeqCst), 25);
 }

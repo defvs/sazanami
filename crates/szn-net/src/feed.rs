@@ -18,7 +18,7 @@ use std::time::Instant;
 use libp2p::PeerId;
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use szn_model::codec::blob_hash;
-use szn_model::store::PendingReason;
+use szn_model::store::{FindQuery, PendingReason};
 use szn_model::validity::KEY_TYPES;
 use szn_model::{
     BlobHash, BlobStore, EntryId, EntryState, EntryStore, FindKeys, InsertOutcome, PublicKey, SignedEntry, SyncItem,
@@ -26,10 +26,12 @@ use szn_model::{
 };
 
 use crate::limits::{
-    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER,
-    SMALL_BLOB_MAX, TYPE_NAME_MAX, TYPES_PER_SESSION,
+    AUTHORS_PER_SESSION, FIND_PAGE, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER, RESPONSE_MAX, SESSION_TTL,
+    SESSIONS_PER_PEER, SMALL_BLOB_MAX, TYPE_NAME_MAX, TYPES_PER_SESSION,
 };
-use crate::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, Refusal, WireEntry, blob_wire_len, entry_wire_len};
+use crate::wire::{
+    Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry, blob_wire_len, entry_wire_len,
+};
 
 /// Entry IDs per `Get` request.
 pub const GET_BATCH: usize = 1_000;
@@ -180,16 +182,10 @@ impl FeedSessions {
     }
 }
 
-/// Fetches the blobs of a bundle, at most 1 MiB each.
-fn blob_bytes(blobs: &dyn BlobStore, hashes: &[szn_model::BlobHash]) -> Vec<Vec<u8>> {
-    hashes
-        .iter()
-        .filter_map(|h| match blobs.size(h) {
-            Ok(Some(n)) if n <= SMALL_BLOB_MAX => blobs.get(h).ok().flatten(),
-            _ => None,
-        })
-        .collect()
-}
+/// IDs bundled at a time while an answer is built.
+const ANSWER_CHUNK: usize = 32;
+/// Room for the CBOR framing of an answer around its items.
+const ANSWER_BASE: u64 = 256;
 
 /// Entries, key entries and blobs that fit in one response of at most `max` bytes.
 pub struct Fitted {
@@ -201,53 +197,202 @@ pub struct Fitted {
     pub blobs: Vec<Bytes>,
 }
 
-/// Sizes a bundle to `max` bytes: all key entries and blobs of a prefix of the entries, the prefix halved until it
-/// fits; a single entry that does not fit with its blobs goes without them.
-pub fn fit<F>(mut bundle_of: F, blobs: &dyn BlobStore, n: usize, max: u64) -> szn_model::Result<(Fitted, usize)>
-where
-    F: FnMut(usize) -> szn_model::Result<szn_model::EntryBundle>,
-{
-    let mut take = n;
-    loop {
-        let b = bundle_of(take)?;
-        let bytes = blob_bytes(blobs, &b.blobs);
-        let entries_len: u64 = b.entries.iter().chain(&b.key_entries).map(entry_wire_len).sum();
-        let blobs_len: u64 = bytes.iter().map(|x| blob_wire_len(x.len())).sum();
-        let base = 256;
-        let wrap = |e: Vec<szn_model::SignedEntry>| e.into_iter().map(WireEntry).collect::<Vec<_>>();
-        if base + entries_len + blobs_len <= max {
-            return Ok((
-                Fitted {
-                    entries: wrap(b.entries),
-                    key_entries: wrap(b.key_entries),
-                    blobs: bytes.into_iter().map(Bytes).collect(),
-                },
-                take,
-            ));
-        }
-        if take <= 1 {
-            let mut kept = Vec::new();
-            let mut total = base + entries_len;
-            for x in bytes {
-                if total + blob_wire_len(x.len()) <= max {
-                    total += blob_wire_len(x.len());
-                    kept.push(Bytes(x));
-                }
-            }
-            return Ok((Fitted { entries: wrap(b.entries), key_entries: wrap(b.key_entries), blobs: kept }, take));
-        }
-        take /= 2;
+/// What one bundle adds to an answer: its entries, and the key entries and blobs (with their sizes) the answer does
+/// not carry yet.
+struct Part {
+    entries: Vec<SignedEntry>,
+    key_entries: Vec<(EntryId, SignedEntry)>,
+    blobs: Vec<(BlobHash, u64)>,
+}
+
+impl Part {
+    fn entries_len(&self) -> u64 {
+        self.entries.iter().chain(self.key_entries.iter().map(|(_, e)| e)).map(entry_wire_len).sum()
     }
 }
 
-/// Answers a `get`: the held entries among `ids` that fit in one response.
+/// An answer to a `Get` or a `Find`, built entry by entry up to a size.
+struct Answer {
+    max: u64,
+    len: u64,
+    entries: Vec<SignedEntry>,
+    key_entries: Vec<SignedEntry>,
+    key_ids: HashSet<EntryId>,
+    blobs: Vec<BlobHash>,
+    blob_set: HashSet<BlobHash>,
+}
+
+impl Answer {
+    fn new(max: u64) -> Self {
+        Answer {
+            max,
+            len: ANSWER_BASE,
+            entries: Vec::new(),
+            key_entries: Vec::new(),
+            key_ids: HashSet::new(),
+            blobs: Vec::new(),
+            blob_set: HashSet::new(),
+        }
+    }
+
+    /// Sizes the blobs from the store's index, without reading them; blobs over 1 MiB or not held are left out.
+    fn part(&self, blobs: &dyn BlobStore, b: szn_model::EntryBundle) -> Part {
+        let mut keys = HashSet::new();
+        let key_entries = b
+            .key_entries
+            .into_iter()
+            .map(|e| (entry_id(&e.entry_bytes), e))
+            .filter(|(id, _)| !self.key_ids.contains(id) && keys.insert(*id))
+            .collect();
+        let blobs = b
+            .blobs
+            .into_iter()
+            .filter(|h| !self.blob_set.contains(h))
+            .filter_map(|h| match blobs.size(&h) {
+                Ok(Some(n)) if n <= SMALL_BLOB_MAX => Some((h, n)),
+                _ => None,
+            })
+            .collect();
+        Part { entries: b.entries, key_entries, blobs }
+    }
+
+    fn fits(&self, p: &Part) -> bool {
+        let blobs: u64 = p.blobs.iter().map(|(_, n)| blob_wire_len(*n as usize)).sum();
+        self.len + p.entries_len() + blobs <= self.max
+    }
+
+    fn add_entries(&mut self, p: &mut Part) {
+        self.len += p.entries_len();
+        self.entries.append(&mut p.entries);
+        for (id, e) in p.key_entries.drain(..) {
+            self.key_ids.insert(id);
+            self.key_entries.push(e);
+        }
+    }
+
+    fn add_blob(&mut self, h: BlobHash, n: u64) {
+        self.len += blob_wire_len(n as usize);
+        self.blob_set.insert(h);
+        self.blobs.push(h);
+    }
+
+    fn add(&mut self, mut p: Part) {
+        self.add_entries(&mut p);
+        for (h, n) in p.blobs {
+            self.add_blob(h, n);
+        }
+    }
+
+    /// The first entry of an answer when it does not fit whole: the entry, its key entries if they fit (else none:
+    /// the receiver gets them through its next sync of key entries), and the blobs that fit, in order.
+    fn add_cut(&mut self, mut p: Part) {
+        if self.len + p.entries_len() > self.max {
+            p.key_entries.clear();
+        }
+        self.add_entries(&mut p);
+        for (h, n) in p.blobs {
+            if self.len + blob_wire_len(n as usize) <= self.max {
+                self.add_blob(h, n);
+            }
+        }
+    }
+
+    /// Reads the blobs; one deleted meanwhile is left out.
+    fn finish(self, blobs: &dyn BlobStore) -> Fitted {
+        let wrap = |e: Vec<SignedEntry>| e.into_iter().map(WireEntry).collect::<Vec<_>>();
+        Fitted {
+            entries: wrap(self.entries),
+            key_entries: wrap(self.key_entries),
+            blobs: self.blobs.iter().filter_map(|h| blobs.get(h).ok().flatten()).map(Bytes).collect(),
+        }
+    }
+}
+
+/// Builds one answer of at most `max` bytes from the held entries among `ids`, in order (SPEC §9): each entry with
+/// the key entries and small blobs it needs that the answer does not carry yet, until the next entry would pass
+/// `max`. Blobs are sized from the store's index and only those sent are read. A first entry that does not fit with
+/// its blobs goes with those that fit. Returns the answer and how many of `ids` it covers.
+pub fn build(
+    store: &dyn EntryStore,
+    blobs: &dyn BlobStore,
+    ids: &[EntryId],
+    max: u64,
+) -> szn_model::Result<(Fitted, usize)> {
+    let mut answer = Answer::new(max);
+    let mut done = 0;
+    for chunk in ids.chunks(ANSWER_CHUNK) {
+        let part = answer.part(blobs, store.bundle(chunk)?);
+        if answer.fits(&part) {
+            answer.add(part);
+            done += chunk.len();
+            continue;
+        }
+        for id in chunk {
+            let part = answer.part(blobs, store.bundle(std::slice::from_ref(id))?);
+            if answer.fits(&part) {
+                answer.add(part);
+                done += 1;
+            } else {
+                if answer.entries.is_empty() {
+                    answer.add_cut(part);
+                    done += 1;
+                }
+                return Ok((answer.finish(blobs), done));
+            }
+        }
+    }
+    Ok((answer.finish(blobs), done))
+}
+
+/// Answers a `get` (SPEC §9): more than [`GET_BATCH`] IDs is a bad request; otherwise the held entries among `ids`
+/// that fit in one response, built entry by entry.
 pub fn get(store: &dyn EntryStore, blobs: &dyn BlobStore, ids: &[H32]) -> FeedResponse {
-    let ids: Vec<EntryId> = ids.iter().map(|i| EntryId(i.0)).collect();
-    match fit(|n| store.bundle(&ids[..n]), blobs, ids.len(), RESPONSE_MAX) {
+    if ids.len() > GET_BATCH {
+        return FeedResponse::Refused(Refusal::BadRequest);
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<EntryId> = ids.iter().map(|i| EntryId(i.0)).filter(|i| seen.insert(*i)).collect();
+    match build(store, blobs, &ids, RESPONSE_MAX) {
         Ok((f, _)) => FeedResponse::Entries { entries: f.entries, key_entries: f.key_entries, blobs: f.blobs },
         Err(e) => {
             tracing::warn!("feed: bundle: {e}");
             FeedResponse::Refused(Refusal::Internal)
+        }
+    }
+}
+
+/// Answers a `Find` (SPEC §9): one page of at most [`FIND_PAGE`] entries that mention `keys`, built entry by entry
+/// to the response size; the cursor follows the last entry sent.
+pub fn find(
+    store: &dyn EntryStore,
+    blobs: &dyn BlobStore,
+    keys: FindKeys,
+    authors_first: Vec<PublicKey>,
+    cursor: Option<Vec<u8>>,
+) -> RecsResponse {
+    let mut query = FindQuery { keys, authors_first, cursor, limit: FIND_PAGE };
+    let answer = store.find(&query).and_then(|page| {
+        let ids: Vec<EntryId> = page.bundle.entries.iter().map(|e| entry_id(&e.entry_bytes)).collect();
+        let (fitted, done) = build(store, blobs, &ids, RESPONSE_MAX)?;
+        let next = if done < ids.len() {
+            query.limit = done as u32;
+            store.find(&query)?.cursor
+        } else {
+            page.cursor
+        };
+        Ok((fitted, next))
+    });
+    match answer {
+        Ok((f, next)) => RecsResponse::Found {
+            entries: f.entries,
+            key_entries: f.key_entries,
+            blobs: f.blobs,
+            cursor: next.map(Bytes),
+        },
+        Err(szn_model::Error::Encoding(_) | szn_model::Error::Invalid(_)) => RecsResponse::Refused(Refusal::BadRequest),
+        Err(e) => {
+            tracing::warn!("recs: find: {e}");
+            RecsResponse::Refused(Refusal::Internal)
         }
     }
 }

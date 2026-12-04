@@ -526,19 +526,23 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an
     asked-for entry of another type. A responder that does not know the field ignores it and answers with the full
     set, so a typed session with it ends that way.
-  - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
-    blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
+  - Then `Get {entry_ids}` (at most 1,000 IDs; more is a bad request) returns the entries, with the device and
+    revoke entries they need (§5), and the small blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`,
+    keep lists and avatars, each at most 1 MiB. The responder builds the answer entry by entry in the order asked,
+    each with what it needs that the answer does not carry yet, and stops before the response size; a first entry
+    that does not fit with its blobs goes with those that fit. The initiator asks again for the rest.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
     does not know. Anything else in an answer is left out.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
   mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
-  `authors_first` come first, then the responder's own trusted authors. Receivers keep only the entries that mention
-  an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like synced ones (§6). They keep
-  entries by authors outside their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when
-  the user acts on them (follow, download, import). The cache counts its entries' bytes and stored small blobs, and
-  128 bytes per recorded invalid ID; it is pruned to its size after each peer's answers.
+  `authors_first` come first, then the responder's own trusted authors. The answer is built as for `Get`, and the
+  cursor follows the last entry sent. Receivers keep only the entries that mention an asked `pcm_id` or `toc_id`, with
+  what they need, as for `Get`, and count them like synced ones (§6). They keep entries by authors outside their
+  replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them (follow,
+  download, import). The cache counts its entries' bytes and stored small blobs, and 128 bytes per recorded invalid
+  ID; it is pruned to its size after each peer's answers.
 - **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
   since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
   included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.

@@ -17,14 +17,14 @@ use szn_model::store::{
 };
 use szn_model::{
     BlobHash, BlobStore, Device, Entry, EntryBody, EntryId, FileRole, FindKeys, PcmId, Profile, PublicKey, Revoke,
-    SignedEntry,
+    SignedEntry, Trust,
 };
 use szn_net::feed::{self, Asked, FeedSessions, SyncError, SyncReport};
 use szn_net::limits::RESPONSE_MAX;
 use szn_net::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry};
 use szn_store::cache::PENDING_TTL_MS;
 use szn_store::trust::{MAX_PENDING, MAX_PENDING_BYTES};
-use szn_store::{Status, Store};
+use szn_store::{QuotaLevel, Status, Store};
 
 const MIB: usize = 1 << 20;
 const DAY: u64 = 24 * 3600 * 1000;
@@ -983,4 +983,53 @@ fn m9_lists_are_capped_while_decoding() {
     let wire = of_empty_items(response.clone(), LIST_MAX + response.len() + 4, 0x40, true);
     let FeedResponse::Entries { blobs, .. } = decode::<FeedResponse>(&wire).unwrap() else { panic!() };
     assert_eq!(blobs.len(), LIST_MAX);
+}
+
+/// Security review M11: the keys a followed author trusts share one budget, the author's quota in force (SPEC §6).
+/// Before, each had the trusted quota of its own (20,000 entries, 100 MB), so a followed author could trust any number
+/// of keys of its own and take any amount of disk: here the 10 keys' 1,000 releases would all have gone in. The
+/// author's limit is 1 MB (200 entries) to keep the test small.
+#[test]
+fn m11_trusted_keys_share_the_trusters_quota() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let curator = TestIdentity::new(120);
+    let (mine, quota) = follower(dir.path(), "mine.sqlite", 121, &curator);
+    mine.set_limit(&curator.key(), Some(1_000_000)).unwrap();
+    add(&mine, &curator.device_entry(T0));
+    let keys: Vec<TestIdentity> = (0..10).map(|i| TestIdentity::new(130 + i)).collect();
+    for (i, k) in keys.iter().enumerate() {
+        add(&mine, &curator.sign(T0 + 1 + i as u64, EntryBody::Trust(Trust { key: k.key(), note: None })));
+        add(&mine, &k.device_entry(T0));
+    }
+    assert_eq!(quota.refresh().unwrap().all.len(), 12, "the user, the curator and its 10 keys");
+    let mut stored = 0;
+    // Round after round, one release of each key.
+    for n in 0..100u64 {
+        for (i, k) in keys.iter().enumerate() {
+            let r = test_release(&format!("{i} {n}"), &[PcmId([i as u8; 32])], None, &[]);
+            if quota.insert(&k.sign(T0 + 100 + n, EntryBody::Release(Box::new(r)))).unwrap() == InsertOutcome::Stored {
+                stored += 1;
+            }
+        }
+    }
+    let plan = quota.refresh().unwrap();
+    println!(
+        "M11: 10 keys trusted by a followed author (limit 1 MB, 200 entries) offered 1,000 releases: {stored} stored"
+    );
+    assert_eq!(stored, 190, "200 entries together, 10 of them their device entries");
+    assert!(keys.iter().all(|k| plan.control.contains(&k.key())), "{plan:?}");
+    assert!(plan.all.contains(&curator.key()));
+    let u = mine.quota_use(&keys[0].key()).unwrap().unwrap();
+    let pool = u.pool.clone().unwrap();
+    assert_eq!((pool.by, pool.keys, pool.entries, u.entries), (curator.key(), 10, 200, 20));
+    assert_eq!((u.level(), u.shared()), (QuotaLevel::Over, true));
+    let json = szn_daemon::actions::quota_json(&u);
+    assert_eq!(
+        (&json["level"], &json["used"], &json["of"], &json["shared"]),
+        (&json!("over"), &json!(200), &json!(200), &json!(true))
+    );
+    assert_eq!((&json["pool"]["keys"], &json["limit"]), (&json!(10), &json!(100_000_000)), "{json}");
+    let warned: Vec<PublicKey> = quota.warnings().iter().map(|w| w.author).collect();
+    assert_eq!(warned.len(), 10);
 }

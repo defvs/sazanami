@@ -74,13 +74,18 @@ pub fn count(n: u64) -> String {
     out
 }
 
-/// What an author uses of its quota, on the measure closest to its limit: `812 MB of 1 GB`.
+/// What an author uses of its quota, on the measure closest to its limit: `812 MB of 1 GB`; for a trusted key
+/// closer to the budget it shares, the budget's: `812 MB of 1 GB, shared by 40 trusted keys`.
 pub fn quota(q: &Value) -> String {
     let (used, of) = (q["used"].as_u64().unwrap_or(0), q["of"].as_u64().unwrap_or(0));
-    match s(&q["measure"]) {
+    let text = match s(&q["measure"]) {
         "entries" => format!("{} of {} entries", count(used), count(of)),
         "per_day" => format!("{} of {} entries in one day", count(used), count(of)),
         _ => format!("{} of {}", size(used), size(of)),
+    };
+    match q["pool"]["keys"].as_u64() {
+        Some(n) if q["shared"] == true => format!("{text}, shared by {} trusted keys", count(n)),
+        _ => text,
     }
 }
 
@@ -866,5 +871,11 @@ mod tests {
         assert_eq!(quota_warning(&a).as_deref(), Some("Near quota: Night Choir: 812 MB of 1 GB"));
         let ok = json!({ "fp": "ab12", "quota": { "level": "ok" } });
         assert_eq!(quota_warning(&ok), None);
+        // A trusted key closer to the budget it shares shows the budget's measure.
+        let mut pooled = q("blob_bytes", 850_000_000, 1_000_000_000);
+        pooled["pool"] = json!({ "keys": 40 });
+        assert_eq!(quota(&pooled), "850 MB of 1 GB");
+        pooled["shared"] = json!(true);
+        assert_eq!(quota(&pooled), "850 MB of 1 GB, shared by 40 trusted keys");
     }
 }

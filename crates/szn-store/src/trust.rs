@@ -278,6 +278,58 @@ pub struct QuotaUse {
     /// The limit the user set for this author (bytes of small blobs), when set; `quota` is then
     /// [`Quota::of_bytes`] of it.
     pub limit: Option<u64>,
+    /// For a key trusted and not followed, the budget it shares with the other keys charged to the same followed
+    /// author (SPEC §6 "Trusted keys share"); `None` for the others.
+    pub pool: Option<PoolUse>,
+}
+
+/// What the trusted keys charged to one followed author use together of the budget they share (SPEC §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolUse {
+    /// The followed author they are charged to: for each key, the first followed key in the priority order whose
+    /// `trust` names it.
+    pub by: PublicKey,
+    /// How many keys share it.
+    pub keys: u64,
+    /// Their entries held, together.
+    pub entries: u64,
+    /// The bytes of the stored small blobs they reference, together.
+    pub blob_bytes: u64,
+    /// The budget: the entry and small-blob limits of the quota in force of `by` (there is no shared per-day limit).
+    pub quota: Quota,
+}
+
+impl PoolUse {
+    /// How close the keys are to the budget, together.
+    pub fn level(&self) -> QuotaLevel {
+        level_of(self.entries, self.blob_bytes, None, &self.quota)
+    }
+
+    /// The measure closest to the budget, with what is used and the budget.
+    pub fn measure(&self) -> (QuotaMeasure, u64, u64) {
+        closest(self.entries, self.blob_bytes, &self.quota)
+    }
+
+    /// Whether the keys hold twice the budget or more (they then sync only `device` and `revoke`).
+    fn twice(&self) -> bool {
+        self.entries >= self.quota.entries.saturating_mul(2)
+            || self.blob_bytes >= self.quota.blob_bytes.saturating_mul(2)
+    }
+}
+
+/// The level of a use against a quota; the per-day limit counts only once reached.
+fn level_of(entries: u64, blob_bytes: u64, busiest_day: Option<u64>, q: &Quota) -> QuotaLevel {
+    if entries >= q.entries || blob_bytes >= q.blob_bytes || busiest_day.is_some_and(|d| d >= q.per_day) {
+        return QuotaLevel::Over;
+    }
+    let near = |used: u64, of: u64| u128::from(used) * 100 >= u128::from(of) * u128::from(WARN_PERCENT);
+    if near(entries, q.entries) || near(blob_bytes, q.blob_bytes) { QuotaLevel::Near } else { QuotaLevel::Ok }
+}
+
+/// The entry or blob measure closest to its limit (blob bytes on a tie).
+fn closest(entries: u64, blob_bytes: u64, q: &Quota) -> (QuotaMeasure, u64, u64) {
+    let (e, b) = ((QuotaMeasure::Entries, entries, q.entries), (QuotaMeasure::BlobBytes, blob_bytes, q.blob_bytes));
+    if above(e.1, e.2.max(1), b.1, b.2.max(1)) { e } else { b }
 }
 
 /// Whether `a / b > c / d` (with `b`, `d` > 0).
@@ -286,36 +338,43 @@ fn above(a: u64, b: u64, c: u64, d: u64) -> bool {
 }
 
 impl QuotaUse {
-    /// At or over one of the limits: the node syncs only the author's control entries, keeps what it holds and
-    /// shows a warning.
+    /// At or over one of the limits, or the budget it shares: the node syncs only the author's control entries,
+    /// keeps what it holds and shows a warning.
     pub fn full(&self) -> bool {
         self.level() == QuotaLevel::Over
     }
 
-    /// How close the author is to the quota. The per-day limit counts only once reached.
+    /// How close the author is to its quota, or to the budget it shares if that is closer. The per-day limit counts
+    /// only once reached.
     pub fn level(&self) -> QuotaLevel {
         let Some(q) = self.quota else { return QuotaLevel::Ok };
-        if self.entries >= q.entries || self.blob_bytes >= q.blob_bytes || self.busiest_day >= q.per_day {
-            return QuotaLevel::Over;
-        }
-        let near = |used: u64, of: u64| u128::from(used) * 100 >= u128::from(of) * u128::from(WARN_PERCENT);
-        if near(self.entries, q.entries) || near(self.blob_bytes, q.blob_bytes) {
-            QuotaLevel::Near
-        } else {
-            QuotaLevel::Ok
+        let own = level_of(self.entries, self.blob_bytes, Some(self.busiest_day), &q);
+        self.pool.as_ref().map_or(own, |p| own.max(p.level()))
+    }
+
+    /// Whether [`QuotaUse::measure`] shows the shared budget: the author shares one and the budget is what the
+    /// warning is about (at a higher level than its own quota, or both near and the budget closer).
+    pub fn shared(&self) -> bool {
+        let (Some(q), Some(p)) = (self.quota, &self.pool) else { return false };
+        let own = level_of(self.entries, self.blob_bytes, Some(self.busiest_day), &q);
+        let (_, pu, po) = p.measure();
+        let (_, ou, oo) = closest(self.entries, self.blob_bytes, &q);
+        match p.level().cmp(&own) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => own == QuotaLevel::Near && above(pu, po.max(1), ou, oo.max(1)),
         }
     }
 
     /// The measure to show, with what is used and the limit: the entry or blob limit, whichever the author is
-    /// closest to (blob bytes on a tie), or the per-day limit when that is the only one reached. `None` without a
-    /// quota.
+    /// closest to (blob bytes on a tie), or the per-day limit when that is the only one reached; for a key that shares
+    /// a budget and is closer to it ([`QuotaUse::shared`]), the budget's. `None` without a quota.
     pub fn measure(&self) -> Option<(QuotaMeasure, u64, u64)> {
         let q = self.quota?;
-        let (e, b) = (
-            (QuotaMeasure::Entries, self.entries, q.entries),
-            (QuotaMeasure::BlobBytes, self.blob_bytes, q.blob_bytes),
-        );
-        let closest = if above(e.1, e.2.max(1), b.1, b.2.max(1)) { e } else { b };
+        if self.shared() {
+            return self.pool.as_ref().map(PoolUse::measure);
+        }
+        let closest = closest(self.entries, self.blob_bytes, &q);
         if closest.1 < closest.2 && self.busiest_day >= q.per_day {
             return Some((QuotaMeasure::PerDay, self.busiest_day, q.per_day));
         }
@@ -326,7 +385,10 @@ impl QuotaUse {
     pub fn scope(&self) -> SyncScope {
         match self.quota {
             Some(q) if self.full() => {
-                if self.entries < q.entries.saturating_mul(2) && self.blob_bytes < q.blob_bytes.saturating_mul(2) {
+                if self.entries < q.entries.saturating_mul(2)
+                    && self.blob_bytes < q.blob_bytes.saturating_mul(2)
+                    && !self.pool.as_ref().is_some_and(PoolUse::twice)
+                {
                     SyncScope::Control
                 } else {
                     SyncScope::Keys
@@ -394,7 +456,48 @@ fn quota_use(
         quota: limit.map(Quota::of_bytes).or(default),
         default,
         limit,
+        pool: None,
     })
+}
+
+/// The followed author a trusted key is charged to, if it shares a budget: a key trusted and not followed, with no
+/// limit set by the user, whose first truster in the priority order is not one of the node's identities (a key the
+/// user trusts keeps its own quota, as one with a limit set does).
+fn pooled_by(t: &TrustSets, lim: &HashMap<PublicKey, u64>, key: &PublicKey) -> Option<PublicKey> {
+    if lim.contains_key(key) {
+        return None;
+    }
+    // `trusted_by` holds no followed key.
+    let first = *t.trusted_by.get(key)?.first()?;
+    (!t.is_local(&first)).then_some(first)
+}
+
+/// The quota in force of a followed author that is not one of the node's identities.
+fn followed_quota(lim: &HashMap<PublicKey, u64>, key: &PublicKey) -> Quota {
+    lim.get(key).copied().map_or(FOLLOWED_QUOTA, Quota::of_bytes)
+}
+
+/// Fills in the shared budget of each trusted key in `uses` from the uses of the keys charged with it, all of which
+/// `uses` must hold.
+fn fill_pools(t: &TrustSets, lim: &HashMap<PublicKey, u64>, uses: &mut [QuotaUse]) {
+    let mut pools: HashMap<PublicKey, PoolUse> = HashMap::new();
+    for u in uses.iter() {
+        if let Some(by) = pooled_by(t, lim, &u.author) {
+            let p = pools.entry(by).or_insert_with(|| PoolUse {
+                by,
+                keys: 0,
+                entries: 0,
+                blob_bytes: 0,
+                quota: followed_quota(lim, &by),
+            });
+            p.keys += 1;
+            p.entries += u.entries;
+            p.blob_bytes += u.blob_bytes;
+        }
+    }
+    for u in uses.iter_mut() {
+        u.pool = pooled_by(t, lim, &u.author).and_then(|by| pools.get(&by).cloned());
+    }
 }
 
 fn limits(conn: &Connection) -> Result<HashMap<PublicKey, u64>> {
@@ -469,11 +572,14 @@ impl Store {
         let lim = limits(&g)?;
         let mut others: Vec<PublicKey> = t.trusted.iter().filter(|k| !t.followed.contains(k)).copied().collect();
         others.sort();
-        t.followed
+        let mut uses = t
+            .followed
             .iter()
             .chain(&others)
             .map(|k| quota_use(&g, k, t.class(k), t.is_local(k), lim.get(k).copied()))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        fill_pools(&t, &lim, &mut uses);
+        Ok(uses)
     }
 
     /// What one author uses of their quota, if the node replicates the author.
@@ -483,8 +589,20 @@ impl Store {
         if !t.followed.contains(key) && !t.trusted.contains(key) {
             return Ok(None);
         }
-        let limit = limit(&g, key)?;
-        quota_use(&g, key, t.class(key), t.is_local(key), limit).map(Some)
+        let lim = limits(&g)?;
+        let Some(by) = pooled_by(&t, &lim, key) else {
+            return quota_use(&g, key, t.class(key), t.is_local(key), lim.get(key).copied()).map(Some);
+        };
+        // The keys charged with it, itself among them.
+        let mut keys: Vec<PublicKey> =
+            t.trusted_by.keys().filter(|k| pooled_by(&t, &lim, k) == Some(by)).copied().collect();
+        keys.sort();
+        let mut uses = keys
+            .iter()
+            .map(|k| quota_use(&g, k, t.class(k), t.is_local(k), lim.get(k).copied()))
+            .collect::<Result<Vec<_>>>()?;
+        fill_pools(&t, &lim, &mut uses);
+        Ok(uses.into_iter().find(|u| u.author == *key))
     }
 
     /// The replicated authors not at or over a quota: those whose every entry is synced ([`SyncScope::All`]).

@@ -349,8 +349,18 @@ releases supersede one record and are themselves not superseded, all of them are
 | the user (every identity the node holds) | no limit | no limit | no limit |
 | followed | 200,000 | 1 GB | 20,000 |
 | trusted, not followed | 20,000 | 100 MB | 2,000 |
+| the trusted keys charged to one followed key, together (on top of their own) | that key's limit (200,000 by default) | that key's limit (1 GB by default) | no limit |
 | with a limit `S` set by the user | ⌈S / 5,000⌉ | `S` | ⌈S / 50,000⌉ |
 
+- **Trusted keys share.** A key trusted and not followed is charged to the first followed key in the priority order
+  whose `trust` names it. The keys charged to one followed key share a budget: together they hold at most that
+  key's entry and small-blob limits in force (its own limit if the user set one, else 200,000 entries and 1 GB), on
+  top of each key's own quota. So the keys a followed key trusts cost no more together than the followed key
+  itself, however many there are. A key that one of the node's identities trusts first, or whose limit the user
+  set, keeps its own quota only. Raising the followed key's limit raises the budget. A key's level is the higher of
+  its quota's and its budget's; over either, it is synced as over its quota (only control entries, below; only
+  `device` and `revoke` at twice the budget). The warning shows the budget's measure when the budget is the reason
+  for it (higher than the key's own level, or both `near` and the budget closer).
 - **Limits set by the user.** The user can set a limit for a followed or trusted author, as a size `S` of small
   blobs (1 byte to 2^63 − 1; sizes are decimal, 1 GB = 10^9 bytes). The entry and per-day limits scale with it as in
   the defaults, which the formulas give back for 1 GB and 100 MB. The node keeps it with the author (`store.sqlite`,
@@ -1000,11 +1010,14 @@ The desktop app (`sazanami`):
 
 Feed quotas (§6):
 - `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
-  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom}`. `level` is `ok`, `near` or `over`;
-  `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`. `entries`,
-  `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
+  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom, shared, pool}`. `level` is `ok`, `near`
+  or `over`; `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`.
+  `entries`, `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
   `limit_per_day` the quota in force; `default_limit` the class's default in bytes; `custom` whether the user set
-  the limit. It is `null` for the node's identities and for authors the node does not replicate.
+  the limit. For a trusted key that shares a budget (§6), `pool` is `{by, keys, entries, blob_bytes, limit,
+  limit_entries}`: the followed key it is charged to, how many keys share it, what they hold together and the
+  budget; `shared` is true when `measure`, `used` and `of` are the budget's. `pool` is `null` for other authors.
+  `quota` is `null` for the node's identities and for authors the node does not replicate.
 - `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key; `GET
   /api/key/{key}` gives `quota`. `GET /api/status` and `POST /api/sync` give `quota_warnings`: the authors `near`
   or `over`, each with its author fields and `quota`.

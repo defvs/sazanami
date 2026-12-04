@@ -132,6 +132,15 @@ pub fn quota_json(q: &QuotaUse) -> Value {
         "limit_per_day": quota.per_day,
         "default_limit": default.blob_bytes,
         "custom": q.limit.is_some(),
+        "shared": q.shared(),
+        "pool": q.pool.as_ref().map(|p| json!({
+            "by": root_text(&p.by),
+            "keys": p.keys,
+            "entries": p.entries,
+            "blob_bytes": p.blob_bytes,
+            "limit": p.quota.blob_bytes,
+            "limit_entries": p.quota.entries,
+        })),
     })
 }
 

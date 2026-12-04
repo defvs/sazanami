@@ -6,6 +6,8 @@ mod backend;
 mod conn;
 #[allow(unsafe_code)]
 mod images;
+#[allow(unsafe_code)]
+mod model;
 mod pool;
 #[cfg(test)]
 mod qml_check;
@@ -89,13 +91,21 @@ fn main() {
     backend::qobject::setup();
     QQuickStyle::set_style(&QString::from("Fusion"));
     let mut engine = QQmlApplicationEngine::new();
-    if let Some(engine) = engine.as_mut() {
+    if let Some(mut engine) = engine.as_mut() {
+        // A window that does not load ends the app, rather than leaving it running without one.
+        engine
+            .as_mut()
+            .on_object_creation_failed(|_, url| {
+                eprintln!("sazanami: {url} did not load");
+                std::process::exit(1);
+            })
+            .release();
         engine.load(&QUrl::from("qrc:/qt/qml/net/sazanami/app/qml/Main.qml"));
     }
     if let Some(app) = app.as_mut() {
         app.exec();
     }
-    conn().stop_started();
+    conn().exit();
 }
 
 #[cfg(test)]

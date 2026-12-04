@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import net.sazanami.app
 
 // A check box with a plain-text label.
 CheckBox {

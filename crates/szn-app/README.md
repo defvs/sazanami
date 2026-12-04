@@ -7,7 +7,7 @@ A native app (Qt 6, QML) for the node `szn daemon` runs. It needs Qt 6.5 or late
 | | Arch | Debian 13, Ubuntu 25.04 and later |
 |---|---|---|
 | Build | `qt6-base qt6-declarative`, `base-devel` | `qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools qmake6 g++` |
-| Run | `qt6-base qt6-declarative` | `qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtqml-workerscript qml6-module-qtcore` |
+| Run | `qt6-base qt6-declarative` | `qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-dialogs qml6-module-qtquick-window qml6-module-qtquick-shapes qml6-module-qtqml-workerscript qml6-module-qtcore qml6-module-qt-labs-platform qml6-module-qt-labs-folderlistmodel` |
 | Wayland (niri, Sway, GNOME, KDE) | `qt6-wayland` | `qt6-wayland` |
 | Tests (`tools/apptest`) | `python-pillow` | `qml6-module-qttest python3-pil` |
 
@@ -22,6 +22,7 @@ target/release/sazanami [--data-dir DIR] [--config FILE]
 
 It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`). When that folder has no node yet, it
 sets one up. When that node is not running it offers to start it, with the `szn` beside it or on `PATH`, and stops it
-on quit. A login link from `szn ui` on another machine connects to that node instead.
+on quit. With Settings → "Keep sharing when the window is closed", closing the window leaves the node running (the
+app stays in the tray where the desktop has one) and the next start connects to it; File → Quit stops both.
 
 Qt's environment variables apply: `QT_SCALE_FACTOR`, `QT_QPA_PLATFORM` (`wayland` or `xcb`).

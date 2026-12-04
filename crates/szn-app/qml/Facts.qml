@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import net.sazanami.app
 
 // Labelled facts, one per row: `rows` of [label, value] or [label, value, tone] (tone "ok" or "bad"); rows with an
 // empty value are left out.

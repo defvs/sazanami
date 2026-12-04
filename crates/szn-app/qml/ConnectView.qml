@@ -3,8 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// Before the app is connected: the local node's state (with the offer to start its daemon), or a login link to a
-// node elsewhere. A data folder without a node shows the first-start setup instead (Setup.qml).
+// Before the app is connected: the local node's state, with the offer to start its daemon. A data folder without a
+// node shows the first-start setup instead (Setup.qml).
 Flickable {
     id: v
     contentHeight: Math.max(height, box.implicitHeight + 80)
@@ -51,27 +51,19 @@ Flickable {
             Heading {
                 level: 3
                 Layout.fillWidth: true
-                text: App.loggedOut ? "Logged out"
-                    : v.st === "not-running" ? "The node is not running"
+                text: v.st === "not-running" ? "The node is not running"
                     : v.st === "starting" ? "Starting the node"
                     : v.st === "failed" ? "Not connected"
                     : ""
             }
             Msg {
-                text: v.st === "failed" && !App.loggedOut ? Backend.problem : ""
+                text: v.st === "failed" ? Backend.problem : ""
             }
             Facts {
-                visible: !App.loggedOut
                 rows: [["Data folder", Backend.dataDir]]
             }
-            Muted {
-                visible: App.loggedOut
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-                text: "Run szn ui for a new login link."
-            }
             RowLayout {
-                visible: !App.loggedOut && v.st !== "unknown"
+                visible: v.st !== "unknown"
                 spacing: 8
                 Btn {
                     objectName: "start"
@@ -87,29 +79,6 @@ Flickable {
                     visible: v.st === "failed" || v.st === "not-running"
                     enabled: v.st !== "starting" && !busy
                     onClicked: Backend.connectLocal()
-                }
-            }
-        }
-
-        Panel {
-            visible: !v.busy
-            Heading { level: 3; text: "Another node"; Layout.fillWidth: true }
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Field {
-                    id: link
-                    objectName: "login-link"
-                    Layout.fillWidth: true
-                    hint: "Login link from szn ui"
-                    onAccepted: go.clicked()
-                }
-                Btn {
-                    id: go
-                    objectName: "login"
-                    text: "Connect"
-                    enabled: link.text.trim() !== "" && !busy
-                    onClicked: { App.loggedOut = false; Backend.connectLink(link.text.trim()); link.text = ""; }
                 }
             }
         }

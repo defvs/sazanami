@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Tests of the native app: the real `sazanami` binary, offscreen, drives bob's real daemon in the world
-tools/uitest/seed.py builds, through every page and the main actions; checks that peer-controlled text stays plain
-text; and saves screenshots of every page in light and dark, at 800×600 and 1440×900, at device pixel ratio 1 and 2.
+tools/uitest/seed.py builds: the shell (connection, first-start setup, tabs, menus, import, closing and keep sharing),
+the Library (search, filters, sorts, chips, pages, marks, menus), the player; checks that peer-controlled text stays
+plain text; and saves screenshots of every screen in light and dark, at 1440×900 and 800×600.
 
     heavy run --mem 8G --label sazanami-app:apptest -- python3 -I tools/apptest/apptest.py \\
         --bin $CARGO_TARGET_DIR/release --data ~/.cache/sazanami/app/apptest \\
@@ -9,9 +10,14 @@ text; and saves screenshots of every page in light and dark, at 800×600 and 144
 
 `--bin` holds `sazanami`, `szn` and `szn-fixtures`. `--data` holds the node data folders (local disk) and the app's
 settings; `--scratch` the generated releases, downloads and the app's logs; `--shots` the screenshots
-(`NN-page-theme-WxH@Sx.png`, emptied first). `--only a,b` runs some steps (the world is still seeded fresh);
-`--no-shots` skips screenshots. Every node and app is stopped at the end, also on failure. Runs with the system
-Python (seed.py needs Pillow); the app runs with QT_QPA_PLATFORM=offscreen and Qt Quick's software renderer.
+(`NN-screen-theme-WxH.png`, emptied first). `--only a,b` runs some steps (the world is still seeded fresh);
+`--no-shots` skips screenshots; `--scale 2` runs the app at device pixel ratio 2. Every node and app is stopped at the
+end, also on failure. Runs with the system Python (seed.py needs Pillow); the app runs with QT_QPA_PLATFORM=offscreen
+and Qt Quick's software renderer.
+
+The steps live in the `checks_*.py` modules beside this file: each has `ORDER` (modules run by it, then by name),
+`STEPS` (its step names, in order) and a function `check_<step>(t)` per step, returning a line for the log. A new
+module adds its own steps without changing this file.
 """
 
 import argparse
@@ -35,17 +41,19 @@ from driver import App, Fail, need  # noqa: E402
 
 T0 = time.time()
 THEMES = ("light", "dark")
-SIZES = ((800, 600), (1440, 900))
-SCALES = (1, 2)
+SIZES = ((1440, 900), (800, 600))
 
-# The steps, in order; each is a function `check_<name>(t)` in one of the check modules, returning a line for the log.
-STEPS = [
-    "connect", "login_link", "setup", "setup_plain", "setup_words", "setup_file", "first_run", "import",
-    "import_outside", "import_hostile", "follow", "quota", "library", "search", "release", "log", "hostile_release",
-    "curator", "second_identity", "downloads", "files", "keyboard", "theme", "pages",
-]
-# Earlier modules win when two define a step.
-MODULES = ["checks_people", "checks_release", "checks_quota", "checks_setup", "checks_core"]
+
+def modules():
+    """The check modules, in their order."""
+    mods = []
+    for f in sorted(HERE.glob("checks_*.py")):
+        mods.append(importlib.import_module(f.stem))
+    return sorted(mods, key=lambda m: (getattr(m, "ORDER", 100), m.__name__))
+
+
+def all_steps():
+    return [(name, getattr(m, f"check_{name}", None)) for m in modules() for name in getattr(m, "STEPS", [])]
 
 # QML warnings in the app's log that fail a step.
 LOG_BAD = re.compile(r"qrc:/qt/qml/net/sazanami|TypeError|ReferenceError|Binding loop|QML \w+: |Unable to assign")
@@ -92,8 +100,8 @@ class Api:
 
 
 class T:
-    """What the checks get: the app (`app`, device pixel ratio 1), the seed state (`st`), bob's API (`api`),
-    screenshots (`shoot`) and the plain-text guard (`guard`)."""
+    """What the checks get: the app (`app`), the seed state (`st`), bob's API (`api`), screenshots (`shoot`) and the
+    plain-text guard (`guard`)."""
 
     def __init__(self, a, st):
         self.a = a
@@ -102,18 +110,19 @@ class T:
         self.data = Path(a.data)
         self.scratch = Path(a.scratch)
         self.shots = Path(a.shots)
+        self.scale = a.scale
         self.bob = st["nodes"]["bob"]
         self.api = Api(self.bob)
         self.n = 0
         self.apps = []
         self.app = self.open(self.bob["data_dir"], "app")
-        self.app2 = None
         self.log_at = {}
 
-    def open(self, data_dir, name, scale=1, size=(1440, 900), env=None):
+    def open(self, data_dir, name, size=(1440, 900), env=None, scale=None):
         """Starts an app (closed at the end)."""
         cfg = self.data / "config" / name
-        app = App(self.bin / "sazanami", data_dir, cfg, self.scratch / f"{name}.log", scale=scale, size=size, env=env)
+        app = App(self.bin / "sazanami", data_dir, cfg, self.scratch / f"{name}.log", scale=scale or self.scale,
+                  size=size, env=env)
         self.apps.append(app)
         return app
 
@@ -123,50 +132,44 @@ class T:
             self.apps.remove(app)
 
     def connected(self, app, timeout=30):
-        app.wait("connected", "return App.ready && !!d.find('page');", timeout)
+        app.wait("connected", "return App.ready && !!d.find('shell');", timeout)
         app.idle()
 
-    def shoot(self, name, prepare=None, scales=SCALES, views=None, app=None):
-        """Screenshots of what the app shows now, in every theme and size; at device pixel ratio 2 a second app goes
-        to the same page as bob's identity does, then runs `prepare(app2)` (to open the same dialog, say)."""
+    def shoot(self, name, prepare=None, views=None, app=None, window=""):
+        """Screenshots of what the app shows now (or of one of its windows, by objectName), in every theme and size;
+        `prepare(app)` runs again after each change (to reopen a menu, say)."""
         if self.a.no_shots:
             return
         self.n += 1
         app = app or self.app
         views = views or [(th, sz) for th in THEMES for sz in SIZES]
-        for scale in scales:
-            target = app
-            if scale != 1:
-                if app is not self.app:
-                    continue
-                if self.app2 is None:
-                    self.app2 = self.open(self.bob["data_dir"], "app2", scale=2)
-                    self.connected(self.app2)
-                target = self.app2
-                same = app.js("return [App.route, App.actAs];")
-                target.js(f"if (App.actAs !== {json.dumps(same[1])}) App.setAs({json.dumps(same[1])}); return true;")
-                target.js("d.closePopups(); return true;")
-                target.go(same[0])
-                if prepare:
-                    prepare(target)
-                    target.idle()
+        was = (app.js("return Theme.store.theme;"), app.at)
+        try:
             for theme, (w, h) in views:
-                target.theme(theme == "dark")
-                target.size(w, h)
-                target.idle()
+                app.theme(theme == "dark")
+                app.size(w, h)
+                app.idle()
+                if prepare:
+                    app.js("d.closePopups(); return true;")
+                    app.idle()
+                    prepare(app)
+                    app.idle()
+                app.frame()
                 time.sleep(0.05)
-                target.grab(self.shots / f"{self.n:02d}-{name}-{theme}-{w}x{h}@{scale}x.png")
-        app.theme(False)
-        app.size(1440, 900)
-        app.idle()
+                app.grab(self.shots / f"{self.n:02d}-{name}-{theme}-{w}x{h}.png", window)
+        finally:
+            # Back to the colours and size the app had.
+            if prepare:
+                app.js("d.closePopups(); return true;")
+            app.js(f"Theme.store.theme = {json.dumps(was[0])}; return true;")
+            app.size(*was[1])
+            app.idle()
 
     def guard(self, app=None):
-        """Every text element shows plain text; no error left unhandled; no QML warning in the log."""
+        """Every text element shows plain text; no QML warning in the log."""
         app = app or self.app
         bad = app.not_plain()
         need(not bad, f"text elements not in plain text: {bad[:3]}")
-        err = app.js("const e = d.find('app-error'); return e ? e.text : '';")
-        need(not err, f"error shown: {err}")
         self.log_check(app)
 
     def log_check(self, app):
@@ -192,18 +195,6 @@ class T:
         self.apps = []
 
 
-def find_step(name):
-    for m in MODULES:
-        try:
-            mod = importlib.import_module(m)
-        except ModuleNotFoundError:
-            continue
-        fn = getattr(mod, f"check_{name}", None)
-        if fn:
-            return fn
-    return None
-
-
 def run(a):
     import seed  # Pillow
 
@@ -222,14 +213,13 @@ def run(a):
     log("seeding")
     st = seed.setup(a.bin, data, scratch / "seed", follow=False)
     log(f"seeded in {st['setup_seconds']} s; bob at {st['nodes']['bob']['api']}")
-    steps = [s for s in STEPS if not a.only or s in a.only.split(",")]
+    steps = [(n, fn) for n, fn in all_steps() if not a.only or n in a.only.split(",")]
     results = []
     t = None
     try:
         t = T(a, st)
         t.connected(t.app, 60)
-        for name in steps:
-            fn = find_step(name)
+        for name, fn in steps:
             if fn is None:
                 log(f"skipped: {name} (not written yet)")
                 results.append(("skipped", name))
@@ -251,7 +241,7 @@ def run(a):
                     break
                 # The next step starts from the library, with no dialog open.
                 try:
-                    t.app.js("d.closePopups(); App.setAs(''); App.go('/'); return true;")
+                    t.app.js("d.closePopups(); App.setAs(''); Nav.reset(); return true;")
                     t.app.idle()
                 except Exception:
                     pass
@@ -278,6 +268,7 @@ def main():
     ap.add_argument("--only", help="comma-separated steps to run")
     ap.add_argument("--no-shots", action="store_true", help="no screenshots")
     ap.add_argument("--go-on", action="store_true", help="run the later steps after a failure")
+    ap.add_argument("--scale", type=int, default=1, help="device pixel ratio of the app (1 or 2)")
     a = ap.parse_args()
     try:
         return run(a)

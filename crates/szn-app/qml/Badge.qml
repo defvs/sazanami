@@ -1,4 +1,5 @@
 import QtQuick
+import net.sazanami.app
 
 // A small label: `kind` one of "", "own", "followed", "trusted", "unknown", "blocked", "blocking", "warning",
 // "highlight".

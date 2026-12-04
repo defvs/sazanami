@@ -1,5 +1,5 @@
-//! The connection to a daemon: the node in the data folder `szn` uses (with its token), a daemon this app starts
-//! there, or a daemon elsewhere reached through a `szn ui` login link.
+//! The connection to the local node: the daemon of the data folder `szn` uses (with its token), or one this app
+//! starts there.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,9 +10,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use szn_daemon::client::{Client, Unreachable};
 use szn_daemon::state::Paths;
-
-/// The User-Agent the app sends.
-pub const AGENT: &str = "sazanami-app";
 
 /// Where the local node is.
 #[derive(Clone, Debug)]
@@ -61,12 +58,23 @@ pub struct Conn {
     /// The local node's place.
     pub local: Local,
     client: RwLock<Option<Arc<Client>>>,
-    /// Whether the connected daemon is the local node (else a login link).
-    remote: Mutex<Option<String>>,
     /// The daemon this app started, if any.
     child: Mutex<Option<Child>>,
     /// The client of the daemon this app started, to stop it.
     started: Mutex<Option<Arc<Client>>>,
+    /// What happens to the local node when the app ends.
+    on_exit: Mutex<OnExit>,
+}
+
+/// What happens to the local node when the app ends.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnExit {
+    /// The daemon this app started stops; one found running keeps running.
+    StopStarted,
+    /// The daemon keeps running, whoever started it ("Keep sharing when the window is closed").
+    Leave,
+    /// The local daemon stops, whoever started it (File → Quit).
+    StopAny,
 }
 
 /// An answer: the HTTP status (0 when the daemon could not be reached) and the JSON body.
@@ -80,9 +88,34 @@ impl Conn {
         Self {
             local,
             client: RwLock::new(None),
-            remote: Mutex::new(None),
             child: Mutex::new(None),
             started: Mutex::new(None),
+            on_exit: Mutex::new(OnExit::StopStarted),
+        }
+    }
+
+    /// Sets what happens to the local node when the app ends.
+    pub fn set_on_exit(&self, e: OnExit) {
+        *self.on_exit.lock().unwrap_or_else(|e| e.into_inner()) = e;
+    }
+
+    /// Ends the app's hold on the local node as `set_on_exit` said.
+    pub fn exit(&self) {
+        let e = *self.on_exit.lock().unwrap_or_else(|e| e.into_inner());
+        match e {
+            OnExit::StopStarted => self.stop_started(),
+            OnExit::Leave => {
+                // The child goes on alone: its handle is dropped without stopping it.
+                self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+                self.started.lock().unwrap_or_else(|e| e.into_inner()).take();
+            }
+            OnExit::StopAny => {
+                if self.started_here() {
+                    self.stop_started();
+                } else if let Some(c) = self.client() {
+                    let _ = c.call("/api/shutdown", Some(&json!({})));
+                }
+            }
         }
     }
 
@@ -90,14 +123,8 @@ impl Conn {
         self.client.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn set_client(&self, c: Option<Arc<Client>>, remote: Option<String>) {
+    fn set_client(&self, c: Option<Arc<Client>>) {
         *self.client.write().unwrap_or_else(|e| e.into_inner()) = c;
-        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = remote;
-    }
-
-    /// The host a login link connected to, when not the local node.
-    pub fn remote(&self) -> Option<String> {
-        self.remote.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Whether this app started the daemon it talks to.
@@ -109,47 +136,30 @@ impl Conn {
     pub fn connect_local(&self) -> State {
         let paths = Paths::new(&self.local.data_dir);
         if !paths.holds_node() {
-            self.set_client(None, None);
+            self.set_client(None);
             return State::NoNode;
         }
         let client = match Client::for_data_dir(&self.local.data_dir) {
             Ok(c) => c,
             Err(_) => {
-                self.set_client(None, None);
+                self.set_client(None);
                 return State::NotRunning;
             }
         };
         match client.call("/api/status", None) {
             Ok((200, _)) => {
-                self.set_client(Some(Arc::new(client)), None);
+                self.set_client(Some(Arc::new(client)));
                 State::Connected
             }
             Ok((s, v)) => {
-                self.set_client(None, None);
+                self.set_client(None);
                 State::Failed(error_text(s, &v))
             }
             Err(_) => {
-                self.set_client(None, None);
+                self.set_client(None);
                 State::NotRunning
             }
         }
-    }
-
-    /// Logs in with a `szn ui` link.
-    pub fn connect_link(&self, link: &str) -> Result<()> {
-        let client = Client::login(link, AGENT)?;
-        let (s, v) = client.call("/api/status", None)?;
-        if s != 200 {
-            bail!("{}", error_text(s, &v));
-        }
-        let host = client.host().to_owned();
-        self.set_client(Some(Arc::new(client)), Some(host));
-        Ok(())
-    }
-
-    /// Forgets the connection (the next request fails until one is made again).
-    pub fn disconnect(&self) {
-        self.set_client(None, None);
     }
 
     /// Starts `szn daemon` on the local data folder and waits until its API answers.
@@ -186,7 +196,7 @@ impl Conn {
                 let c = Arc::new(c);
                 *self.started.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
                 *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-                self.set_client(Some(c), None);
+                self.set_client(Some(c));
                 return Ok(());
             }
             if Instant::now() > end {

@@ -1,4 +1,5 @@
 import QtQuick
+import net.sazanami.app
 
 // A page (level 1), section (2) or panel (3) heading.
 PText {

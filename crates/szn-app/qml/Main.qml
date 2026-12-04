@@ -2,45 +2,49 @@ import QtQuick
 import QtQuick.Controls
 import net.sazanami.app
 
-ApplicationWindow {
+// The main window: the first-start setup, the connection screens, or the app once connected (Shell).
+Win {
     id: root
     objectName: "root"
+    dialog: false
     width: 1180
     height: 780
     minimumWidth: 640
     minimumHeight: 480
     visible: true
-    title: App.title ? App.title + " – Sazanami" : "Sazanami"
-    color: Theme.bg
+    title: "Sazanami"
+    property bool quitting: false
 
-    palette.window: Theme.bg
-    palette.windowText: Theme.text
-    palette.base: Theme.surface
-    palette.alternateBase: Theme.surface2
-    palette.text: Theme.text
-    palette.button: Theme.surface2
-    palette.buttonText: Theme.text
-    palette.brightText: Theme.text
-    palette.highlight: Theme.accent
-    palette.highlightedText: Theme.accentText
-    palette.placeholderText: Theme.muted
-    palette.toolTipBase: Theme.surface
-    palette.toolTipText: Theme.text
-    palette.light: Theme.dark ? "#2e3338" : "#ffffff"
-    palette.midlight: Theme.dark ? "#2a2e33" : "#f2f3f2"
-    palette.mid: Theme.border
-    palette.dark: Theme.dark ? "#0c0d0f" : "#b9bdc1"
-    palette.shadow: Theme.dark ? "#000000" : "#9a9ea2"
-    palette.link: Theme.link
+    // File → Quit and the tray's Quit: the app ends and the local node stops.
+    function quit() {
+        quitting = true;
+        App.ending("quit", false);
+        Nav.closeAll();
+        Qt.quit();
+    }
+    // From the tray.
+    function reopen() {
+        Backend.quitOnClose(true);
+        show();
+        raise();
+        requestActivate();
+    }
+    onClosing: (close) => {
+        if (quitting) return;
+        Nav.closeAll();
+        // With "Keep sharing when the window is closed" and a tray, the app stays there; without a tray it ends and
+        // the node goes on.
+        if (App.ending("close", !!tray.item && tray.item.available)) Backend.quitOnClose(false);
+    }
 
     Loader {
         anchors.fill: parent
-        sourceComponent: App.inSetup || (Backend.state === "no-node" && !App.loggedOut) ? setup
-            : App.connected && App.ready && !App.loggedOut ? shell
-            : App.connected && !App.loggedOut ? booting : connect
+        sourceComponent: App.inSetup || Backend.state === "no-node" ? setup
+            : App.connected && App.ready ? shell
+            : App.connected ? booting : connect
     }
     Component { id: setup; Setup {} }
-    Component { id: shell; Shell {} }
+    Component { id: shell; Shell { main: root } }
     Component { id: connect; ConnectView {} }
     Component {
         id: booting
@@ -51,6 +55,16 @@ ApplicationWindow {
                 width: Math.min(520, parent.width - 40)
                 text: App.bootError
             }
+        }
+    }
+
+    // Made only while the setting is on (Linux has a tray only through a desktop's StatusNotifier host).
+    Loader {
+        id: tray
+        active: App.keepSharing
+        sourceComponent: Tray {
+            onOpenRequested: root.reopen()
+            onQuitRequested: root.quit()
         }
     }
 

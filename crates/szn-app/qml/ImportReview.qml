@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import net.sazanami.app
 
 // The import review: the record about to be signed, as read from the files. Files can be dropped, fields corrected;
 // signing asks first whether to share the folder when it is not shared. On the import page, and in the first-start
@@ -52,7 +53,7 @@ ColumnLayout {
         error = "";
         if (!importId) return;
         const id = importId;
-        App.call("/api/import/" + id, undefined, (x) => { if (id === p.importId) p.v = x; }, (m) => { p.error = m; }, p.setup);
+        App.call("/api/import/" + id, undefined, (x) => { if (id === p.importId) p.v = x; }, (m) => { p.error = m; }, true);
     }
     Timer {
         // While the files are read.
@@ -61,7 +62,7 @@ ColumnLayout {
         running: !!p.v && p.v.state === "running"
         onTriggered: {
             const id = p.importId;
-            App.call("/api/import/" + id, undefined, (x) => { if (id === p.importId) p.v = x; }, () => {}, p.setup);
+            App.call("/api/import/" + id, undefined, (x) => { if (id === p.importId) p.v = x; }, () => {}, true);
         }
     }
 
@@ -77,7 +78,7 @@ ColumnLayout {
             if (btn) btn.busy = false;
             p.actError = m;
             if (done) done(false);
-        }, p.setup);
+        }, true);
     }
 
     function sign(btn) {
@@ -89,8 +90,8 @@ ColumnLayout {
             const signNow = () => App.call("/api/import/" + importId + "/sign", App.withAs({}), (res) => {
                 btn.busy = false;
                 p.signed(res.entry);
-            }, fail, p.setup);
-            if (share) App.call("/api/library/add", { path: s.folder, shared: true, scan: true }, signNow, fail, p.setup);
+            }, fail, true);
+            if (share) App.call("/api/library/add", { path: s.folder, shared: true, scan: true }, signNow, fail, true);
             else signNow();
         };
         // In the setup, the music folder's share question was asked already.
@@ -104,7 +105,7 @@ ColumnLayout {
             actError = "";
             btn.busy = true;
             App.call("/api/import/" + importId + "/discard", {}, () => { btn.busy = false; p.discarded(); },
-                (m) => { btn.busy = false; p.actError = m; }, p.setup);
+                (m) => { btn.busy = false; p.actError = m; }, true);
         };
         if (setup) go();
         else App.confirm("Discard this import?", "Discard", go, true);
@@ -143,7 +144,7 @@ ColumnLayout {
             y: 8
             spacing: 6
             PText { text: "Signed."; color: Theme.ok }
-            Link { text: "Open the release"; to: p.v && p.v.entry ? "/release/" + p.v.entry : "" }
+            Link { text: "Open the release"; active: !!(p.v && p.v.entry); onClicked: Nav.open("release", p.v.entry) }
         }
     }
 
@@ -248,8 +249,8 @@ ColumnLayout {
 
         // Files.
         Heading { level: 2; text: "Files" }
-        TextMetrics { id: roleM; font.pixelSize: Theme.base; text: "Thumbnail" }
-        TextMetrics { id: sizeM; font.pixelSize: Theme.base; text: "999.9 MB" }
+        TextMetrics { id: roleM; font.pixelSize: Theme.px; text: "Thumbnail" }
+        TextMetrics { id: sizeM; font.pixelSize: Theme.px; text: "999.9 MB" }
         Row {
             // Sizes the action column (never shown).
             visible: false
@@ -362,8 +363,8 @@ ColumnLayout {
         // Tracks.
         Heading { level: 2; text: "Tracks" }
         Muted { visible: p.tracks.length === 0; text: "None." }
-        TextMetrics { id: numM; font.pixelSize: Theme.base; text: "00.00" }
-        TextMetrics { id: lenM; font.pixelSize: Theme.base; text: "00:00" }
+        TextMetrics { id: numM; font.pixelSize: Theme.px; text: "00.00" }
+        TextMetrics { id: lenM; font.pixelSize: Theme.px; text: "00:00" }
         TextMetrics { id: crcM; font.family: Theme.mono; font.pixelSize: Theme.small; text: "DDDDDDDD" }
         ColumnLayout {
             id: trackTable

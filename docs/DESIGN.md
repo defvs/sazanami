@@ -306,12 +306,20 @@ Default order, with the reasons shown to the user:
 
 ## Desktop app
 
-- `sazanami` is a native desktop app with the web page's pages and actions: Qt 6 with QML and Qt Quick Controls,
-  from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API only
-  and never opens the store, so the two cannot disagree; its requests run off the GUI thread.
+- `sazanami` is a native desktop app: Qt 6 with QML and Qt Quick Controls (the Fusion style, with the desktop's
+  fonts), from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API
+  only and never opens the store, so the two cannot disagree; its requests run off the GUI thread, and long lists are
+  Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
+- One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
+  download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
+  narrow it to one kind, a filter pane (by mark, type, format and years) and pages for a release, an artist and a
+  user, with back and forward. Reviews, downloads, imports and text files open in their own windows. A folder or ZIP
+  dropped on the window is imported and its review opens.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
-  only a daemon it started. A `szn ui` login link reaches a node on another machine instead.
+  only a daemon it started. With "Keep sharing when the window is closed" on, closing the window leaves the node
+  running (the app stays in the tray where there is one) and the next start connects to it; Quit stops both. It
+  connects to the local node only, with its token.
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and
   the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
@@ -337,8 +345,8 @@ Default order, with the reasons shown to the user:
   Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
-  never opens a URL, loads QML only from its own resources, gets pictures only from `/api/image`, and decodes them
-  in Rust with the JPEG and PNG decoders only and size limits.
+  never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
+  pictures only from `/api/image`, and decodes them in Rust with the JPEG and PNG decoders only and size limits.
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it

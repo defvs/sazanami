@@ -830,13 +830,24 @@ The web page (`szn ui`):
 
 The desktop app (`sazanami`):
 - A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
-  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`. With a login link instead (any host), it gets the
-  link itself, without following redirects, and sends the `szn_session` cookie the answer sets; a 401 later means
-  the session is gone (the daemon restarted). Its User-Agent is `sazanami-app`.
+  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`, with the CLI client's User-Agent (`szn-cli`). It
+  connects to the local node only: no login link, and it opens no browser.
 - Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
+- "Keep sharing when the window is closed" (an app setting per data folder, kept in the app's settings file, off by
+  default): closing the window leaves the local daemon running and notes in the app's settings that it did; the
+  window hides to the tray icon (Open, Quit) where the desktop has one, else the app ends. The next start finds that
+  daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
+  stops the daemon the app started or left running, then ends the app; so does closing the window with the setting
+  off. A daemon started another way (a service, `szn daemon` in a terminal) is never stopped by the app.
+- The Library asks `/api/browse` with `kind=all&limit=24` for the start screen and a search, and with a chip for that
+  kind a page at a time (`offset`, `limit` 60; tracks 200) as the view scrolls. What is shown is refreshed in place,
+  matched by key (a release's `id`, a track's `pcm_id` with its release's `id`, a user's `key`, an artist's `name`),
+  every 30 s while shown and after the app changes something. Pages are opened by the `id` the node gave: a version
+  row's other record as `/api/release/{id}?record=<record>`, a version row without an `id` by its `version`. "Open
+  folder" hands a release's local path to the desktop's file manager; the app opens no URL.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
   init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
   `--root-key <file>`), then starts the daemon as above; "Add an identity" runs `szn --json … identity new|join` the

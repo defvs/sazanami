@@ -58,6 +58,10 @@ use szn_store::{LibraryRoot, Store};
 pub use blobs::LibraryBlobs;
 pub use locate::{StoreLocator, held, on_disk};
 pub use watch::Watcher;
+pub(crate) use {
+    candidates::{STORES, is_disc_folder, release_dir},
+    walk::is_zip,
+};
 
 use walk::Scope;
 

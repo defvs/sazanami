@@ -6,6 +6,7 @@
 pub mod actions;
 pub mod api;
 pub mod browse;
+pub mod catalog;
 pub mod checks;
 pub mod client;
 pub mod config;

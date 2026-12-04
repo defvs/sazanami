@@ -878,6 +878,8 @@ The desktop app (`sazanami`):
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
 | `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | (web page) |
+| `GET /api/browse` | `?q=&kind=&show=&type=&format=&from=&to=&sort=&desc=&by=&artist=&class=&offset=&limit=&as=` | (app) |
+| `GET /api/release/{id}`, `GET /api/artist` | `?record=&as=`; `?name=&offset=&limit=&as=` | (app) |
 | `GET /api/key/{key}` | `?as=` | (web page) |
 | `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (web page) |
 | `POST /api/files/fetch` | `{record, paths}` | (web page) |
@@ -926,7 +928,8 @@ For the web page:
 - `GET /api/key/{key}` gives what the node knows of an identity: its author fields (`key`, `fp`, `class`, `name`,
   `priority`), `profile`, `about` and `avatar` when it has a profile, `link`, `local` (an identity of this node),
   `followed`, `you_trust` and `you_block` (by the identity acted as), its own active `trusts` and `blocks`, the
-  followed keys in `trusted_by` and `blocked_by`, and `records`, how many records by it the node holds.
+  followed keys in `trusted_by` and `blocked_by` (these four as user rows, see Library browsing), and `records`, how
+  many records by it the node holds.
 - `GET /api/image/{hash}` sends a blob the node holds (stored, or a file of a library folder, shared or not) when it
   is a JPEG or PNG by its first bytes, with that content type and `Cache-Control: private, max-age=31536000,
   immutable`; any other blob gets 415, SVG included, and one the node does not hold 404. `GET /api/text/{hash}`
@@ -954,6 +957,116 @@ adds and scans a folder that is not a library folder), signs without it with `--
 `folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
 default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
 takes `--json` to print the daemon's answers as they are.
+
+### Library browsing
+
+The app's library pages use `GET /api/browse`, `GET /api/release/{id}` and `GET /api/artist`. They read a catalog the
+daemon keeps in memory: the releases the library shows with their tracks, the artists their credits name, and the
+users the node knows. The next request after a change builds it again: a change to the records, the trust sets, the
+node's identities, the profiles or the library index, or tags read in the background.
+
+What the catalog holds:
+- Releases: one per version with a visible record by an author who is not blocked, from the record `get` rebuilds
+  from (as `GET /api/releases` picks it, without corrections); and one per library folder (or ZIP) with audio that no
+  shown version covers. A version covers a folder when all its numbered tracks are in the folder, or all the
+  folder's tracks are in the version.
+- Local releases (those folders): `id` is `local-` and 32 hex characters (from the library folder and the path). The
+  title, artist, date, label and catalog number come from the files' tags (the most common value; the artist from
+  `ALBUMARTIST`, else the one track artist, else "Various Artists" when the tracks name several), else from the
+  folder's name ("Artist - Title", or the folder as the title and the folder above it as the artist). Tracks are
+  the files in name order; a disc image's come from its cue sheet. `kind` is `cd` when the folder has a log or a
+  cue sheet, or all tracks are 16/44.1 and no tag names a store; else `digital`. Tags are read once per file and
+  kept by path, size and time. With more than 64 files to read, the catalog is built without them, they are read
+  in the background, and answers carry `reading: true` until all are read.
+- Release classes: `own` (a record by one of the node's identities), `local` (a folder no one signed), `shared`
+  (a track of it in a shared library folder), `unshared` (tracks in library folders, none shared), `net` (no track
+  in a library folder).
+- Artists: each release's artist and each track's artist (the release's when the track has none), split into names.
+  "feat.", "ft.", "featuring", "vs." and a bracketed "(feat. …)" always split. "&", ",", "and", "x", "×", "/",
+  "+", "、", ";" and "with" split only when a part is a name the library credits alone somewhere and no two unknown
+  parts are side by side: "Simon & Garfunkel" and "Earth, Wind & Fire" stay one name; "Kōzō Arai & Anaïs Ferrand"
+  is two when "Anaïs Ferrand" is credited alone. "Various Artists", "VA", "Unknown Artist" and the like name no
+  one. Two names are one artist when their §11 forms are equal; the most common spelling is shown. An artist's
+  `releases` are those whose artist names it, `appears` those where only tracks do.
+- Users: the node's identities (class `own`), followed keys (`followed`, with `priority`), trusted (`trusted`) and
+  blocked (`blocked`) keys, and the other authors of visible records (`other`).
+
+Rows:
+- Release row: `{id, version, record, title, artist, kind, date, year, label, catalog, bits, rate, format, discs,
+  tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version (hex) or
+  `local-…`. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
+  original audio files and the other files (a track without its original file counts as PCM). `signer` is the
+  shown record's author as a user row (null for a local release); `records` counts the version's visible records;
+  `path` is the library folder holding most of its tracks, or null; `added_ms` is the newest record's `ts` (local:
+  the newest file's time); `thumb` is the thumbnail blob when held (local: the folder's cover image, when its hash
+  is known).
+- Track row: `{pcm_id, disc, n, title, artist, seconds, size, held, class, thumb, release: {id, title, artist,
+  year}}`. `artist` is the release's when the track has none; `held` means it is in a library folder; `class` and
+  `thumb` are the release's.
+- User row: `{key, fp, name, avatar, class, priority, records}`. `avatar` when held; `records` counts its visible
+  records.
+- Artist row: `{name, releases, appears, tracks, seconds, year, covers}`: counts, the length of its tracks, the year
+  of its newest release, up to four thumbnails of its releases.
+
+`GET /api/browse` searches and lists:
+- `q`: an item matches when every word of the §11 form of `q` is in its text (releases: title, artist, their
+  romanised forms, label, catalog number, event, year; tracks: title, artist, release title; artists: name; users:
+  name, fingerprint, key).
+  The score is 100 when the name (a title, an artist's or user's name; a user without a name: the fingerprint)
+  equals `q`, 70 when it starts with it, 50 when it holds it, 35 when one of its words starts with the first word
+  of `q`, else 20. A release takes the higher of its title's score and 0.6 of its artist's.
+- Filters: `kind` is `all` (default), `releases`, `tracks`, `users` or `artists`. `show` lists the release classes
+  kept (default all five); `blocked` in it also lists blocked users. `type` keeps release kinds, `format` formats
+  (`bits/kHz`), `from` and `to` years (inclusive; releases without a date are left out). `by` keeps releases with a
+  visible record by that key. `artist` keeps the releases whose artist or tracks name that artist, and the tracks
+  that credit it; with `kind=artists`, only that artist. Tracks follow their release's filters; an artist is listed
+  when one of its releases passes. `class` picks the user classes (`own`, `followed`, `trusted`, `blocked`, `other`;
+  default the first three, and `blocked` when `show` has it).
+- Order: `sort` is `relevance` (default), `title`, `artist`, `date`, `release` or `length`; `desc` (`true` or `1`)
+  reverses it. Relevance is by score, ties in the default order; without `q` it is the default order: releases by
+  artist then title, tracks by artist then the release's date, disc and number, artists and users by name. `title`
+  sorts tracks then by artist and releases by artist; `artist` sorts releases then by title; `date` puts the oldest
+  release or track first, and the artist with the newest release first; `release` sorts releases as `title` and
+  tracks by release title, disc and number. Releases and tracks without a date come last either way. Users are
+  always by name.
+- Pages: `offset` and `limit` (1 to 500, default 60) apply to each list. `kind=all` answers `{best, releases,
+  tracks, users, artists, formats, reading}`, each list `{items, total}`. `best` (only with `q`) is up to six rows
+  with `kind` (`release`, `artist`, `user` or `track`): the highest scores, with 3 added for artists, 2 for releases
+  and 1 for users, of at least 35. Other kinds answer `{items, total, next, formats, reading}`; `next` is the offset
+  of the next page, or null. `formats` lists the formats of the releases that the filters other than `format` keep,
+  whatever `q`, by bits then rate.
+
+`GET /api/release/{id}`: `id` is a release's `id`, or a version, release record or track ID as `show` takes them;
+`?record=` shows another visible record of the version. The answer is the release row with the shown record's
+title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
+- `credits` (the artist's names, in order), `event`, `signed_ms` (the record's `ts`), `folder` (`{path, shared}` or
+  null);
+- `store`: `{store, url, as_downloaded}` for a digital record; for a local release the store a tag names, with
+  `url` and `as_downloaded` null; else null;
+- `log`: `{score, accuraterip}`, the log score and AccurateRip match the node checked for the record (else for the
+  version, from the node's own audio), or null;
+- `discs`: `[{n, title, tracks: [track row]}]` (`title` null);
+- `files`: `[{path, role, size, blob, held}]`, the original audio files (`role` `audio`; `held` when all their
+  tracks are) and the record's other files, in name order;
+- `versions`: the album group's versions in ranking order, `[{record, version, title, artist, kind, date, signer,
+  class, current}]`;
+- `also_on`: release rows of the other releases holding one of its numbered tracks; `more_by`: up to 60 other
+  releases of its first credited artist, newest first;
+- `notes`: as `show` gives them for every record of the group, each with `retractable` (its author is an identity
+  this node signs for);
+- `corrections`: `[{field, track, current, suggested, by}]`, the followed keys' `metadata` corrections that `get`
+  would apply and that differ from the record; `track` is null for album fields, else `{pcm_id, disc, n}`; `by` is
+  a user row;
+- `job`: the newest running or rebuilding download of the version or record, as `GET /api/downloads` gives it;
+  null when there is none or the network is not running;
+- `can_edit` (the record's author is an identity this node signs for) and `can_sign` (a local release).
+
+For a local release `versions`, `notes` and `corrections` are empty and `log`, `signed_ms` and `job` null.
+
+`GET /api/artist?name=` (any spelling with the same §11 form): the artist row with `releases` and `appears` as
+release rows, newest first, and `tracks` as `{items, total, next}`: its tracks by their release's date (newest
+first), then disc and number, paged by `offset` and `limit` (1 to 500, default 100). A name the library does not
+credit is refused (400).
 
 ## 11. Search normalisation
 

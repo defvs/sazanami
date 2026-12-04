@@ -129,9 +129,12 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
         Some(d) => json!({ "store": d.store, "url": d.url, "as_downloaded": d.as_downloaded }),
         None => Value::Null,
     };
+    // A log and an AccurateRip match exist only for a CD rip.
     v["log"] = match node.store.facts_of(&record, &version)? {
-        Some(f) => json!({ "score": f.log_score, "accuraterip": f.accurate_rip }),
-        None => Value::Null,
+        Some(f) if matches!(r.kind, szn_model::ReleaseKind::Cd) => {
+            json!({ "score": f.log_score, "accuraterip": f.accurate_rip })
+        }
+        _ => Value::Null,
     };
     v["signed_ms"] = json!(ts);
     v["folder"] =

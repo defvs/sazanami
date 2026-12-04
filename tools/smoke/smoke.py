@@ -5,11 +5,13 @@ node's data folder; its Start button starts the node's daemon; the app connects 
 and the daemon it started stops with it.
 
     python3 -I tools/smoke/smoke.py --app <sazanami, or the AppImage> --szn <szn> --scratch <new folder>
-                                    [--portable] [--appimage]
+                                    [--portable [--fat]] [--appimage]
 
 --portable: the app is a portable install (a file named `portable` beside it): the node, the app's settings and the
-root key file must stay in its folder, and nothing goes to the user's profile. --appimage: the app is an AppImage;
-the node must run a copy of szn in its data folder, not the one inside the image.
+root key file must stay in its folder, and nothing goes to the user's profile. --fat: that folder is on a FAT or
+exFAT drive, which keeps no permissions: the node must take its key files as they are and say so in one line of
+daemon.log, and the app must say nothing about it (SPEC §10, private files); without --fat, no such line.
+--appimage: the app is an AppImage; the node must run a copy of szn in its data folder, not the one inside the image.
 
 Only the standard library, so that it runs with any Python 3.9 or later.
 """
@@ -19,6 +21,7 @@ import json
 import os
 import queue
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -28,6 +31,10 @@ from pathlib import Path
 
 class Fail(Exception):
     pass
+
+
+# What the daemon says in its log when it takes key files as they are on a FAT or exFAT drive.
+OPEN_DRIVE = "readable by anyone with the drive"
 
 
 def run(cmd, timeout=60):
@@ -115,8 +122,11 @@ def main():
     a.add_argument("--szn", required=True, type=Path)
     a.add_argument("--scratch", required=True, type=Path)
     a.add_argument("--portable", action="store_true")
+    a.add_argument("--fat", action="store_true")
     a.add_argument("--appimage", action="store_true")
     o = a.parse_args()
+    if o.fat and not o.portable:
+        a.error("--fat is for a portable install")
     app_bin, szn_bin, scratch = o.app.resolve(), o.szn.resolve(), o.scratch.resolve()
     scratch.mkdir(parents=True)
     before = {d: d.exists() for d in profile_dirs()}
@@ -145,6 +155,12 @@ def main():
     if not root_key.is_file():
         raise Fail(f"no root key file at {root_key} (szn says {made.get('root_key_file')})")
     print("node made in", node)
+    if o.fat and os.name != "nt":
+        # The drive must not keep modes, or this run would not show that the node takes key files as they are.
+        modes = {k.name: oct(stat.S_IMODE(k.stat().st_mode)) for k in (node / "identities").glob("*.key")}
+        print("device key modes:", modes)
+        if not modes or all(int(m, 8) & 0o077 == 0 for m in modes.values()):
+            raise Fail("the drive keeps file modes: this run tests no FAT drive")
 
     app = None
     try:
@@ -153,7 +169,11 @@ def main():
         app.wait("the Start button", "return !!d.find('start');")
         app.cmd({"cmd": "click", "name": "start"})
         app.wait("the connection", "return App.inflight === 0 && App.ready && !!d.find('shell');")
-        print("connected; the app shows:", " | ".join(app.cmd({"cmd": "texts"})[:25]))
+        texts = app.cmd({"cmd": "texts"})
+        print("connected; the app shows:", " | ".join(texts[:25]))
+        said = [t for t in texts if "FAT" in t or "readable by" in t]
+        if said:
+            raise Fail(f"the app talks about the drive: {said}")
         st = szn(szn_bin, given, "status")
         print("daemon:", {k: st.get(k) for k in ("fp", "data_dir", "download_dir", "library_folders")})
         if Path(st["download_dir"]).resolve() != downloads.resolve() or not downloads.is_dir():
@@ -181,8 +201,13 @@ def main():
         raise Fail(f"the daemon still answers after the app quit: {r.stdout[:300]}")
     print("the app quit and stopped the daemon")
     log = node / "daemon.log"
-    if log.exists():
-        print("daemon.log ends:", *log.read_text(encoding="utf-8", errors="replace").splitlines()[-5:], sep="\n  ")
+    lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+    print("daemon.log ends:", *lines[-5:], sep="\n  ")
+    said = [line for line in lines if OPEN_DRIVE in line]
+    if len(said) != (1 if o.fat else 0):
+        raise Fail(f"daemon.log says {len(said)} times that the keys are {OPEN_DRIVE}, not {1 if o.fat else 0}")
+    if said:
+        print("daemon.log says:", said[0])
     if o.portable:
         made = [str(d) for d, was in before.items() if d.exists() and not was]
         if made:

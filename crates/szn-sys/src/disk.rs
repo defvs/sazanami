@@ -36,8 +36,7 @@ pub fn network_fs(path: &Path) -> Option<String> {
         if st.f_flags & MNT_LOCAL != 0 {
             return None;
         }
-        let name: Vec<u8> = st.f_fstypename.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-        Some(String::from_utf8_lossy(&name).into_owned())
+        fs_type(path)
     }
     #[cfg(windows)]
     {
@@ -47,6 +46,22 @@ pub fn network_fs(path: &Path) -> Option<String> {
     {
         let _ = path;
         None
+    }
+}
+
+/// The type of the file system holding `path`, as `/proc/mounts` (Linux) or `statfs` (macOS) names it; `None` when
+/// it cannot be told.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn fs_type(path: &Path) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::fs_type(path)
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let st = rustix::fs::statfs(path).ok()?;
+        let name: Vec<u8> = st.f_fstypename.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+        Some(String::from_utf8_lossy(&name).into_owned())
     }
 }
 

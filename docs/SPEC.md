@@ -575,8 +575,8 @@ Upload slots (default 8 peers) and the upload rate are settings.
   `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
   that folder (not the home folder), and the desktop app keeps its own settings in `data/app/` (INI files, with Qt's
   compiled QML cache in `data/app/qmlcache/`). `--data-dir`, `--config` and their variables still win. The Windows
-  portable zip has the file. Its folder must keep access lists (NTFS, not FAT or exFAT), as key files are private
-  (below).
+  portable zip has the file. It runs from a FAT or exFAT drive too (most USB sticks), where its key files cannot be
+  private (below).
 - The data dir must be on a local file system. At start the daemon checks and refuses to run on a network file
   system: on Linux NFS, SMB/CIFS or a FUSE network file system (the type in `/proc/mounts`), on macOS a file system
   not marked local, on Windows a network drive (a mapped drive letter or a `\\server\share` path). Library folders
@@ -618,6 +618,12 @@ folders; on Windows a protected access list (nothing inherited from above) givin
 the Administrators group, inherited by what a folder holds (what a user's profile folder has). A key file other
 users can read is refused with a message saying how to fix it: on Unix any group or other permission bit; on Windows
 an access list entry for anyone else, or no access list at all (a FAT or exFAT drive, such as most USB sticks).
+The one exception is a portable install (above) reading a key file on a file system that cannot keep files private,
+FAT or exFAT: on Windows a volume without persistent access lists, on Linux a `vfat`, `msdos` or `exfat` mount (as
+`/proc/mounts` names it), on macOS an `msdos` or `exfat` one. Whoever holds such a drive can read every file on it
+anyway, so the key file is taken as it is, and at start the daemon writes one line in its log (`daemon.log` when the
+app started it) saying the keys in its data folder are readable by anyone with the drive; the app says nothing. A key
+file other users can read on any other file system is refused, portable or not.
 
 Settings (`config.toml`, every key optional; an unknown key is an error):
 

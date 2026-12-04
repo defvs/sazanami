@@ -51,6 +51,13 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         .open(paths.lock())
         .with_context(|| format!("{}", paths.lock().display()))?;
     lock.try_lock().map_err(|_| anyhow!("a daemon runs on {} already", paths.data.display()))?;
+    if keys::open_drive(&paths.data) {
+        tracing::warn!(
+            "{} is on a FAT or exFAT drive, which keeps no permissions: the keys there are readable by anyone with \
+             the drive",
+            paths.data.display()
+        );
+    }
     let node = Node::open(paths, config, config_path)?;
     let listen = opts.listen.unwrap_or(node.config.api_listen);
     if !listen.ip().is_loopback() {

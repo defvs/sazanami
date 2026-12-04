@@ -4,6 +4,7 @@
 #            szn-<version>-x86_64-windows.exe (static C runtime)
 #   macos    sazanami-<version>-arm64-macos.dmg (Sazanami.app, with szn inside)
 # Each is unpacked, installed or mounted and run once (tools/smoke/smoke.py) before it is uploaded. Nothing is signed.
+# A portable install also runs from a FAT drive (Linux) or an exFAT one (Windows; szn alone on macOS).
 # Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the packages).
 name: build
 on:
@@ -29,7 +30,10 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     # Ubuntu 22.04: the AppImage runs on systems with its glibc (2.35) or a later one. szn is static (musl).
-    container: ubuntu:22.04
+    container:
+      image: ubuntu:22.04
+      # Privileged to loop-mount a FAT image (the last run).
+      options: --privileged
     env:
       DEBIAN_FRONTEND: noninteractive
       # linuxdeploy and appimagetool are AppImages themselves; containers have no FUSE.
@@ -39,7 +43,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake curl ca-certificates git pkg-config \
-            python3 python3-pip file musl-tools patchelf libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
+            python3 python3-pip file musl-tools patchelf dosfstools libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev \
             libxkbcommon-x11-0 libfontconfig1-dev libfreetype6-dev libdbus-1-3 libasound2-dev libxcb-cursor0 libxcb-icccm4 \
             libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
             libxcb-xkb1 libxcb-xfixes0 libxcb-sync1 libxcb-shm0 libxcb-util1 libx11-xcb1 libwayland-client0 \
@@ -100,6 +104,31 @@ jobs:
         run: |
           python3 -I tools/smoke/smoke.py --appimage --app "dist/sazanami-$VERSION-x86_64.AppImage" \
             --szn "dist/szn-$VERSION-x86_64-linux" --scratch "$RUNNER_TEMP/smoke"
+      - name: Run a portable install from a FAT drive
+        # A FAT32 image, as most USB sticks come, loop-mounted: every file on it has the same mode, readable by all.
+        # The programs that went into the packages, with a file named `portable` beside them (an AppImage cannot be
+        # portable: its programs are inside the image), and Qt's libraries from the Qt install.
+        run: |
+          set -eu
+          img="$RUNNER_TEMP/fat.img"
+          mnt="$RUNNER_TEMP/fat"
+          truncate -s 2G "$img"
+          mkfs.vfat -F 32 -n SZNFAT "$img"
+          # The container's /dev has the loop devices that existed when it started; make the node of a new one.
+          dev="$(losetup -f)"
+          [ -e "$dev" ] || mknod "$dev" b 7 "${dev#/dev/loop}"
+          losetup "$dev" "$img"
+          mkdir -p "$mnt"
+          mount -t vfat "$dev" "$mnt"
+          grep " $mnt " /proc/mounts
+          d="$mnt/Sazanami"
+          mkdir "$d"
+          cp target/release/sazanami target/x86_64-unknown-linux-musl/release/szn "$d/"
+          : > "$d/portable"
+          LD_LIBRARY_PATH="$(qmake -query QT_INSTALL_LIBS)" python3 -I tools/smoke/smoke.py --portable --fat \
+            --app "$d/sazanami" --szn "$d/szn" --scratch "$RUNNER_TEMP/smoke-fat"
+          umount "$mnt"
+          losetup -d "$dev"
       - uses: actions/upload-artifact@v7
         with:
           name: linux
@@ -204,6 +233,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "the portable app does not run" }
           & "dist\szn-$env:VERSION-x86_64-windows.exe" --version
           if ($LASTEXITCODE -ne 0) { throw "the bare szn.exe does not run" }
+      - name: Run the portable app from an exFAT drive
+        # A virtual disk formatted exFAT, as most USB sticks come: Windows keeps no access lists on it.
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "sazanami-$env:VERSION-x86_64-windows-portable"
+          $vhd = "$env:RUNNER_TEMP\fat.vhd"
+          $l = 'S'
+          Set-Content "$env:RUNNER_TEMP\vhd-on.txt" -Encoding ascii -Value @(
+            "create vdisk file=`"$vhd`" maximum=2048 type=expandable", "select vdisk file=`"$vhd`"", 'attach vdisk',
+            'convert mbr', 'create partition primary', 'format fs=exfat quick label=SZNFAT', "assign letter=$l")
+          diskpart /s "$env:RUNNER_TEMP\vhd-on.txt"
+          if ($LASTEXITCODE -ne 0) { throw "diskpart could not make the exFAT disk" }
+          $fs = (Get-Volume -DriveLetter $l).FileSystem
+          Write-Output "${l}: is $fs"
+          if ($fs -ne 'exFAT') { throw "${l}: is $fs, not exFAT" }
+          Expand-Archive "dist\$name.zip" "${l}:\"
+          $d = "${l}:\$name"
+          python -I tools/smoke/smoke.py --portable --fat --app "$d\sazanami.exe" --szn "$d\szn.exe" `
+            --scratch "$env:RUNNER_TEMP\smoke-fat"
+          if ($LASTEXITCODE -ne 0) { throw "the portable app does not run from an exFAT drive" }
+          Set-Content "$env:RUNNER_TEMP\vhd-off.txt" -Encoding ascii -Value @("select vdisk file=`"$vhd`"", 'detach vdisk')
+          diskpart /s "$env:RUNNER_TEMP\vhd-off.txt"
       - name: Install, run and uninstall (for the current user)
         shell: pwsh
         env:
@@ -363,6 +417,33 @@ jobs:
           codesign --verify --deep --strict "$a"
           python3 -I tools/smoke/smoke.py --app "$a/Contents/MacOS/sazanami" --szn "$a/Contents/MacOS/szn" \
             --scratch "$RUNNER_TEMP/smoke"
+      - name: Run a portable szn from an exFAT drive
+        # szn alone, with a file named `portable` beside it, on an exFAT disk image (the app's frameworks hold
+        # symbolic links, which exFAT cannot): the node takes its key files as they are and says so once in its log.
+        run: |
+          set -euo pipefail
+          mnt="$RUNNER_TEMP/fat"
+          hdiutil create -size 512m -fs ExFAT -volname SZNFAT "$RUNNER_TEMP/fat.dmg"
+          hdiutil attach -nobrowse -mountpoint "$mnt" "$RUNNER_TEMP/fat.dmg"
+          mount | grep " $mnt "
+          d="$mnt/Sazanami"
+          mkdir -p "$d/data"
+          cp "$RUNNER_TEMP/Applications/Sazanami.app/Contents/MacOS/szn" "$d/"
+          : > "$d/portable"
+          printf '%s\n' 'api_listen = "127.0.0.1:0"' 'p2p_listen = ["/ip4/127.0.0.1/tcp/0"]' 'bootstrap = []' \
+            'mdns = false' 'upnp = false' 'relay_server = false' 'accuraterip = false' > "$d/data/config.toml"
+          # A throwaway identity; its words stay out of the log.
+          "$d/szn" --json init > /dev/null
+          ls -l "$d" "$d/data/identities"
+          "$d/szn" daemon > "$d/data/daemon.log" 2>&1 &
+          pid=$!
+          for _ in $(seq 60); do "$d/szn" status > /dev/null 2>&1 && break; sleep 1; done
+          "$d/szn" status
+          kill "$pid"
+          wait "$pid" || true
+          cat "$d/data/daemon.log"
+          test "$(grep -c 'readable by anyone with the drive' "$d/data/daemon.log")" = 1
+          hdiutil detach "$mnt"
       - name: Look at the File menu
         # Information only: reading another program's menus needs the accessibility permission, which the runner may
         # not give.

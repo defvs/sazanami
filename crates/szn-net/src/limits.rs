@@ -24,11 +24,34 @@ pub const SMALL_BLOB_MAX: u64 = MIB;
 pub const AUDIO_TIMEOUT: Duration = Duration::from_secs(120);
 /// Request timeout of every other protocol (§9).
 pub const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout rounds in a row, with no data from the peer in between, after which a download drops the peer (§9).
+/// Requests that were in flight together count as one round. After a round the peer is backed off a quarter of the
+/// audio timeout, doubled after each further round.
+pub const TIMEOUT_ROUNDS_DROP: u32 = 3;
+/// The longest an answer waits for the upload rate; a request whose answer would wait longer is answered `busy`
+/// (§9), rather than answered after the asker's timeout.
+pub const PACE_BACKLOG_MAX: Duration = Duration::from_secs(30);
 
 /// Requests in flight to one peer, per protocol (§9).
 pub const OUTBOUND_PER_PEER_PER_PROTOCOL: usize = 4;
 /// Inbound requests served at once per peer, all protocols together; more are answered `busy` (§9).
 pub const INBOUND_PER_PEER: usize = 8;
+/// Inbound requests of one peer from their arrival until libp2p reports the answer sent or failed, all protocols
+/// together; more are answered `busy` (§9). A peer that reads no answers holds at most this many. An honest peer has
+/// at most 20 (4 per protocol).
+pub const INBOUND_HELD_PER_PEER: usize = 32;
+/// Bytes of answers handed to libp2p and not yet sent, all peers together; requests are answered `busy` once less
+/// than [`AUDIO_RESPONSE_MAX`] of it is left, and an answer that would go over it is replaced by `busy` (§9).
+pub const UNSENT_BUDGET: u64 = 256 * MIB;
+/// Streams open at once on one connection, per request protocol, inbound and outbound together (§9). An honest peer
+/// opens at most 4 each way.
+pub const STREAMS_PER_CONNECTION: usize = 32;
+/// Connections to one peer (§9).
+pub const CONNECTIONS_PER_PEER: u32 = 8;
+/// Inbound connections being set up at once (§9).
+pub const PENDING_INCOMING: u32 = 128;
+/// Inbound connections open at once (§9).
+pub const ESTABLISHED_INCOMING: u32 = 2_048;
 
 /// Negentropy `frame_size_limit` of `/szn/feed/1` (§9).
 pub const FRAME_SIZE_LIMIT: u64 = 60_000;
@@ -47,6 +70,17 @@ pub const SESSION_TTL: Duration = Duration::from_secs(60);
 pub const FIND_PAGE: u32 = 200;
 /// Other peers in a `Have` response (§9).
 pub const HAVE_PEERS: usize = 30;
+/// Addresses taken per peer of a `Have` response (§9).
+pub const HAVE_PEER_ADDRS: usize = 16;
+/// Peers learned from `Have` responses that one download keeps, not counting those it dropped (§9).
+pub const HAVE_PEERS_KEPT: usize = 200;
+/// First contacts with peers learned from `Have` responses, all downloads together: this many at once (§9).
+pub const HAVE_DIAL_BURST: f64 = 16.0;
+/// First contacts with peers learned from `Have` responses past the burst, per second (§9).
+pub const HAVE_DIALS_PER_SEC: f64 = 2.0;
+/// Failed attempts to reach a peer learned from a `Have` response that never answered, after which a download drops
+/// it (§9).
+pub const HAVE_DIAL_FAILS_DROP: u32 = 3;
 
 /// Piece size (§4).
 pub const PIECE: u64 = MIB;
@@ -61,11 +95,14 @@ pub const PROVIDER_TTL: Duration = Duration::from_secs(48 * 3600);
 pub const REPUBLISH: Duration = Duration::from_secs(22 * 3600);
 /// Providers stored per key (§8).
 pub const PROVIDERS_PER_KEY: usize = 20;
+/// Providers stored per key from one address (an IPv4 address, an IPv6 /64; the relay's for a relayed peer), this
+/// machine excepted (§8).
+pub const PROVIDERS_PER_KEY_PER_ADDR: usize = 2;
 /// A full key's provider with the oldest refresh is replaced when its refresh is older than this (§8).
 pub const PROVIDER_STALE: Duration = Duration::from_secs(24 * 3600);
 /// Keys stored per remote peer ID (§8).
 pub const KEYS_PER_PEER: u64 = 2_000;
-/// Keys stored per remote IP address (§8).
+/// Keys stored per remote address (an IPv4 address, an IPv6 /64; the relay's for a relayed peer) (§8).
 pub const KEYS_PER_IP: u64 = 10_000;
 /// Default disk budget of the provider record store (§8, a setting).
 pub const DEFAULT_RECORD_BUDGET: u64 = 1_000_000_000;

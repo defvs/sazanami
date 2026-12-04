@@ -440,10 +440,16 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 | `szn/v1/mirror` | none (the key is `BLAKE3("szn/v1/mirror")`) | nodes in mirror mode |
 
 **Record store**:
-- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records closest to expiry.
-- At most 20 providers per key. When a key is full, a new provider replaces the existing one with the oldest refresh
-  if it is older than 24 hours, else a random one.
-- At most 2,000 keys stored per remote peer ID and 10,000 per remote IP address.
+- The limits below count addresses this way: an IPv4 address exactly, an IPv6 address by its /64; a provider
+  connected only through a relay counts as the relay's address (the IP of this node's own connection to the relay,
+  else the IP in the circuit address, else the relay's peer ID). A record whose provider is not connected is refused.
+- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records stored last, so that a
+  flood of new records cannot push out the older ones (a refresh keeps a record's place).
+- At most 20 providers per key, and at most 2 of them per address (this machine excepted: local test networks). When
+  a key is full, a new provider replaces the one with the oldest refresh if that refresh is older than 24 hours; else
+  it is refused and the older providers are kept.
+- At most 2,000 keys stored per remote peer ID and 10,000 per address.
+- A refresh from another address moves the record to that address only within that address's limits.
 
 **Announcing**:
 - Republish every 22 hours; provider records live 48 hours.
@@ -499,7 +505,7 @@ reachable nodes:
 private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
 machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
 never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
-count against the IP address of the relay (the per-IP cap above).
+count against the relay's address (the record store limits above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay. Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
@@ -538,7 +544,8 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 - **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
   - per track, complete or a bitmap of the pieces the peer can serve;
   - per blob, held or not;
-  - when `version` is given, up to 30 other peers known to serve it (peer ID and addresses).
+  - when `version` is given, up to 30 other peers known to serve it (peer ID and at most 16 addresses, only those
+    the asker keeps under the rules for peers from `Have` answers below).
 - **`/szn/audio/1`**:
   - `Outboard {id, offset, len}`, with `id` a `pcm_id` or blob hash and `len` ≤ 4 MiB, returns `{size, data}`:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
@@ -563,8 +570,21 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   that version.
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
-- A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
-  failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
+- A peer that sends data failing verification is dropped for the rest of the download.
+- A stream that fails once the request's timeout has passed (the responder gave up first) is a timeout. Requests to
+  a peer that time out together count as one round. After a round the peer is backed off a quarter of the timeout
+  (30 s for `/szn/audio/1`), doubled after each further round, and takes fewer `/szn/audio/1` and `/szn/blob/1`
+  requests at a time (2, then 1). Data from it that passes its checks starts its count over; the third round in a
+  row drops it for the download. What timed out is not asked of that peer again while another peer holds it. A
+  resumed or restarted download gives dropped peers a new chance.
+- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
+  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
+- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
+  first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
+  address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
+  private ones (peers on one LAN find each other through mDNS). An address goes into the address book only for a
+  peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and then 2 a
+  second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the download.
 
 **Limits** (fixed, not settings):
 
@@ -574,10 +594,30 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
-| requests in flight to one peer | 4 per protocol |
+| requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
+| timeout rounds in a row before a peer is dropped for a download | 3 |
+| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
+| first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |
+| inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
+| answers not yet sent, all peers together | 256 MiB; requests are refused as busy once less than 4 MiB of it is left, and an answer that would go over it is replaced by `busy` |
+| streams open on one connection, per protocol, both ways together | 32; more inbound streams are dropped |
+| connections to one peer | 8 |
+| inbound connections | 2,048 open, 128 being set up |
 
-Upload slots (default 8 peers) and the upload rate are settings.
+**Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
+- A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without
+  one.
+- A peer keeps its slot 3 s after a request that was served, so that a downloader between requests is not pushed
+  out; after one that was not, the slot is free at once.
+- Peers count by address: an IPv4 address exactly, an IPv6 address by its /64. A peer connected only through a relay
+  counts as the relay's address (as in the record store, §8): its own address is not known, and the peers behind one
+  relay share its slots.
+- One address alone may hold every slot. While every slot is taken and an address with less than its share (the
+  slots divided by the addresses holding a slot or waiting) has been refused one in the last 3 s, the address furthest
+  over its share gives one up: a lingering slot at once, else one that takes no more requests and, once those in
+  progress end, is kept 3 s for the waiting address.
 
 ## 10. Local files, downloads and API
 

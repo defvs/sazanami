@@ -274,8 +274,10 @@ Default order, with the reasons shown to the user:
 - A peer announces a version when it holds **any** of its tracks; "have" maps say which pieces it can serve, and also
   list other peers serving the version (peer exchange). A downloader looks up every version that contains the tracks
   it wants, so a CD version and a digital version that share tracks share a swarm.
-- Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
-  limits and upload slots are settings; requests per peer are capped.
+- Peers that send data failing verification are dropped. Slow peers are not: a piece request may take 120 s, and a
+  peer whose requests time out is backed off and given fewer at a time; only one that times out three times in a row
+  without sending anything is dropped, until the download is resumed. Upload speed limits and upload slots are
+  settings; requests per peer are capped.
 - Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
   and can be listed, paused (they stay paused across restarts), resumed and cancelled. The node counts what it
   receives and sends per peer, so the app can show rates, who sends what, and what others fetch from this node.
@@ -411,6 +413,19 @@ Default order, with the reasons shown to the user:
   the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
   not tried a third time.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+- The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
+  as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
+  providers, so peer IDs made up on one machine cannot push out a key's real providers.
+- Upload slots go only to requests for audio the node holds, and while they are all taken an address over its share
+  gives one up to a waiting address, so peers on one machine cannot keep everyone else waiting.
+- A request counts against its peer until its answer is sent: a peer that reads no answers holds at most 32, and
+  unsent answers of all peers at most 256 MiB. Connections per peer, inbound connections and streams per connection
+  are capped too, so that one peer cannot make a node hold gigabytes.
+- Peers listed in `Have` answers are taken within limits (30 an answer, 200 a download, 16 addresses each, no private
+  addresses, new contacts 2 a second, dropped after three failed tries), so that one answer cannot turn a downloader
+  against another machine or the user's LAN.
+- A peer that answers `Have` and then sends nothing is dropped after three timeout rounds, and what timed out goes to
+  other peers, so that it cannot hold a download back.
 
 ## Privacy and private groups (v2)
 

@@ -1,5 +1,5 @@
-//! The DHT (SPEC §8): provider records through the SQLite record store, 20 per key with replacement, the caps per
-//! peer and per IP, budget eviction, the announce budget's order, and provides that reached no peer made again.
+//! The DHT (SPEC §8): provider records through the SQLite record store, 20 per key (older providers kept), the caps
+//! per peer and per address, budget eviction, the announce budget's order, and provides that reached no peer made again.
 //!
 //! One node runs Kademlia in server mode; the providers run in client mode, so their `AddProvider` goes to it.
 
@@ -70,23 +70,37 @@ fn tocs(seed: u32, n: u32) -> Vec<Announce> {
         .collect()
 }
 
-/// 22 providers of the mirror key, one after the other: 20 records stay, and the newest is always among them.
+/// 22 providers of the mirror key, one after the other: the first 20 records stay, and the last two are refused (a
+/// full key keeps its older providers, SPEC §8). All are on this machine, which may hold every place of a key.
 async fn replacement_scenario(net: Net) {
     let k = TestNode::builder(net, "repl-k").kad_server().start().await;
     let key = DhtKey::mirror();
     let mut ps = Vec::new();
     for i in 0..22 {
+        let before = stats(&k).await;
         let p = provider(net, &format!("repl-p{i}"), &k, 300, vec![Announce::Mirror]).await;
         let id = p.id();
-        until("the record is stored", Duration::from_secs(30), || async {
-            k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == id)).await.unwrap()
-        })
-        .await;
+        if i < PROVIDERS_PER_KEY {
+            until("the record is stored", Duration::from_secs(30), || async {
+                k.node
+                    .with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == id))
+                    .await
+                    .unwrap()
+            })
+            .await;
+        } else {
+            until("the record is refused", Duration::from_secs(30), || async {
+                stats(&k).await.refused > before.refused
+            })
+            .await;
+        }
         ps.push(p);
     }
     let stored = k.node.with_record_store(move |s| s.remote_providers(&key.0)).await.unwrap();
     assert_eq!(stored.len(), PROVIDERS_PER_KEY);
-    assert!(stored.iter().any(|(q, _)| *q == ps[21].id()), "the newest provider replaced another");
+    for (i, p) in ps.iter().enumerate() {
+        assert_eq!(stored.iter().any(|(q, _)| *q == p.id()), i < PROVIDERS_PER_KEY, "provider {i}");
+    }
     assert!(stored.iter().all(|(_, addrs)| !addrs.is_empty()));
     // Another node finds providers of the key through the DHT, with addresses to dial.
     let f = TestNode::builder(net, "repl-f").kad_client().start().await;
@@ -132,7 +146,7 @@ async fn caps_scenario(net: Net) {
     k.stop().await;
 }
 
-/// Over its byte budget the store evicts the records closest to expiry.
+/// Over its byte budget the store evicts the records stored last.
 async fn budget_scenario(net: Net) {
     let budget = 20_000;
     let k = TestNode::builder(net, "budget-k").kad_server().budget(budget).start().await;

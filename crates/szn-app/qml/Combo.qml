@@ -27,6 +27,8 @@ ComboBox {
         id: d
         required property var modelData
         required property int index
+        // "<the list's name>-<value>", for tests.
+        objectName: c.objectName !== "" ? c.objectName + "-" + d.modelData[0] : ""
         width: ListView.view ? ListView.view.width : implicitWidth
         highlighted: c.highlightedIndex === index
         contentItem: PText {

@@ -55,7 +55,7 @@ Win {
         contentHeight: col.implicitHeight + 32
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        ScrollBar.vertical: ScrollBar {}
+        ScrollBar.vertical: ScrollBar { visible: size < 1 }
 
         ColumnLayout {
             id: col

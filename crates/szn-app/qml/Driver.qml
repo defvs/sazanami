@@ -112,6 +112,12 @@ Item {
         reveal(it);
         ev.mouseClick(it, it.width / 2, it.height / 2, button || Qt.LeftButton, Qt.NoModifier, -1);
     }
+    // A left click at a point of `it` given as fractions of its size (0.5, 0.5: the centre).
+    function clickAt(it, fx, fy) {
+        reveal(it);
+        ev.mouseClick(it, it.width * fx, it.height * fy, Qt.LeftButton, Qt.NoModifier, -1);
+        return true;
+    }
     function item(c) {
         const it = c.name ? find(c.name, c.index) : byText(c.text, c.index);
         if (!it) throw new Error("not shown: " + (c.name || c.text));
@@ -152,7 +158,7 @@ Item {
         case "hover": {
             const it = item(c);
             reveal(it);
-            ev.mouseMove(it, it.width / 2, it.height / 2, -1);
+            ev.mouseMove(it, it.width / 2, it.height / 2, -1, Qt.NoButton, Qt.NoModifier);
             return true;
         }
         case "focus": {
@@ -178,6 +184,10 @@ Item {
         case "size":
             win.width = c.w;
             win.height = c.h;
+            return true;
+        case "park":
+            // The pointer out of every window, so that nothing shows as hovered.
+            for (const w of windows()) ev.mouseMove(w.contentItem, -20, -20, -1, Qt.NoButton, Qt.NoModifier);
             return true;
         case "grab":
             return Backend.grab(c.path, c.window || "");

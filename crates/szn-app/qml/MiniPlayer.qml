@@ -163,7 +163,7 @@ Rectangle {
         Row {
             id: noOut
             objectName: "player-no-output"
-            visible: Player.audio !== null && !Player.hasOutput
+            visible: Player.noOutput
             spacing: 4
             Layout.preferredWidth: visible ? implicitWidth : 0
             Icon { name: "mute"; size: 14; color: Theme.warn; anchors.verticalCenter: parent.verticalCenter }
@@ -172,14 +172,14 @@ Rectangle {
             Tip { parent: noOut; text: "No sound output"; shown: noOutHover.hovered }
         }
         Icon {
-            visible: !bar.narrow && (Player.audio === null || Player.hasOutput)
+            visible: !bar.narrow && !Player.noOutput
             name: "volume"
             size: 14
             color: Theme.muted
         }
         Slider {
             objectName: "player-volume"
-            visible: !bar.narrow && (Player.audio === null || Player.hasOutput)
+            visible: !bar.narrow && !Player.noOutput
             Layout.preferredWidth: 90
             from: 0
             to: 1

@@ -23,9 +23,11 @@ QtObject {
     // `/api/status`, polled while connected (the status line's peers and rates).
     property var status: null
     property var identities: []
-    // The last error no view took care of (the status line shows it).
+    // What the status line shows until clicked: news (`say`) or an error no view took care of (`fail`).
     property string message: ""
-    function say(m) { message = m || ""; }
+    property bool messageBad: false
+    function say(m) { message = m || ""; messageBad = false; }
+    function fail(m) { message = m || ""; messageBad = true; }
 
     onConnectedChanged: if (connected) boot(); else ready = false
 
@@ -180,7 +182,7 @@ QtObject {
 
     // An error no view took care of.
     signal failed(string message)
-    onFailed: (m) => { message = m; }
+    onFailed: (m) => fail(m)
 
     // URL query text from an object; empty, null, undefined and false values are left out.
     function url(p, params) {

@@ -103,7 +103,7 @@ Win {
                 currentIndex: -1
                 keyNavigationEnabled: true
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar {}
+                ScrollBar.vertical: ScrollBar { visible: size < 1 }
                 onCurrentIndexChanged: if (currentIndex >= 0) path.text = folders.get(currentIndex, "filePath")
                 Keys.onReturnPressed: w.accept()
                 Keys.onEnterPressed: w.accept()

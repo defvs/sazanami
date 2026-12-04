@@ -240,9 +240,11 @@ FocusScope {
                             anchors.left: parent.left
                             anchors.right: arrow.visible ? arrow.left : parent.right
                             anchors.leftMargin: 6
-                            anchors.rightMargin: 4
+                            anchors.rightMargin: 6
                             anchors.verticalCenter: parent.verticalCenter
-                            horizontalAlignment: hc.modelData.align === "right" ? Text.AlignRight : hc.modelData.align === "center" ? Text.AlignHCenter : Text.AlignLeft
+                            // Aligned as the column's cells are (Cell.hAlign).
+                            horizontalAlignment: hc.modelData.align === "right" || (hc.modelData.kind === "num" && !hc.modelData.align)
+                                ? Text.AlignRight : hc.modelData.align === "center" ? Text.AlignHCenter : Text.AlignLeft
                             text: hc.modelData.title || ""
                         }
                         Icon {
@@ -314,7 +316,6 @@ FocusScope {
         cacheBuffer: 400
         currentIndex: t.current
         highlightFollowsCurrentItem: false
-        // Hidden when nothing scrolls: an idle bar still takes the clicks on the rows under it.
         ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded; visible: size < 1 }
         ScrollBar.horizontal: ScrollBar { id: hbar; policy: ScrollBar.AsNeeded; visible: size < 1 }
         // Loads the next page before the end is reached.

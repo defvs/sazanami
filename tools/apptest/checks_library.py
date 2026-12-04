@@ -8,8 +8,8 @@ from driver import Fail, need
 from helpers import js_str
 
 ORDER = 30
-STEPS = ["library_start", "search", "chips", "filters", "marks", "sorts", "release_page", "history", "artist_page",
-         "user_page", "context_menus", "tracks_chip", "notes", "people", "hostile"]
+STEPS = ["library_start", "search", "chips", "filters", "marks", "sorts", "release_page", "table_edges", "history",
+         "artist_page", "user_page", "context_menus", "tracks_chip", "notes", "people", "hostile"]
 
 
 def browse(t, **params):
@@ -131,8 +131,6 @@ def check_chips(t):
     rows = app.js("return d.find('tracks-table').playList().map((r) => r.pcm_id + '/' + r.release.id);")
     api = [x["pcm_id"] + "/" + x["release"]["id"] for x in want["items"]]
     need(rows == api[:len(rows)] and rows, f"tracks {rows[:3]} vs {api[:3]}")
-    need(app.js("return d.find('tracks-total').text;") == (f"{want['total']} tracks" if want["total"] != 1 else "1 track"),
-         "tracks-total")
     out.append(f"tracks {len(rows)}/{want['total']}")
     t.shoot("chip-tracks")
     # The chip shown, clicked again: everything.
@@ -147,7 +145,7 @@ def check_filters(t):
     home(app)
     chip(app, "releases")
     need(app.has(name="filter-pane"), "the filter pane")
-    t.shoot("filters")
+    t.shoot("filters", filters=True)
     before = grid(app, "release-tile", "r.class") or []
     app.click("filter-net")
     app.wait("net left out", "return Nav.params().show === 'local,shared,unshared,own';")
@@ -173,7 +171,7 @@ def check_filters(t):
     app.idle()
     got = grid(app, "release-tile", "r.year") or []
     need(all((y or 0) >= year for y in got), f"years from {year}: {got}")
-    t.shoot("filters-set", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    t.shoot("filters-set", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True)
     app.click("filter-reset")
     app.wait("reset", "return !Nav.filtered;")
     app.idle()
@@ -196,14 +194,18 @@ def check_marks(t):
     home(app)
     chip(app, "releases")
     words = app.js("return Nav.classNames;")
-    marks = app.js("return d.findAll('mark').map((m) => m.cls);")
-    need(marks, "no mark shown")
+    # The filter pane's marks have their words beside them and no hover text; the grid's have it.
+    marks = app.js("return d.findAll('mark').map((m) => [m.cls, m.tip]);")
+    need(any(tip for _, tip in marks), "no mark with a hover text shown")
     seen = {}
-    for i, cls in enumerate(marks):
-        if cls in seen:
+    for i, (cls, has_tip) in enumerate(marks):
+        if not has_tip or cls in seen:
             continue
         app.cmd({"cmd": "hover", "name": "mark", "index": i})
-        app.wait("the hover text", "return d.findAll('tip').length > 0;", 5)
+        try:
+            app.wait("the hover text", "return d.findAll('tip').length > 0;", 5)
+        except Fail as e:
+            raise Fail(f"{e}; {mark_state(app, i)}") from e
         tip = app.js("return d.findAll('tip').map((x) => x.text);")
         need(tip == [words[cls]], f"{cls}: hover text {tip}, the filter pane says {words[cls]!r}")
         seen[cls] = tip[0]
@@ -213,11 +215,34 @@ def check_marks(t):
                                             a.wait("tip", "return d.findAll('tip').length > 0;", 5)))
         app.cmd({"cmd": "hover", "name": "chip-releases"})
         app.wait("gone", "return d.findAll('tip').length === 0;", 5)
+    # A tool button shown as an icon only says its name the same way.
+    app.cmd({"cmd": "hover", "name": "nav-home"})
+    app.wait("the button's hover text", "return d.findAll('tip').length > 0;", 5)
+    tip = app.js("return d.findAll('tip').map((x) => x.text);")
+    need(tip == ["Home"], f"Home button: hover text {tip}")
+    app.cmd({"cmd": "hover", "name": "chip-releases"})
+    app.wait("gone", "return d.findAll('tip').length === 0;", 5)
     # The filter pane shows the same words beside the same marks.
     pane = app.js("return ['net', 'local', 'shared', 'unshared', 'own'].map((c) => d.find('filter-' + c).text);")
     need(pane == [words[c] for c in ("net", "local", "shared", "unshared", "own")], f"filter pane {pane}")
     home(app)
-    return "hover texts " + ", ".join(f"{k}: {v!r}" for k, v in seen.items()) + " = the filter pane's"
+    return ("hover texts " + ", ".join(f"{k}: {v!r}" for k, v in seen.items()) + " = the filter pane's; "
+            "the Home button's: 'Home'")
+
+
+def mark_state(app, i):
+    """What a mark's hover handler and hover text loader hold, for a failure message."""
+    return app.js(f"""const m = d.findAll('mark')[{i}]; if (!m) return 'mark gone';
+        const out = [];
+        for (let k = 0; k < m.data.length; k++) {{
+            const x = m.data[k];
+            if (x.hovered !== undefined) out.push('hover handler hovered=' + x.hovered + ' enabled=' + x.enabled);
+            if (x.sourceComponent !== undefined) out.push('loader active=' + x.active + ' status=' + x.status
+                + (x.item ? ' tip visible=' + x.item.visible + ' opened=' + x.item.opened : ''));
+        }}
+        const p = m.mapToItem(null, m.width / 2, m.height / 2);
+        out.push('at ' + Math.round(p.x) + ',' + Math.round(p.y) + ' meaning ' + m.meaning);
+        return out.join('; ');""")
 
 
 def check_sorts(t):
@@ -311,6 +336,34 @@ def check_release_page(t):
         need(ids == [x["id"] for x in page.get(key) or []][:len(ids)], f"{sec}: {ids}")
     app.click("release-tab-tracks")
     return "; ".join(out)
+
+
+def check_table_edges(t):
+    """A table that fits its rows takes clicks down to the last row's lower edge: no idle scroll bar over it."""
+    app = t.app
+    home(app)
+    rel = net_release(t)
+    app.open("release", rel["id"], "const p = d.find('release-page'); const t = d.find('release-tracks'); "
+                                   "return !!p && !!p.r && !!t && t.count > 0;")
+    app.idle()
+    last = ("const t = d.find('release-tracks'); "
+            "const r = d.all(t).find((x) => x.objectName === 'row' && x.index === t.count - 1 && d.shown(x));")
+    bars = app.js("const t = d.find('release-tracks'); return d.all(t).filter((x) => x.orientation !== undefined "
+                  "&& x.policy !== undefined && d.shown(x)).length;")
+    need(bars == 0, f"{bars} scroll bar(s) shown over a table that scrolls nowhere")
+    n = app.js("return d.find('release-tracks').count;")
+    # Two pixels above the last row's lower edge: on its title, then on its tick box.
+    app.js(last + " const c = d.within(r, 'cell-title'); return d.clickAt(c, 0.5, (c.height - 2) / c.height);")
+    app.wait("the last row picked", "const t = d.find('release-tracks'); return t.current === t.count - 1;", 5)
+    # The tick box is taller than its row: the point is the row's, in the box's coordinates.
+    tick = (last + " const c = d.within(r, 'row-check'); "
+            "return d.clickAt(c, 0.5, c.mapFromItem(r, 0, r.height - 2).y / c.height);")
+    app.js(tick)
+    app.wait("the last row ticked", "return d.find('release-tracks').checkedCount === 1;", 5)
+    app.js(tick)
+    app.wait("the last row unticked", "return d.find('release-tracks').checkedCount === 0;", 5)
+    home(app)
+    return f"{rel['title']}: no scroll bar shown; row {n} of {n} picked and ticked 2 px above its lower edge"
 
 
 def check_history(t):
@@ -469,8 +522,8 @@ def check_notes(t):
     need(not [x for x in page["notes"] if x.get("text") == text], "the note is still there")
     # A metadata note needs its field.
     app.click("note-kind")
-    app.wait("kinds", "return !!d.byText('Metadata');")
-    app.click(text="Metadata")
+    app.wait("kinds", "return !!d.find('note-kind-metadata');")
+    app.click("note-kind-metadata")
     app.wait("the field", "return !!d.find('note-field');")
     home(app)
     return f"a comment added on {rel['title']} (shown as plain text), retracted after the question; Metadata asks for its field"

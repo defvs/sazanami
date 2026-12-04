@@ -76,7 +76,7 @@ Flickable {
     contentHeight: col.implicitHeight + 2 * margin
     clip: true
     boundsBehavior: Flickable.StopAtBounds
-    ScrollBar.vertical: ScrollBar {}
+    ScrollBar.vertical: ScrollBar { visible: size < 1 }
 
     BusyIndicator {
         x: (pg.width - width) / 2

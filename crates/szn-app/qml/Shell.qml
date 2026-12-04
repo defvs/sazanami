@@ -36,10 +36,23 @@ Item {
                 id: mbi
                 objectName: "menu-" + text.replace(/&/g, "").toLowerCase()
                 contentItem: PText {
+                    id: mbt
+                    // The letter after "&" is underlined, as Qt's own menu bar shows it.
+                    readonly property int key: mbi.text.replace(/&&/g, "\u0001").indexOf("&")
                     text: mbi.text.replace(/&(?!&)/g, "").replace(/&&/g, "&")
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                     color: mbi.highlighted ? Theme.highlightedText : Theme.windowText
+                    TextMetrics { id: before; font: mbt.font; text: mbt.text.substring(0, Math.max(0, mbt.key)) }
+                    TextMetrics { id: letter; font: mbt.font; text: mbt.text.charAt(Math.max(0, mbt.key)) }
+                    Rectangle {
+                        visible: mbt.key >= 0
+                        x: Math.round((mbt.width - mbt.contentWidth) / 2 + before.advanceWidth)
+                        y: Math.round(mbt.baselineOffset + 2)
+                        width: Math.round(letter.advanceWidth)
+                        height: 1
+                        color: mbt.color
+                    }
                 }
             }
             Menu {

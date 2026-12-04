@@ -137,7 +137,7 @@ Item {
                         MItem {
                             objectName: "menu-rescan"
                             text: "Rescan library folders"
-                            onTriggered: App.send("/api/library/scan", {}, () => Nav.changed(), (m) => App.say(m))
+                            onTriggered: App.send("/api/library/scan", {}, () => Nav.changed(), (m) => App.fail(m))
                         }
                         MItem { objectName: "menu-follow-link"; text: "Follow by link…"; onTriggered: Nav.settingsSection("follow") }
                     }

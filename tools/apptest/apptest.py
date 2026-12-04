@@ -135,19 +135,22 @@ class T:
         app.wait("connected", "return App.ready && !!d.find('shell');", timeout)
         app.idle()
 
-    def shoot(self, name, prepare=None, views=None, app=None, window=""):
+    def shoot(self, name, prepare=None, views=None, app=None, window="", filters=False):
         """Screenshots of what the app shows now (or of one of its windows, by objectName), in every theme and size;
-        `prepare(app)` runs again after each change (to reopen a menu, say)."""
+        `prepare(app)` runs again after each change (to reopen a menu, say). As in the mockup's shots, the 800-wide
+        ones hide the Library's filter pane unless `filters` (a shot of the filters)."""
         if self.a.no_shots:
             return
         self.n += 1
         app = app or self.app
         views = views or [(th, sz) for th in THEMES for sz in SIZES]
-        was = (app.js("return Theme.store.theme;"), app.at)
+        was = (app.js("return Theme.store.theme;"), app.at, app.js("return Nav.filtersShown;"))
         try:
             for theme, (w, h) in views:
                 app.theme(theme == "dark")
                 app.size(w, h)
+                app.js(f"Nav.filtersShown = {json.dumps(bool(was[2] and (filters or w >= 1000)))}; return true;")
+                app.cmd({"cmd": "park"})
                 app.idle()
                 if prepare:
                     app.js("d.closePopups(); return true;")
@@ -161,7 +164,8 @@ class T:
             # Back to the colours and size the app had.
             if prepare:
                 app.js("d.closePopups(); return true;")
-            app.js(f"Theme.store.theme = {json.dumps(was[0])}; return true;")
+            app.js(f"Theme.store.theme = {json.dumps(was[0])}; Nav.filtersShown = {json.dumps(bool(was[2]))}; "
+                   "return true;")
             app.size(*was[1])
             app.idle()
 
@@ -211,7 +215,8 @@ def run(a):
     for old in scratch.glob("*.log"):
         old.unlink()
     log("seeding")
-    st = seed.setup(a.bin, data, scratch / "seed", follow=False)
+    # bob follows alice and carol: the Library shows their releases (on the network), notes and people.
+    st = seed.setup(a.bin, data, scratch / "seed", follow=True)
     log(f"seeded in {st['setup_seconds']} s; bob at {st['nodes']['bob']['api']}")
     steps = [(n, fn) for n, fn in all_steps() if not a.only or n in a.only.split(",")]
     results = []

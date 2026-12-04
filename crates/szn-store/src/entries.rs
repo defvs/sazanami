@@ -407,7 +407,7 @@ pub(crate) fn promote_due(conn: &Connection, keys: &mut Keys, now: u64) -> Resul
     let due: Vec<i64> = conn
         .prepare_cached("SELECT rowid FROM entries WHERE status = 2 AND ts >= 0 AND ts <= ?1")
         .db()?
-        .query_map([i(now.saturating_add(CLOCK_SLACK_MS).min(i64::MAX as u64))], |r| r.get(0))
+        .query_map([due_by(now)], |r| r.get(0))
         .db()?
         .collect::<rusqlite::Result<_>>()
         .db()?;
@@ -419,6 +419,19 @@ pub(crate) fn promote_due(conn: &Connection, keys: &mut Keys, now: u64) -> Resul
         reevaluate(&tx, keys, rowid, now)?;
     }
     tx.commit().db()
+}
+
+/// Whether a pending entry has come due (what [`promote_due`] would make valid).
+pub(crate) fn any_due(conn: &Connection, now: u64) -> Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM entries WHERE status = 2 AND ts >= 0 AND ts <= ?1)")
+        .db()?
+        .query_row([due_by(now)], |r| r.get(0))
+        .db()
+}
+
+/// The latest `ts` of a pending entry that is due at `now`.
+fn due_by(now: u64) -> i64 {
+    i(now.saturating_add(CLOCK_SLACK_MS).min(i64::MAX as u64))
 }
 
 fn target_parts(t: &NoteTarget) -> (i64, [u8; 32]) {
@@ -700,9 +713,8 @@ impl Store {
 
     /// What the store knows of an entry ID.
     pub fn entry_info(&self, id: &EntryId) -> Result<Option<EntryInfo>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row = g
-            .conn
             .query_row(
                 "SELECT author, signer, ts, type, v, status, wait_blob, reason, received, kept FROM entries WHERE id = ?1",
                 [id.0],
@@ -742,9 +754,9 @@ impl Store {
 
     /// The decoded entry, when held (in any status that keeps the bytes).
     pub fn entry(&self, id: &EntryId) -> Result<Option<Entry>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let bytes: Option<Option<Vec<u8>>> =
-            g.conn.query_row("SELECT bytes FROM entries WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
+            g.query_row("SELECT bytes FROM entries WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
         bytes.flatten().map(|b| szn_model::decode_entry(&b).map_err(|e| Error::Encoding(e.to_string()))).transpose()
     }
 
@@ -756,8 +768,8 @@ impl Store {
         promote_due(conn, keys, now)
     }
 
-    /// The lock, after the clock rule ran.
-    pub(crate) fn fresh(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+    /// The writer, after the clock rule ran.
+    pub(crate) fn fresh(&self) -> Result<crate::Writer<'_>> {
         let now = self.now();
         let mut g = self.lock();
         let Inner { conn, keys } = &mut *g;
@@ -771,9 +783,8 @@ impl Store {
 
 impl EntryStore for Store {
     fn state(&self, id: &EntryId) -> Result<EntryState> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row: Option<(i64, Option<Vec<u8>>)> = g
-            .conn
             .prepare_cached("SELECT status, wait_blob FROM entries WHERE id = ?1")
             .db()?
             .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -794,9 +805,8 @@ impl EntryStore for Store {
     /// Held entries in any status that is not invalid: valid, uninterpreted or pending. What to send peers comes from
     /// [`EntryStore::bundle`], which leaves pending entries out.
     fn get(&self, id: &EntryId) -> Result<Option<SignedEntry>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row: Option<(Vec<u8>, Vec<u8>)> = g
-            .conn
             .prepare_cached("SELECT bytes, sig FROM entries WHERE id = ?1 AND status IN (0, 1, 2, 3, 4)")
             .db()?
             .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -810,9 +820,9 @@ impl EntryStore for Store {
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st =
-            g.conn.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
+            g.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
         let mut items = Vec::new();
         for a in authors.iter().collect::<HashSet<_>>() {
             let rows = st.query_map([a.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
@@ -826,10 +836,9 @@ impl EntryStore for Store {
     }
 
     fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let marks = (0..types.len()).map(|n| format!("?{}", n + 2)).collect::<Vec<_>>().join(", ");
         let mut st = g
-            .conn
             .prepare(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND type IN ({marks})"))
             .db()?;
         let mut items = Vec::new();
@@ -849,15 +858,15 @@ impl EntryStore for Store {
     }
 
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
-        let g = self.fresh()?;
-        bundle_of(&g.conn, ids.iter().copied())
+        let g = self.reader_fresh()?;
+        bundle_of(&g, ids.iter().copied())
     }
 
     /// Matches in the order `authors_first`, then the user's trusted authors (SPEC §6), then others, each by entry
     /// ID. The cursor is the rank and ID of the last entry returned (33 bytes). At most [`FIND_LIMIT`] per page.
     fn find(&self, query: &FindQuery) -> Result<FindPage> {
-        let g = self.fresh()?;
-        let conn = &g.conn;
+        let g = self.reader_fresh()?;
+        let conn: &rusqlite::Connection = &g;
         let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
         let trust = trust::sets(conn)?;
         let keys: Vec<[u8; 32]> = match &query.keys {

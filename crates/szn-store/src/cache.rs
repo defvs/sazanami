@@ -59,8 +59,7 @@ fn delete_entry(conn: &Connection, rowid: i64, freed: &mut HashSet<BlobHash>) ->
 impl Store {
     /// The cache size setting in bytes.
     pub fn cache_limit(&self) -> Result<u64> {
-        let g = self.lock();
-        Ok(get_meta(&g.conn, "cache_bytes")?
+        Ok(get_meta(&*self.reader()?, "cache_bytes")?
             .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
             .map_or(DEFAULT_CACHE_BYTES, u64::from_le_bytes))
     }
@@ -88,8 +87,7 @@ impl Store {
 
     /// The entries held in the cache now and their size (entry bytes and the stored small blobs they reference).
     pub fn cache_usage(&self) -> Result<(u64, u64)> {
-        let g = self.fresh()?;
-        let list = cached(&g.conn)?;
+        let list = cached(&*self.reader_fresh()?)?;
         let held: Vec<&Cached> = list.iter().filter(|c| c.held).collect();
         Ok((held.len() as u64, held.iter().map(|c| c.size).sum()))
     }

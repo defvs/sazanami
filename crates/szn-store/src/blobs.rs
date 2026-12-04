@@ -126,27 +126,26 @@ fn library_size(conn: &Connection, hash: &BlobHash) -> Result<Option<u64>> {
 
 impl Store {
     fn read_range(&self, hash: &BlobHash, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
-        let g = self.lock();
-        match read_stored(&g.conn, hash, start, end)? {
+        let g = self.reader()?;
+        match read_stored(&g, hash, start, end)? {
             Some(b) => Ok(Some(b)),
-            None => read_library(&g.conn, hash, start, end),
+            None => read_library(&g, hash, start, end),
         }
     }
 
     /// The size of a stored blob (library files not included).
     pub fn stored_blob_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
-        stored_size(&self.lock().conn, hash)
+        stored_size(&*self.reader()?, hash)
     }
 
     /// Bytes `[offset, offset + len)` of a stored blob, shorter at its end (library files not included).
     pub fn read_stored_blob(&self, hash: &BlobHash, offset: u64, len: u64) -> Result<Option<Vec<u8>>> {
-        read_stored(&self.lock().conn, hash, offset, offset.saturating_add(len))
+        read_stored(&*self.reader()?, hash, offset, offset.saturating_add(len))
     }
 
     /// Stored blob bytes and count (library files not included).
     pub fn stored_blobs(&self) -> Result<(u64, u64)> {
-        let g = self.lock();
-        g.conn
+        self.reader()?
             .query_row("SELECT count(*), coalesce(sum(size), 0) FROM blobs", [], |r| Ok((u(r.get(0)?), u(r.get(1)?))))
             .db()
     }
@@ -154,10 +153,10 @@ impl Store {
 
 impl BlobStore for Store {
     fn size(&self, hash: &BlobHash) -> Result<Option<u64>> {
-        let g = self.lock();
-        match stored_size(&g.conn, hash)? {
+        let g = self.reader()?;
+        match stored_size(&g, hash)? {
             Some(s) => Ok(Some(s)),
-            None => library_size(&g.conn, hash),
+            None => library_size(&g, hash),
         }
     }
 

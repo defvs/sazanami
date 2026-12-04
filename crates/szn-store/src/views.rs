@@ -66,14 +66,13 @@ fn target_parts(t: &NoteTarget) -> (i64, [u8; 32]) {
 impl Store {
     /// The `ts` of every entry of `author` in a register, for [`szn_model::validity::signing_ts`].
     pub fn register_ts(&self, author: &PublicKey, register: &Register) -> Result<Vec<u64>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let (kind, key) = match register {
             Register::Trust(k) => (TRUST, Some(k.0)),
             Register::Block(k) => (BLOCK, Some(k.0)),
             Register::Profile => (PROFILE, None),
         };
-        let mut st =
-            g.conn.prepare_cached("SELECT ts FROM registers WHERE author = ?1 AND kind = ?2 AND key IS ?3").db()?;
+        let mut st = g.prepare_cached("SELECT ts FROM registers WHERE author = ?1 AND kind = ?2 AND key IS ?3").db()?;
         let rows = st.query_map(params![author.0, kind, key], |r| r.get::<_, i64>(0)).db()?;
         rows.map(|r| r.db().map(u)).collect()
     }
@@ -81,19 +80,18 @@ impl Store {
     /// The active `profile` of a key: its valid, non-retracted profile entry with the highest `(ts, entry_id)`.
     pub fn profile(&self, author: &PublicKey) -> Result<Option<(EntryId, Profile)>> {
         let id: Option<Vec<u8>> = {
-            let g = self.fresh()?;
-            g.conn
-                .query_row(
-                    &format!(
-                        "SELECT r.id FROM registers r WHERE r.author = ?1 AND r.kind = ?2 AND {}
+            let g = self.reader_fresh()?;
+            g.query_row(
+                &format!(
+                    "SELECT r.id FROM registers r WHERE r.author = ?1 AND r.kind = ?2 AND {}
                          ORDER BY r.ts DESC, r.id DESC LIMIT 1",
-                        not_retracted("r")
-                    ),
-                    params![author.0, PROFILE],
-                    |r| r.get(0),
-                )
-                .optional()
-                .db()?
+                    not_retracted("r")
+                ),
+                params![author.0, PROFILE],
+                |r| r.get(0),
+            )
+            .optional()
+            .db()?
         };
         let Some(id) = id else { return Ok(None) };
         let id = EntryId(b32(&id)?);
@@ -105,9 +103,8 @@ impl Store {
 
     /// The valid, non-retracted notes whose `target` or `other` is one of `targets`, oldest first.
     pub fn notes_on(&self, targets: &[NoteTarget]) -> Result<Vec<NoteRef>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare_cached(&format!(
                 "SELECT n.id, n.author, n.kind, n.ts FROM notes n
                  WHERE ((n.target_kind = ?1 AND n.target = ?2) OR (n.other_kind = ?1 AND n.other = ?2)) AND {}",
@@ -137,10 +134,10 @@ impl Store {
     /// What an ID prefix may name: entries, versions, tracks and blobs whose ID starts with it.
     pub fn resolve(&self, prefix: &HexPrefix) -> Result<Vec<Resolved>> {
         let (lo, hi) = prefix.bounds();
-        let g = self.lock();
+        let g = self.reader()?;
         let mut out = Vec::new();
         let ids = |sql: &str| -> Result<Vec<(Vec<u8>, Option<String>)>> {
-            let mut st = g.conn.prepare_cached(sql).db()?;
+            let mut st = g.prepare_cached(sql).db()?;
             let rows = st
                 .query_map(params![lo, hi], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<String>>(1)?)))
                 .db()?;
@@ -177,9 +174,8 @@ impl Store {
     /// The entries of an author in the reconciliation set (valid or uninterpreted), of one type when `type_name` is
     /// given: `(ts, id, type)`, oldest first.
     pub fn entries_of(&self, author: &PublicKey, type_name: Option<&str>) -> Result<Vec<(u64, EntryId, String)>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare_cached(&format!(
                 "SELECT ts, id, type FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND (?2 IS NULL OR type = ?2)
                  ORDER BY ts, id"
@@ -199,9 +195,8 @@ impl Store {
 
     /// Valid release records by these authors whose ranking facts ([`Store::set_record_facts`]) are not set yet.
     pub fn records_missing_facts(&self, authors: &[PublicKey], limit: usize) -> Result<Vec<EntryId>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare_cached(
                 "SELECT e.id FROM records r JOIN entries e ON e.rowid = r.entry
                  WHERE e.author = ?1 AND e.status = 0 AND NOT EXISTS (SELECT 1 FROM record_facts f WHERE f.entry = e.id)
@@ -224,7 +219,7 @@ impl Store {
 
     /// Every visible record; with `held`, only those with a track in a library folder.
     pub fn visible_records(&self, held: bool) -> Result<Vec<RecordRow>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let held = if held {
             "AND EXISTS (SELECT 1 FROM record_tracks t JOIN track_locations l ON l.pcm_id = t.pcm_id
                          WHERE t.entry = v.entry)"
@@ -232,7 +227,6 @@ impl Store {
             ""
         };
         let mut st = g
-            .conn
             .prepare_cached(&format!(
                 "SELECT v.id, v.author, v.version, v.title, v.artist, e.ts FROM visible_records v
                  JOIN entries e ON e.rowid = v.entry WHERE e.status = 0 {held}"
@@ -266,9 +260,8 @@ impl Store {
 
     /// The valid release records of a version.
     pub fn records_of_version(&self, version: &VersionId) -> Result<Vec<EntryId>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare_cached(
                 "SELECT e.id FROM records r JOIN entries e ON e.rowid = r.entry WHERE r.version = ?1 AND e.status = 0
                  ORDER BY e.ts, e.id",
@@ -280,9 +273,8 @@ impl Store {
 
     /// The valid release records holding a track (by its `pcm_id`, track 0 excluded).
     pub fn records_with_track(&self, pcm_id: &PcmId) -> Result<Vec<EntryId>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare_cached(
                 "SELECT e.id FROM record_tracks t JOIN entries e ON e.rowid = t.entry WHERE t.pcm_id = ?1
                  AND e.status = 0 ORDER BY e.ts, e.id",

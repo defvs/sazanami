@@ -475,8 +475,8 @@ impl Store {
     /// The album group of a visible record, with the reason for each edge and its versions ranked; `None` when the
     /// record is not a visible release.
     pub fn group(&self, record: &EntryId) -> Result<Option<Group>> {
-        let g = self.fresh()?;
-        let conn = &g.conn;
+        let g = self.reader_fresh()?;
+        let conn = &g;
         let trust = sets(conn)?;
         let Some(seed) = by_id(conn, record)? else { return Ok(None) };
         let anchor = if trust.is_trusted(&seed.author) {
@@ -523,9 +523,8 @@ impl Store {
 
     /// Whether a valid retract by the entry's author hides it.
     pub fn is_retracted(&self, id: &EntryId) -> Result<bool> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let n: Option<i64> = g
-            .conn
             .query_row(
                 "SELECT 1 FROM retracts x JOIN entries xe ON xe.rowid = x.entry JOIN entries t ON t.id = x.target
                  WHERE x.target = ?1 AND xe.author = t.author LIMIT 1",
@@ -540,9 +539,8 @@ impl Store {
     /// The valid, non-retracted releases by the same author that supersede a release (SPEC §5): while there is one,
     /// the release is hidden.
     pub fn superseded_by(&self, id: &EntryId) -> Result<Vec<EntryId>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st = g
-            .conn
             .prepare(&format!(
                 "SELECT e.id FROM records s JOIN entries e ON e.rowid = s.entry
                  JOIN entries t ON t.id = s.supersedes JOIN records tr ON tr.entry = t.rowid
@@ -557,15 +555,14 @@ impl Store {
     /// The visible releases (valid, not retracted, not superseded) of an author, by entry ID, each with the distinct
     /// tracks of its version (track 0 left out), by `pcm_id`.
     pub fn records_by(&self, author: &PublicKey) -> Result<Vec<(EntryId, Vec<PcmId>)>> {
-        let g = self.fresh()?;
-        let mut st = g.conn.prepare("SELECT entry, id FROM visible_records WHERE author = ?1 ORDER BY id").db()?;
+        let g = self.reader_fresh()?;
+        let mut st = g.prepare("SELECT entry, id FROM visible_records WHERE author = ?1 ORDER BY id").db()?;
         let rows = st
             .query_map([author.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
             .db()?
             .collect::<rusqlite::Result<Vec<_>>>()
             .db()?;
-        let mut tracks =
-            g.conn.prepare_cached("SELECT pcm_id FROM record_tracks WHERE entry = ?1 ORDER BY pcm_id").db()?;
+        let mut tracks = g.prepare_cached("SELECT pcm_id FROM record_tracks WHERE entry = ?1 ORDER BY pcm_id").db()?;
         let mut out = Vec::with_capacity(rows.len());
         for (entry, id) in rows {
             let t = tracks
@@ -580,26 +577,26 @@ impl Store {
 
     /// Whether a release is shown: valid, not retracted, not superseded.
     pub fn is_visible(&self, id: &EntryId) -> Result<bool> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let n: Option<i64> =
-            g.conn.query_row("SELECT 1 FROM visible_records WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
+            g.query_row("SELECT 1 FROM visible_records WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
         Ok(n.is_some())
     }
 
     /// The active `trust` (`block` when `blocks`) keys of an author: per key, its latest valid, non-retracted entry
     /// is a `trust` (`block`).
     pub fn active_registers(&self, author: &PublicKey, blocks: bool) -> Result<Vec<PublicKey>> {
-        let g = self.fresh()?;
-        crate::trust::active(&g.conn, author, if blocks { crate::trust::BLOCK } else { crate::trust::TRUST })
+        let g = self.reader_fresh()?;
+        crate::trust::active(&g, author, if blocks { crate::trust::BLOCK } else { crate::trust::TRUST })
     }
 
     /// The decision of the notes on each version: for every version some followed key has a `preferred` or
     /// `bad_rip` note on, the deciding key, its note, and whether it is `bad_rip`.
     pub fn note_decisions(&self, versions: &[VersionId]) -> Result<HashMap<VersionId, (PublicKey, EntryId, bool)>> {
-        let g = self.fresh()?;
-        let trust = sets(&g.conn)?;
+        let g = self.reader_fresh()?;
+        let trust = sets(&g)?;
         let notes: Vec<(PublicKey, KeyNotes)> =
-            trust.followed.iter().map(|k| Ok((*k, key_notes(&g.conn, k)?))).collect::<Result<_>>()?;
+            trust.followed.iter().map(|k| Ok((*k, key_notes(&g, k)?))).collect::<Result<_>>()?;
         let mut out = HashMap::new();
         for v in versions {
             for (by, KeyNotes(list)) in &notes {

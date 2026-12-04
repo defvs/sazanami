@@ -70,8 +70,8 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let g = self.fresh()?;
-        let conn = &g.conn;
+        let g = self.reader_fresh()?;
+        let conn = &g;
         let (filter, param) = if q.chars().count() >= 3 {
             ("s.norm MATCH ?1", format!("\"{}\"", q.replace('"', "\"\"")))
         } else {

@@ -1148,7 +1148,7 @@ title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
 - `store`: `{store, url, as_downloaded}` for a digital record; for a local release the store a tag names, with
   `url` and `as_downloaded` null; else null;
 - `log`: `{score, accuraterip}`, the log score and AccurateRip match the node checked for the record (else for the
-  version, from the node's own audio), or null;
+  version, from the node's own audio), or null (always for a release that is not a CD);
 - `discs`: `[{n, title, tracks: [track row]}]` (`title` null);
 - `files`: `[{path, role, size, blob, held}]`, the original audio files (`role` `audio`; `held` when all their
   tracks are) and the record's other files, in name order;

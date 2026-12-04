@@ -149,6 +149,13 @@ pub trait EntryStore: Send + Sync {
     /// The held entries among `ids`, with their key entries and small blobs (a `Get` response).
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle>;
 
+    /// A number that changes whenever the store does (an entry stored, removed or changing state; other changes may
+    /// move it too), if the store keeps one. A responder shares a reconciliation set with a new session only while it
+    /// is unchanged (SPEC §9); without it, each session has a set of its own.
+    fn generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Entries of any author that mention the query's tracks or TOCs (a `Find` response).
     fn find(&self, query: &FindQuery) -> Result<FindPage>;
 }

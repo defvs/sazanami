@@ -240,4 +240,8 @@ impl EntryStore for QuotaEntries {
     fn find(&self, query: &FindQuery) -> Result<FindPage> {
         self.store.find(query)
     }
+
+    fn generation(&self) -> Option<u64> {
+        self.store.generation()
+    }
 }

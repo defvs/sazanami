@@ -524,9 +524,10 @@ Semantics:
     recently.
     `frame_size_limit` = 60,000.
   - The responder keeps at most 1,024 sessions of all peers together, and their sets take at most 256 MiB together
-    (40 bytes an entry); sessions over the same authors and `types` share one copy of the set while it is fresh. A
-    new session past either limit is answered `busy` and not kept; the initiator tries again at its next round.
-    Every minute the responder removes the sessions that have ended, and the sets no session uses.
+    (40 bytes an entry); a new session over the same authors and `types` as another shares its set when that set is
+    under 10 s old and the responder's store has not changed since it was read. A new session past either limit is
+    answered `busy` and not kept; the initiator tries again at its next round. Every minute the responder removes
+    the sessions that have ended, and the sets no session uses.
   - A typed session: a message may also carry `types`, at most 16 entry `type` names of at most 64 bytes each
     (more is a bad request). The set is then only the authors' entries of those types. Nodes use it for authors over
     their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an

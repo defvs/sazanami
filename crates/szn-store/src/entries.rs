@@ -846,6 +846,11 @@ impl Store {
 }
 
 impl EntryStore for Store {
+    /// The rows the writer had changed when it was last released: every write moves it.
+    fn generation(&self) -> Option<u64> {
+        Some(self.changes.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn state(&self, id: &EntryId) -> Result<EntryState> {
         let g = self.reader()?;
         let row: Option<(i64, Option<Vec<u8>>)> = g

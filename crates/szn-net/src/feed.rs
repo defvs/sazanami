@@ -68,12 +68,16 @@ pub fn storage(items: &[SyncItem]) -> Result<NegentropyStorageVector, negentropy
     Ok(s)
 }
 
-/// A sealed set, shared by the sessions over the same authors and types built within [`SET_MAX_AGE`] of each other.
+/// A sealed set, shared by the sessions over the same authors and types that start within [`SET_MAX_AGE`] of it while
+/// the store is unchanged.
 struct Snapshot {
     set: NegentropyStorageVector,
     digest: [u8; 32],
     built: Instant,
     bytes: u64,
+    /// The store's [`EntryStore::generation`] before the set was read; a new session takes the set only while the
+    /// store's is the same.
+    generation: Option<u64>,
 }
 
 /// A shared [`Snapshot`] as Negentropy's storage.
@@ -149,8 +153,9 @@ impl Table {
 }
 
 /// The responder's sessions (SPEC §9): at most 8 per peer, [`FEED_SESSIONS_MAX`] in all, and sets of at most
-/// [`FEED_SETS_MAX_BYTES`] in all, one shared by the sessions over the same authors and types; more is `busy`. A
-/// session ends 60 s after its last message; [`FeedSessions::sweep`] removes the ended ones of every peer.
+/// [`FEED_SETS_MAX_BYTES`] in all, one shared by the sessions over the same authors and types while the store is
+/// unchanged; more is `busy`. A session ends 60 s after its last message; [`FeedSessions::sweep`] removes the ended
+/// ones of every peer.
 pub struct FeedSessions {
     table: Mutex<Table>,
     max_sessions: usize,
@@ -227,7 +232,11 @@ impl FeedSessions {
             return FeedResponse::Refused(Refusal::BadRequest);
         }
         let digest = session_digest(authors, types);
+        // Read before the set: a change after it shows as a new generation.
+        let generation = store.generation();
         let fresh = |set: &Snapshot| set.digest == digest && now.saturating_duration_since(set.built) < SET_MAX_AGE;
+        // A new session takes a set only if the store has not changed since: it sees what the store holds now.
+        let current = |set: &Snapshot| fresh(set) && generation.is_some() && set.generation == generation;
         let (slot, shared) = {
             let mut t = self.table.lock().unwrap();
             t.sweep(now);
@@ -247,7 +256,7 @@ impl FeedSessions {
                     s
                 }
             };
-            (slot, t.sets.iter().filter_map(Weak::upgrade).find(|s| fresh(s)))
+            (slot, t.sets.iter().filter_map(Weak::upgrade).find(|s| current(s)))
         };
         let mut s = slot.lock().unwrap();
         s.last = now;
@@ -255,7 +264,7 @@ impl FeedSessions {
             s.neg = None;
             let set = match shared {
                 Some(set) => set,
-                None => match self.build(store, authors, types, digest, now) {
+                None => match self.build(store, authors, types, digest, generation, now) {
                     Ok(set) => set,
                     Err(r) => {
                         drop(s);
@@ -295,6 +304,7 @@ impl FeedSessions {
         authors: &[H32],
         types: Option<&[String]>,
         digest: [u8; 32],
+        generation: Option<u64>,
         now: Instant,
     ) -> Result<Arc<Snapshot>, FeedResponse> {
         let authors: Vec<PublicKey> = authors.iter().map(|a| PublicKey(a.0)).collect();
@@ -322,7 +332,7 @@ impl FeedSessions {
             tracing::warn!("feed: building the set: {e}");
             FeedResponse::Refused(Refusal::Internal)
         })?;
-        let set = Arc::new(Snapshot { set, digest, built: now, bytes });
+        let set = Arc::new(Snapshot { set, digest, built: now, bytes, generation });
         t.sets.push(Arc::downgrade(&set));
         Ok(set)
     }
@@ -1014,6 +1024,30 @@ mod tests {
             s.insert(&e).unwrap();
         }
         s
+    }
+
+    /// Security review H7: a new session takes another's set only while the store is unchanged, so it answers from
+    /// what the store holds now (a node that has just stored entries from a peer offers them at once).
+    #[test]
+    fn sets_are_shared_while_the_store_is_unchanged() {
+        let store = store_with((0..10).map(|n| entry(1, n)));
+        let sessions = FeedSessions::default();
+        let peer = PeerId::random();
+        let t0 = Instant::now();
+        let authors = vec![Fixed([1; 32])];
+        let mut c = Negentropy::owned(storage(&[]).unwrap(), FRAME_SIZE_LIMIT).unwrap();
+        let init = c.initiate().unwrap();
+        let ask = |s| {
+            assert!(matches!(sessions.reconcile(&*store, peer, s, &authors, &init, t0), FeedResponse::Reconcile { .. }))
+        };
+        ask(0);
+        ask(1);
+        assert_eq!(sessions.held(), (2, set_bytes(10)), "one set for both");
+        store.insert(&entry(1, 10)).unwrap();
+        ask(2);
+        assert_eq!(sessions.held(), (3, set_bytes(10) + set_bytes(11)), "a set of its own, with the new entry");
+        ask(0);
+        assert_eq!(sessions.held(), (3, set_bytes(10) + set_bytes(11)), "a session goes on with its set");
     }
 
     #[test]

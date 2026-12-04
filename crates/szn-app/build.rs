@@ -1,7 +1,7 @@
 use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 
 /// QML files that are singletons.
-const SINGLETONS: &[&str] = &["Theme.qml", "App.qml"];
+const SINGLETONS: &[&str] = &["Theme.qml", "App.qml", "Nav.qml", "Fmt.qml", "Player.qml"];
 
 fn main() {
     // Every QML file in qml/ is part of the module (compiled into the binary's resources).
@@ -19,7 +19,7 @@ fn main() {
     CxxQtBuilder::new_qml_module(QmlModule::new("net.sazanami.app").qml_files(qml))
         .qt_module("Quick")
         .qt_module("QuickControls2")
-        .files(["src/backend.rs", "src/images.rs", "src/audio_qml.rs"])
+        .files(["src/backend.rs", "src/images.rs", "src/model.rs", "src/audio_qml.rs"])
         .cpp_file("cpp/helpers.cpp")
         .qrc("res/app.qrc")
         .build();

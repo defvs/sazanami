@@ -1,0 +1,156 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import net.sazanami.app
+
+// The search's filters: classes (with their marks), type, format, years.
+ScrollView {
+    id: f
+    objectName: "filter-pane"
+    contentWidth: availableWidth
+    clip: true
+
+    // A class's swatch: a cover square for the classes the cover itself shows, the mark alone, full size, for the
+    // others.
+    component Swatch: Item {
+        id: sw
+        property string cls: ""
+        implicitWidth: 18
+        implicitHeight: 18
+        readonly property bool cover: cls === "local" || cls === "shared"
+        Rectangle {
+            visible: sw.cover
+            anchors.fill: parent
+            color: Theme.placeholders[2]
+            opacity: sw.cls === "local" ? Theme.dimmed : 1
+            border.color: Theme.frame
+        }
+        Mark {
+            visible: !sw.cover
+            cls: sw.cls
+            tip: false
+            onCover: false
+            size: 18
+            anchors.centerIn: parent
+        }
+    }
+    // A check box of a group of Nav ("classes", "kinds"), or a format.
+    component Flag: CheckBox {
+        id: cb
+        property string group: ""
+        property string key: ""
+        property string cls: ""
+        objectName: "filter-" + key
+        Binding on checked { value: cb.group === "formats" ? !Nav.formatsOff[cb.key] : Nav[cb.group][cb.key] !== false }
+        onToggled: {
+            if (group === "formats") Nav.setFormat(key, checked);
+            else Nav.setFlag(group, key, checked);
+        }
+        padding: 2
+        focusPolicy: Qt.StrongFocus
+        Accessible.name: text
+        contentItem: Row {
+            leftPadding: cb.indicator.width + cb.spacing
+            spacing: 6
+            Swatch {
+                visible: cb.cls !== ""
+                cls: cb.cls
+                anchors.verticalCenter: parent.verticalCenter
+            }
+            T {
+                text: cb.text
+                anchors.verticalCenter: parent.verticalCenter
+            }
+        }
+    }
+    component Year: Field {
+        id: y
+        property string which: "yearFrom"
+        objectName: "filter-" + which
+        Layout.fillWidth: true
+        Layout.minimumWidth: 56
+        hint: "Year"
+        validator: IntValidator { bottom: 0; top: 2100 }
+        Binding on text { value: Nav[y.which] > 0 ? String(Nav[y.which]) : "" }
+        onEditingFinished: Nav[which] = Number(text) >= 1000 ? Number(text) : 0
+        onTextEdited: if (text.length === 4 || text.length === 0) Nav[which] = Number(text) || 0
+    }
+
+    ColumnLayout {
+        width: f.availableWidth
+        spacing: 8
+
+        Group {
+            title: "Show"
+            Layout.fillWidth: true
+            ColumnLayout {
+                spacing: 0
+                Repeater {
+                    model: Nav.classOrder
+                    delegate: Flag {
+                        required property string modelData
+                        group: "classes"
+                        key: modelData
+                        cls: modelData
+                        text: Nav.classNames[modelData]
+                    }
+                }
+            }
+        }
+        Group {
+            title: "Type"
+            Layout.fillWidth: true
+            ColumnLayout {
+                spacing: 0
+                Repeater {
+                    model: Nav.kindOrder
+                    delegate: Flag {
+                        required property string modelData
+                        group: "kinds"
+                        key: modelData
+                        text: Fmt.kind(modelData)
+                    }
+                }
+            }
+        }
+        Group {
+            title: "Format"
+            visible: Nav.formats.length > 0
+            Layout.fillWidth: true
+            ColumnLayout {
+                spacing: 0
+                Repeater {
+                    model: Nav.formats
+                    delegate: Flag {
+                        required property string modelData
+                        group: "formats"
+                        key: modelData
+                        text: "FLAC " + modelData
+                    }
+                }
+            }
+        }
+        Group {
+            title: "Released"
+            Layout.fillWidth: true
+            GridLayout {
+                columns: 2
+                columnSpacing: 6
+                rowSpacing: 4
+                anchors.left: parent.left
+                anchors.right: parent.right
+                T { text: "From" }
+                Year { which: "yearFrom" }
+                T { text: "To" }
+                Year { which: "yearTo" }
+            }
+        }
+        PButton {
+            objectName: "filter-reset"
+            text: "Reset"
+            enabled: Nav.filtered
+            onClicked: Nav.resetFilters()
+        }
+        Item { Layout.fillHeight: true }
+    }
+}

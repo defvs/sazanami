@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import net.sazanami.app
 
 // A framed box of content (a column).
 Rectangle {
@@ -12,7 +13,7 @@ Rectangle {
     implicitHeight: col.implicitHeight + 2 * padding
     color: Theme.surface
     border.color: Theme.border
-    radius: 8
+    radius: 2
     ColumnLayout {
         id: col
         x: p.padding

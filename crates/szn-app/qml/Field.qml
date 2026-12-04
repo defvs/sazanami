@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import net.sazanami.app
 
 // A one-line text field. `hint` shows while it is empty (and names it for screen readers).
 TextField {
@@ -9,7 +10,7 @@ TextField {
     color: Theme.text
     selectionColor: Theme.selection
     selectedTextColor: Theme.text
-    font.pixelSize: Theme.base
+    font.pixelSize: Theme.px
     selectByMouse: true
     focusPolicy: Qt.StrongFocus
     leftPadding: 8

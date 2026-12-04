@@ -1,15 +1,14 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import net.sazanami.app
 
-// A page: a scrolling column, as wide as the window up to a limit. A page loads its data in `load()`, called when it
-// is shown and again on App.refresh().
+// A page of the first-start setup: a scrolling column, as wide as the window up to a limit. It loads its data in
+// `load()`, called when it is shown.
 Flickable {
     id: page
     default property alias content: col.data
     property alias spacing: col.spacing
-    // The window title while the page is shown ("" for the app's name alone).
-    property string title: ""
     // Route arguments (from the path) and query.
     property var args: []
     property var query: ({})
@@ -24,7 +23,6 @@ Flickable {
     boundsBehavior: Flickable.StopAtBounds
     flickableDirection: Flickable.VerticalFlick
     ScrollBar.vertical: ScrollBar { objectName: "page-scroll"; policy: page.contentHeight > page.height + 1 ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
-    onTitleChanged: App.title = title
 
     ColumnLayout {
         id: col
@@ -53,9 +51,5 @@ Flickable {
         if (e.key === Qt.Key_PageDown) { contentY = Math.min(Math.max(0, contentHeight - height), contentY + step); e.accepted = true; }
         else if (e.key === Qt.Key_PageUp) { contentY = Math.max(0, contentY - step); e.accepted = true; }
     }
-    Connections {
-        target: App
-        function onRefreshed() { page.load(); }
-    }
-    Component.onCompleted: { App.title = title; load(); }
+    Component.onCompleted: load()
 }

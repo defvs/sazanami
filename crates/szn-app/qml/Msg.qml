@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import net.sazanami.app
 
 // A message: `kind` "error", "warn", "ok" or "info". Hidden while its text is empty.
 Rectangle {

@@ -50,7 +50,8 @@ RowLayout {
         target: n.settings
         function onConfChanged() { spin.value = n.want; }
     }
-    T { text: n.unit; visible: n.unit !== "" }
+    // Not after `zeroText` ("Never min"); its room is kept, so that the row does not move.
+    T { text: n.unit; visible: n.unit !== ""; opacity: spin.value === 0 && n.zeroText !== "" ? 0 : 1 }
     RestartNote { settings: n.settings; key: n.key }
     // Takes the rest of the row, so that the name column keeps its width.
     Item { Layout.fillWidth: true }

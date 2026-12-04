@@ -771,8 +771,8 @@ mod have_peers {
                 (fakes.clone(), lan.clone(), lan_addrs.clone(), vaddr.clone(), known.id());
             move || {
                 let mut out: Vec<WirePeer> = lan.iter().map(|p| wire_peer(*p, &lan_addrs)).collect();
-                out.extend(fakes.iter().map(|p| wire_peer(*p, &[vaddr.clone()])));
-                out.push(wire_peer(known, &[vaddr.clone()]));
+                out.extend(fakes.iter().map(|p| wire_peer(*p, std::slice::from_ref(&vaddr))));
+                out.push(wire_peer(known, std::slice::from_ref(&vaddr)));
                 out
             }
         };
@@ -806,7 +806,7 @@ mod have_peers {
 
         // Made-up peers that change with every answer: first contacts follow the dial budget.
         let (vaddr2, hits2) = victim();
-        let fresh = move || (0..100).map(|_| wire_peer(PeerId::random(), &[vaddr2.clone()])).collect();
+        let fresh = move || (0..100).map(|_| wire_peer(PeerId::random(), std::slice::from_ref(&vaddr2))).collect();
         let (lid, laddr) = liar(Arc::new(fresh)).await;
         let d = TestNode::start(Net::Tcp4, "m13-downloader2").await;
         let t0 = Instant::now();

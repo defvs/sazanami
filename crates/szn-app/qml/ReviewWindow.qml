@@ -614,7 +614,10 @@ Win {
                 objectName: "review-release"
                 clip: true
                 contentWidth: availableWidth
+                // The margins count, or the last field is cut with no scroll bar.
+                contentHeight: fieldGrid.implicitHeight + 20
                 GridLayout {
+                    id: fieldGrid
                     x: 10
                     y: 10
                     width: fieldsPane.availableWidth - 20

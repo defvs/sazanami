@@ -547,9 +547,9 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
 - From its library a node serves (pieces, outboards, blobs, `Have` answers, announces) only the tracks and files of
-  library folders shared now. The copies it keeps (the materialised track cache, the outboard cache) are served only
-  while a shared folder holds the track or file, and are dropped when a folder is un-shared or removed. Playback and
-  rebuilds read every library folder.
+  library folders shared now. The copies it keeps (the materialised track cache, the outboard cache, the inflated ZIP
+  members) are served only while a shared folder holds the track or file, and are dropped when a folder is un-shared
+  or removed. Playback and rebuilds read every library folder.
 - A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
   failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
 
@@ -563,6 +563,7 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol |
 | inbound requests served at once per peer | 8; more are refused as busy |
+| whole decodes per asking peer (an `Outboard` not computed yet, a `PieceAudio` of a track that cannot be read in place and is not in the track cache, a `PieceBlob` of a deflated ZIP member not inflated yet) | 1 at a time; the others wait for it, at most the `/szn/audio/1` timeout, then are answered busy |
 
 Upload slots (default 8 peers) and the upload rate are settings.
 
@@ -613,7 +614,7 @@ Upload slots (default 8 peers) and the upload rate are settings.
 | `daemon.log` | the output of a daemon the desktop app started (appended) |
 | `downloads.json` | the unfinished download jobs (below) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
-| `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
+| `cache/tracks/`, `cache/outboards/`, `cache/members/` | the materialised track cache, the outboard cache, and deflated ZIP members inflated once for range reads |
 | `tmp/` | work files |
 
 **Private** files (key files, the root key file `szn init` writes, `api.token`) and folders (the data folder and the
@@ -652,7 +653,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
 | `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
 | `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
-| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
+| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes (an eighth of `track_cache_bytes` holds inflated ZIP members; a member larger than that is read in place) |
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
 | `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |

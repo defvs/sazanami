@@ -12,7 +12,7 @@
 //! | `config.toml` | settings, when the data dir was given with `--data-dir` |
 //! | `downloads.json` | download jobs: what was asked, where it goes, how it ended |
 //! | `net/` | the network layer's data: node key, peer cache, DHT records, download store |
-//! | `cache/tracks`, `cache/outboards` | materialised tracks and outboards |
+//! | `cache/tracks`, `cache/outboards`, `cache/members` | materialised tracks, outboards, inflated ZIP members |
 //! | `tmp/` | temporary audio (ffmpeg output) |
 
 use std::path::{Path, PathBuf};
@@ -30,6 +30,9 @@ use szn_store::Store;
 use crate::config::Config;
 use crate::keys;
 use crate::library::{Library, LibraryBlobs, LibraryConfig};
+
+/// The share of `track_cache_bytes` that holds inflated ZIP members (`cache/members`): an eighth.
+const MEMBER_CACHE_SHARE: u64 = 8;
 
 /// The files of a data dir.
 #[derive(Clone, Debug)]
@@ -276,7 +279,12 @@ impl Node {
                 debounce: std::time::Duration::from_secs(2),
             },
         );
-        let blobs = Arc::new(LibraryBlobs::new(store.clone()));
+        let members = szn_audio::dircache::DirCache::open(
+            &paths.cache().join("members"),
+            "bin",
+            config.track_cache_bytes / MEMBER_CACHE_SHARE,
+        )?;
+        let blobs = Arc::new(LibraryBlobs::new(store.clone()).with_members(members));
         let download_dir = RwLock::new(config.download_dir(&paths.data));
         Ok(Arc::new(Self {
             paths,
@@ -319,12 +327,13 @@ impl Node {
         *self.live.write().unwrap_or_else(|e| e.into_inner()) = c;
     }
 
-    /// The materialised track cache (`cache/tracks`).
+    /// The materialised track cache (`cache/tracks`): `track_cache_bytes` but the share of the member cache.
     pub fn track_cache(&self) -> Result<Arc<szn_audio::trackcache::TrackCache>> {
         let mut c = self.track_cache.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
             let dir = self.paths.cache().join("tracks");
-            *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, self.config.track_cache_bytes)?));
+            let cap = self.config.track_cache_bytes - self.config.track_cache_bytes / MEMBER_CACHE_SHARE;
+            *c = Some(Arc::new(szn_audio::trackcache::TrackCache::open(&dir, cap)?));
         }
         Ok(c.clone().expect("opened"))
     }
@@ -368,9 +377,11 @@ impl Node {
                 dropped.1 += 1;
             }
         }
-        if dropped != (0, 0) {
+        let members = self.blobs.sweep_members()?;
+        if dropped != (0, 0) || members > 0 {
             tracing::info!(
-                "caches: dropped {} materialised tracks and {} outboards no shared folder holds",
+                "caches: dropped {} materialised tracks, {} outboards and {members} inflated ZIP members no shared \
+                 folder holds",
                 dropped.0,
                 dropped.1
             );

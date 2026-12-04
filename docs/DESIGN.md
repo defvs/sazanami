@@ -399,7 +399,9 @@ Default order, with the reasons shown to the user:
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
-- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+- Message sizes, request counts per peer and decoded sizes are capped. A peer gets one whole decode at a time (a
+  track that cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read
+  by ranges is inflated once into a cache. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)
 

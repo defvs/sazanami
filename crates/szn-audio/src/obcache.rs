@@ -285,6 +285,11 @@ impl OutboardCache {
 }
 
 impl OutboardStore for OutboardCache {
+    /// An outboard not cached yet is computed from the whole track or blob.
+    fn needs_decode(&self, id: &ContentId) -> Result<bool> {
+        Ok(!self.files.contains(&id.0) && self.vouches(id)?)
+    }
+
     fn outboard(&self, id: &ContentId, offset: u64, len: u32) -> Result<Option<OutboardSlice>> {
         let Some((size, ob)) = self.get(id)? else { return Ok(None) };
         let start = offset.min(ob.len() as u64) as usize;

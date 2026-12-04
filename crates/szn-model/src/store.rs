@@ -166,6 +166,13 @@ pub trait BlobStore: Send + Sync {
 
     /// Stores a blob and returns its hash.
     fn put(&self, data: &[u8]) -> Result<BlobHash>;
+
+    /// Whether serving a piece of the blob now reads it whole first (a deflated ZIP member not unpacked yet): such
+    /// requests run one at a time per asking peer (SPEC §9). By default, never.
+    fn needs_decode(&self, hash: &BlobHash) -> Result<bool> {
+        let _ = hash;
+        Ok(false)
+    }
 }
 
 /// A `size` and a slice of an outboard (an `Outboard` response, SPEC §9).
@@ -187,6 +194,13 @@ pub trait OutboardStore: Send + Sync {
 
     /// Stores a whole outboard whose root the caller has checked against `id` and `size`.
     fn put_outboard(&self, id: &ContentId, size: u64, outboard: &[u8]) -> Result<()>;
+
+    /// Whether giving the outboard now takes reading the whole track or blob (it is not computed yet): such requests
+    /// run one at a time per asking peer (SPEC §9). By default, never.
+    fn needs_decode(&self, id: &ContentId) -> Result<bool> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 /// Class of a `szn/v1/feed` announce, for the announce budget (SPEC §8).

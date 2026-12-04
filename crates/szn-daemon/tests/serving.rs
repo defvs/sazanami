@@ -1,5 +1,5 @@
 //! What the node serves peers from its library (SPEC §9, §10): the tracks and files of folders shared now, whatever
-//! its caches hold.
+//! its caches hold, and what serving them costs.
 
 mod common;
 
@@ -95,4 +95,83 @@ fn unshared_and_removed_folders_are_not_served() {
     assert_eq!(serve.holding(&pcm).unwrap(), None);
     assert!(outboards.outboard(&ob, 0, 64).unwrap().is_none());
     assert!(!tracks.contains(&pcm) && outboards.keys().is_empty());
+}
+
+/// Security review M14: a deflated ZIP member costs one whole decode or inflation, and the serving stores say so
+/// before (so the responder runs such requests one at a time per asking peer) and not after: a track is decoded once
+/// into the track cache, its outboard computed once, and a large file read by ranges is inflated once into the member
+/// cache (not from its start at every read), which un-sharing empties.
+#[test]
+fn deflated_members_cost_one_decode() {
+    if !have("flac") {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let node = node_in(t.path());
+    let lib = t.path().join("lib");
+    let r = rip(&t.path().join("src"), "tracks-flac8-eac");
+    std::fs::create_dir_all(&lib).unwrap();
+    let flac = std::fs::read(t.path().join("src").join(&r.audio[0])).unwrap();
+    let mut scan = Vec::with_capacity(3 << 20);
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    while scan.len() < (3 << 20) + 123 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        scan.extend_from_slice(&x.to_le_bytes()[..3]);
+        scan.extend_from_slice(b"scan");
+    }
+    let mut w = zip::ZipWriter::new(std::fs::File::create(lib.join("release.zip")).unwrap());
+    let deflated = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    w.start_file("Release/01.flac", deflated).unwrap();
+    w.write_all(&flac).unwrap();
+    w.start_file("Release/scan.bin", deflated).unwrap();
+    w.write_all(&scan).unwrap();
+    w.finish().unwrap();
+    let mut w = zip::ZipWriter::new(std::fs::File::create(lib.join("stored.zip")).unwrap());
+    let other = std::fs::read(t.path().join("src").join(&r.audio[1])).unwrap();
+    w.start_file("Other/02.flac", stored).unwrap();
+    w.write_all(&other).unwrap();
+    w.finish().unwrap();
+    let scan_hash = BlobHash(*blake3::hash(&scan).as_bytes());
+
+    let root = node.library.add(&lib, true).unwrap();
+    node.library.scan_all().unwrap();
+    let files = node.store.files(root).unwrap();
+    let member = |name: &[u8]| {
+        let id = files.iter().find(|(_, f)| f.member.as_deref() == Some(name)).unwrap().0;
+        ids_of(&node.store, id)[0]
+    };
+    let (pcm, seekable) = (member(b"Release/01.flac"), member(b"Other/02.flac"));
+    let (serve, outboards) = szn_daemon::net::serving(&node).unwrap();
+
+    // The deflated track: a whole decode until it is in the track cache, then none.
+    assert!(serve.needs_decode(&pcm).unwrap());
+    assert!(!serve.needs_decode(&seekable).unwrap(), "a stored FLAC member is read in place");
+    assert!(serve.piece_audio(&pcm, 0).unwrap().is_some());
+    assert!(!serve.needs_decode(&pcm).unwrap());
+    assert!(outboards.needs_decode(&ContentId(pcm.0)).unwrap());
+    assert!(outboards.outboard(&ContentId(pcm.0), 0, 64).unwrap().is_some());
+    assert!(!outboards.needs_decode(&ContentId(pcm.0)).unwrap());
+
+    // The large deflated file: inflated once into the member cache, then read from there by ranges.
+    let blobs = &node.blobs;
+    assert!(blobs.needs_decode(&scan_hash).unwrap());
+    let cached = t.path().join("data/cache/members").join(format!("{}.bin", hex::encode(scan_hash.0)));
+    assert!(!cached.exists());
+    let mut got = Vec::new();
+    for k in 0..4u64 {
+        got.extend(blobs.read(&scan_hash, k << 20, 1 << 20).unwrap().unwrap());
+        assert!(cached.exists(), "inflated into the member cache at the first read");
+    }
+    assert_eq!(got, scan);
+    assert!(!blobs.needs_decode(&scan_hash).unwrap());
+    assert_eq!(std::fs::read(&cached).unwrap(), scan);
+
+    // Un-shared: the inflated copy goes with the rest, and nothing is served.
+    szn_daemon::librarian::add(&node, &lib, false, false).unwrap();
+    assert!(!cached.exists(), "the member cache drops what no shared folder holds");
+    assert!(blobs.read(&scan_hash, 0, 64).unwrap().is_none());
+    assert!(!blobs.needs_decode(&scan_hash).unwrap() && !serve.needs_decode(&pcm).unwrap());
 }

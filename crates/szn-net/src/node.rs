@@ -1853,6 +1853,7 @@ impl Node {
             local: peer_id,
             stats: serve_stats.clone(),
             log: served.clone(),
+            decodes: Default::default(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(None));

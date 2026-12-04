@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use szn_audio::dircache::DirCache;
 use szn_audio::source::{find_member, open_seekable, read_with};
 use szn_model::{BlobHash, BlobStore, FileRef, Result};
 use szn_store::{LibraryFile, Store};
@@ -15,8 +16,12 @@ use super::walk;
 /// BLAKE3, as indexed, is the blob's. [`BlobStore::get`] checks the BLAKE3 of what it read; [`BlobStore::read`] serves
 /// only files unchanged since they were indexed (and checks the BLAKE3 when it reads a whole file). [`BlobStore::put`]
 /// stores in the store.
+///
+/// With a member cache ([`LibraryBlobs::with_members`]), a deflated ZIP member read by ranges is inflated once into
+/// the cache (its BLAKE3 checked) and read from there, instead of from its start at every read.
 pub struct LibraryBlobs {
     store: Arc<Store>,
+    members: Option<DirCache>,
 }
 
 /// Bytes `[offset, offset + len)` of a file (fewer at its end).
@@ -53,7 +58,13 @@ fn fresh(file: &FileRef, row: &LibraryFile) -> bool {
 impl LibraryBlobs {
     /// Blobs of the store and of its shared library folders.
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self { store, members: None }
+    }
+
+    /// Keeps deflated ZIP members inflated in `cache` (keyed by BLAKE3) once read by ranges.
+    pub fn with_members(mut self, cache: DirCache) -> Self {
+        self.members = Some(cache);
+        self
     }
 
     fn files(&self, hash: &BlobHash) -> Result<Vec<(FileRef, LibraryFile)>> {
@@ -102,7 +113,113 @@ impl LibraryBlobs {
     }
 }
 
+impl LibraryBlobs {
+    /// Bytes `[offset, offset + len)` of a deflated ZIP member from the member cache, inflating the member into it
+    /// first; `None` when the file is read in place (a plain file, a stored member, a member larger than the cache,
+    /// no cache) or does not hash to `hash` any more.
+    fn member_range(
+        &self,
+        hash: &BlobHash,
+        file: &FileRef,
+        size: u64,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let (Some(cache), FileRef::ZipMember { .. }) = (&self.members, file) else { return Ok(None) };
+        let path = match cache.get(&hash.0) {
+            Some(p) => p,
+            None => {
+                if size > cache.cap() || open_seekable(file)?.is_some() {
+                    return Ok(None);
+                }
+                let lock = cache.making(&hash.0);
+                let made = {
+                    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    match cache.get(&hash.0) {
+                        Some(p) => Ok(Some(p)),
+                        None => inflate_into(cache, hash, file, size),
+                    }
+                };
+                drop(lock);
+                cache.made(&hash.0);
+                match made? {
+                    Some(p) => p,
+                    None => return Ok(None),
+                }
+            }
+        };
+        match read_range(&FileRef::Path(path), offset, len) {
+            Ok(b) => Ok(Some(b)),
+            Err(szn_model::Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a blob is served only from a deflated ZIP member not inflated yet.
+    fn deflated_only(&self, hash: &BlobHash) -> Result<bool> {
+        if self.store.stored_blob_size(hash)?.is_some() || self.members.as_ref().is_some_and(|c| c.contains(&hash.0)) {
+            return Ok(false);
+        }
+        let files = self.files(hash)?;
+        let in_place = |f: &FileRef| matches!(f, FileRef::Path(_)) || matches!(open_seekable(f), Ok(Some(_)));
+        Ok(!files.is_empty() && !files.iter().any(|(f, _)| in_place(f)))
+    }
+
+    /// Drops the inflated members no shared library folder holds any more (after a folder was un-shared or removed);
+    /// returns how many.
+    pub fn sweep_members(&self) -> Result<usize> {
+        let Some(cache) = &self.members else { return Ok(0) };
+        let mut n = 0;
+        for key in cache.keys() {
+            if self.files(&BlobHash(key))?.is_empty() {
+                cache.remove(&key);
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+}
+
+/// Inflates a ZIP member into the cache, keeping it only if it has `size` bytes hashing to `hash`.
+fn inflate_into(cache: &DirCache, hash: &BlobHash, file: &FileRef, size: u64) -> Result<Option<std::path::PathBuf>> {
+    let mut tmp = cache.temp()?;
+    let mut h = blake3::Hasher::new();
+    let n = read_with(file, |r| {
+        let mut w = io::BufWriter::new(tmp.as_file_mut());
+        let mut tee = TeeWriter { w: &mut w, h: &mut h };
+        let n = io::copy(&mut r.take(size.saturating_add(1)), &mut tee)?;
+        io::Write::flush(&mut w)?;
+        Ok(n)
+    })?;
+    if n != size || h.finalize().as_bytes() != hash.as_bytes() {
+        return Ok(None);
+    }
+    Ok(Some(cache.commit(&hash.0, tmp)?))
+}
+
+/// Writes to `w` and hashes what it writes.
+struct TeeWriter<'a, W: io::Write> {
+    w: &'a mut W,
+    h: &'a mut blake3::Hasher,
+}
+
+impl<W: io::Write> io::Write for TeeWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.w.write(buf)?;
+        self.h.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
 impl BlobStore for LibraryBlobs {
+    fn needs_decode(&self, hash: &BlobHash) -> Result<bool> {
+        self.deflated_only(hash)
+    }
+
     fn size(&self, hash: &BlobHash) -> Result<Option<u64>> {
         if let Some(s) = self.store.stored_blob_size(hash)? {
             return Ok(Some(s));
@@ -131,7 +248,11 @@ impl BlobStore for LibraryBlobs {
             if !fresh(&file, &row) {
                 continue;
             }
-            let Ok(data) = read_range(&file, offset, u64::from(len)) else { continue };
+            let read = match self.member_range(hash, &file, row.size, offset, u64::from(len)) {
+                Ok(Some(data)) => Ok(data),
+                _ => read_range(&file, offset, u64::from(len)),
+            };
+            let Ok(data) = read else { continue };
             let whole = offset == 0 && data.len() as u64 == row.size;
             if whole && blake3::hash(&data).as_bytes() != hash.as_bytes() {
                 continue;

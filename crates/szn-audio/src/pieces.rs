@@ -2,9 +2,10 @@
 //! bytes of `S` it covers, and [`LibraryPieces`] serves the library's tracks, passing original FLAC frames through
 //! where it can and encoding otherwise.
 
+use std::collections::HashMap;
 use std::io::{Seek, SeekFrom};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use szn_model::{
     ContentId, Error, PcmFormat, PcmId, PieceAudio, PieceDecoder, PieceSource, Result, TrackHolding, TrackShape,
@@ -153,9 +154,14 @@ pub struct LibraryPieces {
     cache: Arc<TrackCache>,
     outboards: Option<Arc<OutboardCache>>,
     indexes: IndexCache,
+    /// Tracks found seekable in place (no whole decode needed), for [`PieceSource::needs_decode`].
+    seekable: Mutex<HashMap<PcmId, bool>>,
     /// How seekable FLAC files are served.
     pub flac_mode: FlacMode,
 }
+
+/// Tracks whose seekability [`LibraryPieces`] remembers.
+const SEEKABLE_KEPT: usize = 4096;
 
 impl LibraryPieces {
     /// Pieces of the tracks `locator` finds, with `cache` for those that must be decoded first.
@@ -166,6 +172,7 @@ impl LibraryPieces {
             cache,
             outboards: None,
             indexes: IndexCache::new(64),
+            seekable: Mutex::new(HashMap::new()),
             flac_mode: FlacMode::PassThrough,
         }
     }
@@ -310,7 +317,36 @@ impl LibraryPieces {
     }
 }
 
+impl LibraryPieces {
+    /// Whether one of the track's files can be read in place, piece by piece: a FLAC, WAV or AIFF file or stored ZIP
+    /// member (remembered per track).
+    fn seekable_in_place(&self, pcm_id: &PcmId, locs: &[TrackLocation]) -> bool {
+        if let Some(&s) = self.seekable.lock().unwrap().get(pcm_id) {
+            return s;
+        }
+        let s = locs.iter().any(|loc| {
+            matches!(detect(&loc.file), Ok(Some(Kind::Flac | Kind::Wav | Kind::Aiff)))
+                && matches!(source::open_seekable(&loc.file), Ok(Some(_)))
+        });
+        let mut m = self.seekable.lock().unwrap();
+        if m.len() >= SEEKABLE_KEPT {
+            m.clear();
+        }
+        m.insert(*pcm_id, s);
+        s
+    }
+}
+
 impl PieceSource for LibraryPieces {
+    /// A track served but neither seekable in place nor materialised yet takes a whole decode.
+    fn needs_decode(&self, pcm_id: &PcmId) -> Result<bool> {
+        if !self.locator.vouches(pcm_id)? || self.cache.contains(pcm_id) {
+            return Ok(false);
+        }
+        let locs = self.locator.locate(pcm_id)?;
+        Ok(!locs.is_empty() && !self.seekable_in_place(pcm_id, &locs))
+    }
+
     fn holding(&self, pcm_id: &PcmId) -> Result<Option<TrackHolding>> {
         if self.locator.vouches(pcm_id)? && (self.cache.contains(pcm_id) || !self.locator.locate(pcm_id)?.is_empty()) {
             Ok(Some(TrackHolding::Complete))

@@ -261,3 +261,204 @@ async fn m12_upload_slots_are_shared_between_addresses() {
         n.stop().await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// H8: answers that are never read
+
+mod unread {
+    use std::time::{Duration, Instant};
+
+    use futures::{AsyncRead, AsyncWrite, AsyncWriteExt, StreamExt};
+    use libp2p::request_response as rr;
+    use libp2p::swarm::SwarmEvent;
+    use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
+    use libp2p::{StreamProtocol, Swarm, noise, tcp, yamux};
+    use szn_net::wire::{AudioRequest, Fixed};
+
+    use super::common::*;
+
+    /// A client side of `/szn/audio/1` that sends requests and never reads an answer.
+    #[derive(Clone)]
+    struct NeverReads;
+
+    impl rr::Codec for NeverReads {
+        type Protocol = StreamProtocol;
+        type Request = AudioRequest;
+        type Response = ();
+
+        async fn read_request<T: AsyncRead + Unpin + Send>(
+            &mut self,
+            _: &StreamProtocol,
+            _: &mut T,
+        ) -> std::io::Result<AudioRequest> {
+            Err(std::io::Error::other("this client serves nothing"))
+        }
+
+        async fn read_response<T: AsyncRead + Unpin + Send>(
+            &mut self,
+            _: &StreamProtocol,
+            _: &mut T,
+        ) -> std::io::Result<()> {
+            futures::future::pending::<()>().await;
+            Ok(())
+        }
+
+        async fn write_request<T: AsyncWrite + Unpin + Send>(
+            &mut self,
+            _: &StreamProtocol,
+            io: &mut T,
+            req: AudioRequest,
+        ) -> std::io::Result<()> {
+            io.write_all(&szn_net::wire::encode(&req)).await?;
+            io.close().await
+        }
+
+        async fn write_response<T: AsyncWrite + Unpin + Send>(
+            &mut self,
+            _: &StreamProtocol,
+            _: &mut T,
+            _: (),
+        ) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type Client = Swarm<rr::Behaviour<NeverReads>>;
+
+    fn client() -> Client {
+        libp2p::SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+            .unwrap()
+            .with_behaviour(|_| {
+                rr::Behaviour::with_codec(
+                    NeverReads,
+                    [(StreamProtocol::new("/szn/audio/1"), rr::ProtocolSupport::Outbound)],
+                    rr::Config::default()
+                        .with_request_timeout(Duration::from_secs(900))
+                        .with_max_concurrent_streams(4096),
+                )
+            })
+            .unwrap()
+            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(900)))
+            .build()
+    }
+
+    /// Opens `conns` connections from each client to `to`, then sends `n` piece requests from each, eight at a time
+    /// every 60 ms; drives the clients for `after` more. Returns the connections that opened.
+    async fn flood(
+        clients: &mut [Client],
+        to: &TestNode,
+        conns: usize,
+        n: usize,
+        pcm: [u8; 32],
+        pieces: u32,
+        after: Duration,
+    ) -> usize {
+        for c in clients.iter_mut() {
+            for _ in 0..conns {
+                c.dial(
+                    DialOpts::peer_id(to.id()).addresses(vec![to.bare_addr()]).condition(PeerCondition::Always).build(),
+                )
+                .unwrap();
+            }
+        }
+        let t0 = Instant::now();
+        let mut open = vec![0usize; clients.len()];
+        let mut sent = vec![0usize; clients.len()];
+        let mut done_at: Option<Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(60));
+        loop {
+            tokio::select! {
+                (ev, i, _) = futures::future::select_all(clients.iter_mut().map(|c| c.select_next_some())) => match ev {
+                    SwarmEvent::ConnectionEstablished { .. } => open[i] += 1,
+                    SwarmEvent::ConnectionClosed { .. } => open[i] -= 1,
+                    _ => {}
+                },
+                _ = tick.tick() => {
+                    for (i, c) in clients.iter_mut().enumerate() {
+                        if open[i] >= 1 && sent[i] < n && t0.elapsed() > Duration::from_millis(500) {
+                            for _ in 0..8 {
+                                let q = AudioRequest::PieceAudio { pcm_id: Fixed(pcm), k: sent[i] as u32 % pieces };
+                                c.behaviour_mut().send_request(&to.id(), q);
+                                sent[i] += 1;
+                            }
+                        }
+                    }
+                    if done_at.is_none() && sent.iter().all(|s| *s >= n) {
+                        done_at = Some(Instant::now());
+                    }
+                    if done_at.is_some_and(|t| t.elapsed() > after) {
+                        break;
+                    }
+                    assert!(t0.elapsed() < Duration::from_secs(90), "{open:?} connections, {sent:?} sent");
+                }
+            }
+        }
+        open.iter().sum()
+    }
+
+    fn stat(n: &TestNode, f: impl Fn(&szn_net::serve::ServeStats) -> &std::sync::atomic::AtomicU64) -> u64 {
+        f(n.node.serve_stats()).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Security review H8: a peer that reads no answers gets at most 32 made, over any number of connections and
+    /// streams, and every peer together stay within the budget of answers not yet sent (64 MiB here), with few
+    /// answers made only to be dropped. Before the fix, one peer ID with 4 connections had 384 piece answers (about
+    /// 1 MiB each) made and kept: the process grew from 51 to 917 MiB.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn h8_unread_answers_are_bounded() {
+        const BUDGET: u64 = 64 << 20;
+        let mut b = TestNode::builder(Net::Tcp4, "h8-seeder");
+        b.cfg.unsent_budget = BUDGET;
+        let s = b.start().await;
+        let r = Release::new(52, &[6_000_000], 2 << 20);
+        r.seed(&s);
+        let pcm = r.tracks[0].shape.pcm_id.0;
+        let pieces = r.pieces() as u32 - 2;
+
+        // One peer ID, 4 connections, 384 requests.
+        let mut one = vec![client()];
+        let conns = flood(&mut one, &s, 4, 384, pcm, pieces, Duration::from_secs(5)).await;
+        let made = s.lib.served_count();
+        eprintln!(
+            "H8: one peer ID, {conns} connections, 384 piece requests, none read: {made} answers made; busy (unsent) \
+             {}, unsent peak {} MiB",
+            stat(&s, |x| &x.busy_unsent),
+            stat(&s, |x| &x.unsent_peak) >> 20
+        );
+        assert!(made <= 32, "{made} answers made for a peer that reads none");
+
+        // Eight more peer IDs, each under the per-peer count: together they stop at the budget.
+        let made0 = s.lib.served_count();
+        let mut more: Vec<Client> = (0..8).map(|_| client()).collect();
+        flood(&mut more, &s, 1, 30, pcm, pieces, Duration::from_secs(5)).await;
+        let peak = stat(&s, |x| &x.unsent_peak);
+        let made2 = s.lib.served_count() - made0;
+        eprintln!(
+            "H8: eight more peer IDs, 30 requests each, none read: {made2} more answers made; unsent peak {:.1} MiB of \
+             a 64 MiB budget; busy (unsent) {}",
+            peak as f64 / (1 << 20) as f64,
+            stat(&s, |x| &x.busy_unsent)
+        );
+        // A `busy` put in place of an answer that would go over still counts its own size (about 1 KiB each, at most
+        // 32 per peer).
+        assert!(peak <= BUDGET + (1 << 20), "unsent peak {peak}");
+        // What fits in the budget next to the first peer's 32 (about 30), plus at most the 8 requests per peer being
+        // answered when it filled (64); not the 240 asked.
+        assert!(made2 <= 100, "{made2} answers made");
+
+        // Once they leave, an honest peer is served.
+        drop(one);
+        drop(more);
+        let h = TestNode::start(Net::Tcp4, "h8-honest").await;
+        h.connect(&s).await;
+        let req = szn_net::Request::Audio(AudioRequest::PieceAudio { pcm_id: Fixed(pcm), k: 0 });
+        until("the honest peer is served", Duration::from_secs(30), || async {
+            !h.node.request(s.id(), req.clone()).await.unwrap().is_busy()
+        })
+        .await;
+        h.stop().await;
+        s.stop().await;
+    }
+}

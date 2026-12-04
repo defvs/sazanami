@@ -29,6 +29,22 @@ pub const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const OUTBOUND_PER_PEER_PER_PROTOCOL: usize = 4;
 /// Inbound requests served at once per peer, all protocols together; more are answered `busy` (§9).
 pub const INBOUND_PER_PEER: usize = 8;
+/// Inbound requests of one peer from their arrival until libp2p reports the answer sent or failed, all protocols
+/// together; more are answered `busy` (§9). A peer that reads no answers holds at most this many. An honest peer has
+/// at most 20 (4 per protocol).
+pub const INBOUND_HELD_PER_PEER: usize = 32;
+/// Bytes of answers handed to libp2p and not yet sent, all peers together; requests are answered `busy` once less
+/// than [`AUDIO_RESPONSE_MAX`] of it is left, and an answer that would go over it is replaced by `busy` (§9).
+pub const UNSENT_BUDGET: u64 = 256 * MIB;
+/// Streams open at once on one connection, per request protocol, inbound and outbound together (§9). An honest peer
+/// opens at most 4 each way.
+pub const STREAMS_PER_CONNECTION: usize = 32;
+/// Connections to one peer (§9).
+pub const CONNECTIONS_PER_PEER: u32 = 8;
+/// Inbound connections being set up at once (§9).
+pub const PENDING_INCOMING: u32 = 128;
+/// Inbound connections open at once (§9).
+pub const ESTABLISHED_INCOMING: u32 = 2_048;
 
 /// Negentropy `frame_size_limit` of `/szn/feed/1` (§9).
 pub const FRAME_SIZE_LIMIT: u64 = 60_000;

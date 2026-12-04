@@ -24,7 +24,7 @@ use libp2p::core::{Endpoint, Multiaddr as CoreAddr};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, GetProvidersOk, QueryResult};
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self as rr, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::request_response::{self as rr, InboundRequestId, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{
@@ -32,8 +32,8 @@ use libp2p::swarm::{
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, dcutr, identify, mdns, noise, ping, relay, tcp,
-    upnp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, connection_limits, dcutr, identify, mdns, noise,
+    ping, relay, tcp, upnp, yamux,
 };
 use rand::rngs::StdRng;
 use szn_model::{Announce, EntryBundle, FindKeys, PublicKey, SignedEntry};
@@ -46,8 +46,10 @@ use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, Downl
 use crate::feed::{self, SyncError, SyncReport};
 use crate::keys::DhtKey;
 use crate::limits::{
-    AUDIO_TIMEOUT, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET, DEFAULT_UPLOAD_SLOTS, FIND_PAGE, INBOUND_PER_PEER,
-    KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PROVIDER_TTL, SESSIONS_PER_PEER,
+    AUDIO_RESPONSE_MAX, AUDIO_TIMEOUT, CONNECTIONS_PER_PEER, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET,
+    DEFAULT_UPLOAD_SLOTS, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER, KAD_PROTOCOL,
+    OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
+    STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::reach::{self, PathKind, Reachability};
@@ -146,6 +148,9 @@ pub struct NodeConfig {
     pub upload_slots: usize,
     /// Upload rate in bytes per second; `None` for unlimited.
     pub upload_rate: Option<u64>,
+    /// Bytes of answers not yet sent, all peers together, past which requests are answered `busy` (SPEC §9;
+    /// [`UNSENT_BUDGET`], lower in tests).
+    pub unsent_budget: u64,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
     /// Resume running downloads at start.
@@ -179,6 +184,7 @@ impl NodeConfig {
             announce_tick: Duration::from_secs(60),
             upload_slots: DEFAULT_UPLOAD_SLOTS,
             upload_rate: None,
+            unsent_budget: UNSENT_BUDGET,
             have_interval: Duration::from_secs(5),
             resume: true,
         }
@@ -452,6 +458,7 @@ pub enum FindError {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    limits: connection_limits::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
@@ -477,7 +484,7 @@ fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     rr::Behaviour::with_codec(
         Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
-        rr::Config::default().with_request_timeout(timeout),
+        rr::Config::default().with_request_timeout(timeout).with_max_concurrent_streams(STREAMS_PER_CONNECTION),
     )
 }
 
@@ -496,6 +503,17 @@ impl Proto {
         match self {
             Self::Audio => AUDIO_TIMEOUT,
             _ => OTHER_TIMEOUT,
+        }
+    }
+
+    /// The protocol's `busy` answer.
+    fn busy(self) -> Response {
+        match self {
+            Self::Feed => Response::Feed(FeedResponse::Busy),
+            Self::Recs => Response::Recs(RecsResponse::Busy),
+            Self::Have => Response::Have(HaveResponse::Busy),
+            Self::Audio => Response::Audio(AudioResponse::Busy),
+            Self::Blob => Response::Blob(BlobResponse::Busy),
         }
     }
 
@@ -534,7 +552,7 @@ enum Command {
     AnnounceNow,
     AnnouncePlan(Option<AnnouncePlan>),
     WithStore(StoreFn),
-    InboundDone { peer: PeerId, conn: ConnectionId, chan: Channel, resp: Response },
+    InboundDone { peer: PeerId, conn: ConnectionId, id: (Proto, InboundRequestId), chan: Channel, resp: Response },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -577,6 +595,12 @@ struct Task {
     out: HashMap<(PeerId, Proto), OutQueue>,
     pending: HashMap<(Proto, OutboundRequestId), Pending>,
     inbound: HashMap<PeerId, usize>,
+    /// Inbound requests from their arrival until libp2p reports the answer sent or failed: per peer, and each with
+    /// its peer and the bytes of its answer once handed to libp2p (SPEC §9).
+    held: HashMap<PeerId, usize>,
+    unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
+    unsent_bytes: u64,
+    unsent_budget: u64,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
     /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
     origins: Arc<Origins>,
@@ -703,8 +727,8 @@ macro_rules! on_rr {
     ($self:ident, $ev:expr, $proto:expr, $req:path, $resp:path, $chan:path) => {
         match $ev {
             rr::Event::Message { peer, connection_id, message } => match message {
-                rr::Message::Request { request, channel, .. } => {
-                    $self.on_inbound(peer, connection_id, $req(request), $chan(channel))
+                rr::Message::Request { request_id, request, channel } => {
+                    $self.on_inbound(peer, connection_id, ($proto, request_id), $req(request), $chan(channel))
                 }
                 rr::Message::Response { request_id, response } => {
                     let response = $resp(response);
@@ -715,11 +739,12 @@ macro_rules! on_rr {
             rr::Event::OutboundFailure { request_id, error, .. } => {
                 $self.complete($proto, request_id, Err(RequestError::from(error)))
             }
-            rr::Event::InboundFailure { peer, error, .. } => {
+            rr::Event::InboundFailure { peer, request_id, error, .. } => {
                 tracing::debug!(%peer, "inbound {:?} request failed: {error}", $proto);
                 $self.server.stats.inbound_failures.fetch_add(1, Ordering::Relaxed);
+                $self.answered(($proto, request_id));
             }
-            rr::Event::ResponseSent { .. } => {}
+            rr::Event::ResponseSent { request_id, .. } => $self.answered(($proto, request_id)),
         }
     };
 }
@@ -969,15 +994,30 @@ impl Task {
                 let store = self.kad().store_mut();
                 disk_write(|| f(store))
             }
-            Command::InboundDone { peer, conn, chan, resp } => {
+            Command::InboundDone { peer, conn, id, chan, mut resp } => {
                 if let Some(n) = self.inbound.get_mut(&peer) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
                         self.inbound.remove(&peer);
                     }
                 }
+                // The answer counts until libp2p reports it sent or failed (unless that already happened: the
+                // request timed out or its connection closed). One that would go over the budget is not sent.
+                let bytes = resp.payload_len() + 1024;
+                if self.unsent.contains_key(&id) && self.unsent_bytes + bytes > self.unsent_budget && !resp.is_busy() {
+                    self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+                    resp = id.0.busy();
+                }
+                if let Some(e) = self.unsent.get_mut(&id) {
+                    let bytes = resp.payload_len() + 1024;
+                    e.1 = bytes;
+                    self.unsent_bytes += bytes;
+                    self.server.stats.unsent_peak.fetch_max(self.unsent_bytes, Ordering::Relaxed);
+                }
                 self.count(conn, &resp, false);
-                self.respond(chan, resp);
+                if !self.respond(chan, resp) {
+                    self.answered(id);
+                }
             }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
@@ -1043,26 +1083,58 @@ impl Task {
         self.pump(peer, proto);
     }
 
-    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress.
-    fn on_inbound(&mut self, peer: PeerId, conn: ConnectionId, req: Request, chan: Channel) {
-        let n = self.inbound.entry(peer).or_default();
-        if *n >= INBOUND_PER_PEER {
+    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress or 32
+    /// whose answers are not sent yet, or when the answers not yet sent to all peers reached their budget.
+    fn on_inbound(
+        &mut self,
+        peer: PeerId,
+        conn: ConnectionId,
+        id: (Proto, InboundRequestId),
+        req: Request,
+        chan: Channel,
+    ) {
+        let making = self.inbound.get(&peer).copied().unwrap_or(0);
+        let held = self.held.get(&peer).copied().unwrap_or(0);
+        if making >= INBOUND_PER_PEER {
             self.server.stats.busy_inbound.fetch_add(1, Ordering::Relaxed);
             let busy = req.busy();
             self.respond(chan, busy);
             return;
         }
-        *n += 1;
+        // Refused while less than the largest audio answer is left of the budget, so that requests are not answered
+        // only to have the answer replaced by `busy` below.
+        if held >= INBOUND_HELD_PER_PEER || self.unsent_bytes + AUDIO_RESPONSE_MAX > self.unsent_budget {
+            self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+            let busy = req.busy();
+            self.respond(chan, busy);
+            return;
+        }
+        *self.inbound.entry(peer).or_default() += 1;
+        *self.held.entry(peer).or_default() += 1;
+        self.unsent.insert(id, (peer, 0));
         let (server, tx) = (self.server.clone(), self.tx.clone());
         tokio::spawn(async move {
             let resp = server.handle(peer, req).await;
             if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(Command::InboundDone { peer, conn, chan, resp });
+                let _ = tx.send(Command::InboundDone { peer, conn, id, chan, resp });
             }
         });
     }
 
-    fn respond(&mut self, chan: Channel, resp: Response) {
+    /// libp2p reported the answer to an inbound request sent, or the request failed.
+    fn answered(&mut self, id: (Proto, InboundRequestId)) {
+        let Some((peer, bytes)) = self.unsent.remove(&id) else { return };
+        self.unsent_bytes = self.unsent_bytes.saturating_sub(bytes);
+        if let Some(n) = self.held.get_mut(&peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.held.remove(&peer);
+            }
+        }
+    }
+
+    /// Hands an answer to libp2p; `false` if its stream is gone.
+    fn respond(&mut self, chan: Channel, resp: Response) -> bool {
         let b = self.swarm.behaviour_mut();
         let sent = match (chan, resp) {
             (Channel::Feed(c), Response::Feed(r)) => b.feed.send_response(c, r).is_ok(),
@@ -1075,6 +1147,7 @@ impl Task {
         if !sent {
             tracing::debug!("a response could not be sent (stream gone)");
         }
+        sent
     }
 
     fn on_swarm(&mut self, ev: SwarmEvent<BehaviourEvent>) {
@@ -1691,7 +1764,12 @@ fn build_swarm(
                 r
             });
             let mdns = if mdns_on { Some(mdns::tokio::Behaviour::new(mdns::Config::default(), id)?) } else { None };
+            let limits = connection_limits::ConnectionLimits::default()
+                .with_max_established_per_peer(Some(CONNECTIONS_PER_PEER))
+                .with_max_pending_incoming(Some(PENDING_INCOMING))
+                .with_max_established_incoming(Some(ESTABLISHED_INCOMING));
             Ok(Behaviour {
+                limits: connection_limits::Behaviour::new(limits),
                 relay_client,
                 relay_server: relay_server.into(),
                 identify: identify::Behaviour::new(
@@ -1892,6 +1970,10 @@ impl Node {
             out: HashMap::new(),
             pending: HashMap::new(),
             inbound: HashMap::new(),
+            held: HashMap::new(),
+            unsent: HashMap::new(),
+            unsent_bytes: 0,
+            unsent_budget: cfg.unsent_budget,
             conns: HashMap::new(),
             origins: origins.clone(),
             dials: HashMap::new(),

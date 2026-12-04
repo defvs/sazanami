@@ -565,6 +565,11 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol |
 | inbound requests served at once per peer | 8; more are refused as busy |
+| inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
+| answers not yet sent, all peers together | 256 MiB; requests are refused as busy once less than 4 MiB of it is left, and an answer that would go over it is replaced by `busy` |
+| streams open on one connection, per protocol, both ways together | 32; more inbound streams are dropped |
+| connections to one peer | 8 |
+| inbound connections | 2,048 open, 128 being set up |
 
 **Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
 - A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without

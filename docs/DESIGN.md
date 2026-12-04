@@ -403,6 +403,9 @@ Default order, with the reasons shown to the user:
   providers, so peer IDs made up on one machine cannot push out a key's real providers.
 - Upload slots go only to requests for audio the node holds, and while they are all taken an address over its share
   gives one up to a waiting address, so peers on one machine cannot keep everyone else waiting.
+- A request counts against its peer until its answer is sent: a peer that reads no answers holds at most 32, and
+  unsent answers of all peers at most 256 MiB. Connections per peer, inbound connections and streams per connection
+  are capped too, so that one peer cannot make a node hold gigabytes.
 
 ## Privacy and private groups (v2)
 

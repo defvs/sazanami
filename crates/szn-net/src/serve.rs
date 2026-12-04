@@ -436,6 +436,11 @@ impl Drop for UploadSlot {
 pub struct ServeStats {
     /// Requests answered `busy` because the peer had 8 in progress.
     pub busy_inbound: AtomicU64,
+    /// Requests answered `busy` because the peer had 32 whose answers were not yet sent, or because the answers not
+    /// yet sent to all peers reached their budget.
+    pub busy_unsent: AtomicU64,
+    /// The most bytes of answers not yet sent at once.
+    pub unsent_peak: AtomicU64,
     /// Audio requests answered `busy` because every upload slot was taken (requests for what this node does not
     /// hold take no slot).
     pub busy_slots: AtomicU64,

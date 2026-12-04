@@ -17,6 +17,11 @@ use crate::api::transfers::{Arriving, NetTransfers, PreviewRequest};
 use crate::config::Config;
 use crate::state::now_ms;
 
+/// A track or blob ID in hex.
+fn content_id(h: &str) -> Option<[u8; 32]> {
+    hex::decode(h).ok().and_then(|b| b.try_into().ok())
+}
+
 /// An upload stays listed this long after its last piece (a peer fetching again later starts a new one).
 pub const UPLOAD_KEPT: Duration = szn_net::UPLOAD_GAP;
 
@@ -104,8 +109,7 @@ impl Net {
     /// served since the node started.
     pub(super) fn add_uploaded(&self, j: &Job, v: &mut Value, rates: &HashMap<String, u64>) {
         let Ok(p2p) = self.p2p() else { return };
-        let ids: Vec<[u8; 32]> =
-            j.contents.iter().filter_map(|h| hex::decode(h).ok().and_then(|b| <[u8; 32]>::try_from(b).ok())).collect();
+        let ids: Vec<[u8; 32]> = j.contents.iter().filter_map(|h| content_id(h)).collect();
         v["uploaded"] = json!(p2p.sent_of(&ids));
         v["up_rate"] = json!(rates.get(&j.version).copied().unwrap_or(0));
     }
@@ -115,18 +119,29 @@ impl Net {
         let Some(did) = j.download else { return Ok(Vec::new()) };
         let p2p = self.p2p()?;
         let ds = p2p.download_store();
-        let Some(spec) = ds.spec(did)? else { return Ok(Vec::new()) };
         let fetched = matches!(j.state.as_str(), "rebuilding" | "done");
+        let contents: Vec<([u8; 32], bool, u64)> = match ds.spec(did)? {
+            Some(spec) => spec
+                .tracks
+                .iter()
+                .map(|t| (t.shape.pcm_id.0, true, t.shape.s_len()))
+                .chain(spec.blobs.iter().map(|b| (b.hash.0, false, b.size)))
+                .collect(),
+            // The pieces of a finished download are deleted with its spec.
+            None if fetched && j.content_sizes.len() == j.contents.len() => j
+                .contents
+                .iter()
+                .zip(&j.content_sizes)
+                .enumerate()
+                .filter_map(|(i, (h, &size))| Some((content_id(h)?, i < j.tracks_fetched, size)))
+                .collect(),
+            None => return Ok(Vec::new()),
+        };
         // A paused download asks for nothing: pieces it was asking for when paused are missing.
         let asking = j.state == "running";
         let stats = p2p.download_stats(did);
         let live: HashMap<[u8; 32], &ContentProgress> =
             stats.iter().flat_map(|s| &s.contents).map(|c| (c.id, c)).collect();
-        let contents = spec
-            .tracks
-            .iter()
-            .map(|t| (t.shape.pcm_id.0, true, t.shape.s_len()))
-            .chain(spec.blobs.iter().map(|b| (b.hash.0, false, b.size)));
         let mut out = Vec::new();
         for (id, track, size) in contents {
             let n = piece_count(size) as usize;

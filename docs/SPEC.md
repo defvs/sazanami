@@ -808,8 +808,8 @@ Details:
 - Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
   `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
   an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
-  `{"error": "<message>"}`. Every other answer is JSON too (`/`, the login pages, `/ui/…`, `/api/image` and
-  `/api/blobs` excepted).
+  `{"error": "<message>"}`. Every other answer is JSON too (`/`, the login pages, `/ui/…`, `/api/image`,
+  `/api/blobs` and `/api/play` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
@@ -981,13 +981,14 @@ For the desktop app:
   layout the rebuild refuses gives `error` with `example` and `folder` `null` (status 200).
 
 Playing:
-- `GET /api/play/{pcm_id}?offset=&len=` sends bytes `[offset, offset + len)` (`offset` 0 and `len` 4 MiB when not
-  given; `len` at most 4 MiB, larger is taken as 4 MiB) of the track as a WAV file, `Content-Type: audio/wav`, status
-  200, with `Content-Range: bytes <first>-<last>/<size>` giving the file's size. The file is a RIFF header followed by
-  `S` without its 16-byte header (little-endian, interleaved): 44 bytes of header (`WAVE_FORMAT_PCM`) for 16-bit
-  audio, 68 bytes (`WAVE_FORMAT_EXTENSIBLE`: valid bits, channel mask 0x4 for mono, 0x3 for stereo, the PCM
-  sub-format GUID) for 24-bit audio; its size is the header + frames × frame size. Byte `o` past the header is byte
-  `16 + o − header` of `S`.
+- `GET /api/play/{pcm_id}?offset=&len=` (`pcm_id` the full track ID, here and in `/state`) sends bytes
+  `[offset, offset + len)` (`offset` 0 and `len` 4 MiB when not given; `len` at most 4 MiB, larger is taken as
+  4 MiB) of the track as a WAV file, `Content-Type: audio/wav`, status 200, with `Content-Range: bytes
+  <first>-<last>/<size>` giving the file's size. The file is a RIFF header followed by `S` without its 16-byte header
+  (little-endian, interleaved): 44 bytes of header (`WAVE_FORMAT_PCM`) for 16-bit audio, 68 bytes
+  (`WAVE_FORMAT_EXTENSIBLE`: valid bits, channel mask 0x4 for mono, 0x3 for stereo, the PCM sub-format GUID) for
+  24-bit audio; its size is the header + frames × frame size. Byte `o` past the header is byte `16 + o − header` of
+  `S`.
 - A track held in the library (any format; shared or not) is read at once, decoded piece by piece as serving does,
   and the range is sent whole. A track not held that a preview or a download fetches gives the bytes that have
   arrived from `offset` on (the piece holding `offset` and the following ones verified, so fewer than `len`, at least

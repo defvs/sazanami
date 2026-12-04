@@ -110,6 +110,9 @@ pub struct Job {
     /// The tracks and blobs fetched (hex), for the bytes of them served to others.
     #[serde(default)]
     pub contents: Vec<String>,
+    /// Their sizes (a track's `S` bytes, a blob's bytes), for the pieces map of a job whose pieces are gone.
+    #[serde(default)]
+    pub content_sizes: Vec<u64>,
     /// The tracks of the release.
     #[serde(default)]
     pub release_tracks: usize,
@@ -360,6 +363,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         sources: BTreeMap::new(),
         size: 0,
         contents: Vec::new(),
+        content_sizes: Vec::new(),
         release_tracks: r.discs.iter().map(|d| d.tracks.len()).sum(),
     };
     Ok((job, r))
@@ -470,6 +474,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         .map(|t| hex::encode(t.shape.pcm_id.0))
         .chain(blobs.iter().map(|b| hex::encode(b.hash.0)))
         .collect();
+    job.content_sizes = tracks.iter().map(|t| t.shape.s_len()).chain(blobs.iter().map(|b| b.size)).collect();
     let spec = (!tracks.is_empty() || !blobs.is_empty()).then(|| DownloadSpec {
         label: job.title.clone(),
         version: Some(version_id(release)),
@@ -635,7 +640,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
         "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
-        "bytes_total": j.bytes_total, "bytes_done": if j.state == "done" { j.bytes_total } else { 0 },
+        "bytes_total": j.bytes_total, "bytes_done": if matches!(j.state.as_str(), "rebuilding" | "done") { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
         "resumed_pieces": j.resumed_pieces, "download": j.download,
         "sources": j.sources.iter().map(|(p, (pieces, bytes))| json!({ "peer": p, "pieces": pieces, "bytes": bytes }))

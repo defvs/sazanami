@@ -61,11 +61,14 @@ pub const PROVIDER_TTL: Duration = Duration::from_secs(48 * 3600);
 pub const REPUBLISH: Duration = Duration::from_secs(22 * 3600);
 /// Providers stored per key (§8).
 pub const PROVIDERS_PER_KEY: usize = 20;
+/// Providers stored per key from one address (an IPv4 address, an IPv6 /64; the relay's for a relayed peer), this
+/// machine excepted (§8).
+pub const PROVIDERS_PER_KEY_PER_ADDR: usize = 2;
 /// A full key's provider with the oldest refresh is replaced when its refresh is older than this (§8).
 pub const PROVIDER_STALE: Duration = Duration::from_secs(24 * 3600);
 /// Keys stored per remote peer ID (§8).
 pub const KEYS_PER_PEER: u64 = 2_000;
-/// Keys stored per remote IP address (§8).
+/// Keys stored per remote address (an IPv4 address, an IPv6 /64; the relay's for a relayed peer) (§8).
 pub const KEYS_PER_IP: u64 = 10_000;
 /// Default disk budget of the provider record store (§8, a setting).
 pub const DEFAULT_RECORD_BUDGET: u64 = 1_000_000_000;

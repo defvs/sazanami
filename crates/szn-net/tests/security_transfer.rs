@@ -1,0 +1,151 @@
+//! Regression tests for the transfer findings of the security review (H8, H11, M12, M13, M15): uploads, downloads,
+//! `Have` peers and the provider record store, on local nodes. Some need more loopback addresses than 127.0.0.1
+//! (Linux has all of 127.0.0.0/8); they are skipped where the system has only that one.
+
+#![allow(dead_code, unused_imports, unused_macros)]
+
+#[path = "harness/common.rs"]
+mod common;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use common::*;
+use libp2p::kad::{ProviderRecord, RecordKey};
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
+use szn_model::{Announce, TocId};
+use szn_net::origin::AddrKey;
+use szn_net::records::{AddOutcome, Clock, ProviderStore};
+use szn_net::wire::{AudioRequest, Fixed};
+use szn_net::{Request, Response};
+
+/// Whether this system can bind `ip` (127.0.0.2 and up are loopback on Linux, not on macOS).
+fn can_bind(ip: IpAddr) -> bool {
+    std::net::TcpListener::bind((ip, 0)).is_ok()
+}
+
+/// A TCP node listening on `ip` (its outgoing connections come from it too).
+fn node_on(ip: Ipv4Addr, name: &str) -> Builder {
+    let mut b = TestNode::builder(Net::Tcp4, name);
+    b.cfg.listen = vec![format!("/ip4/{ip}/tcp/0").parse().unwrap()];
+    b
+}
+
+fn store(name: &str) -> (tempfile::TempDir, ProviderStore) {
+    let dir = tempdir(name);
+    let clock: Clock = Arc::new(|| 1_796_126_400_000);
+    let s = ProviderStore::open(&dir.path().join("net.sqlite"), PeerId::random(), 1_000_000_000, clock).unwrap();
+    (dir, s)
+}
+
+fn v4(a: u8, b: u8, c: u8, d: u8) -> Option<AddrKey> {
+    Some(AddrKey::of_ip(IpAddr::V4(Ipv4Addr::new(a, b, c, d))))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// M15: the provider record store
+
+/// Security review M15: records from one address under new peer IDs cannot push out a key's providers. Before the
+/// fix, a median of 66 such records (30 to 111 over 20 runs) replaced all 20 honest providers.
+#[test]
+fn m15_new_peer_ids_do_not_replace_providers() {
+    let (_d, mut s) = store("m15-replace");
+    let key = RecordKey::new(blake3::hash(b"a version key").as_bytes());
+    let addr: Multiaddr = "/ip4/198.51.100.1/tcp/4001".parse().unwrap();
+    let rec = |p: PeerId| ProviderRecord::new(key.clone(), p, vec![addr.clone()]);
+    let honest: Vec<PeerId> = (0..20).map(|_| PeerId::random()).collect();
+    for (i, p) in honest.iter().enumerate() {
+        assert_eq!(s.add_remote(&rec(*p), v4(198, 51, 100, i as u8 + 1)).unwrap(), AddOutcome::Added);
+    }
+    let mut outcomes = std::collections::HashMap::new();
+    for _ in 0..1_000 {
+        *outcomes.entry(s.add_remote(&rec(PeerId::random()), v4(203, 0, 113, 7)).unwrap()).or_insert(0) += 1;
+    }
+    let left = s.remote_providers(key.as_ref()).iter().filter(|(p, _)| honest.contains(p)).count();
+    eprintln!("M15: 1,000 records from one address under new peer IDs: {outcomes:?}; honest providers left {left}/20");
+    assert_eq!(left, 20);
+    assert_eq!(outcomes.get(&AddOutcome::KeyFull), Some(&1_000));
+
+    // A key with room: one address gets 2 places, then is refused.
+    let other = RecordKey::new(blake3::hash(b"another key").as_bytes());
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        let r = ProviderRecord::new(other.clone(), PeerId::random(), vec![addr.clone()]);
+        got.push(s.add_remote(&r, v4(203, 0, 113, 7)).unwrap());
+    }
+    assert_eq!(got.iter().filter(|o| **o == AddOutcome::Added).count(), 2, "{got:?}");
+    assert!(got[2..].iter().all(|o| *o == AddOutcome::KeyAddrCap));
+}
+
+/// Security review M15: an IPv6 /64 counts as one address for the 10,000 keys per address. Before the fix, six
+/// addresses of one /64 stored 12,000 keys.
+#[test]
+fn m15_one_ipv6_64_is_one_address() {
+    let (_d, mut s) = store("m15-v6");
+    let addr: Multiaddr = "/ip6/2001:db8:1:2::1/tcp/4001".parse().unwrap();
+    let mut added = 0u32;
+    for host in 0..6u16 {
+        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, host + 1));
+        let peer = PeerId::random();
+        for k in 0..2_000u32 {
+            let key = RecordKey::new(blake3::hash(&(u32::from(host) * 10_000 + k).to_le_bytes()).as_bytes());
+            let o =
+                s.add_remote(&ProviderRecord::new(key, peer, vec![addr.clone()]), Some(AddrKey::of_ip(ip))).unwrap();
+            added += (o == AddOutcome::Added) as u32;
+        }
+    }
+    eprintln!("M15: keys stored from six addresses of one IPv6 /64: {added}; {:?}", s.stats());
+    assert_eq!(added, 10_000);
+    assert_eq!(s.keys_of_ip("2001:db8:1:2::ffff".parse().unwrap()), 10_000);
+}
+
+/// Security review M15: provider records that come through a relay count against the relay's address (before the
+/// fix they counted against no address at all). The relay listens on 127.0.0.2, the store's node on 127.0.0.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m15_relayed_records_count_against_the_relay() {
+    let relay_ip = Ipv4Addr::new(127, 0, 0, 2);
+    if !can_bind(relay_ip.into()) {
+        eprintln!("skipped: 127.0.0.2 is not a local address here");
+        return;
+    }
+    let relay = node_on(relay_ip, "m15-relay").relay_server().start().await;
+    let mut kb = node_on(Ipv4Addr::LOCALHOST, "m15-k").kad_server();
+    kb.cfg.hole_punching = false;
+    let k = kb.start().await;
+    let mut hb = TestNode::builder(Net::Tcp4, "m15-hidden").kad_client().per_hour(100_000);
+    hb.cfg.hole_punching = false;
+    let hidden = hb.listen_only(vec![relay.addr().with(Protocol::P2pCircuit)]).start().await;
+    let tocs: Vec<Announce> =
+        (0..5u32).map(|i| Announce::Toc(TocId(*blake3::hash(&i.to_le_bytes()).as_bytes()))).collect();
+    // K reaches the hidden node through the relay only; the hidden node then provides its keys to K over it.
+    assert_eq!(k.node.connect(hidden.addr()).await.unwrap(), hidden.id());
+    // Until the hidden node has the connection too, its Kademlia would dial K's direct address for the announce.
+    let kid = k.id();
+    until("the hidden node sees the relayed connection", Duration::from_secs(10), || async {
+        hidden.node.connected().await.unwrap().iter().any(|p| p.peer == kid)
+    })
+    .await;
+    hidden.node.add_address(k.id(), k.bare_addr());
+    *hidden.announces.announces.lock().unwrap() = tocs;
+    hidden.node.announce_now();
+    let id = hidden.id();
+    until("the hidden node's records are stored", Duration::from_secs(60), || async {
+        k.node.with_record_store(move |s| s.keys_of_peer(&id)).await.unwrap() == 5
+    })
+    .await;
+    let conns = k.node.connected().await.unwrap();
+    let info = conns.iter().find(|p| p.peer == hidden.id()).expect("connected");
+    assert!(info.relayed_only, "the hidden node is reached through the relay only: {info:?}");
+    let on_relay = k.node.with_record_store(move |s| s.keys_of_ip(relay_ip.into())).await.unwrap();
+    let on_local = k.node.with_record_store(|s| s.keys_of_ip(Ipv4Addr::LOCALHOST.into())).await.unwrap();
+    eprintln!(
+        "M15: relayed provider records: {on_relay} counted against the relay's address, {on_local} against 127.0.0.1"
+    );
+    assert_eq!((on_relay, on_local), (5, 0));
+    for n in [hidden, k, relay] {
+        n.stop().await;
+    }
+}

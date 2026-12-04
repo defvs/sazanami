@@ -49,6 +49,7 @@ use crate::limits::{
     AUDIO_TIMEOUT, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET, DEFAULT_UPLOAD_SLOTS, FIND_PAGE, INBOUND_PER_PEER,
     KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PROVIDER_TTL, SESSIONS_PER_PEER,
 };
+use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
 use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
@@ -577,6 +578,8 @@ struct Task {
     pending: HashMap<(Proto, OutboundRequestId), Pending>,
     inbound: HashMap<PeerId, usize>,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
+    /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
+    origins: Arc<Origins>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
     /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
@@ -609,6 +612,9 @@ struct Conn {
     addr: Multiaddr,
     kind: PathKind,
     dialer: bool,
+    /// For a relayed connection, the circuit address (`…/p2p/<relay>/p2p-circuit…`): the one dialled, or on the
+    /// listening end the one this node listens on.
+    circuit: Option<Multiaddr>,
 }
 
 /// A relay this node listens through (or asked to).
@@ -1098,8 +1104,13 @@ impl Task {
                     through_hole,
                     hole_lately,
                 );
+                let circuit = endpoint.is_relayed().then(|| match &endpoint {
+                    libp2p::core::ConnectedPoint::Dialer { address, .. } => address.clone(),
+                    libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr.clone(),
+                });
                 tracing::debug!(%peer_id, "connected ({}) {addr}", kind.name());
-                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer });
+                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer, circuit });
+                self.update_origin(peer_id);
                 // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
                 // one (a path that broke, which this end has not noticed yet).
                 if kind != PathKind::Relayed {
@@ -1124,6 +1135,7 @@ impl Task {
                         self.reach.relay_peers.remove(&peer_id);
                     }
                 }
+                self.update_origin(peer_id);
             }
             SwarmEvent::OutgoingConnectionError { connection_id, error, .. } => {
                 if let Some(w) = self.dials.remove(&connection_id) {
@@ -1375,10 +1387,11 @@ impl Task {
         match e {
             kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(mut record) } } => {
                 // Kademlia accepts a provider record only from the provider itself.
-                let (via, ip) = self.provider_origin(&record.provider);
+                let origin = self.origin_of(&record.provider);
+                let via = origin.as_ref().map(|o| o.via.clone());
                 record.addresses.retain(|a| reach::keep_reported(a, via.as_ref()));
                 let store = self.kad().store_mut();
-                match disk_write(|| store.add_remote(&record, ip)) {
+                match disk_write(|| store.add_remote(&record, origin.map(|o| o.key))) {
                     Ok(outcome) => tracing::trace!("provider record from {}: {outcome:?}", record.provider),
                     Err(e) => tracing::warn!("record store: {e}"),
                 }
@@ -1453,17 +1466,29 @@ impl Task {
         self.conns.get(peer)?.values().find_map(|c| ip_of(&c.addr))
     }
 
-    /// Where a provider record from `peer` came from: the remote address of a connection to it (a direct one
-    /// first), and the IP its records count against: the peer's, or for a peer reached through a relay, the relay's
-    /// (SPEC §8, "Provider records").
-    fn provider_origin(&self, peer: &PeerId) -> (Option<Multiaddr>, Option<std::net::IpAddr>) {
-        let Some(c) = self.conns.get(peer) else { return (None, None) };
+    /// Where a connected peer is (SPEC §8 "Record store", §9 "Upload slots"): the remote address of a connection to it
+    /// (a direct one first; else the circuit address of a relayed one), and the address it counts against: its IPv4
+    /// address or IPv6 /64, or for a peer reached only through a relay, the relay's (the IP of this node's connection
+    /// to the relay; else the IP in the circuit address; else the relay's peer ID). A peer behind a relay cannot be
+    /// told apart from the others behind it, so they share the relay's limits.
+    fn origin_of(&self, peer: &PeerId) -> Option<Origin> {
+        let c = self.conns.get(peer)?;
         if let Some(d) = c.values().find(|c| c.kind != PathKind::Relayed) {
-            return (Some(d.addr.clone()), ip_of(&d.addr));
+            let key = ip_of(&d.addr).map_or(AddrKey::Peer(*peer), AddrKey::of_ip);
+            return Some(Origin { via: d.addr.clone(), key });
         }
-        let Some(r) = c.values().next() else { return (None, None) };
-        let ip = reach::relay_of(&r.addr).and_then(|relay| self.direct_ip(&relay));
-        (Some(r.addr.clone()), ip)
+        let r = c.values().next()?;
+        let via = r.circuit.clone().unwrap_or_else(|| r.addr.clone());
+        let relay = reach::relay_of(&via);
+        let ip = relay.and_then(|relay| self.direct_ip(&relay)).or_else(|| first_ip(&via));
+        let key = ip.map_or(AddrKey::Peer(relay.unwrap_or(*peer)), AddrKey::of_ip);
+        Some(Origin { via, key })
+    }
+
+    /// Updates the shared origin of `peer` after its connections changed.
+    fn update_origin(&mut self, peer: PeerId) {
+        let o = self.origin_of(&peer);
+        self.origins.set(peer, o);
     }
 
     /// Computes the announce plan off the swarm task (the announce source reads the stores).
@@ -1841,6 +1866,7 @@ impl Node {
             }
         }
         let pex = Arc::new(Pex::default());
+        let origins = Arc::new(Origins::default());
         let uploads = Arc::new(Uploads::new(cfg.upload_slots, cfg.upload_rate));
         let served = Arc::new(ServeLog::default());
         let server = Arc::new(Server {
@@ -1866,6 +1892,7 @@ impl Node {
             pending: HashMap::new(),
             inbound: HashMap::new(),
             conns: HashMap::new(),
+            origins: origins.clone(),
             dials: HashMap::new(),
             queries: HashMap::new(),
             providing: HashSet::new(),

@@ -398,6 +398,9 @@ Default order, with the reasons shown to the user:
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
   would decode wrongly without saying so.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+- The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
+  as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
+  providers, so peer IDs made up on one machine cannot push out a key's real providers.
 
 ## Privacy and private groups (v2)
 

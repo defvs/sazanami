@@ -423,10 +423,16 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 | `szn/v1/mirror` | none (the key is `BLAKE3("szn/v1/mirror")`) | nodes in mirror mode |
 
 **Record store**:
-- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records closest to expiry.
-- At most 20 providers per key. When a key is full, a new provider replaces the existing one with the oldest refresh
-  if it is older than 24 hours, else a random one.
-- At most 2,000 keys stored per remote peer ID and 10,000 per remote IP address.
+- The limits below count addresses this way: an IPv4 address exactly, an IPv6 address by its /64; a provider
+  connected only through a relay counts as the relay's address (the IP of this node's own connection to the relay,
+  else the IP in the circuit address, else the relay's peer ID). A record whose provider is not connected is refused.
+- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records stored last, so that a
+  flood of new records cannot push out the older ones (a refresh keeps a record's place).
+- At most 20 providers per key, and at most 2 of them per address (this machine excepted: local test networks). When
+  a key is full, a new provider replaces the one with the oldest refresh if that refresh is older than 24 hours; else
+  it is refused and the older providers are kept.
+- At most 2,000 keys stored per remote peer ID and 10,000 per address.
+- A refresh from another address moves the record to that address only within that address's limits.
 
 **Announcing**:
 - Republish every 22 hours; provider records live 48 hours.
@@ -482,7 +488,7 @@ reachable nodes:
 private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
 machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
 never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
-count against the IP address of the relay (the per-IP cap above).
+count against the relay's address (the record store limits above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay. Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address

@@ -129,23 +129,6 @@ ColumnLayout {
     }
 
     Group {
-        title: "Addresses"
-        Layout.fillWidth: true
-        Rows {
-            Name { text: "Listen" }
-            SettingText { settings: np.settings; key: "p2p_listen"; list: true; mono: true; hint: "Every interface" }
-            Name { text: "External" }
-            SettingText { settings: np.settings; key: "p2p_external"; list: true; mono: true; hint: "None" }
-            Name { text: "Bootstrap peers" }
-            SettingText { settings: np.settings; key: "bootstrap"; list: true; mono: true; hint: "None" }
-            Name { text: "API host names" }
-            SettingText { settings: np.settings; key: "api_host_names"; list: true; mono: true; hint: "None" }
-            Gap {}
-            SettingCheck { settings: np.settings; key: "assume_reachable"; text: "Serve the DHT before reachability is confirmed" }
-        }
-    }
-
-    Group {
         title: "Feeds and caches"
         Layout.fillWidth: true
         Rows {
@@ -165,6 +148,23 @@ ColumnLayout {
             SettingNum { settings: np.settings; key: "entry_cache_bytes"; unit: "MiB"; to: 100000; step: 16; factor: 1048576 }
             Gap {}
             SettingCheck { settings: np.settings; key: "accuraterip"; text: "Check logs against AccurateRip" }
+        }
+    }
+
+    Group {
+        title: "Addresses"
+        Layout.fillWidth: true
+        Rows {
+            Name { text: "Listen" }
+            SettingText { settings: np.settings; key: "p2p_listen"; list: true; mono: true; hint: "Every interface" }
+            Name { text: "External" }
+            SettingText { settings: np.settings; key: "p2p_external"; list: true; mono: true; hint: "None" }
+            Name { text: "Bootstrap peers" }
+            SettingText { settings: np.settings; key: "bootstrap"; list: true; mono: true; hint: "None" }
+            Name { text: "API host names" }
+            SettingText { settings: np.settings; key: "api_host_names"; list: true; mono: true; hint: "None" }
+            Gap {}
+            SettingCheck { settings: np.settings; key: "assume_reachable"; text: "Serve the DHT before reachability is confirmed" }
         }
     }
 

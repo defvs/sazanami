@@ -166,7 +166,10 @@ Item {
         }
         const nfiles = Array.isArray(j.files) ? j.files.length : (j.tracks || 0) + (j.files || 0);
         out.push(["Release", j.title || "", j.version ? "link" : ""]);
-        out.push(["Saved to", j.output || j.out_dir || ""]);
+        // Until it is written, the folder the files go to.
+        const into = !j.output && !j.zip && j.out_dir && fileTop && detail && detail.id === r.id
+            ? j.out_dir.replace(/[\\/]+$/, "") + (j.out_dir.includes("\\") && !j.out_dir.includes("/") ? "\\" : "/") + fileTop.slice(0, -1) : "";
+        out.push(["Saved to", j.output || into || j.out_dir || ""]);
         out.push(["Size", Fmt.size(j.size !== null && j.size !== undefined ? j.size : j.bytes_total) + " (" + Fmt.plural(nfiles, "file", "files") + ")"]);
         out.push(["Done", Fmt.size(r.done || 0) + " · " + ((r.frac || 0) * 100).toFixed(1) + " %"]);
         if (j.pieces && typeof j.pieces === "object") out.push(["Pieces", Fmt.count(j.pieces.total) + " × " + pieceSize(j.pieces.size) + " · " + Fmt.count(j.pieces.held) + " held"]);
@@ -192,10 +195,20 @@ Item {
             pieces: p.pieces || 0, down: on && !up ? (p.down_rate || 0) : 0, up: on ? (p.up_rate || 0) : 0 }));
     }
     onPeerRowsChanged: peersModel.setJson(JSON.stringify(peerRows))
+    // The folder, with its separator, that every file of the selected download is in ("" when not one).
+    readonly property string fileTop: {
+        const d = detail;
+        if (!selDown || !d || !Array.isArray(d.files) || !d.files.length) return "";
+        const top = (p) => { const i = String(p).search(/[\\/]/); return i > 0 ? String(p).slice(0, i + 1) : ""; };
+        const t = top(d.files[0].path);
+        return d.files.every((f) => top(f.path) === t) ? t : "";
+    }
     readonly property var fileRows: {
         const d = detail;
         if (!selDown || !d || !Array.isArray(d.files)) return [];
-        return d.files.map((f) => ({ path: f.path, size: f.size || 0, done: f.done || 0,
+        // Paths are below the download folder; the release folder they all share is left out.
+        const shared = fileTop.length;
+        return d.files.map((f) => ({ path: String(f.path).slice(shared), size: f.size || 0, done: f.done || 0,
             frac: f.size > 0 ? Math.min(1, (f.done || 0) / f.size) : (f.state === "held" || f.state === "written" ? 1 : 0), state: f.state }));
     }
     onFileRowsChanged: filesModel.setJson(JSON.stringify(fileRows))
@@ -349,10 +362,10 @@ Item {
                         id: dtabs
                         objectName: "dl-details"
                         Layout.fillWidth: true
-                        Tab { objectName: "dl-tab-general"; text: "General"; width: implicitWidth + 16 }
-                        Tab { objectName: "dl-tab-peers"; text: "Peers"; width: implicitWidth + 16 }
-                        Tab { objectName: "dl-tab-files"; text: "Files"; width: implicitWidth + 16 }
-                        Tab { objectName: "dl-tab-pieces"; text: "Pieces"; width: implicitWidth + 16 }
+                        Tab { objectName: "dl-tab-general"; text: "General" }
+                        Tab { objectName: "dl-tab-peers"; text: "Peers" }
+                        Tab { objectName: "dl-tab-files"; text: "Files" }
+                        Tab { objectName: "dl-tab-pieces"; text: "Pieces" }
                     }
                     StackLayout {
                         Layout.fillWidth: true
@@ -376,7 +389,7 @@ Item {
                             ]
                             cell: function (p, key) {
                                 if (!p) return "";
-                                if (key === "key") return p.key ? { text: p.name || p.key.slice(0, 24) + "…", target: p.key } : "Unknown key";
+                                if (key === "key") return p.key ? { text: p.name || p.key.slice(0, 24) + "…", target: p.key } : { text: "Unknown key", target: "" };
                                 if (key === "peer") return p.peer.length > 20 ? p.peer.slice(0, 20) + "…" : p.peer;
                                 if (key === "down") return Fmt.speed(p.down);
                                 if (key === "up") return Fmt.speed(p.up);

@@ -324,9 +324,12 @@ impl NullSink {
                     let n = (due - done).min(ring.rate as u64 / 2) as usize;
                     done = due;
                     buf.resize(n * ch, 0.0);
+                    // Kept locked while taking: whoever sees these frames counted as taken (a track's end) and then
+                    // reads what was kept finds them there.
+                    let mut kept = record.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
                     c.fill(&mut buf);
-                    if let Some(r) = &record {
-                        r.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&buf);
+                    if let Some(k) = &mut kept {
+                        k.extend_from_slice(&buf);
                     }
                 }
             })

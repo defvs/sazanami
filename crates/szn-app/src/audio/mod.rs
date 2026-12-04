@@ -1,11 +1,17 @@
 //! The player engine: plays a track the node serves as WAV (`/api/play`), fetched on worker threads, decoded with
 //! symphonia and sent to the audio device through cpal, or to a null sink at real time when there is none.
 
-// The surface only, for now: the engine that uses all of it comes next.
-#![allow(dead_code)]
-
+mod convert;
+mod engine;
+mod fetch;
+#[cfg(test)]
+mod http_tests;
 pub mod net;
 pub mod output;
+mod ring;
+#[cfg(test)]
+pub mod testing;
+mod wav;
 
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
@@ -70,21 +76,11 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Starts the engine's thread.
-    pub fn start(_source: Arc<dyn net::Source>, _output: output::Choice, notify: Notify) -> Self {
+    /// Starts the engine's thread: tracks come from `source`, samples go to `output`, news go to `notify`.
+    pub fn start(source: Arc<dyn net::Source>, output: output::Choice, notify: Notify) -> Self {
         let (tx, rx) = channel::<Cmd>();
-        std::thread::spawn(move || {
-            notify(Event::Changed(Snapshot {
-                state: PlayState::Stopped,
-                position: 0.0,
-                duration: 0.0,
-                buffered: 0.0,
-                has_output: false,
-                output_name: String::new(),
-                error: String::new(),
-            }));
-            while rx.recv().is_ok() {}
-        });
+        let _ =
+            std::thread::Builder::new().name("szn-audio".into()).spawn(move || engine::run(source, output, notify, rx));
         Self { tx }
     }
 

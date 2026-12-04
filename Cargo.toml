@@ -58,6 +58,8 @@ lofty = "=0.25.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 notify = "=8.2.0"
+# The desktop app's audio output: ALSA (which PipeWire serves), WASAPI, CoreAudio.
+cpal = "=0.18.2"
 
 # Storage
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

@@ -23,7 +23,7 @@ jobs:
     container: archlinux:latest
     steps:
       - name: Install the build tools
-        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative
+        run: pacman -Syu --noconfirm --needed base-devel git rust cmake qt6-base qt6-declarative alsa-lib
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}

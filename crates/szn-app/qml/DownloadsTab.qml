@@ -102,7 +102,7 @@ Item {
     function act(what) {
         const s = sel;
         if (!s || s.dir !== "down") return;
-        App.send("/api/downloads/" + s.id + "/" + what, {}, () => dl.refresh(), (m) => { App.fail ? App.fail(m) : App.say(m); dl.refresh(); });
+        App.send("/api/downloads/" + s.id + "/" + what, {}, () => dl.refresh(), (m) => { App.fail(m); dl.refresh(); });
     }
     function pause() { act("pause"); }
     function resume() { act("resume"); }
@@ -110,13 +110,13 @@ Item {
         const s = sel;
         if (!s || !canCancel) return;
         Nav.ask("Cancel the download of " + nameOf(s) + "?", "Cancel download",
-            () => App.send("/api/downloads/" + s.id + "/cancel", {}, () => dl.refresh(), (m) => { App.fail ? App.fail(m) : App.say(m); dl.refresh(); }));
+            () => App.send("/api/downloads/" + s.id + "/cancel", {}, () => dl.refresh(), (m) => { App.fail(m); dl.refresh(); }));
     }
     function openFolder() {
-        if (canOpen && !Backend.openFolder(folder)) { const m = "Could not open " + folder; if (App.fail) App.fail(m); else App.say(m); }
+        if (canOpen && !Backend.openFolder(folder)) App.fail("Could not open " + folder);
     }
     function clearFinished() {
-        App.send("/api/downloads/clear", {}, () => dl.refresh(), (m) => App.fail ? App.fail(m) : App.say(m));
+        App.send("/api/downloads/clear", {}, () => dl.refresh(), (m) => App.fail(m));
     }
     function openRelease(r) {
         if (r && r.release) Nav.open("release", r.release);

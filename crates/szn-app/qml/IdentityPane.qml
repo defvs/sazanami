@@ -50,7 +50,7 @@ ColumnLayout {
         const k = uid;
         if (!k) return;
         App.fetch(App.url("/api/link", { as: k }), (v) => { if (k === ip.uid) ip.link = v.link || ""; }, () => {});
-        App.fetch(App.url("/api/profile", { as: k }), (v) => { if (k === ip.uid) { ip.profile = v; ip.revert(); } }, (m) => App.fail ? App.fail(m) : App.say(m));
+        App.fetch(App.url("/api/profile", { as: k }), (v) => { if (k === ip.uid) { ip.profile = v; ip.revert(); } }, (m) => App.fail(m));
         loadDevices();
     }
     function loadDevices() {
@@ -60,7 +60,7 @@ ColumnLayout {
             ip.devices = v.devices || [];
             devRows.setJson(JSON.stringify(ip.devices));
             devs.sync();
-        }, (m) => App.fail ? App.fail(m) : App.say(m));
+        }, (m) => App.fail(m));
     }
     function revert() {
         name.text = profile ? profile.name || "" : "";
@@ -74,7 +74,7 @@ ColumnLayout {
             ip.picture = undefined;
             App.reloadIdentities(() => ip.load());
             Nav.changed();
-        }, (m) => App.fail ? App.fail(m) : App.say(m));
+        }, (m) => App.fail(m));
     }
     function deviceName(d) {
         if (!d) return "";

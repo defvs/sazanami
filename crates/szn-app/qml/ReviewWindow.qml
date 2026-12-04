@@ -460,7 +460,7 @@ Win {
                         const m = (editing ? "Signed a replacement record for " : "Signed ") + title() + "."
                             + (kept.length === 1 ? " " + w.baseName(kept[0]) + " keeps its old tags."
                             : kept.length ? " " + kept.length + " files keep their old tags." : "");
-                        if (kept.length && App.fail) App.fail(m);
+                        if (kept.length) App.fail(m);
                         else App.say(m);
                         Nav.changed();
                         w.close();

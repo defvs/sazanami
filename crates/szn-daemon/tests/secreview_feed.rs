@@ -433,13 +433,16 @@ fn h4_pending_entries_are_bounded_and_expire() {
 /// Security review H4 (FEED-3): a `Get` answer may carry the entries asked for, their authors' key entries and the
 /// small blobs those reference, nothing else. Before the fix it stored any blobs it carried before looking at them,
 /// and any key entries whatever their author (2,500 fake IDs: 3 `Get` answers, 27 blobs / 27 MiB stored, a stranger's
-/// entry held). Now only the asked record's log is stored.
+/// entry held). Now only the asked record's log is stored. The IDs to fetch come in no set order and a session stops
+/// at a `Get` answer that holds none of the asked entries (H5), so the record may come in a later round; the author's
+/// device entry is held from the start, so the record is valid (and its log kept) whichever round it comes in.
 #[test]
 fn h4_answers_store_only_what_was_asked() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime();
     let a = TestIdentity::new(51);
     let (mine, quota) = follower(dir.path(), "victim.sqlite", 50, &a);
+    mine.insert(&a.device_entry(T0)).unwrap();
 
     let z = TestIdentity::new(52); // an author the victim neither follows nor trusts
     let z_profile = z.sign(T0 + 1, profile("nobody the victim knows"));
@@ -462,12 +465,16 @@ fn h4_answers_store_only_what_was_asked() {
     *h.blobs.lock().unwrap() = vec![log.clone()];
     h.blobs_per_get.store(9, Ordering::SeqCst);
 
-    let reports = hostile_round(&rt, &quota, &mine, &h);
-    let stored: usize = reports.iter().filter_map(|r| r.as_ref().ok()).map(|r| r.stored).sum();
+    let (mut rounds, mut stored) = (0, 0);
+    while mine.state(&id_of(&record)).unwrap() != EntryState::Held && rounds < 50 {
+        let reports = hostile_round(&rt, &quota, &mine, &h);
+        stored += reports.iter().filter_map(|r| r.as_ref().ok()).map(|r| r.stored).sum::<usize>();
+        rounds += 1;
+    }
     let (count, bytes) = mine.stored_blobs().unwrap();
     println!(
-        "H4: {} Get answers with 9 MiB of blobs and a stranger's entries each: {stored} entries, {count} blobs / {bytes} \
-         bytes stored; the stranger's entry is {:?}",
+        "H4: {} Get answers in {rounds} rounds with 9 MiB of blobs and a stranger's entries each: {stored} entries, \
+         {count} blobs / {bytes} bytes stored; the stranger's entry is {:?}",
         h.gets.load(Ordering::SeqCst),
         mine.state(&id_of(&z_profile)).unwrap()
     );

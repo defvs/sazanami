@@ -253,9 +253,11 @@ Win {
     }
 
     // Fields.
+    // Read from `v` itself: in `onVChanged`, `rel` can still hold the import before.
     function relField(k) {
-        if (k === "store") return w.rel.digital ? w.rel.digital.store || "" : "";
-        const x = w.rel[k];
+        const r = w.v && w.v.release ? w.v.release : {};
+        if (k === "store") return r.digital ? r.digital.store || "" : "";
+        const x = r[k];
         return x === null || x === undefined ? "" : String(x);
     }
     function fieldNow(k) { void w.trev; return w.pendingSet[k] !== undefined ? w.pendingSet[k] : w.relField(k); }
@@ -536,7 +538,8 @@ Win {
             objectName: "review-findings"
             Layout.fillWidth: true
             visible: w.ready && w.findings.length > 0
-            implicitHeight: Math.min(findCol.implicitHeight + 8, 5 * (Theme.rowH + 2) + 8)
+            // Up to five rows (three in a short window), then it scrolls.
+            implicitHeight: Math.min(findCol.implicitHeight + 8, (w.height < 700 ? 3 : 5) * (Theme.rowH + 2) + 8)
             color: Theme.base
             border.color: Theme.frame
             ScrollView {

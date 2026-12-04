@@ -278,9 +278,14 @@ def check_review_tags(t):
     flag = app.js(f"const t = d.shell().review.tagsTable; return t.cell({js_str(first)}, 'flag').icon || '';")
     need(flag == "edit", f"flag {flag!r}")
 
-    # DATE on every file.
+    # DATE on every file (added to the first one when it has none).
     shown = tag_rows(app)
-    i = next(k for k, x in enumerate(shown) if x[0].upper() == "DATE")
+    i = next((k for k, x in enumerate(shown) if x[0].upper() == "DATE"), None)
+    if i is None:
+        i = len(shown)
+        app.click("review-tag-add")
+        app.wait("a new tag row", f"return d.findAll('review-tag').length === {i + 1};", 10)
+        fill(app, "review-tag-name", "DATE", index=i)
     fill(app, "review-tag-value", DATE_ALL, index=i)
     need(app.js("return d.find('review-tag-all').enabled;"), "Set on all tracks enabled")
     app.click("review-tag-all")
@@ -392,8 +397,12 @@ def check_review_zip(t):
     need(len(ids) >= 2, f"identities {ids}")
     other = ids[1]
     app.click("review-sign-as")
-    app.wait("the list", f"return !!d.byText({js_str(other[1])});", 10)
-    app.click(text=other[1])
+    app.wait("the list", "return d.find('review-sign-as').popup.opened;", 10)
+    app.key("Down")
+    app.key("Return")
+    app.wait("the list closed", "return !d.find('review-sign-as').popup.visible;", 10)
+    shown = app.js("return d.find('review-sign-as').displayText;")
+    need(shown == other[1], f"Sign as shows {shown!r}")
     need(review(app, "return r.signAs;") == other[0], "Sign as picked")
     app.click("review-share")
     need(not app.js("return d.find('review-share').checked;"), "share box off")

@@ -88,7 +88,7 @@ Flickable {
     }
     function setShared(on) {
         App.send("/api/library/add", { path: pg.folder.path, shared: on, scan: false }, () => { pg.load(true); Nav.changed(); },
-            (m) => App.say(m));
+            (m) => App.fail(m));
     }
 
     contentWidth: width
@@ -269,7 +269,7 @@ Flickable {
                         visible: !!pg.r && !!pg.r.path
                         text: "Open folder"
                         iconName: "folder"
-                        onClicked: if (!Backend.openFolder(pg.r.path)) App.say("Could not open " + pg.r.path)
+                        onClicked: if (!Backend.openFolder(pg.r.path)) App.fail("Could not open " + pg.r.path)
                     }
                     TButton {
                         id: moreB

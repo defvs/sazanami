@@ -21,7 +21,7 @@ Rectangle {
             objectName: "status-message"
             Layout.fillWidth: true
             text: App.message
-            color: Theme.bad
+            color: App.messageBad ? Theme.bad : Theme.windowText
             MouseArea {
                 anchors.fill: parent
                 enabled: App.message !== ""

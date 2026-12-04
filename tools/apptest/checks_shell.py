@@ -99,7 +99,14 @@ def check_shell(t):
     t.shoot("menu-view", prepare=lambda a: (a.click("menu-view"), a.wait("menu", "return !!d.find('menu-dark');")))
     t.shoot("menu-file", views=[("light", (1440, 900)), ("dark", (800, 600))],
             prepare=lambda a: (a.click("menu-file"), a.wait("menu", "return !!d.find('menu-quit');")))
-    return f"tabs {seen} by click and from View, the player and status line on each ({peers}); View → Filters"
+    # The status line's message: news in the text colour, an error in the error colour; a click clears it.
+    for fn, colour in [("say", "windowText"), ("fail", "bad")]:
+        app.js(f"App.{fn}({js_str('<b>' + fn + '</b> from the app test')}); return true;")
+        app.wait(fn, f"const m = d.find('status-message'); return !!m && Qt.colorEqual(m.color, Theme.{colour});", 5)
+        app.click("status-message")
+        app.wait("cleared", "return App.message === '';", 5)
+    return (f"tabs {seen} by click and from View, the player and status line on each ({peers}); View → Filters; "
+            "the status message for news and errors")
 
 
 def check_theme(t):

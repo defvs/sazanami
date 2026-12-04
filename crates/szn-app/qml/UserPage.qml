@@ -52,7 +52,7 @@ Flickable {
     function act(path, body) {
         busy = true;
         App.send(path, App.withAs(body), () => { pg.busy = false; pg.load(true); Nav.changed(); },
-            (m) => { pg.busy = false; App.say(m); });
+            (m) => { pg.busy = false; App.fail(m); });
     }
 
     // The releases they signed, a page at a time.

@@ -695,11 +695,10 @@ Win {
                         if (key === "size") return f.size === null || f.size === undefined ? "" : Fmt.size(f.size);
                         if (key === "note") {
                             if (f.dropped) return { icon: "trash", color: Theme.muted, text: "Dropped" };
-                            const order = ["blocking", "warning", "info", "highlight"];
-                            const fd = w.findings.filter((x) => x.file === p)
-                                .sort((a, b) => order.indexOf(a.severity) - order.indexOf(b.severity))[0];
+                            // The worst problem found in it (findings are most serious first).
+                            const fd = w.findings.find((x) => x.file === p && (x.severity === "blocking" || x.severity === "warning"));
                             if (fd) return { icon: w.sevIcon[fd.severity], color: w.sevColor[fd.severity],
-                                text: ({ blocking: "Blocking", warning: "Warning", highlight: "OK", info: "Info" })[fd.severity] || "" };
+                                text: fd.severity === "blocking" ? "Blocking" : "Warning" };
                             return "";
                         }
                         return "";
@@ -766,7 +765,7 @@ Win {
                         if (key === "artist") return w.tagValue(p, "ARTIST");
                         if (key === "flag") {
                             if (f.edited || w.tagDirty[p]) return { icon: "edit", color: Theme.link, text: "" };
-                            if ((w.writeFixes && f.writable === false) || w.findings.some((x) => x.file === p && x.severity !== "info"))
+                            if ((w.writeFixes && f.writable === false) || w.findings.some((x) => x.file === p && (x.severity === "blocking" || x.severity === "warning")))
                                 return { icon: "warning", color: Theme.warn, text: "" };
                             return "";
                         }

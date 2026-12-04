@@ -2,7 +2,7 @@
 //! WASAPI on Windows; CoreAudio on macOS), or a null sink that takes them at real time when there is no device, so
 //! the position moves all the same.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,13 +36,27 @@ pub struct NullOpts {
     pub channels: usize,
     /// Where the samples taken go, when kept (tests).
     pub record: Option<Arc<Mutex<Vec<f32>>>>,
+    /// Tests: the sink stands for a device, which goes away when this is set (1: it says it failed and stops; 2: it
+    /// stops calling for samples).
+    #[cfg(test)]
+    pub fake_device: Option<Arc<AtomicU8>>,
 }
 
 impl Default for NullOpts {
     fn default() -> Self {
-        Self { speed: 1.0, rate: None, channels: 2, record: None }
+        Self {
+            speed: 1.0,
+            rate: None,
+            channels: 2,
+            record: None,
+            #[cfg(test)]
+            fake_device: None,
+        }
     }
 }
+
+/// A fake device's switch (see `NullOpts::fake_device`) and its failed flag.
+type Gone = (Arc<AtomicU8>, Arc<AtomicBool>);
 
 /// The output to use: the null sink when `SZN_AUDIO_OUTPUT` is `none` (tests, CI), else the default device.
 pub fn choice() -> Choice {
@@ -63,6 +77,10 @@ pub struct Output {
 
 enum Kind {
     Device(Option<cpal::Stream>),
+    #[cfg(test)]
+    Fake {
+        _sink: NullSink,
+    },
     /// Kept for its thread, which stops when it is dropped.
     Null {
         _sink: NullSink,
@@ -74,7 +92,15 @@ impl Output {
     /// `device` is false, else the null sink.
     pub fn open(choice: &Choice, rate: u32, device: bool) -> Output {
         let null = match choice {
-            Choice::Null(o) => o.clone(),
+            Choice::Null(o) => {
+                #[cfg(test)]
+                {
+                    if device && let Some(gone) = &o.fake_device {
+                        return Self::fake_device(rate, o, gone.clone());
+                    }
+                }
+                o.clone()
+            }
             Choice::Device => {
                 if device && let Ok(o) = open_device(rate) {
                     return o;
@@ -87,13 +113,26 @@ impl Output {
     }
 
     fn null(ring: Arc<Ring>, o: &NullOpts) -> Output {
-        let sink = NullSink::start(ring.clone(), o.speed, o.record.clone());
+        let sink = NullSink::start(ring.clone(), o.speed, o.record.clone(), None);
         Output { ring, name: String::new(), kind: Kind::Null { _sink: sink }, failed: Arc::new(AtomicBool::new(false)) }
+    }
+
+    #[cfg(test)]
+    fn fake_device(rate: u32, o: &NullOpts, gone: Arc<AtomicU8>) -> Output {
+        let ring = Arc::new(Ring::new(o.rate.unwrap_or(rate), o.channels.max(1), RING_SECS));
+        let failed = Arc::new(AtomicBool::new(false));
+        let sink = NullSink::start(ring.clone(), o.speed, o.record.clone(), Some((gone, failed.clone())));
+        Output { ring, name: "Test device".into(), kind: Kind::Fake { _sink: sink }, failed }
     }
 
     /// Whether samples go to a device.
     pub fn is_device(&self) -> bool {
-        matches!(self.kind, Kind::Device(_))
+        match self.kind {
+            Kind::Device(_) => true,
+            #[cfg(test)]
+            Kind::Fake { .. } => true,
+            Kind::Null { .. } => false,
+        }
     }
 
     /// Whether the device failed: it said so, or it stopped calling for samples while it should.
@@ -257,7 +296,7 @@ struct NullSink {
 }
 
 impl NullSink {
-    fn start(ring: Arc<Ring>, speed: f64, record: Option<Arc<Mutex<Vec<f32>>>>) -> Self {
+    fn start(ring: Arc<Ring>, speed: f64, record: Option<Arc<Mutex<Vec<f32>>>>, gone: Option<Gone>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let mut c = ring.consumer();
         let stop2 = stop.clone();
@@ -270,6 +309,16 @@ impl NullSink {
                 let mut buf: Vec<f32> = Vec::new();
                 while !stop2.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(10));
+                    if let Some((gone, failed)) = &gone {
+                        match gone.load(Ordering::Relaxed) {
+                            0 => {}
+                            1 => {
+                                failed.store(true, Ordering::Relaxed);
+                                continue;
+                            }
+                            _ => continue,
+                        }
+                    }
                     let due = (t0.elapsed().as_secs_f64() * rate) as u64;
                     // After the machine slept, go on from now rather than taking it all at once.
                     let n = (due - done).min(ring.rate as u64 / 2) as usize;

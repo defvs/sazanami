@@ -32,4 +32,4 @@ The app plays through the system's default output: on Linux through ALSA, which 
 (`alsa-lib` is all it needs, no Qt Multimedia); on Windows through WASAPI; on macOS through CoreAudio. A track plays
 at its own sample rate when the output takes it, else resampled to the output's. When there is no output device, or
 the device goes away while playing, it plays on silently at real time (the player shows no output), and the next
-track tries the device again. `SZN_AUDIO_OUTPUT=none` plays silently even with a device (tests, CI).
+track started tries the device again. `SZN_AUDIO_OUTPUT=none` plays silently even with a device (tests, CI).

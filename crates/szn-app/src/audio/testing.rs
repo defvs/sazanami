@@ -166,10 +166,16 @@ pub struct Harness {
 }
 
 impl Harness {
-    pub fn start(source: Arc<dyn crate::audio::net::Source>, speed: f64, rate: Option<u32>) -> Self {
+    pub fn start(source: Arc<dyn Source>, speed: f64, rate: Option<u32>) -> Self {
+        Self::start_with(source, NullOpts { speed, rate, ..Default::default() })
+    }
+
+    /// Plays into a null sink set up as `opts` says (what it takes kept).
+    pub fn start_with(source: Arc<dyn Source>, mut opts: NullOpts) -> Self {
         let record = Arc::new(Mutex::new(Vec::new()));
+        opts.record = Some(record.clone());
         let (tx, rx) = channel();
-        let choice = Choice::Null(NullOpts { speed, rate, channels: 2, record: Some(record.clone()) });
+        let choice = Choice::Null(opts);
         let engine = Engine::start(
             source,
             choice,
@@ -239,8 +245,8 @@ impl Harness {
         let p = self.played();
         let mut out = Vec::with_capacity(p.len());
         let mut zeros = 0;
-        for f in p.chunks_exact(2) {
-            if f == [0.0, 0.0] {
+        for f in p.as_chunks::<2>().0 {
+            if *f == [0.0, 0.0] {
                 zeros += 1;
                 continue;
             }

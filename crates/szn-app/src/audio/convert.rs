@@ -186,7 +186,7 @@ impl Resampler {
                 1 => out.push(window.iter().zip(coef).map(|(s, c)| s * c).sum()),
                 2 => {
                     let (mut l, mut r) = (0f32, 0f32);
-                    for (f, c) in window.chunks_exact(2).zip(coef) {
+                    for (f, c) in window.as_chunks::<2>().0.iter().zip(coef) {
                         l += f[0] * c;
                         r += f[1] * c;
                     }

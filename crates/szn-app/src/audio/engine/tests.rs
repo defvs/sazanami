@@ -1,5 +1,9 @@
 //! The engine against tracks in memory, played into the null sink (faster than real time where the test allows).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::audio::output::NullOpts;
 use crate::audio::testing::{Harness, MemSource, decoded, ended, id, noise_wav, same_samples, tone_wav};
 use crate::audio::{Event, PlayState};
 
@@ -98,7 +102,7 @@ fn a_next_track_at_another_rate_follows_resampled() {
     assert!((44_090..=44_102).contains(&frames), "{frames} frames");
     // No silence where one meets the other: the tone never stays near zero for long.
     let mut quiet = 0;
-    for f in got[600..got.len() - 600].chunks_exact(2) {
+    for f in got[600..got.len() - 600].as_chunks::<2>().0 {
         quiet = if f[0].abs() < 0.01 { quiet + 1 } else { 0 };
         assert!(quiet < 4, "a gap of silence");
     }
@@ -215,6 +219,37 @@ fn stop_forgets_the_track_and_volume_scales() {
     }
 }
 
+#[test]
+fn a_device_that_goes_away_gives_way_to_the_null_sink() {
+    // 1: the device says it failed; 2: it stops asking for samples, without a word.
+    for how in [1u8, 2] {
+        let src = MemSource::new();
+        src.add_held(&id('a'), noise_wav(44_100, 4.0, 10 + i32::from(how)));
+        let gone = Arc::new(AtomicU8::new(0));
+        let opts = NullOpts { speed: 2.0, fake_device: Some(gone.clone()), ..Default::default() };
+        let mut h = Harness::start_with(src, opts);
+        h.engine.open(&id('a'));
+        h.until(5.0, |s, _| s.state == PlayState::Playing && s.position > 0.5 && s.has_output);
+        assert_eq!(h.last.output_name, "Test device");
+        gone.store(how, Ordering::Relaxed);
+        h.until(5.0, |s, _| !s.has_output && s.output_name.is_empty());
+        h.until(5.0, ended(1));
+        assert!(h.events.iter().all(|e| !matches!(e, Event::Failed(_))));
+        // It played on from where the device stopped: every frame once, the position never going back.
+        let frames = h.played_without_gaps().len() / 2;
+        assert!((176_390..=176_400).contains(&frames), "{how}: {frames} frames");
+        let seen: Vec<f64> = h
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Changed(s) if s.state != PlayState::Stopped => Some(s.position),
+                _ => None,
+            })
+            .collect();
+        assert!(seen.windows(2).all(|w| w[1] >= w[0]), "{how}: {seen:?}");
+    }
+}
+
 /// The CPU time a minute of playback takes, into the null sink at real time (decoding, resampling, the engine's
 /// thread, the sink's): `cargo test --release -p szn-app cpu_per_minute -- --ignored --nocapture`.
 #[cfg(target_os = "linux")]
@@ -239,7 +274,7 @@ fn cpu_per_minute() {
         let src = MemSource::new();
         src.add_held(&id('a'), file);
         let (tx, rx) = std::sync::mpsc::channel();
-        let choice = Choice::Null(NullOpts { speed: 1.0, rate, channels: 2, record: None });
+        let choice = Choice::Null(NullOpts { rate, ..Default::default() });
         let engine = Engine::start(
             src,
             choice,

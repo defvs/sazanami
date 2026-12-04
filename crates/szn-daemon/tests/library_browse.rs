@@ -17,8 +17,8 @@ use szn_daemon::config::Config;
 use szn_daemon::state::{self, Node, Paths, RootSource};
 use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
 use szn_model::{
-    EntryBody, KeyRole, Note, NoteKind, NoteTarget, PcmFormat, PcmId, Profile, PublicKey, Release, Trust, key_to_text,
-    version_id,
+    EntryBody, KeyRole, Note, NoteKind, NoteTarget, PcmFormat, PcmId, Profile, PublicKey, Release, Retract, Trust,
+    key_to_text, version_id,
 };
 use szn_store::{LibraryFile, TrackLocation};
 
@@ -439,6 +439,34 @@ fn browse_classes_filters_sorts_and_pages() {
     assert!(browse_err(&node, "kind=releases&from=last").contains("from"));
     assert!(browse_err(&node, "kind=releases&by=nobody").contains("nobody"));
     assert!(browse_err(&node, "desc=maybe").contains("desc"));
+}
+
+#[test]
+fn retracted_and_superseded_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = node_in(tmp.path());
+    let a = TestIdentity::new(21);
+    submit(&node, &a.device_entry(T0));
+    node.store.follow(&a.key()).unwrap();
+    let sign = |ts: u64, body: EntryBody| {
+        let e = a.sign(T0 + ts, body);
+        submit(&node, &e);
+        id_of(&e)
+    };
+    let rel = |title: &str, n: u16, supersedes| {
+        let mut r = release(title, "A", &pcms(n, 2), false, None, (44100, 16));
+        r.supersedes = supersedes;
+        EntryBody::Release(Box::new(r))
+    };
+    // Retracted; superseded; superseded by a record taken back since (the older one shows again).
+    let draft = sign(10, rel("Old Draft", 10, None));
+    sign(11, EntryBody::Retract(Retract { entry: draft }));
+    let first = sign(12, rel("First Take", 11, None));
+    sign(13, rel("Second Take", 12, Some(first)));
+    let kept = sign(14, rel("Kept Title", 13, None));
+    let withdrawn = sign(15, rel("Withdrawn", 14, Some(kept)));
+    sign(16, EntryBody::Retract(Retract { entry: withdrawn }));
+    assert_eq!(titles(&browse(&node, "kind=releases")["items"]), ["Kept Title", "Second Take"]);
 }
 
 #[test]

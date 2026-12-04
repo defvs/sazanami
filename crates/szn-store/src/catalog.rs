@@ -76,11 +76,22 @@ impl Store {
         type Row = (Vec<u8>, Vec<u8>, Vec<u8>);
         let rows: Vec<Row> = {
             let g = self.fresh()?;
+            // The `visible_records` view, written out: the `+` keeps SQLite from walking each author's entries for
+            // every record (seconds on thousands of records) instead of looking retracts and supersedes up by target.
             let mut st = g
                 .conn
                 .prepare(
-                    "SELECT v.id, v.version, e.bytes FROM visible_records v JOIN entries e ON e.rowid = v.entry
-                     WHERE e.status = 0 AND e.bytes IS NOT NULL",
+                    "SELECT e.id, r.version, e.bytes FROM records r JOIN entries e ON e.rowid = r.entry
+                     WHERE e.status = 0 AND e.bytes IS NOT NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM retracts x JOIN entries xe ON xe.rowid = x.entry
+                           WHERE x.target = e.id AND +xe.author = e.author)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM records s JOIN entries se ON se.rowid = s.entry
+                           WHERE s.supersedes = e.id AND +se.author = e.author
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM retracts y JOIN entries ye ON ye.rowid = y.entry
+                                 WHERE y.target = se.id AND +ye.author = se.author))",
                 )
                 .db()?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).db()?.collect::<rusqlite::Result<_>>().db()?

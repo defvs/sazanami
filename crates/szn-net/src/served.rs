@@ -2,8 +2,9 @@
 //! bytes of a download served to others.
 //!
 //! A peer's `Have` names the version and the tracks and blobs it fetches; the pieces it then fetches count towards
-//! that version (towards none when no `Have` named them). Peers idle for [`FORGET`] are forgotten; the bytes sent of
-//! each track and blob are kept while the node runs.
+//! that version (towards none when no `Have` named them). A peer's counts of a version start again from zero when it
+//! fetched nothing of it for [`UPLOAD_GAP`]; peers idle for [`FORGET`] are forgotten; the bytes sent of each track and
+//! blob are kept while the node runs.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -16,6 +17,9 @@ use crate::meter::Meter;
 
 /// How long a peer that neither asks nor fetches is remembered.
 pub const FORGET: Duration = Duration::from_secs(600);
+
+/// A peer that fetched nothing of a version for this long starts a new upload of it (counts from zero).
+pub const UPLOAD_GAP: Duration = Duration::from_secs(30);
 
 /// `Have` requests remembered per peer.
 const ASKS_PER_PEER: usize = 8;
@@ -107,18 +111,20 @@ impl ServeLog {
 
     /// A piece of track or blob `id`, `bytes` long, was sent to `peer`.
     pub fn sent(&self, peer: PeerId, id: [u8; 32], bytes: u64) {
-        let now = Instant::now();
+        self.sent_at(peer, id, bytes, Instant::now());
+    }
+
+    fn sent_at(&self, peer: PeerId, id: [u8; 32], bytes: u64, now: Instant) {
         let mut i = self.inner.lock().unwrap();
         *i.totals.entry(id).or_default() += bytes;
         i.all.add(now, bytes);
         let log = i.peers.entry(peer).or_default();
         let version = log.asks.iter().find(|a| a.names(&id)).and_then(|a| a.version);
-        let s = log.sent.entry(version).or_insert_with(|| Sent {
-            pieces: 0,
-            meter: Meter::default(),
-            first: now,
-            fetched: HashSet::new(),
-        });
+        let new = || Sent { pieces: 0, meter: Meter::default(), first: now, fetched: HashSet::new() };
+        let s = log.sent.entry(version).or_insert_with(new);
+        if s.meter.last().is_some_and(|t| now.saturating_duration_since(t) >= UPLOAD_GAP) {
+            *s = new();
+        }
         s.pieces += 1;
         s.meter.add(now, bytes);
         s.fetched.insert(id);
@@ -200,5 +206,23 @@ mod tests {
         assert_eq!((ups[2].peer, ups[2].bytes), (b, 5));
         assert_eq!(log.sent_of(&[[1; 32]]), 105);
         assert!(log.rate() > 0);
+    }
+
+    #[test]
+    fn an_upload_starts_again_after_a_gap() {
+        let log = ServeLog::default();
+        let a = PeerId::random();
+        let v = VersionId([7; 32]);
+        log.asked(a, Some(v), vec![[1; 32]], Vec::new());
+        let t = Instant::now();
+        log.sent_at(a, [1; 32], 100, t);
+        log.sent_at(a, [1; 32], 100, t + UPLOAD_GAP / 2);
+        let ups = log.uploads(Duration::from_secs(3600));
+        assert_eq!((ups[0].pieces, ups[0].bytes, ups[0].first), (2, 200, t));
+        let later = t + UPLOAD_GAP / 2 + UPLOAD_GAP;
+        log.sent_at(a, [1; 32], 7, later);
+        let ups = log.uploads(Duration::from_secs(3600));
+        assert_eq!((ups[0].pieces, ups[0].bytes, ups[0].first), (1, 7, later));
+        assert_eq!(log.sent_of(&[[1; 32]]), 207, "the node's totals stay");
     }
 }

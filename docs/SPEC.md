@@ -969,7 +969,8 @@ For the desktop app:
   they fetched pieces of); `what` is `release` when that is every track of the release; `size` is their size as
   `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload bytes sent;
   `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after its last
-  piece; the node forgets a peer's counts 10 minutes after its last piece or request.
+  piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets a
+  peer's counts 10 minutes after its last piece or request.
 - `GET /api/status` adds `down_rate` (all downloads and previews), `up_rate` (all uploads) and `jobs: {running,
   paused, done, failed, cancelled, uploading}` (`running` counts `rebuilding` jobs; `uploading` the rows of `GET
   /api/uploads` that are `uploading`); without a network the rates and `uploading` are 0. `download_name`,

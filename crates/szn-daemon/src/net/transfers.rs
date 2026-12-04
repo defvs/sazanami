@@ -17,8 +17,8 @@ use crate::api::transfers::{Arriving, NetTransfers, PreviewRequest};
 use crate::config::Config;
 use crate::state::now_ms;
 
-/// An upload stays listed this long after its last piece.
-pub const UPLOAD_KEPT: Duration = Duration::from_secs(30);
+/// An upload stays listed this long after its last piece (a peer fetching again later starts a new one).
+pub const UPLOAD_KEPT: Duration = szn_net::UPLOAD_GAP;
 
 /// An upload whose last piece is more recent than this is `uploading` (else `idle`).
 const UPLOADING: Duration = Duration::from_secs(5);

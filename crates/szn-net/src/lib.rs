@@ -32,4 +32,4 @@ pub use node::{
 };
 pub use reach::{PathKind, Reachability};
 pub use serve::{Request, Response, Stores};
-pub use served::Upload;
+pub use served::{UPLOAD_GAP, Upload};

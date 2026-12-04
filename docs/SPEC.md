@@ -1156,7 +1156,11 @@ import's `sharing` is not `null`, signing first shares `folder` with `--share` (
 adds and scans a folder that is not a library folder), signs without it with `--no-share`, asks `[y/N]` naming
 `folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
 default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
-takes `--json` to print the daemon's answers as they are.
+takes `--json` to print the daemon's answers as they are. Without it, text printed to a terminal (standard output or
+standard error, each on its own) has its control characters (C0, DEL, C1) and Unicode direction marks, embeddings,
+overrides and isolates (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) removed, since peers write most of
+it; tabs and line breaks become spaces, except in text shown on several lines on purpose (a log, a note's text, a
+profile's about), where they stay. Output to a pipe or a file is left as the daemon answered.
 
 ### Library browsing
 

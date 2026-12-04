@@ -395,6 +395,9 @@ Default order, with the reasons shown to the user:
   environment.
 - Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
   that lets nothing load or run, and `nosniff`.
+- The `szn` command removes control and direction characters from what it prints to a terminal (peer titles, names,
+  notes, paths and logs), so peer text cannot drive the terminal or disguise a name; `--json` and piped output stay
+  as the daemon answered.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
   never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets

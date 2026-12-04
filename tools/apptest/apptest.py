@@ -214,7 +214,8 @@ def run(a):
     for old in scratch.glob("*.log"):
         old.unlink()
     log("seeding")
-    st = seed.setup(a.bin, data, scratch / "seed", follow=False)
+    # bob follows alice and carol: the Library shows their releases (on the network), notes and people.
+    st = seed.setup(a.bin, data, scratch / "seed", follow=True)
     log(f"seeded in {st['setup_seconds']} s; bob at {st['nodes']['bob']['api']}")
     steps = [(n, fn) for n, fn in all_steps() if not a.only or n in a.only.split(",")]
     results = []

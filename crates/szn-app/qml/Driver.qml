@@ -142,7 +142,7 @@ Item {
         case "hover": {
             const it = item(c);
             reveal(it);
-            ev.mouseMove(it, it.width / 2, it.height / 2, -1);
+            ev.mouseMove(it, it.width / 2, it.height / 2, -1, Qt.NoButton, Qt.NoModifier);
             return true;
         }
         case "focus": {

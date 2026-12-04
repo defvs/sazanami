@@ -147,6 +147,31 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
     Ok(Made { key, root_key_file, words })
 }
 
+/// Revokes a device of an identity (`szn device revoke <device> --root-key <file> --keep-all`): the root key file is
+/// the identity's, its passphrase goes in `SZN_PASSPHRASE`. Every entry the device signed so far stays valid; what it
+/// signs afterwards is refused everywhere. Answers the revoke entry's ID.
+pub fn revoke(local: &Local, device: &str, file: &Path, passphrase: Secret) -> Result<String> {
+    let file = absolute(file)?;
+    if !file.is_file() {
+        bail!("{}: no such file", file.display());
+    }
+    if device.trim().is_empty() {
+        bail!("no device");
+    }
+    let args: Vec<OsString> = vec![
+        "device".into(),
+        "revoke".into(),
+        device.trim().into(),
+        "--root-key".into(),
+        file.into_os_string(),
+        "--keep-all".into(),
+    ];
+    let v = run_szn(local, &args, &passphrase, None)?;
+    let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    forget(v);
+    Ok(id)
+}
+
 fn absolute(p: &Path) -> Result<PathBuf> {
     if p.as_os_str().is_empty() {
         bail!("no root key file");

@@ -950,7 +950,9 @@ For the web page:
 - `POST /api/lookup` runs an orphan lookup (§8) of the tracks given by `pcm_id` and answers `{lookup, records}`:
   `lookup` as `whois` gives it, `records` the visible records holding any of the tracks, blocked authors left out,
   as `{entry, version, title, artist, author, thumb}`.
-- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`. `GET
+- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`; each
+  followed, trusted and blocked author also has `avatar` (its profile picture's blob, or `null`) and `records` (its
+  visible records), which the app's tables show. `GET
   /api/status` adds `download_name`, `download_extras` and `download_embed_cover` from the config. Search hits add
   `kind`, `date` and `thumb`; `show` adds `held` to each file (the node holds the blob) and `thumb` to each record.
 

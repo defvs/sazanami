@@ -15,6 +15,10 @@ mod pool;
 #[cfg(test)]
 mod qml_check;
 mod setup;
+#[allow(unsafe_code)]
+mod rows;
+#[allow(unsafe_code)]
+mod transfers;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

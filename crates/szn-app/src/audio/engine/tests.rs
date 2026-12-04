@@ -128,8 +128,8 @@ fn buffers_while_a_track_arrives_slowly() {
     let src = MemSource::new();
     let file = noise_wav(44_100, 3.0, 5);
     let speed = 4.0;
-    // Slower than it plays, after half a second of nothing at all.
-    src.add_arriving(&id('a'), file.clone(), 176_400.0 * speed * 0.6, 500);
+    // Far slower than it plays (so that it runs dry even on a slow machine), after half a second of nothing at all.
+    src.add_arriving(&id('a'), file.clone(), 176_400.0 * speed * 0.3, 500);
     let mut h = Harness::start(src.clone(), speed, None);
     h.engine.open(&id('a'));
     h.until(10.0, ended(1));

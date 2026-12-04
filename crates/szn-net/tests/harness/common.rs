@@ -421,6 +421,8 @@ pub struct FakeLibrary {
     pub stall_once: Mutex<HashSet<(PcmId, u32)>>,
     /// Pieces served, in order.
     pub served: Mutex<Vec<(PcmId, u32)>>,
+    /// Pieces asked for, in the order the requests arrived (before any delay).
+    pub asked: Mutex<Vec<(PcmId, u32)>>,
 }
 
 impl FakeLibrary {
@@ -454,6 +456,7 @@ impl PieceSource for FakeLibrary {
             return Ok(None);
         }
         let Some(p) = pieces::TrackPiece::new(&track.shape, k) else { return Ok(None) };
+        self.asked.lock().unwrap().push((*pcm_id, k));
         if self.stall_once.lock().unwrap().remove(&(*pcm_id, k)) {
             std::thread::sleep(Duration::from_secs(125));
         }

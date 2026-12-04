@@ -123,19 +123,6 @@ def reopen(app, iid, tab=0):
     app.idle()
 
 
-def fill(app, name, text, index=0):
-    """Focuses a field of the review window, clears it and types into it. (`app.fill` waits for the field's window to be
-    the one `d.focusWin()` names, which reads `active`: a window with a transient parent is active whenever that parent
-    is, so the main window is named.)"""
-    at = f"d.find({js_str(name)}, {index})"
-    app.cmd({"cmd": "focus", "name": name, "index": index})
-    app.wait(f"{name} focused", f"const f = {at}; return !!f && d.windowOf(f).activeFocusItem === f;", 10)
-    app.js(f"const f = {at}; f.selectAll(); f.remove(0, f.length); return true;")
-    app.type(text)
-    got = app.js(f"return {at}.text;")
-    need(got == text, f"{name}: typed {text!r}, shows {got!r}")
-
-
 def select_file(app, table, path):
     i = review(app, f"const t = r.{table}; const i = t.rows.indexOf({js_str(path)}); if (i >= 0) t.select(i); return i;")
     need(i >= 0, f"{path} not in the {table}")
@@ -211,7 +198,7 @@ def check_review_rip(t):
     # Release: a field.
     fields = app.js("return d.all().filter((x) => x.objectName.startsWith('review-field-') && d.shown(x)).map((x) => x.objectName.slice(13));")
     need(fields == ["title", "artist", "date", "label", "catalog", "event", "folder", "comment"], f"fields {fields}")
-    fill(app, "review-field-label", LABEL)
+    app.fill("review-field-label", LABEL)
     app.key("Return")
     settle(app)
     got = t.api(f"/api/import/{iid}")["release"].get("label")
@@ -276,7 +263,7 @@ def check_review_tags(t):
     want = [[x["name"], x["value"]] for x in node_tags(t, iid, first)["tags"]]
     need(shown == want, f"tags shown {shown}, node {want}")
     i = next(k for k, x in enumerate(shown) if x[0].upper() == "TITLE")
-    fill(app, "review-tag-value", TITLE_FIX, index=i)
+    app.fill("review-tag-value", TITLE_FIX, index=i)
     settle(app)
     got = value_of(node_tags(t, iid, first), "TITLE")
     need(got == [TITLE_FIX], f"TITLE on the node: {got}")
@@ -293,8 +280,8 @@ def check_review_tags(t):
         i = len(shown)
         app.click("review-tag-add")
         app.wait("a new tag row", f"return d.findAll('review-tag').length === {i + 1};", 10)
-        fill(app, "review-tag-name", "DATE", index=i)
-    fill(app, "review-tag-value", DATE_ALL, index=i)
+        app.fill("review-tag-name", "DATE", index=i)
+    app.fill("review-tag-value", DATE_ALL, index=i)
     need(app.js("return d.find('review-tag-all').enabled;"), "Set on all tracks enabled")
     app.click("review-tag-all")
     settle(app)
@@ -310,8 +297,8 @@ def check_review_tags(t):
     n = len(tag_rows(app))
     app.click("review-tag-add")
     app.wait("a new tag row", f"return d.findAll('review-tag').length === {n + 1};", 10)
-    fill(app, "review-tag-name", "mood", index=n)
-    fill(app, "review-tag-value", "Calm", index=n)
+    app.fill("review-tag-name", "mood", index=n)
+    app.fill("review-tag-value", "Calm", index=n)
     settle(app)
     need(value_of(node_tags(t, iid, first), "MOOD") == ["Calm"], "MOOD added on the node")
     app.js(f"d.click(d.findAll('review-tag-remove')[{n}]); return true;")
@@ -390,7 +377,7 @@ def check_review_zip(t):
     need(store == v["release"]["digital"]["store"], f"Store field {store!r}, node {v['release']['digital']}")
     share = app.js("const c = d.find('review-share'); return c ? [c.text, c.checked] : null;")
     need(share == [f"Add {z.parent} to the library and share it", True], f"share box {share}")
-    fill(app, "review-field-store", "Example Store")
+    app.fill("review-field-store", "Example Store")
     app.key("Return")
     settle(app)
     need((t.api(f"/api/import/{iid}")["release"].get("digital") or {}).get("store") == "Example Store", "store on the node")
@@ -400,7 +387,7 @@ def check_review_zip(t):
     second = sorted(review(app, "return r.tagsTable.rows;"))[1]
     select_file(app, "tagsTable", second)
     i = next(k for k, x in enumerate(tag_rows(app)) if x[0].upper() == "TITLE")
-    fill(app, "review-tag-value", "Glass Season (Edit)", index=i)
+    app.fill("review-tag-value", "Glass Season (Edit)", index=i)
     settle(app)
     # Sign as the second identity, not sharing.
     ids = app.js("return App.identities.map((i) => [i.key, i.name || '']);")
@@ -514,7 +501,7 @@ def check_review_edit(t):
     need(value_of(f, "DATE") == [DATE_ALL] and f["edited"], f"{rip['bad']}: DATE {value_of(f, 'DATE')}, edited {f['edited']}")
     shoot(t, "review-edit", iid, 2, then=lambda a: select_file(a, "tagsTable", rip["first"]))
     shoot(t, "review-edit-release", iid, 0, views=[("light", (1440, 900)), ("dark", (800, 600))])
-    fill(app, "review-field-event", EVENT)
+    app.fill("review-field-event", EVENT)
     app.key("Return")
     settle(app)
     need(app.js("return d.find('review-sign').enabled;"), "Sign replacement on after a change")

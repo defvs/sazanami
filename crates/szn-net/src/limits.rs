@@ -45,6 +45,9 @@ pub const SESSION_TTL: Duration = Duration::from_secs(60);
 
 /// Entries per `Find` response (§9).
 pub const FIND_PAGE: u32 = 200;
+/// `device` and `revoke` entries of one author a receiver takes from one `Get` or `Find` answer (§9): the cap of §6
+/// on what a node takes from an author with a quota.
+pub const KEY_ENTRIES_PER_ANSWER: usize = 1_000;
 /// Other peers in a `Have` response (§9).
 pub const HAVE_PEERS: usize = 30;
 

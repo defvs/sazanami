@@ -17,11 +17,17 @@ use std::time::Instant;
 
 use libp2p::PeerId;
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
-use szn_model::{BlobStore, EntryId, EntryState, EntryStore, InsertOutcome, PublicKey, SyncItem};
+use szn_model::codec::blob_hash;
+use szn_model::store::PendingReason;
+use szn_model::validity::KEY_TYPES;
+use szn_model::{
+    BlobHash, BlobStore, EntryId, EntryState, EntryStore, FindKeys, InsertOutcome, PublicKey, SignedEntry, SyncItem,
+    decode_entry, decode_envelope, entry_id,
+};
 
 use crate::limits::{
-    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER, SMALL_BLOB_MAX, TYPE_NAME_MAX,
-    TYPES_PER_SESSION,
+    AUTHORS_PER_SESSION, FRAME_SIZE_LIMIT, KEY_ENTRIES_PER_ANSWER, RESPONSE_MAX, SESSION_TTL, SESSIONS_PER_PEER,
+    SMALL_BLOB_MAX, TYPE_NAME_MAX, TYPES_PER_SESSION,
 };
 use crate::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, Refusal, WireEntry, blob_wire_len, entry_wire_len};
 
@@ -406,10 +412,20 @@ where
         }
         let store = entries.clone();
         let blob_store = blobs.clone();
-        let (outcome, received) =
-            blocking(move || insert_bundle(&*store, &*blob_store, &asked, got, key_entries, got_blobs))
-                .await?
-                .map_err(|e| SyncError::Store(e.to_string()))?;
+        let (outcome, received) = blocking(move || {
+            let unwrap = |v: Vec<WireEntry>| v.into_iter().map(|e| e.0).collect();
+            let got_blobs = got_blobs.into_iter().map(|b| b.0).collect();
+            insert_answer(&*store, &*blob_store, &Asked::Ids(&asked), unwrap(got), unwrap(key_entries), got_blobs)
+        })
+        .await?
+        .map_err(|e| SyncError::Store(e.to_string()))?;
+        if outcome.unasked + outcome.unasked_blobs > 0 {
+            tracing::debug!(
+                "feed: {} entries and {} blobs not asked for left out of a Get answer",
+                outcome.unasked,
+                outcome.unasked_blobs
+            );
+        }
         report.blobs += outcome.blobs;
         report.stored += outcome.stored;
         report.invalid += outcome.invalid;
@@ -445,52 +461,139 @@ fn other_type(got: &[WireEntry], asked: &HashSet<EntryId>, types: &[String]) -> 
     })
 }
 
-/// What inserting one response did.
-#[derive(Default)]
-pub(crate) struct Inserted {
+/// What inserting one answer did.
+#[derive(Debug, Default)]
+pub struct Inserted {
+    /// Entries inserted as new (stored or pending).
     pub stored: usize,
+    /// Entries recorded as invalid.
     pub invalid: usize,
+    /// Blobs stored.
     pub blobs: usize,
+    /// Entries and key entries left out: not asked for, or not needed by those asked for.
+    pub unasked: usize,
+    /// Blobs left out: referenced by no entry stored, or over 1 MiB.
+    pub unasked_blobs: usize,
+    /// Why the answer was refused: an entry failed the signature or encoding checks (the peer is dropped).
     pub rejected: Option<String>,
 }
 
-/// Inserts the blobs, then the key entries, then the asked-for entries of one response; returns the IDs of the
-/// asked-for entries received. Stops at the first entry that fails the signature or encoding checks.
-pub(crate) fn insert_bundle(
+/// Which entries of an answer were asked for.
+pub enum Asked<'a> {
+    /// A `Get`: these IDs.
+    Ids(&'a HashSet<EntryId>),
+    /// A `Find`: entries that mention one of these `pcm_id`s or `toc_id`s.
+    Mentions(HashSet<[u8; 32]>),
+}
+
+impl Asked<'_> {
+    /// The entries a `Find` for `keys` may return.
+    pub fn find(keys: &FindKeys) -> Asked<'static> {
+        Asked::Mentions(match keys {
+            FindKeys::Tracks(p) => p.iter().map(|x| x.0).collect(),
+            FindKeys::Tocs(t) => t.iter().map(|x| x.0).collect(),
+        })
+    }
+
+    fn wants(&self, id: &EntryId, e: &SignedEntry) -> bool {
+        match self {
+            Asked::Ids(ids) => ids.contains(id),
+            Asked::Mentions(keys) => decode_entry(&e.entry_bytes)
+                .is_ok_and(|entry| szn_model::refs::mentions(&entry).iter().any(|m| keys.contains(m))),
+        }
+    }
+}
+
+/// Inserts what one answer (`Get` or `Find`) may carry, and nothing else (SPEC §9): the entries asked for; the
+/// `device` and `revoke` entries of their authors, at most [`KEY_ENTRIES_PER_ANSWER`] per author, inserted first; and
+/// the small blobs those reference, each stored once the entry that references it is (a keep list once its `revoke`
+/// is held), never for an entry whose signer is unknown. Returns the IDs of the asked-for entries received. Stops at
+/// the first entry that fails the signature or encoding checks.
+pub fn insert_answer(
     store: &dyn EntryStore,
     blobs: &dyn BlobStore,
-    asked: &HashSet<EntryId>,
-    got: Vec<WireEntry>,
-    key_entries: Vec<WireEntry>,
-    got_blobs: Vec<Bytes>,
+    asked: &Asked<'_>,
+    got: Vec<SignedEntry>,
+    key_entries: Vec<SignedEntry>,
+    got_blobs: Vec<Vec<u8>>,
 ) -> szn_model::Result<(Inserted, HashSet<EntryId>)> {
     let mut out = Inserted::default();
-    for b in got_blobs {
-        if b.0.len() as u64 <= SMALL_BLOB_MAX {
-            blobs.put(&b.0)?;
-            out.blobs += 1;
-        }
-    }
     let mut received = HashSet::new();
-    let key_ids: Vec<WireEntry> = key_entries;
-    for (e, is_key) in key_ids.into_iter().map(|e| (e, true)).chain(got.into_iter().map(|e| (e, false))) {
-        let id = EntryId(*blake3::hash(&e.0.entry_bytes).as_bytes());
-        if !is_key {
-            if !asked.contains(&id) {
-                continue;
-            }
-            received.insert(id);
+    // The asked `device` and `revoke` entries go in before the rest, so that the entries they authorise are valid
+    // when they arrive (and their blobs are stored), in whatever order the answer has them.
+    let (mut asked_keys, mut entries) = (Vec::new(), Vec::new());
+    let mut authors = HashSet::new();
+    for e in got {
+        let id = entry_id(&e.entry_bytes);
+        if !asked.wants(&id, &e) {
+            out.unasked += 1;
+            continue;
         }
-        match store.insert(&e.0)? {
-            InsertOutcome::Stored | InsertOutcome::Pending(_) => out.stored += 1,
-            InsertOutcome::Invalid(_) => out.invalid += 1,
-            InsertOutcome::Rejected(r) => {
-                out.rejected = Some(format!("entry {} rejected: {r:?}", hex(&id.0[..8])));
-                return Ok((out, received));
+        if !received.insert(id) {
+            continue;
+        }
+        let key = decode_envelope(&e.entry_bytes).is_ok_and(|env| {
+            authors.insert(env.author);
+            KEY_TYPES.contains(&env.type_name.as_str())
+        });
+        if key { asked_keys.push((id, e)) } else { entries.push((id, e)) }
+    }
+    let mut per_author: HashMap<PublicKey, usize> = HashMap::new();
+    let mut keys = Vec::new();
+    for e in key_entries {
+        let needed = decode_envelope(&e.entry_bytes).ok().filter(|env| {
+            KEY_TYPES.contains(&env.type_name.as_str())
+                && authors.contains(&env.author)
+                && *per_author.entry(env.author).or_default() < KEY_ENTRIES_PER_ANSWER
+        });
+        match needed {
+            Some(env) => {
+                *per_author.entry(env.author).or_default() += 1;
+                keys.push((entry_id(&e.entry_bytes), e));
             }
-            _ => {}
+            None => out.unasked += 1,
         }
     }
+    let mut bytes: HashMap<BlobHash, Vec<u8>> = HashMap::new();
+    for b in got_blobs {
+        if b.len() as u64 <= SMALL_BLOB_MAX {
+            bytes.insert(blob_hash(&b), b);
+        } else {
+            out.unasked_blobs += 1;
+        }
+    }
+    keys.extend(asked_keys);
+    for (list, key) in [(keys, true), (entries, false)] {
+        for (id, e) in list {
+            let outcome = store.insert(&e)?;
+            let with_blobs = match &outcome {
+                InsertOutcome::Stored => true,
+                InsertOutcome::Pending(r) => *r != PendingReason::UnknownDevice,
+                // A keep list the node lacks may come with a `revoke` it holds.
+                InsertOutcome::Known => key && store.state(&id)? == EntryState::Held,
+                _ => false,
+            };
+            match outcome {
+                InsertOutcome::Stored | InsertOutcome::Pending(_) => out.stored += 1,
+                InsertOutcome::Invalid(_) => out.invalid += 1,
+                InsertOutcome::Rejected(r) => {
+                    out.rejected = Some(format!("entry {} rejected: {r:?}", hex(&id.0[..8])));
+                    return Ok((out, received));
+                }
+                _ => {}
+            }
+            if with_blobs && !bytes.is_empty() {
+                let Ok(entry) = decode_entry(&e.entry_bytes) else { continue };
+                for h in szn_model::refs::small_blobs(&entry) {
+                    if let Some(b) = bytes.remove(&h) {
+                        blobs.put(&b)?;
+                        out.blobs += 1;
+                    }
+                }
+            }
+        }
+    }
+    out.unasked_blobs += bytes.len();
     Ok((out, received))
 }
 

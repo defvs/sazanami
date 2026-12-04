@@ -340,8 +340,9 @@ releases supersede one record and are themselves not superseded, all of them are
   follows are stored or published for them. Like the main identity, each of them counts as followed: its `trust`
   and `block` entries apply (one level), its notes count, and its records are trusted.
 - Replicated feeds = `followed` ∪ `trusted` (the node's identities included), with per-author quotas. Quotas count the
-  entries in the reconciliation set (§9), the small blobs they reference, and the entries on the busiest UTC day by
-  `ts` among those held. The node's identities are never pruned from the unknown-author cache.
+  entries held (in the reconciliation set (§9), pending, or signed by a revoked device), the small blobs they
+  reference, and the entries on the busiest UTC day by `ts` among those held. The node's identities are never pruned
+  from the unknown-author cache.
 
 | Author | Entries | Small blobs | Entries per UTC day |
 |---|---|---|---|
@@ -370,6 +371,15 @@ releases supersede one record and are themselves not superseded, all of them are
   entries of an author with a quota (held or recorded as invalid; only the author can sign them, §5). A `revoke` of a
   device key the author has authorised and not revoked yet is always taken, whatever the quota and that cap: it is
   what stops a stolen device. Root-signed entries otherwise go in whatever the quota (other entries depend on them).
+- **Pending entries.** Anyone can sign an entry in an author's name with a key the author never authorised, or one
+  the author revoked, or that breaks a validity rule (§5). Of each replicated author, the node's identities included,
+  a node takes at most 1,000 entries whose signer it does not know or that wait for a keep list or are invalid by
+  revocation, and recorded invalid entries, together; and at most 4 MiB of the bytes of those it keeps. Honest peers
+  never send such entries (an answer carries the `device` and `revoke` entries its entries need). Entries whose
+  signer is unknown and recorded invalid IDs are forgotten 7 days after they came, whatever the author, unless the
+  user kept them; a later answer may bring them back. Seven days give a `device` entry that comes late (another peer,
+  a later round) time to come, while bounding how long forged entries hold the budget. The others stay: only the
+  author's own `revoke` makes them.
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
   again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
@@ -518,11 +528,20 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     set, so a typed session with it ends that way.
   - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
     blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
+  - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
+    (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
+    that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
+    does not know. Anything else in an answer is left out.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
   mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
-  `authors_first` come first, then the responder's own trusted authors. Receivers keep entries by authors outside
-  their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them
-  (follow, download, import).
+  `authors_first` come first, then the responder's own trusted authors. Receivers keep only the entries that mention
+  an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like synced ones (§6). They keep
+  entries by authors outside their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when
+  the user acts on them (follow, download, import). The cache counts its entries' bytes and stored small blobs, and
+  128 bytes per recorded invalid ID; it is pruned to its size after each peer's answers.
+- **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
+  since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
+  included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.
 - **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
   - per track, complete or a bitmap of the pieces the peer can serve;
   - per blob, held or not;

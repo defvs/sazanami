@@ -49,6 +49,13 @@ const REFUSED: i64 = 7;
 
 /// SQL condition: in the reconciliation set (SPEC §9).
 pub(crate) const IN_SYNC_SET: &str = "status IN (0, 1)";
+/// SQL condition: held with its bytes (valid, pending, or signed by a revoked device), as quotas count it (SPEC §6).
+pub(crate) const HELD: &str = "status BETWEEN 0 AND 5";
+/// SQL condition: waiting for a keep list, signed by an unknown or revoked device, or invalid: what the pending
+/// budget of an author counts (SPEC §6).
+pub(crate) const PENDING: &str = "status BETWEEN 3 AND 6";
+/// Statuses that expire when unused (SPEC §6): signed by a device key with no known `device` entry, or invalid.
+pub(crate) const EXPIRES: &str = "status IN (4, 6)";
 
 impl Status {
     fn code(self) -> i64 {

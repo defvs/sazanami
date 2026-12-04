@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params};
 use szn_model::{EntryId, PublicKey, Result};
 
-use crate::entries::{IN_SYNC_SET, u};
+use crate::entries::{HELD, PENDING, u};
 use crate::{Db, Store, b32, get_meta};
 
 /// How the user's node treats an author.
@@ -180,7 +180,7 @@ pub(crate) fn sets(conn: &Connection) -> Result<TrustSets> {
 /// A replicated author's quota (SPEC §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Quota {
-    /// Entries in the reconciliation set.
+    /// Entries held (in the reconciliation set, pending, or signed by a revoked device).
     pub entries: u64,
     /// Bytes of the stored small blobs those entries reference.
     pub blob_bytes: u64,
@@ -201,6 +201,12 @@ pub const WARN_PERCENT: u64 = 80;
 
 /// Most `device` and `revoke` entries the node takes from one author with a quota (SPEC §6).
 pub const MAX_KEY_ENTRIES: u64 = 1_000;
+
+/// Most entries of one replicated author the node holds or records while their signer is unknown or revoked, or
+/// that broke a validity rule (SPEC §6 "Pending entries"): anyone can sign those in any author's name.
+pub const MAX_PENDING: u64 = 1_000;
+/// Most bytes of such entries the node keeps for one replicated author.
+pub const MAX_PENDING_BYTES: u64 = 4 << 20;
 
 impl Quota {
     /// The quota of an author whose limit the user set to `bytes` of small blobs: the entry and per-day limits scale
@@ -224,7 +230,7 @@ pub enum QuotaLevel {
 /// One of the three limits of a quota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuotaMeasure {
-    /// Entries in the reconciliation set.
+    /// Entries held.
     Entries,
     /// Bytes of small blobs.
     BlobBytes,
@@ -251,12 +257,17 @@ pub struct QuotaUse {
     pub author: PublicKey,
     /// Own, followed or trusted.
     pub class: AuthorClass,
-    /// Entries in the reconciliation set.
+    /// Entries held: in the reconciliation set, pending (§5), or signed by a revoked device (their bytes are kept).
     pub entries: u64,
     /// Bytes of the stored small blobs they reference.
     pub blob_bytes: u64,
-    /// The most entries on one UTC day (by `ts`).
+    /// The most entries held on one UTC day (by `ts`).
     pub busiest_day: u64,
+    /// Entries held or recorded whose signer is unknown or revoked, or that broke a validity rule: at most
+    /// [`MAX_PENDING`] (statuses 3 to 6 of the store).
+    pub pending: u64,
+    /// The bytes of those held, at most [`MAX_PENDING_BYTES`].
+    pub pending_bytes: u64,
     /// `device` and `revoke` entries signed by the author's root key that the node holds or has recorded as invalid
     /// (rule 3: no other key can add to them).
     pub key_entries: u64,
@@ -338,13 +349,19 @@ fn quota_use(
     local: bool,
     limit: Option<u64>,
 ) -> Result<QuotaUse> {
-    let entries = count(conn, &format!("SELECT count(*) FROM entries WHERE author = ?1 AND {IN_SYNC_SET}"), author)?;
+    let entries = count(conn, &format!("SELECT count(*) FROM entries WHERE author = ?1 AND {HELD}"), author)?;
     let busiest_day = count(
         conn,
         &format!(
-            "SELECT count(*) AS n FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND ts >= 0
+            "SELECT count(*) AS n FROM entries WHERE author = ?1 AND {HELD} AND ts >= 0
              GROUP BY ts / 86400000 ORDER BY n DESC LIMIT 1"
         ),
+        author,
+    )?;
+    let pending = count(conn, &format!("SELECT count(*) FROM entries WHERE author = ?1 AND {PENDING}"), author)?;
+    let pending_bytes = count(
+        conn,
+        &format!("SELECT coalesce(sum(length(bytes)), 0) FROM entries WHERE author = ?1 AND {PENDING}"),
         author,
     )?;
     let blob_bytes = count(
@@ -371,6 +388,8 @@ fn quota_use(
         entries,
         blob_bytes,
         busiest_day,
+        pending,
+        pending_bytes,
         key_entries,
         quota: limit.map(Quota::of_bytes).or(default),
         default,

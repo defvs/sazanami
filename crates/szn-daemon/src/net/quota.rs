@@ -11,13 +11,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use szn_model::store::PendingReason;
 use szn_model::validity::{CONTROL_TYPES, KEY_TYPES, control, root_signed};
 use szn_model::{
     EntryBundle, EntryId, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, PublicKey, Result, SignedEntry,
     SyncItem,
 };
-use szn_store::trust::MAX_KEY_ENTRIES;
-use szn_store::{Arrival, QuotaLevel, QuotaUse, Store, SyncScope};
+use szn_store::trust::{MAX_KEY_ENTRIES, MAX_PENDING, MAX_PENDING_BYTES};
+use szn_store::{Arrival, QuotaLevel, QuotaUse, Status, Store, SyncScope};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -58,7 +59,7 @@ impl SyncPlan {
     }
 }
 
-/// Room left for one author with a quota until the next refresh.
+/// Room left for one replicated author until the next refresh.
 #[derive(Clone, Debug)]
 struct Room {
     scope: SyncScope,
@@ -70,11 +71,31 @@ struct Room {
     keys: u64,
     per_day: u64,
     days: HashMap<u64, u64>,
+    /// Entries under [`MAX_PENDING`] whose signer is unknown or revoked, or that broke a validity rule.
+    pending: u64,
+    /// Their bytes, under [`MAX_PENDING_BYTES`].
+    pending_bytes: u64,
 }
 
 impl Room {
+    /// The room of an author without a quota (the node's identities): only the pending budget.
+    fn unlimited() -> Self {
+        Room {
+            scope: SyncScope::All,
+            entries: u64::MAX,
+            control: u64::MAX,
+            keys: u64::MAX,
+            per_day: u64::MAX,
+            days: HashMap::new(),
+            pending: MAX_PENDING,
+            pending_bytes: MAX_PENDING_BYTES,
+        }
+    }
+
     /// Whether one more entry fits; counts it if so. A valid `revoke` of a device the author has authorised always
-    /// fits, whatever the quota and the key-entry cap (it is what stops a stolen device).
+    /// fits, whatever the quota and the key-entry cap (it is what stops a stolen device). An entry whose signer is
+    /// unknown or revoked, or that breaks a validity rule, also needs room in the pending budget (anyone can sign
+    /// those in the author's name); invalid ones need only that (their bytes are not kept).
     fn take(&mut self, a: &Arrival<'_>) -> bool {
         let (type_name, ts) = (a.type_name, a.ts);
         if a.revokes_device {
@@ -84,6 +105,25 @@ impl Room {
         if root_signed(type_name) {
             return take_one(&mut self.keys);
         }
+        let pending = matches!(
+            a.status,
+            Status::Pending(PendingReason::UnknownDevice | PendingReason::WaitingForKeepList(_)) | Status::Revoked
+        );
+        if a.status == Status::Invalid {
+            return take_one(&mut self.pending);
+        }
+        if pending && (self.pending == 0 || self.pending_bytes < a.size) {
+            return false;
+        }
+        let taken = self.take_entry(type_name, ts);
+        if taken && pending {
+            self.pending -= 1;
+            self.pending_bytes -= a.size;
+        }
+        taken
+    }
+
+    fn take_entry(&mut self, type_name: &str, ts: u64) -> bool {
         if self.scope == SyncScope::All {
             let day = self.days.entry(ts / DAY_MS).or_insert(0);
             if self.entries > 0 && *day < self.per_day {
@@ -128,19 +168,22 @@ impl QuotaEntries {
                 SyncScope::Control => plan.control.push(u.author),
                 SyncScope::Keys => plan.keys.push(u.author),
             }
-            if let Some(q) = u.quota {
-                room.insert(
-                    u.author,
-                    Room {
-                        scope,
-                        entries: q.entries.saturating_sub(u.entries),
-                        control: q.entries.saturating_mul(2).saturating_sub(u.entries),
-                        keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
-                        per_day: q.per_day,
-                        days: HashMap::new(),
-                    },
-                );
-            }
+            let mut r = match u.quota {
+                Some(q) => Room {
+                    scope,
+                    entries: q.entries.saturating_sub(u.entries),
+                    control: q.entries.saturating_mul(2).saturating_sub(u.entries),
+                    keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
+                    per_day: q.per_day,
+                    days: HashMap::new(),
+                    pending: 0,
+                    pending_bytes: 0,
+                },
+                None => Room::unlimited(),
+            };
+            r.pending = MAX_PENDING.saturating_sub(u.pending);
+            r.pending_bytes = MAX_PENDING_BYTES.saturating_sub(u.pending_bytes);
+            room.insert(u.author, r);
         }
         *self.room.lock().unwrap_or_else(|e| e.into_inner()) = room;
         *self.uses.lock().unwrap_or_else(|e| e.into_inner()) = uses;
@@ -158,8 +201,8 @@ impl QuotaEntries {
             .collect()
     }
 
-    /// Whether one more entry fits; counts it if so. Authors without a quota (the node's identities, authors not
-    /// replicated) always fit.
+    /// Whether one more entry fits; counts it if so. Authors not replicated always fit (they go to the store's
+    /// cache, which has its own size); the node's identities have only the pending budget.
     fn take(&self, a: &Arrival<'_>) -> bool {
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
         room.get_mut(a.author).is_none_or(|r| r.take(a))

@@ -400,6 +400,9 @@ Default order, with the reasons shown to the user:
 - Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
   without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
   device key can always be stopped.
+- A node stores only what it asked a peer for, with what that needs. Entries anyone can sign in an author's name
+  (unknown signer, invalid) count in the author's quota within a small budget of their own and are forgotten after a
+  week; blobs nothing references are deleted.
 - Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
 
 ## Privacy and private groups (v2)

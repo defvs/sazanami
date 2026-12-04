@@ -5,6 +5,7 @@
 //! - [`disk`]: free disk space, and whether a folder is on a network file system.
 //! - [`path`]: canonical paths, file names as bytes, and record paths (`/` separators) joined to local folders.
 //! - [`process`]: programs started in the background, without a console window.
+//! - [`staging`]: files written before they are moved into place, in a fresh private folder, never through a link.
 //! - [`term`]: hidden input at a terminal (passphrases) and colours.
 //!
 //! The Windows calls are in one module, the only place the workspace allows unsafe code outside the app's Qt bridge.
@@ -15,6 +16,7 @@ pub mod disk;
 pub mod path;
 pub mod private;
 pub mod process;
+pub mod staging;
 pub mod term;
 
 #[cfg(windows)]

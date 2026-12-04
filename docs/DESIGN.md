@@ -384,8 +384,9 @@ Default order, with the reasons shown to the user:
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
-  case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
-  ZIP members with absolute paths or `..`.
+  case. Downloads never write outside the download folder; they write in a private folder with a random name, create
+  every file new and never write through a link. The importer maps unsafe names before signing and refuses ZIP
+  members with absolute paths or `..`.
 - The local API listens on 127.0.0.1 by default, needs the token in a header (no cookie, no login link, no web
   page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser cannot
   call it. A LAN option exists for headless machines such as a NAS.

@@ -763,12 +763,21 @@ once.
 ### Rebuilding the release
 
 - Output goes to the output folder in the layout above, or to `<container.zip>` with `--zip`. Nothing appears there
-  until it has been written and checked. For a folder, each file is written to a hidden name in its destination
-  folder (`.szn-<nonce>-<i>.part`); once every file is written and every audio file checked, each is compared with
-  a file already at its path (the same bytes: left as it is; other bytes: an error unless replacing, and then no
-  file is placed) and renamed into place. Folders made for files that were not written are removed. A ZIP is built
-  in a hidden folder beside it and renamed into place; a ZIP already there with the same bytes is left as it is, one
-  with other bytes is an error unless replacing (a rebuild run again when missing files have arrived).
+  until it has been written and checked. Files are written in a **staging folder** made for each run in the output
+  folder (the download dir or the `--to` folder, so that the final rename stays on one file system):
+  `.szn-<32 hex digits>`, a name from the system's random source that must not exist yet, mode 0700 on Unix (on
+  Windows it inherits the output folder's access list, which a private one would leave on the files moved out of
+  it). Each file in it is created new (`<i>.part`; never through a link: `O_EXCL` and `O_NOFOLLOW` on Unix,
+  `CREATE_NEW` on Windows). The staging folder is removed with what it holds when the run ends, after an error too;
+  one left by a run that did not end (the daemon died) is removed before the job's next run (its name is
+  kept in the job). For a folder, once every file is written and every audio file checked, each is compared with
+  what is at its path, looked at without following a link (a regular file with the same bytes: left as it is; other
+  bytes, a link or anything else: an error unless replacing, and then no file is placed), and renamed into place. A
+  destination below a mount point (another file system) is copied beside it under a random name, created new, then
+  renamed. Folders below the output folder that are links are refused: files are never placed through one. Folders
+  made for files that were not written are removed. A ZIP is built in the staging folder and renamed into place; a
+  ZIP already there with the same bytes is left as it is, one with other bytes is an error unless replacing (a
+  rebuild run again when missing files have arrived).
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.

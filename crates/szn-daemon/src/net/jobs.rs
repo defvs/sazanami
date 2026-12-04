@@ -116,6 +116,10 @@ pub struct Job {
     /// The tracks of the release.
     #[serde(default)]
     pub release_tracks: usize,
+    /// The staging folder (its name in `out_dir`) of the rebuild running or last started: one left by a run that did
+    /// not end (the daemon died) is removed before the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
 }
 
 impl Job {
@@ -365,6 +369,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         contents: Vec::new(),
         content_sizes: Vec::new(),
         release_tracks: r.discs.iter().map(|d| d.tracks.len()).sum(),
+        staging: None,
     };
     Ok((job, r))
 }
@@ -392,6 +397,7 @@ pub fn options(node: &Node, job: &Job, record: &EntryId, release: &Release) -> R
         extras: Extras::parse(&job.extras).map_err(|e| anyhow!("{e}"))?,
         skip: job.skip.clone(),
         embed_cover: job.embed_cover,
+        staging: job.staging.clone(),
     })
 }
 
@@ -608,6 +614,20 @@ impl TrackAudio for ChainAudio<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Removes the staging folder a rebuild of the job left in its output folder when it did not end (the daemon died).
+pub fn remove_staging(job: &Job) {
+    let Some(name) = job.staging.as_deref() else { return };
+    if !name.starts_with(".szn-") || szn_model::paths::check_component(name).is_err() {
+        return;
+    }
+    let path = job.out_dir.join(name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        && let Err(e) = std::fs::remove_dir_all(&path)
+    {
+        tracing::warn!("removing {}: {e}", path.display());
     }
 }
 

@@ -3,7 +3,9 @@
 //!
 //! - A record with `container` gives `<container.zip>`, with the top folder `container.root` when it has one, and a
 //!   folder entry for every folder; any other gives the folder `<folder>/`. Nothing appears at the destination until
-//!   every file has been written and checked: the work is done in a hidden folder beside it, then renamed into place.
+//!   every file has been written and checked: the work is done in a private staging folder made fresh in the output
+//!   folder (a random name, mode 0700 on Unix; files created new, never through a link), then renamed into place.
+//!   Files are never placed through a link below the output folder.
 //! - Audio is written as FLAC: STREAMINFO, then the snapshot's VORBIS_COMMENT (vendor and comments as stored), its
 //!   CUESHEET and its PICTURE blocks with every field as stored, then the frames. A track whose path does not end in
 //!   `.flac` gets that extension, and the result says so.
@@ -18,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use szn_model::paths::{check_collisions, check_component, check_path, collision_key, map_name, release_paths};
 use szn_model::{
@@ -224,6 +226,9 @@ pub struct Options {
     pub skip: Vec<String>,
     /// Embed the release's cover file as a front cover in each audio file that has none.
     pub embed_cover: bool,
+    /// The name of the staging folder to make in the output folder (one component, which must not exist); `None`:
+    /// a random one. The caller picks it to remove the folder left by a run that did not end (the process died).
+    pub staging: Option<String>,
 }
 
 /// Something the rebuild could not write.
@@ -884,7 +889,15 @@ pub fn rebuild(
             missing.push(Missing { path: f.path.clone().unwrap_or_default(), what: "cover to embed".into() });
         }
     }
-    let ctx = Writer { analyzer, audio, blobs, cover: cover.as_ref(), threads, replace: opts.replace };
+    let ctx = Writer {
+        analyzer,
+        audio,
+        blobs,
+        cover: cover.as_ref(),
+        threads,
+        replace: opts.replace,
+        staging: opts.staging.as_deref(),
+    };
     let mut r = if opts.zip { ctx.zip(&plan, out_dir)? } else { ctx.tree(&plan, out_dir)? };
     r.missing.splice(0..0, missing);
     r.notes.splice(0..0, notes);
@@ -898,6 +911,57 @@ struct Writer<'a> {
     cover: Option<&'a Cover>,
     threads: usize,
     replace: bool,
+    staging: Option<&'a str>,
+}
+
+/// The private folder files are written in before they are placed (SPEC §10): made fresh in the output folder (it
+/// must not exist), removed with what it holds when dropped, after an error too.
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(out_dir: &Path, name: Option<&str>) -> Result<Self> {
+        let path = match name {
+            Some(n) => {
+                check_component(n).map_err(|e| invalid(format!("staging folder: {e}")))?;
+                let p = out_dir.join(n);
+                szn_sys::staging::create_dir(&p)?;
+                p
+            }
+            None => szn_sys::staging::new_dir(out_dir)?,
+        };
+        Ok(Self(path))
+    }
+
+    /// Where item `i` is written.
+    fn file(&self, i: usize) -> PathBuf {
+        self.0.join(format!("{i}.part"))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What is at a destination path, looked at without following a link.
+enum Existing {
+    Nothing,
+    Dir,
+    /// A regular file.
+    File,
+    /// A link, or anything else that is not a regular file or a folder: never opened; other bytes than the release's.
+    Other,
+}
+
+fn existing(path: &Path) -> Result<Existing> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(Existing::Dir),
+        Ok(m) if m.is_file() => Ok(Existing::File),
+        Ok(_) => Ok(Existing::Other),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Existing::Nothing),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl Writer<'_> {
@@ -951,11 +1015,10 @@ impl Writer<'_> {
             return Err(invalid(format!("{} is a folder", dest.display())));
         }
         fs::create_dir_all(out_dir)?;
-        let work = tempfile::Builder::new().prefix(".szn-rebuild-").tempdir_in(out_dir)?;
-        let staged: Vec<Option<PathBuf>> =
-            (0..plan.items.len()).map(|i| Some(work.path().join(format!("file-{i}")))).collect();
+        let work = Staging::new(out_dir, self.staging)?;
+        let staged: Vec<Option<PathBuf>> = (0..plan.items.len()).map(|i| Some(work.file(i))).collect();
         let (written, missing) = self.write_all(&plan.items, &staged)?;
-        let out_zip = work.path().join("out.zip");
+        let out_zip = work.0.join("out.zip");
         let entries: Vec<(String, &Path, bool)> = written
             .iter()
             .map(|&i| {
@@ -982,37 +1045,37 @@ impl Writer<'_> {
         let mut written: Vec<String> = written.into_iter().map(|i| plan.items[i].path.clone()).collect();
         written.sort();
         let mut unchanged = Vec::new();
-        if dest.symlink_metadata().is_ok() {
-            if same_bytes(&out_zip, &dest)? {
-                unchanged = std::mem::take(&mut written);
-            } else if !self.replace {
+        match existing(&dest)? {
+            Existing::File if same_bytes(&out_zip, &dest)? => unchanged = std::mem::take(&mut written),
+            Existing::Nothing => place(&out_zip, &dest)?,
+            Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
+            _ if !self.replace => {
                 return Err(invalid(format!("{} exists with other bytes; --replace replaces it", dest.display())));
-            } else {
-                fs::rename(&out_zip, &dest)?;
             }
-        } else {
-            fs::rename(&out_zip, &dest)?;
+            _ => place(&out_zip, &dest)?,
         }
         Ok(Rebuilt { path: dest, written, unchanged, missing, notes: Vec::new() })
     }
 
-    /// Writes the files below `out_dir`, each to a hidden name beside it, then (once every file is written and the
-    /// audio checked) renamed into place. A file there with the same bytes is left as it is; one with other bytes
-    /// is an error unless replacing.
+    /// Writes the files in a staging folder in `out_dir`, then (once every file is written and the audio checked)
+    /// renames each into place below `out_dir`. A file there with the same bytes is left as it is; one with other
+    /// bytes is an error unless replacing.
     fn tree(&self, plan: &Plan, out_dir: &Path) -> Result<Rebuilt> {
         let items = &plan.items;
-        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let tag = format!("{:x}", (nonce as u64) ^ u64::from(std::process::id()));
         let mut made = Vec::new();
         let mut staged: Vec<Option<PathBuf>> = Vec::with_capacity(items.len());
         let mut unchanged = Vec::new();
         let result = (|| -> Result<Rebuilt> {
+            make_dirs(out_dir, &mut made)?;
+            let work = Staging::new(out_dir, self.staging)?;
             let mut differ = Vec::new();
             for (i, item) in items.iter().enumerate() {
                 let dest = szn_sys::path::join_rel(out_dir, &item.path);
-                match fs::symlink_metadata(&dest) {
-                    Ok(m) if m.is_dir() => return Err(invalid(format!("{} is a folder", dest.display()))),
-                    Ok(_) => {
+                let folders: Vec<&str> = item.path.split('/').filter(|c| !c.is_empty()).collect();
+                make_dirs_below(out_dir, &folders[..folders.len() - 1], &mut made)?;
+                match existing(&dest)? {
+                    Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
+                    Existing::File => {
                         if let Content::Blob(hash, ..) = &item.content {
                             if file_hash(&dest)? == hash.0 {
                                 unchanged.push(item.path.clone());
@@ -1023,12 +1086,12 @@ impl Writer<'_> {
                             }
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
+                    Existing::Other if !self.replace && matches!(item.content, Content::Blob(..)) => {
+                        differ.push(item.path.clone());
+                    }
+                    Existing::Other | Existing::Nothing => {}
                 }
-                let dir = dest.parent().expect("below out_dir");
-                make_dirs(dir, &mut made)?;
-                staged.push(Some(dir.join(format!(".szn-{tag}-{i}.part"))));
+                staged.push(Some(work.file(i)));
             }
             if !differ.is_empty() {
                 return Err(differ_error(&differ));
@@ -1040,38 +1103,37 @@ impl Writer<'_> {
                 .map(|&i| (FileRef::Path(staged[i].clone().expect("staged")), &items[i]))
                 .collect();
             verify(self.analyzer, &audio, self.threads)?;
-            let mut place = Vec::new();
+            let mut placed = Vec::new();
             for &i in &written {
                 let (tmp, dest) =
                     (staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path));
-                if dest.symlink_metadata().is_ok() {
-                    if same_bytes(tmp, &dest)? {
+                match existing(&dest)? {
+                    Existing::Nothing => {}
+                    Existing::File if same_bytes(tmp, &dest)? => {
                         fs::remove_file(tmp)?;
                         unchanged.push(items[i].path.clone());
                         continue;
                     }
-                    if !self.replace {
-                        differ.push(items[i].path.clone());
-                    }
+                    Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
+                    _ if !self.replace => differ.push(items[i].path.clone()),
+                    _ => {}
                 }
-                place.push(i);
+                placed.push(i);
             }
             if !differ.is_empty() {
                 return Err(differ_error(&differ));
             }
-            for &i in &place {
-                fs::rename(staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path))?;
+            for &i in &placed {
+                place(staged[i].as_deref().expect("staged"), &szn_sys::path::join_rel(out_dir, &items[i].path))?;
             }
-            let mut written: Vec<String> = place.iter().map(|&i| items[i].path.clone()).collect();
+            drop(work);
+            let mut written: Vec<String> = placed.iter().map(|&i| items[i].path.clone()).collect();
             written.sort();
             unchanged.sort();
             let path = if plan.folder.is_empty() { out_dir.to_path_buf() } else { out_dir.join(&plan.folder) };
             Ok(Rebuilt { path, written, unchanged: std::mem::take(&mut unchanged), missing, notes: Vec::new() })
         })();
-        // Hidden files left (after an error, or of files not placed) and folders made here and left empty go.
-        for p in staged.iter().flatten() {
-            let _ = fs::remove_file(p);
-        }
+        // The staging folder is gone (with the files not placed); folders made here and left empty go too.
         for d in made.iter().rev() {
             let _ = fs::remove_dir(d);
         }
@@ -1083,6 +1145,57 @@ fn differ_error(paths: &[String]) -> Error {
     let shown: Vec<&str> = paths.iter().take(5).map(String::as_str).collect();
     let more = if paths.len() > 5 { format!(" and {} more", paths.len() - 5) } else { String::new() };
     invalid(format!("these files exist with other bytes: {}{more}; --replace replaces them", shown.join(", ")))
+}
+
+/// Creates the folders `folders` (record path components) below `out_dir` that do not exist, noting each one made
+/// (outermost first). A folder there that is a link (or a junction) is refused: files are never placed through one.
+fn make_dirs_below(out_dir: &Path, folders: &[&str], made: &mut Vec<PathBuf>) -> Result<()> {
+    let mut at = out_dir.to_path_buf();
+    for c in folders {
+        at.push(c);
+        let mut tries = 0;
+        loop {
+            match fs::symlink_metadata(&at) {
+                Ok(m) if m.is_dir() => break,
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(invalid(format!("{} is a link; files are not placed through links", at.display())));
+                }
+                Ok(_) => return Err(invalid(format!("{} is not a folder", at.display()))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && tries == 0 => match fs::create_dir(&at) {
+                    Ok(()) => {
+                        made.push(at.clone());
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => tries += 1,
+                    Err(e) => return Err(e.into()),
+                },
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Moves a staged file to `dest`: a rename, or (`dest` on another file system than the output folder: a mount
+/// point below it) a copy created new beside `dest` under a random name, then renamed.
+fn place(staged: &Path, dest: &Path) -> Result<()> {
+    match fs::rename(staged, dest) {
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            let dir = dest.parent().expect("below the output folder");
+            let tmp = dir.join(szn_sys::staging::random_name(".szn-", ".part")?);
+            let r = (|| -> Result<()> {
+                let mut w = BufWriter::with_capacity(1 << 20, szn_sys::staging::create_new(&tmp)?);
+                io::copy(&mut File::open(staged)?, &mut w)?;
+                finish(w)?;
+                Ok(fs::rename(&tmp, dest)?)
+            })();
+            if r.is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            r
+        }
+        r => Ok(r?),
+    }
 }
 
 /// Creates `dir` and the folders above it that do not exist, noting each one made (outermost first).
@@ -1116,11 +1229,9 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     Ok(file_hash(a)? == file_hash(b)?)
 }
 
+/// Creates a staged file: new, never through a link.
 fn create(dest: &Path) -> Result<BufWriter<File>> {
-    if let Some(d) = dest.parent() {
-        fs::create_dir_all(d)?;
-    }
-    Ok(BufWriter::with_capacity(1 << 20, File::create(dest)?))
+    Ok(BufWriter::with_capacity(1 << 20, szn_sys::staging::create_new(dest)?))
 }
 
 fn finish(w: BufWriter<File>) -> Result<()> {
@@ -2047,6 +2158,112 @@ mod tests {
         assert!(r.notes.iter().any(|n| n.contains("track 2 of the image")), "{:?}", r.notes);
         let image = Options { layout: Layout::Image, ..opts };
         assert!(matches!(node.rebuild(&rel, None, &out.path().join("c"), &image), Err(Error::Invalid(_))));
+    }
+
+    /// Track audio from `inner`; each time a track is opened, notes the hidden folders of `out` and their modes.
+    #[cfg(unix)]
+    struct Peek<'a> {
+        inner: &'a dyn TrackAudio,
+        out: PathBuf,
+        seen: Mutex<Vec<(String, u32)>>,
+    }
+
+    #[cfg(unix)]
+    impl TrackAudio for Peek<'_> {
+        fn open(&self, track: &TrackShape) -> Result<Option<Box<dyn Read + '_>>> {
+            use std::os::unix::fs::PermissionsExt;
+            for e in fs::read_dir(&self.out).unwrap() {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                if name.starts_with('.') {
+                    let mode = fs::symlink_metadata(e.path()).unwrap().permissions().mode() & 0o7777;
+                    self.seen.lock().unwrap().push((name, mode));
+                }
+            }
+            self.inner.open(track)
+        }
+    }
+
+    /// Security review M5: a rebuild writes its files in one staging folder made fresh in the output folder, with a
+    /// random 128-bit name and mode 0700 (a folder of the given name that exists is refused, and left as it is), and
+    /// removes it after success and failure; it never writes or places through a link: a link below the output folder
+    /// is refused, a link at a destination is "other bytes" (refused, or replaced itself with `--replace`), and the
+    /// file the links point to is never touched. The same holds for a ZIP.
+    #[cfg(unix)]
+    #[test]
+    fn staging_is_private_and_never_follows_links() {
+        use std::os::unix::fs::symlink;
+        let node = Node::new();
+        let t = node.track(1, CD, &noise(10000, CD, 5), Some("01.flac"), true);
+        let notes = node.file("notes.txt", FileRole::Other, b"the release's notes\n");
+        let rel = release(vec![cd_disc(1, vec![t], DiscLayout::Tracks)], vec![notes], None);
+        let work = tempfile::tempdir().unwrap();
+        let victim = work.path().join("victim");
+        fs::write(&victim, b"precious\n").unwrap();
+        let victim_dir = work.path().join("victim-dir");
+        fs::create_dir(&victim_dir).unwrap();
+        let out = work.path().join("out");
+        let album = out.join("Artist - Album");
+        let src =
+            PieceAudioSource { pieces: &node.pieces, decoder: &FlacPieceDecoder, outboards: Some(&node.outboards) };
+        let run = |opts: &Options| {
+            let peek = Peek { inner: &src, out: out.clone(), seen: Mutex::new(Vec::new()) };
+            let r = rebuild(&node.analyzer, &rel, None, &peek, &node.blobs, &out, opts);
+            (r, peek.seen.into_inner().unwrap())
+        };
+        let hidden = || entries(&out).into_iter().filter(|n| n.starts_with('.')).collect::<Vec<_>>();
+        let untouched = || {
+            assert_eq!(fs::read(&victim).unwrap(), b"precious\n");
+            assert!(entries(&victim_dir).is_empty());
+        };
+
+        // Two runs: each stages in a folder of its own, private, with a random name, gone afterwards.
+        let mut names = Vec::new();
+        for opts in [Options::default(), Options { zip: true, ..Options::default() }] {
+            let (r, seen) = run(&opts);
+            r.unwrap();
+            let [(name, mode)] = seen.as_slice() else { panic!("{seen:?}") };
+            assert_eq!(*mode, 0o700, "{name}");
+            let hex = name.strip_prefix(".szn-").unwrap();
+            assert!(hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            names.push(name.clone());
+            assert!(hidden().is_empty());
+        }
+        assert_ne!(names[0], names[1]);
+
+        // A staging name that exists (a folder, or a link to one) is refused and left as it is.
+        fs::create_dir(out.join(".szn-taken")).unwrap();
+        symlink(&victim_dir, out.join(".szn-linked")).unwrap();
+        for name in [".szn-taken", ".szn-linked"] {
+            let (r, _) = run(&Options { staging: Some(name.into()), replace: true, ..Options::default() });
+            assert!(r.is_err());
+        }
+        assert_eq!(hidden(), [".szn-linked", ".szn-taken"]);
+        fs::remove_dir(out.join(".szn-taken")).unwrap();
+        fs::remove_file(out.join(".szn-linked")).unwrap();
+        untouched();
+
+        // A link at a destination: other bytes, refused; replaced itself with --replace.
+        fs::remove_file(album.join("notes.txt")).unwrap();
+        symlink(&victim, album.join("notes.txt")).unwrap();
+        let e = run(&Options::default()).0.unwrap_err();
+        assert!(e.to_string().contains("notes.txt"), "{e}");
+        untouched();
+        run(&Options { replace: true, ..Options::default() }).0.unwrap();
+        let m = fs::symlink_metadata(album.join("notes.txt")).unwrap();
+        assert!(m.is_file(), "the link was replaced by the file");
+        assert_eq!(fs::read(album.join("notes.txt")).unwrap(), b"the release's notes\n");
+        untouched();
+
+        // A link in place of a folder below the output folder: refused, nothing written through it.
+        fs::remove_dir_all(&album).unwrap();
+        symlink(&victim_dir, &album).unwrap();
+        for replace in [false, true] {
+            let e = run(&Options { replace, ..Options::default() }).0.unwrap_err();
+            assert!(e.to_string().contains("is a link"), "{e}");
+        }
+        untouched();
+        assert!(hidden().is_empty());
     }
 
     /// Refused records and destinations, a replaced destination, and bad audio: nothing is left behind.

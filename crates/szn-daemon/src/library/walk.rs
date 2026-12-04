@@ -62,7 +62,7 @@ pub(crate) fn mtime_ms(m: &fs::Metadata) -> u64 {
 }
 
 /// Whether a name is hidden (starts with `.`): such files and folders are left out (the rebuild writer works in
-/// hidden `.szn-rebuild-*` folders).
+/// hidden `.szn-<random>` folders).
 pub(crate) fn hidden(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().first() == Some(&b'.')
 }

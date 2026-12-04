@@ -493,6 +493,9 @@ impl Net {
     /// Rebuilds a fetched release, indexes it, and frees the download store.
     fn rebuild_now(&self, id: u64) -> Result<()> {
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
+        jobs::remove_staging(&job);
+        let staging = szn_sys::staging::random_name(".szn-", "")?;
+        let job = self.jobs.update(id, |j| j.staging = Some(staging))?;
         let p2p = self.p2p()?;
         let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store())?;
         // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.

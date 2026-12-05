@@ -14,6 +14,8 @@ Win {
     visible: true
     title: "Sazanami"
     property bool quitting: false
+    // The first close asks whether to keep sharing (the test driver's quit does not).
+    property bool askKeep: true
 
     // File → Quit and the tray's Quit: the app ends and the local node stops.
     function quit() {
@@ -31,6 +33,19 @@ Win {
     }
     onClosing: (close) => {
         if (quitting) return;
+        // The first close with the node running asks whether to keep sharing; the answer becomes the setting.
+        if (askKeep && App.connected && !App.keepAsked()) {
+            close.accepted = false;
+            if (!keepAsk.visible) keepAsk.ask("Keep sharing when the window is closed?", [
+                { label: "Keep sharing", value: true, primary: true },
+                { label: "Quit", value: false }
+            ], (v) => {
+                if (v === null) return;
+                App.setKeepSharing(v);
+                Qt.callLater(root.close);
+            });
+            return;
+        }
         Nav.closeAll();
         // With "Keep sharing when the window is closed" and a tray, the app stays there; without a tray it ends and
         // the node goes on.
@@ -67,6 +82,8 @@ Win {
             onQuitRequested: root.quit()
         }
     }
+
+    Ask { id: keepAsk; objectName: "keep-ask" }
 
     Loader {
         // Test mode only (--control): commands on stdin.

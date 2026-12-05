@@ -166,8 +166,7 @@ def main():
     try:
         app = App(app_bin, given)
         print("the app is ready")
-        app.wait("the Start button", "return !!d.find('start');")
-        app.cmd({"cmd": "click", "name": "start"})
+        # No daemon runs: the app starts it at once.
         app.wait("the connection", "return App.inflight === 0 && App.ready && !!d.find('shell');")
         texts = app.cmd({"cmd": "texts"})
         print("connected; the app shows:", " | ".join(texts[:25]))

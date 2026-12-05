@@ -93,7 +93,7 @@ async fn auto_relay_scenario(net: Net) {
 }
 
 /// With hole punching off, nothing is asked over a relayed connection (SPEC §8): a request to a peer connected only
-/// through a relay fails at once as "only reachable through a relay", both ways, and so does a feed sync.
+/// through a relay fails at once as "blocked by NAT", both ways, and so does a feed sync.
 async fn relay_only_scenario(net: Net) {
     let relay = TestNode::builder(net, "ronly-r").relay_server().start().await;
     let circuit = relay.addr().with(Protocol::P2pCircuit);

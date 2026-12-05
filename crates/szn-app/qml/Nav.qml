@@ -17,8 +17,13 @@ QtObject {
     property string category: "all"
     property bool filtersShown: store.filters
     onFiltersShownChanged: store.filters = filtersShown
-    // Classes shown, kinds shown, formats left out ("16/44.1" …: the formats come from the node), years (0: any).
+    // Classes shown (kept across restarts), kinds shown, formats left out ("16/44.1" …: the formats come from the
+    // node), years (0: any).
     property var classes: ({ net: true, local: true, shared: true, unshared: true, own: true })
+    onClassesChanged: {
+        const j = JSON.stringify(classes);
+        if (store.classes !== j) store.classes = j;
+    }
     property var kinds: ({ cd: true, digital: true, vinyl: true, cassette: true })
     property var formatsOff: ({})
     property int yearFrom: 0
@@ -37,6 +42,9 @@ QtObject {
     property Settings store: Settings {
         category: "library"
         property bool filters: true
+        property string classes: ""
+        // Once the stored values are read.
+        Component.onCompleted: n.classes = n.readClasses(classes)
     }
 
     readonly property var classOrder: ["net", "local", "shared", "unshared", "own"]
@@ -45,6 +53,15 @@ QtObject {
         unshared: "Here, not shared", own: "Signed by you" })
     readonly property var kindOrder: ["cd", "digital", "vinyl", "cassette"]
 
+    // The classes stored as JSON, over all shown for a class it does not hold.
+    function readClasses(json) {
+        const m = { net: true, local: true, shared: true, unshared: true, own: true };
+        try {
+            const s = JSON.parse(json || "{}");
+            for (const k in m) if (typeof s[k] === "boolean") m[k] = s[k];
+        } catch (e) {}
+        return m;
+    }
     function setFlag(group, key, on) {
         const m = Object.assign({}, n[group]);
         m[key] = on;

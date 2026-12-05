@@ -200,6 +200,8 @@ Item {
             win.close();
             return true;
         case "quit":
+            // Ends the app as a closed window would, without the first close's question.
+            win.askKeep = false;
             Qt.quit();
             return true;
         }

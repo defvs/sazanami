@@ -330,8 +330,9 @@ impl Net {
         Ok(v)
     }
 
-    /// Marks the authors whose feed providers all answered "only reachable through a relay", and clears those with
-    /// a provider reached directly; an author whose providers were not found, or are still syncing, keeps its mark.
+    /// Marks the authors whose feed providers all answered "blocked by NAT" (connected only through a relay), and
+    /// clears those with a provider reached directly; an author whose providers were not found, or are still syncing,
+    /// keeps its mark.
     fn note_reach(&self, providers: &[(PublicKey, Vec<PeerId>)], results: &[Value]) {
         let result = |p: &PeerId| results.iter().find(|r| r["peer"].as_str() == Some(peer_text(p).as_str()));
         let mut relay_only = self.relay_only.lock().unwrap_or_else(|e| e.into_inner());

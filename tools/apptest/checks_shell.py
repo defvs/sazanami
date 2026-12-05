@@ -48,11 +48,10 @@ def check_connect(t):
     need(not (d / "identities").exists(), "a node was made")
     own_node(t, "tess")
     app = t.open(d, "tess")
-    app.wait("not running", "return Backend.state === 'not-running' && !!d.find('start');", 20)
-    need("The node is not running" in app.texts(), "the not-running view")
+    # No daemon runs: the app starts it at once.
+    app.wait("the node started", "return Backend.state === 'starting' || App.ready;", 20)
     need(not app.has(name="login-link"), "a login link is offered")
-    t.shoot("connect-not-running", app=app)
-    app.click("start")
+    need(not app.has(name="start"), "a Start button")
     t.connected(app, 120)
     need(app.js("return Backend.startedHere;"), "startedHere")
     pid = daemon_pid(d)
@@ -61,7 +60,7 @@ def check_connect(t):
     t.guard(app)
     t.close(app)
     need(gone(pid), f"the daemon the app started ({pid}) still runs after the app quit")
-    return f"no node (the setup, no login link), not running, Start (daemon {pid} up, then stopped when the app quit)"
+    return f"no node (the setup, no login link), no daemon: started at once (daemon {pid} up, then stopped when the app quit)"
 
 
 def check_shell(t):
@@ -242,19 +241,21 @@ def check_drop(t):
 
 
 def check_keep_sharing(t):
-    """With "Keep sharing when the window is closed": closing the window leaves the node running (offscreen has no
-    tray, so the app ends); the next start connects to the same daemon; File → Quit stops both."""
+    """With "Keep sharing when the window is closed": the first close asks, and "Keep sharing" turns the setting on;
+    closing the window leaves the node running (offscreen has no tray, so the app ends); the next start connects to
+    the same daemon; File → Quit stops both."""
     d = own_node(t, "kim")
     app = t.open(d, "kim")
-    app.wait("not running", "return Backend.state === 'not-running';", 20)
-    app.click("start")
     t.connected(app, 120)
     pid = daemon_pid(d)
     need(pid and alive(pid), "the daemon")
     need(not app.js("return App.keepSharing;"), "Keep sharing is on by default")
-    app.js("App.setKeepSharing(true); return true;")
     tray = app.js("return Qt.platform.pluginName;")
     app.close_window()
+    app.wait("the question", "const b = d.find('ask-0'); return !!b && b.text === 'Keep sharing';", 10)
+    need(alive(pid), "the node stopped before the answer")
+    t.shoot("close-keep-ask", app=app, views=[("light", (1440, 900)), ("dark", (800, 600))])
+    app.click("ask-0")
     code = exited(t, app)
     need(code == 0, f"the app ended with {code}")
     need(alive(pid), "the node stopped with the window")
@@ -264,6 +265,7 @@ def check_keep_sharing(t):
     app = t.open(d, "kim")
     t.connected(app, 60)
     need(app.js("return App.keepSharing;"), "Keep sharing not remembered for the data folder")
+    need(app.js("return App.keepAsked();"), "the answer not stored")
     need(not app.js("return Backend.startedHere;"), "a second daemon was started")
     need(daemon_pid(d) == pid and alive(pid), f"another daemon: {daemon_pid(d)} (was {pid})")
     t.guard(app)
@@ -275,12 +277,10 @@ def check_keep_sharing(t):
 
 
 def check_keep_off(t):
-    """Without the setting (the default for another data folder, or turned off): closing the window stops the node
-    the app started."""
+    """Without the setting (turned off, or "Quit" at the first close of another data folder): closing the window
+    stops the node the app started, and once answered the question is not asked again."""
     d = own_node(t, "kim")
     app = t.open(d, "kim")
-    app.wait("not running", "return Backend.state === 'not-running';", 20)
-    app.click("start")
     t.connected(app, 120)
     pid = daemon_pid(d)
     need(app.js("return App.keepSharing;"), "the setting is kept per data folder")
@@ -288,10 +288,24 @@ def check_keep_off(t):
     app.close_window()
     exited(t, app)
     need(gone(pid), f"the window closed but the node ({pid}) runs on")
-    # Another data folder: off.
+    # Another data folder: off, and its first close asks; "Quit" stops the node.
     e = own_node(t, "kim2")
     app = t.open(e, "kim")
-    app.wait("not running", "return Backend.state === 'not-running';", 20)
+    t.connected(app, 120)
     need(not app.js("return App.keepSharing;"), "Keep sharing on for another data folder")
-    t.close(app)
-    return f"off: closing the window stopped node {pid}; off by default for another data folder"
+    pid = daemon_pid(e)
+    app.close_window()
+    app.wait("the question", "const b = d.find('ask-0'); return !!b && b.text === 'Keep sharing';", 10)
+    app.click("ask-1")
+    exited(t, app)
+    need(gone(pid), f"Quit at the question left the node ({pid}) running")
+    # The next close does not ask.
+    app = t.open(e, "kim")
+    t.connected(app, 120)
+    need(app.js("return App.keepAsked() && !App.keepSharing;"), "the Quit answer not stored")
+    pid = daemon_pid(e)
+    app.close_window()
+    exited(t, app)
+    need(gone(pid), f"the second close left the node ({pid}) running")
+    return (f"off: closing the window stopped node {pid}; another data folder: asked once, Quit stopped its node, "
+            f"the next close did not ask")

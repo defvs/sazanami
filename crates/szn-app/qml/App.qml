@@ -95,6 +95,8 @@ QtObject {
         keepSharing = !!on;
         store.setValue("keep/" + folderKey, keepSharing ? "true" : "false");
     }
+    // The setting was chosen (in Settings or at the first close, which asks): later closes do not ask.
+    function keepAsked() { return store.value("keep/" + folderKey, "") !== ""; }
     // The local node was left running by this app when its window closed: the next app that closes with the
     // setting off stops it, as if it had started it.
     function leftRunning() { return store.value("left/" + folderKey, "false") === "true"; }

@@ -50,7 +50,7 @@ pub mod qobject {
         #[qinvokable]
         fn request(self: Pin<&mut Backend>, id: i32, path: &QString, body: &QString);
 
-        /// Connects to the local node's daemon (if one runs).
+        /// Connects to the local node's daemon, starting it when it does not run.
         #[qinvokable]
         #[cxx_name = "connectLocal"]
         fn connect_local(self: Pin<&mut Backend>);
@@ -214,7 +214,7 @@ impl qobject::Backend {
         let thread = self.qt_thread();
         crate::pool::run(move || {
             let s = crate::conn().connect_local();
-            let _ = thread.queue(move |b| apply(b, s));
+            let _ = thread.queue(move |b| if s == State::NotRunning { b.start_daemon() } else { apply(b, s) });
         });
     }
 

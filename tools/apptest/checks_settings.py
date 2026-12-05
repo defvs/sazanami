@@ -189,7 +189,7 @@ def check_settings_follow(t):
     t.shoot("settings-follow")
     # A followed key whose feed holders answer only through a relay (`reach` in the follows, after a sync round).
     need(app.js("const c = d.find('follow-pane').feedCell({ reach: 'relay_only' }); "
-                "return c.icon === 'warning' && c.text === 'Only reachable through a relay';"), "the relay-only feed cell")
+                "return c.icon === 'warning' && c.text === 'Blocked by NAT';"), "the relay-only feed cell")
     relay_only = ("const t = d.find('followed-table'); const rows = []; for (let i = 0; i < t.count; i++) "
                   "rows.push(Object.assign({}, t.rowAt(i))); rows[0].reach = 'relay_only'; "
                   "t.list.setJson(JSON.stringify(rows)); t.sync(); return true;")

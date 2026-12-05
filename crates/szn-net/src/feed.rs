@@ -591,7 +591,7 @@ pub enum SyncError {
     Store(String),
     /// The peer is connected only through a relay and hole punching did not open a direct connection: relays carry
     /// no requests (SPEC §8).
-    #[error("only reachable through a relay")]
+    #[error("blocked by NAT")]
     RelayOnly,
 }
 

@@ -534,12 +534,12 @@ reachable nodes:
 - A relay carries introductions only: identify, DCUtR and Kademlia. The peer protocols (`/szn/feed/1`, recs, have,
   audio, blob) run on direct connections only: they are not offered on a relayed connection (a peer that asks over
   one is refused at protocol negotiation), and a request to a peer connected only through a relay waits up to 30 s
-  for a hole punch (none with `hole_punching` off), then fails "only reachable through a relay". The end that gets
+  for a hole punch (none with `hole_punching` off), then fails "blocked by NAT". The end that gets
   the hole-punched connection first closes the relayed one, which can reach the other end before its own
   hole-punched connection does: a relayed connection that closes while a punch runs leaves the requests waiting
   10 s more for a direct connection, then they fail as a closed connection. A feed sync that
   failed that way reports `relay_only: true` for the peer; an author whose feed providers all answered so in a
-  round is shown as only reachable through a relay until a round reaches one of them directly. Its feed gets here
+  round is shown as "Blocked by NAT" until a round reaches one of them directly. Its feed gets here
   when a node that can reach it holds it (a follower or a mirror, which announce it as a provider too).
 - UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container
   bridges or VPNs), TCP and UDP. A stopping node removes its mappings.
@@ -551,7 +551,7 @@ never. Relay circuits do not go into the Kademlia routing table. Provider record
 count against the relay's address (the record store limits above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
-relay. Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
+relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
 that opens while a relayed or hole-punched connection to it is open, or within 10 s of a hole punch with it or of the
 close of a relayed connection to it, counts as hole punched.
 
@@ -1072,7 +1072,7 @@ The desktop app (`sazanami`):
   `SZN_DATA_DIR`) and sends request proofs made with `api.token` (never the token), with the CLI client's User-Agent
   (`szn-cli`), and takes only answers with the daemon's proof. It connects to the local node only, and it opens no
   browser.
-- Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
+- Start: when the folder has a node (`identities/`) but no daemon answers, the app runs `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
   `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
   AppImage (`APPIMAGE` and `APPDIR` set, and that `szn` inside `APPDIR`), it never runs the `szn` inside the image,
@@ -1080,7 +1080,8 @@ The desktop app (`sazanami`):
   not written when the bytes are the same) and runs that copy. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
 - "Keep sharing when the window is closed" (an app setting per data folder, kept in the app's settings file, off by
-  default): closing the window leaves the local daemon running and notes in the app's settings that it did; the
+  default; the first close of the window while connected asks "Keep sharing" or "Quit", and the answer becomes the
+  setting, so later closes do not ask): closing the window leaves the local daemon running and notes in the app's settings that it did; the
   window hides to the tray icon (Open, Quit) where the desktop has one, else the app ends. The next start finds that
   daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
   stops the daemon the app started or left running, then ends the app; so does closing the window with the setting

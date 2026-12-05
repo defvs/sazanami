@@ -58,7 +58,7 @@ ColumnLayout {
         return Fmt.quota(q) + (q.level === "over" ? " · over the limit" : q.level === "near" ? " · near the limit" : "");
     }
     function feedCell(u) {
-        if (u.reach === "relay_only") return { icon: "warning", color: Theme.warn, text: "Only reachable through a relay" };
+        if (u.reach === "relay_only") return { icon: "warning", color: Theme.warn, text: "Blocked by NAT" };
         if (!u.quota) return "";
         return { icon: u.quota.level === "ok" ? "" : "warning", color: u.quota.level === "over" ? Theme.bad : Theme.warn, text: quotaText(u.quota) };
     }

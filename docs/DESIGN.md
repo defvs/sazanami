@@ -247,7 +247,7 @@ Default order, with the reasons shown to the user:
   answer with its small files outgrows the 128 KiB a default relay carries per connection, and a relay that carried
   data would carry other people's downloads. Hole punching fails in about 30 % of attempts between NATed peers: the
   feed of a peer nobody can reach directly gets around through the nodes that can (its other followers, mirrors),
-  and the app says when a followed key is reachable only through a relay. IPv6, UPnP and hole punching make most
+  and the app says when a followed key is reachable only through a relay ("Blocked by NAT"). IPv6, UPnP and hole punching make most
   pairs reachable.
 - Nodes listen on IPv6 as well as IPv4: many Japanese connections reach the internet natively over IPv6 and share
   IPv4 behind the ISP's NAT.
@@ -324,7 +324,7 @@ Default order, with the reasons shown to the user:
   Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
 - One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
   download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
-  narrow it to one kind, a filter pane (by mark, type, format and years) and pages for a release, an artist and a
+  narrow it to one kind, a filter pane (by mark, type, format and years; the marks shown are kept across restarts) and pages for a release, an artist and a
   user, with back and forward. The status the app polls names a version of the library (`catalog`): when it changes
   (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
   text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
@@ -345,9 +345,9 @@ Default order, with the reasons shown to the user:
   not stored before signing. In a short window the findings box gives up rows (one at least) so that the Release
   tab still shows its fields and a two-line comment.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
-  node's daemon is not running it offers to start it (`szn` beside the app, from an AppImage a copy of it in the
+  node's daemon is not running it starts it (`szn` beside the app, from an AppImage a copy of it in the
   data folder, else from `PATH`), and on quit it stops only a daemon it started. With "Keep sharing when the window
-  is closed" on, closing the window leaves the node running (the app stays in the tray where there is one) and the
+  is closed" on (off by default; the first close asks, and the answer becomes the setting), closing the window leaves the node running (the app stays in the tray where there is one) and the
   next start connects to it; Quit stops both. It connects to the local node only, with its token.
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and

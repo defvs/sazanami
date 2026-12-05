@@ -64,6 +64,8 @@ pub struct Conn {
     started: Mutex<Option<Arc<Client>>>,
     /// What happens to the local node when the app ends.
     on_exit: Mutex<OnExit>,
+    /// Held while a daemon starts: requests that fail together each ask for one, and only the first starts it.
+    starting: Mutex<()>,
 }
 
 /// What happens to the local node when the app ends.
@@ -91,6 +93,7 @@ impl Conn {
             child: Mutex::new(None),
             started: Mutex::new(None),
             on_exit: Mutex::new(OnExit::StopStarted),
+            starting: Mutex::new(()),
         }
     }
 
@@ -164,6 +167,7 @@ impl Conn {
 
     /// Starts `szn daemon` on the local data folder and waits until its API answers.
     pub fn start_daemon(&self) -> Result<()> {
+        let _one = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         if self.connect_local() == State::Connected {
             return Ok(());
         }

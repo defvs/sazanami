@@ -186,6 +186,14 @@ def check_filters(t):
     got = grid(app, "release-tile", "r.year") or []
     need(all((y or 0) >= year for y in got), f"years from {year}: {got}")
     t.shoot("filters-set", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True)
+    # After a restart the classes shown stay; the types and years do not.
+    t.close(app)
+    app = t.app = t.open(t.bob["data_dir"], "app")
+    t.connected(app, 60)
+    kept = app.js("return [Nav.classes.net, Nav.classes.own, Nav.kinds.cd, Nav.yearFrom];")
+    need(kept == [False, True, True, 0], f"after a restart (net, own, cd, from): {kept}")
+    home(app)
+    chip(app, "releases")
     app.click("filter-reset")
     app.wait("reset", "return !Nav.filtered;")
     app.idle()
@@ -199,7 +207,8 @@ def check_filters(t):
     app.wait("reset", "return !Nav.filtered;")
     home(app)
     return (f"net unticked: {len(shown)} releases, none from the network; CD unticked; from {year}: {len(got)}; "
-            f"Reset: {len(after)} again; every class unticked: Nothing found.")
+            f"after a restart net still unticked, CD and years cleared; Reset: {len(after)} again; every class "
+            f"unticked: Nothing found.")
 
 
 def check_marks(t):

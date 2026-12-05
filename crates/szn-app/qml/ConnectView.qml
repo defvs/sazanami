@@ -3,8 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// Before the app is connected: the local node's state, with the offer to start its daemon. A data folder without a
-// node shows the first-start setup instead (Setup.qml).
+// Before the app is connected: the local node starting (the app starts its daemon when none runs), or why it could
+// not connect. A data folder without a node shows the first-start setup instead (Setup.qml).
 Flickable {
     id: v
     contentHeight: Math.max(height, box.implicitHeight + 80)
@@ -51,8 +51,7 @@ Flickable {
             Heading {
                 level: 3
                 Layout.fillWidth: true
-                text: v.st === "not-running" ? "The node is not running"
-                    : v.st === "starting" ? "Starting the node"
+                text: v.st === "starting" ? "Starting the node"
                     : v.st === "failed" ? "Not connected"
                     : ""
             }
@@ -62,24 +61,11 @@ Flickable {
             Facts {
                 rows: [["Data folder", Backend.dataDir]]
             }
-            RowLayout {
-                visible: v.st !== "unknown"
-                spacing: 8
-                Btn {
-                    objectName: "start"
-                    text: "Start"
-                    primary: true
-                    visible: v.st === "not-running" || v.st === "starting"
-                    busy: v.st === "starting"
-                    onClicked: Backend.startDaemon()
-                }
-                Btn {
-                    objectName: "retry"
-                    text: "Try again"
-                    visible: v.st === "failed" || v.st === "not-running"
-                    enabled: v.st !== "starting" && !busy
-                    onClicked: Backend.connectLocal()
-                }
+            Btn {
+                objectName: "retry"
+                text: "Try again"
+                visible: v.st === "failed"
+                onClicked: Backend.connectLocal()
             }
         }
     }

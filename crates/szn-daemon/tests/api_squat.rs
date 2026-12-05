@@ -24,7 +24,18 @@ fn squatter() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
             let Ok(mut c) = c else { continue };
             let mut buf = Vec::new();
             let mut b = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            // The whole request, body too: on Windows, closing with bytes unread resets the connection, and the
+            // client sees the reset instead of the answer.
+            let mut end = None;
+            while end.is_none_or(|e| buf.len() < e) {
+                if end.is_none()
+                    && let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&buf[..h]).to_ascii_lowercase();
+                    let len = head.lines().find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok());
+                    end = Some(h + 4 + len.unwrap_or(0));
+                    continue;
+                }
                 match c.read(&mut b) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => buf.extend_from_slice(&b[..n]),

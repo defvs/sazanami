@@ -7,6 +7,8 @@ use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
 use serde::Serialize;
 
+use crate::serve::ip_of;
+
 /// Where an address leads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -199,6 +201,30 @@ pub fn directly_reachable<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>
     confirmed.into_iter().any(|a| matches!(scope(a), Scope::Global | Scope::Dns | Scope::Lan | Scope::Loopback))
 }
 
+/// The address of a relay that this node's circuit addresses are made of (`<it>/p2p-circuit/p2p/<this node>`), given
+/// the direct connection to it (`conn`, dialled by this node or not) and the addresses it reported. A public one, so
+/// that peers outside the relay's network can use them: the connection's when this node dialled a public address,
+/// else a public one the relay reported on the connection's IP, else one on IPv4, else any. For a relay with no
+/// public address (on the LAN): the connection's when dialled, else one it reported on the connection's IP.
+pub fn relay_address(conn: &Multiaddr, dialer: bool, reported: &[Multiaddr]) -> Option<Multiaddr> {
+    let public = |a: &Multiaddr| matches!(scope(a), Scope::Global | Scope::Dns);
+    if dialer && public(conn) {
+        return Some(conn.clone());
+    }
+    let ip = ip_of(conn);
+    let same_ip = |a: &&Multiaddr| ip.is_some() && ip_of(a) == ip;
+    let ip4 = |a: &&Multiaddr| matches!(a.iter().next(), Some(Protocol::Ip4(_)));
+    let direct = || reported.iter().filter(|a| scope(a) != Scope::Relayed);
+    let public_ones = || direct().filter(|a| public(a));
+    public_ones()
+        .find(same_ip)
+        .or_else(|| public_ones().find(ip4))
+        .or_else(|| public_ones().next())
+        .cloned()
+        .or_else(|| dialer.then(|| conn.clone()))
+        .or_else(|| direct().find(same_ip).cloned())
+}
+
 /// The peer ID of the relay of a circuit address (`…/p2p/<relay>/p2p-circuit…`).
 pub fn relay_of(a: &Multiaddr) -> Option<libp2p::PeerId> {
     let mut last = None;
@@ -218,6 +244,29 @@ mod tests {
 
     fn m(s: &str) -> Multiaddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn relay_address_is_public_when_one_is_known() {
+        let lan = m("/ip4/192.168.1.3/tcp/41000");
+        let v4 = m("/ip4/82.1.2.3/tcp/41000");
+        let v4q = m("/ip4/82.1.2.3/udp/41000/quic-v1");
+        let v6 = m("/ip6/2a01:e0a::1/tcp/41000");
+        let circuit = m(&format!("/ip4/82.9.9.9/tcp/1/p2p/{}/p2p-circuit", libp2p::PeerId::random()));
+        // Dialled at a public address: that one.
+        assert_eq!(relay_address(&v4q, true, &[lan.clone(), v4.clone()]), Some(v4q.clone()));
+        // Dialled on the LAN (a relay on this node's network): a public one it reported, IPv4 first.
+        let reported = [circuit.clone(), lan.clone(), v6.clone(), v4.clone()];
+        assert_eq!(relay_address(&lan, true, &reported), Some(v4.clone()));
+        assert_eq!(relay_address(&lan, true, &[lan.clone(), v6.clone()]), Some(v6.clone()));
+        // Accepted from a public address: one it reported on that IP.
+        let from = m("/ip4/82.1.2.3/tcp/52000");
+        assert_eq!(relay_address(&from, false, &[v6.clone(), v4.clone()]), Some(v4.clone()));
+        // No public address: the LAN one, dialled or reported on the connection's IP; never a circuit.
+        assert_eq!(relay_address(&lan, true, std::slice::from_ref(&circuit)), Some(lan.clone()));
+        let in_lan = m("/ip4/192.168.1.3/tcp/52000");
+        assert_eq!(relay_address(&in_lan, false, &[circuit.clone(), lan.clone()]), Some(lan.clone()));
+        assert_eq!(relay_address(&in_lan, false, &[circuit]), None);
     }
 
     #[test]

@@ -589,6 +589,10 @@ pub enum SyncError {
     /// A local store failed.
     #[error("store: {0}")]
     Store(String),
+    /// The peer is connected only through a relay and hole punching did not open a direct connection: relays carry
+    /// no requests (SPEC §8).
+    #[error("only reachable through a relay")]
+    RelayOnly,
 }
 
 /// What a sync did.

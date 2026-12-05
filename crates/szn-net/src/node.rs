@@ -28,7 +28,7 @@ use libp2p::request_response::{self as rr, InboundRequestId, OutboundRequestId, 
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{
-    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, SwarmEvent, THandler, THandlerInEvent,
+    ConnectionDenied, ConnectionId, DialError, FromSwarm, NetworkBehaviour, SwarmEvent, THandler, THandlerInEvent,
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{
@@ -41,6 +41,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::announce::{self, AnnouncePlan, Announcer};
+use crate::direct::DirectOnly;
 use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
@@ -52,6 +53,7 @@ use crate::limits::{
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
+use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
 use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
@@ -100,6 +102,11 @@ const UPNP_CLEANUP: Duration = Duration::from_secs(10);
 const UPNP_GRACE: Duration = Duration::from_secs(4);
 /// How long a dial (connection, encryption and multiplexing) may take.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
+/// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
+/// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
+const PUNCH_WAIT: Duration = Duration::from_secs(30);
+/// How often waiting requests are checked against [`PUNCH_WAIT`].
+const PUNCH_TICK: Duration = Duration::from_secs(2);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -130,10 +137,9 @@ pub struct NodeConfig {
     pub mdns: bool,
     /// UPnP port mapping.
     pub upnp: bool,
-    /// Run a relay server with the default limits (publicly reachable nodes).
+    /// Run a relay server with the default limits (publicly reachable nodes): it carries introductions and hole
+    /// punching, not the peer protocols ([`crate::direct`]).
     pub relay_server: bool,
-    /// Run the relay server as a data relay: circuits of up to 1 hour and 4 GiB instead of the defaults.
-    pub data_relay: bool,
     /// Listen through relays (up to [`RELAYS_WANTED`] of the connected peers that offer it) while no public
     /// address of the node is confirmed.
     pub auto_relay: bool,
@@ -183,7 +189,6 @@ impl NodeConfig {
             mdns: true,
             upnp: true,
             relay_server: false,
-            data_relay: false,
             auto_relay: true,
             hole_punching: true,
             kad_server: None,
@@ -234,6 +239,10 @@ pub enum RequestError {
     /// The peer does not speak the protocol.
     #[error("protocol not supported")]
     Unsupported,
+    /// The peer is connected only through a relay and hole punching did not open a direct connection: relays carry
+    /// no requests (SPEC §8).
+    #[error("only reachable through a relay")]
+    RelayOnly,
     /// The stream failed (including an answer over the size limit or one that does not decode).
     #[error("stream: {0}")]
     Io(String),
@@ -475,28 +484,29 @@ struct Behaviour {
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     mdns: Toggle<mdns::tokio::Behaviour>,
-    dcutr: Toggle<dcutr::Behaviour>,
+    dcutr: Toggle<HolePunch>,
     autonat_client: crate::autonat::Autonat,
     autonat_server: autonat::v2::server::Behaviour<StdRng>,
     upnp: Toggle<Upnp>,
     kad: kad::Behaviour<ProviderStore>,
-    feed: rr::Behaviour<Codec<FeedRequest, FeedResponse>>,
-    recs: rr::Behaviour<Codec<RecsRequest, RecsResponse>>,
-    have: rr::Behaviour<Codec<HaveRequest, HaveResponse>>,
-    audio: rr::Behaviour<Codec<AudioRequest, AudioResponse>>,
-    blob: rr::Behaviour<Codec<BlobRequest, BlobResponse>>,
+    feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
+    recs: DirectOnly<rr::Behaviour<Codec<RecsRequest, RecsResponse>>>,
+    have: DirectOnly<rr::Behaviour<Codec<HaveRequest, HaveResponse>>>,
+    audio: DirectOnly<rr::Behaviour<Codec<AudioRequest, AudioResponse>>>,
+    blob: DirectOnly<rr::Behaviour<Codec<BlobRequest, BlobResponse>>>,
 }
 
+/// A peer protocol, on direct connections only (SPEC §8).
 fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     protocol: StreamProtocol,
     timeout: Duration,
     refused: &Arc<AtomicU64>,
-) -> rr::Behaviour<Codec<Req, Resp>> {
-    rr::Behaviour::with_codec(
+) -> DirectOnly<rr::Behaviour<Codec<Req, Resp>>> {
+    DirectOnly::new(rr::Behaviour::with_codec(
         Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
         rr::Config::default().with_request_timeout(timeout).with_max_concurrent_streams(STREAMS_PER_CONNECTION),
-    )
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -509,6 +519,8 @@ enum Proto {
 }
 
 impl Proto {
+    const ALL: [Proto; 5] = [Proto::Feed, Proto::Recs, Proto::Have, Proto::Audio, Proto::Blob];
+
     /// The SPEC §9 timeout.
     fn timeout(self) -> Duration {
         match self {
@@ -631,6 +643,24 @@ struct Task {
     bootstrapped: bool,
     announce_tick: Duration,
     reach: ReachState,
+    hole_punching: bool,
+    /// Peers connected only through a relay: since when, and whether hole punching failed (SPEC §8).
+    punch: HashMap<PeerId, Punch>,
+}
+
+/// How requests can reach a peer now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Direct,
+    /// Connected only through a relay, which carries no requests.
+    Relayed,
+    NotConnected,
+}
+
+/// A peer connected only through a relay.
+struct Punch {
+    since: Instant,
+    failed: bool,
 }
 
 /// A request in flight.
@@ -772,6 +802,8 @@ impl Task {
         // Ended feed sessions of every peer are removed, with their sets (SPEC §9).
         let mut sessions = tokio::time::interval(crate::limits::SESSION_TTL);
         sessions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut punch = tokio::time::interval(PUNCH_TICK);
+        punch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.update_reach();
         loop {
             tokio::select! {
@@ -790,6 +822,7 @@ impl Task {
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
                 _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
+                _ = punch.tick() => self.expire_punch_waits(),
             }
         }
     }
@@ -1039,8 +1072,30 @@ impl Task {
         }
     }
 
-    /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight.
+    /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight, over a direct connection
+    /// only (SPEC §8): a peer not connected is dialled first, and requests to one connected only through a relay
+    /// wait for hole punching, then fail as [`RequestError::RelayOnly`].
     fn pump(&mut self, peer: PeerId, proto: Proto) {
+        let Some(q) = self.out.get(&(peer, proto)) else { return };
+        if q.waiting.is_empty() {
+            if q.in_flight == 0 {
+                self.out.remove(&(peer, proto));
+            }
+            return;
+        }
+        match self.way(&peer) {
+            Way::Direct => {}
+            Way::Relayed => {
+                if self.punch_over(&peer) {
+                    self.fail_waiting(peer, RequestError::RelayOnly);
+                }
+                return;
+            }
+            Way::NotConnected => {
+                self.dial_for(peer);
+                return;
+            }
+        }
         let addrs = self.book.lock().unwrap().get(&peer);
         loop {
             let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
@@ -1063,6 +1118,76 @@ impl Task {
         }
     }
 
+    /// Sends the waiting requests of every protocol to `peer` (a connection opened or changed).
+    fn pump_peer(&mut self, peer: PeerId) {
+        for proto in Proto::ALL {
+            self.pump(peer, proto);
+        }
+    }
+
+    fn way(&self, peer: &PeerId) -> Way {
+        match self.conns.get(peer) {
+            None => Way::NotConnected,
+            Some(c) if c.values().any(|c| c.kind != PathKind::Relayed) => Way::Direct,
+            Some(_) => Way::Relayed,
+        }
+    }
+
+    /// Hole punching will not open a direct connection to `peer` (any more): off, failed, out of time, or a relayed
+    /// connection left after a direct one closed (DCUtR runs when a relayed connection opens).
+    fn punch_over(&self, peer: &PeerId) -> bool {
+        !self.hole_punching || self.punch.get(peer).is_none_or(|p| p.failed || p.since.elapsed() >= PUNCH_WAIT)
+    }
+
+    /// Answers every request waiting for `peer` with `err`.
+    fn fail_waiting(&mut self, peer: PeerId, err: RequestError) {
+        let mut failed = 0;
+        for proto in Proto::ALL {
+            let Some(q) = self.out.get_mut(&(peer, proto)) else { continue };
+            for (_, reply) in q.waiting.drain(..) {
+                failed += 1;
+                let _ = reply.send(Err(err.clone()));
+            }
+            if q.in_flight == 0 {
+                self.out.remove(&(peer, proto));
+            }
+        }
+        if failed > 0 {
+            tracing::debug!(%peer, "{failed} waiting requests failed: {err}");
+        }
+    }
+
+    fn has_waiting(&self, peer: &PeerId) -> bool {
+        Proto::ALL.iter().any(|p| self.out.get(&(*peer, *p)).is_some_and(|q| !q.waiting.is_empty()))
+    }
+
+    /// Fails the requests that waited [`PUNCH_WAIT`] for a direct connection.
+    fn expire_punch_waits(&mut self) {
+        let over: Vec<PeerId> = self
+            .punch
+            .keys()
+            .filter(|p| self.has_waiting(p) && self.way(p) == Way::Relayed && self.punch_over(p))
+            .copied()
+            .collect();
+        for p in over {
+            self.fail_waiting(p, RequestError::RelayOnly);
+        }
+    }
+
+    /// Dials `peer` for its waiting requests; they go once a connection opens, or fail with the dial.
+    fn dial_for(&mut self, peer: PeerId) {
+        let addrs = self.book.lock().unwrap().get(&peer);
+        let opts = DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build();
+        match self.swarm.dial(opts) {
+            // Already dialling (or connecting): the requests go with that connection.
+            Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
+            Err(e) => {
+                tracing::debug!(%peer, "dial for requests: {e}");
+                self.fail_waiting(peer, RequestError::Dial);
+            }
+        }
+    }
+
     fn send(&mut self, peer: PeerId, req: Request, a: Vec<Multiaddr>) -> OutboundRequestId {
         let b = self.swarm.behaviour_mut();
         match req {
@@ -1078,7 +1203,7 @@ impl Task {
         let Some(Pending { peer, reply, sent, again }) = self.pending.remove(&(proto, id)) else { return };
         if matches!(r, Err(RequestError::ConnectionClosed))
             && let Some(req) = again
-            && self.conns.contains_key(&peer)
+            && self.way(&peer) == Way::Direct
             && !reply.is_closed()
         {
             tracing::debug!(%peer, "{proto:?} request: connection closed, sending it again over another");
@@ -1204,11 +1329,16 @@ impl Task {
                 // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
                 // one (a path that broke, which this end has not noticed yet).
                 if kind != PathKind::Relayed {
+                    self.punch.remove(&peer_id);
                     self.drop_relayed(peer_id);
+                } else if self.way(&peer_id) == Way::Relayed {
+                    // DCUtR starts on this connection; requests wait for it (`pump`).
+                    self.punch.entry(peer_id).or_insert(Punch { since: Instant::now(), failed: false });
                 }
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Ok(peer_id));
                 }
+                self.pump_peer(peer_id);
                 if !self.bootstrapped && self.routing_peers() > 0 {
                     self.bootstrapped = self.kad().bootstrap().is_ok();
                 }
@@ -1226,10 +1356,26 @@ impl Task {
                     }
                 }
                 self.update_origin(peer_id);
+                match self.way(&peer_id) {
+                    Way::NotConnected => {
+                        self.punch.remove(&peer_id);
+                        self.fail_waiting(peer_id, RequestError::ConnectionClosed);
+                    }
+                    // Only relayed connections left: no hole punching runs on them now.
+                    Way::Relayed => self.fail_waiting(peer_id, RequestError::RelayOnly),
+                    Way::Direct => {}
+                }
             }
-            SwarmEvent::OutgoingConnectionError { connection_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Err(error.to_string()));
+                }
+                // The dial for waiting requests (or the one under way when they came) failed. A failed hole punch
+                // dial leaves the relayed connection: that is DCUtR's event.
+                if let Some(p) = peer_id
+                    && self.way(&p) == Way::NotConnected
+                {
+                    self.fail_waiting(p, RequestError::Dial);
                 }
             }
             SwarmEvent::NewListenAddr { listener_id, address } => {
@@ -1376,10 +1522,18 @@ impl Task {
                 if let Some(c) = self.conns.get_mut(&peer).and_then(|c| c.get_mut(&id)) {
                     c.kind = PathKind::HolePunched;
                 }
+                self.punch.remove(&peer);
                 self.drop_relayed(peer);
+                self.pump_peer(peer);
             }
             Err(err) => {
                 tracing::info!(%peer, "hole punch failed: {err}");
+                if let Some(p) = self.punch.get_mut(&peer) {
+                    p.failed = true;
+                }
+                if self.way(&peer) == Way::Relayed {
+                    self.fail_waiting(peer, RequestError::RelayOnly);
+                }
                 self.reach.hp_failed += 1;
                 let msg = format!("{peer}: {err}");
                 self.reach.hp_errors.push_front(msg);
@@ -1730,8 +1884,8 @@ fn build_swarm(
     refused: Arc<AtomicU64>,
 ) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
-    let (mdns_on, upnp_on, relay_on, data_relay, kad_mode, dcutr_on) =
-        (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.data_relay, cfg.kad_server, cfg.hole_punching);
+    let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
+        (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.kad_server, cfg.hole_punching);
     let audio_timeout = cfg.audio_timeout;
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
@@ -1761,12 +1915,7 @@ fn build_swarm(
             // automatic mode: that one counts relay circuit addresses as reachable.
             kad.set_mode(Some(if kad_mode == Some(true) { kad::Mode::Server } else { kad::Mode::Client }));
             let relay_server = relay_on.then(|| {
-                let mut rc = relay::Config::default();
-                if data_relay {
-                    rc.max_circuit_duration = Duration::from_secs(3600);
-                    rc.max_circuit_bytes = 4 << 30;
-                }
-                let mut r = relay::Behaviour::new(id, rc);
+                let mut r = relay::Behaviour::new(id, relay::Config::default());
                 // Offered once the node is known to be public (`Task::update_reach`).
                 r.set_status(Some(relay::Status::Disable));
                 r
@@ -1785,7 +1934,7 @@ fn build_swarm(
                 ),
                 ping: ping::Behaviour::default(),
                 mdns: mdns.into(),
-                dcutr: dcutr_on.then(|| dcutr::Behaviour::new(id)).into(),
+                dcutr: dcutr_on.then(|| HolePunch::new(id)).into(),
                 autonat_client: crate::autonat::Autonat::new(),
                 autonat_server: autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()),
                 upnp: upnp_on.then(Upnp::default).into(),
@@ -2004,6 +2153,8 @@ impl Node {
             bootstrapped: false,
             announce_tick: cfg.announce_tick,
             reach,
+            hole_punching: cfg.hole_punching,
+            punch: HashMap::new(),
         };
         let handle = tokio::spawn(task.run());
         let node = Self {
@@ -2126,6 +2277,7 @@ impl Node {
         let mut again = true;
         loop {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let relay_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let guard = self.inner.sessions.take(peer).await;
             let req = self.req.clone();
             let r = feed::sync_typed(
@@ -2137,6 +2289,7 @@ impl Node {
                 |m| {
                     let req = req.clone();
                     let closed = closed.clone();
+                    let relay_only = relay_only.clone();
                     async move {
                         match req.request(peer, Request::Feed(m)).await {
                             Ok(Response::Feed(r)) => Ok(r),
@@ -2144,6 +2297,9 @@ impl Node {
                             Err(e) => {
                                 if e == RequestError::ConnectionClosed {
                                     closed.store(true, Ordering::Relaxed);
+                                }
+                                if e == RequestError::RelayOnly {
+                                    relay_only.store(true, Ordering::Relaxed);
                                 }
                                 Err(e.to_string())
                             }
@@ -2153,6 +2309,9 @@ impl Node {
             )
             .await;
             drop(guard);
+            if matches!(r, Err(SyncError::Request(_))) && relay_only.load(Ordering::Relaxed) {
+                return Err(SyncError::RelayOnly);
+            }
             if again && matches!(r, Err(SyncError::Request(_))) && closed.load(Ordering::Relaxed) {
                 tracing::debug!(%peer, "feed sync: connection closed, starting again");
                 again = false;

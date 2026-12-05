@@ -187,6 +187,16 @@ def check_settings_follow(t):
     q = next(x for x in follows(t)["following"] if x["key"] == nodes["alice"]["key"])["quota"]
     need(q and q["custom"], f"the limit is not raised: {q}")
     t.shoot("settings-follow")
+    # A followed key whose feed holders answer only through a relay (`reach` in the follows, after a sync round).
+    need(app.js("const c = d.find('follow-pane').feedCell({ reach: 'relay_only' }); "
+                "return c.icon === 'warning' && c.text === 'Only reachable through a relay';"), "the relay-only feed cell")
+    relay_only = ("const t = d.find('followed-table'); const rows = []; for (let i = 0; i < t.count; i++) "
+                  "rows.push(Object.assign({}, t.rowAt(i))); rows[0].reach = 'relay_only'; "
+                  "t.list.setJson(JSON.stringify(rows)); t.sync(); return true;")
+    t.shoot("settings-follow-relay-only", views=[("light", (1440, 900)), ("dark", (800, 600))],
+            prepare=lambda a: a.js(relay_only))
+    app.js("d.find('follow-pane').load(); return true;")
+    app.idle()
     app.click("followed-default")
     app.wait("default", "const t = d.find('followed-table'); return t.cell(t.rowAt(t.current), 'limit') === 'Default';", 15)
     # Trust and block by key; then undone.

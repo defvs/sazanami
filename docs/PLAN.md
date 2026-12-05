@@ -26,7 +26,7 @@ In:
 - Library: shared/not-shared folders, scan, watch plus periodic rescan, caches, import of rip folders, ZIPs and store
   downloads, `whois`.
 - Network: libp2p swarm, Kademlia provider records with our own SQLite record store and an announce budget,
-  bootstrap (peer cache and built-in list), relays on public nodes (optional data relay mode), IPv6, Negentropy feed
+  bootstrap (peer cache and built-in list), relays on public nodes for hole punching, IPv6, Negentropy feed
   sync with sessions, record lookup by track/TOC (local, peers, mirrors), pieces with outboards, partial seeding, peer
   exchange, several peers per download, upload limits, per-peer request limits.
 - Downloads: resume after restart (persistent piece state), disk-space check, list and cancel, written files
@@ -259,7 +259,7 @@ tests read the golden vectors.
   - album groups, trust computation with priority order and quotas, ranking with reasons, supersede and retract.
 - **A4 net** (`szn-net`):
   - libp2p swarm with QUIC/TCP on IPv4 and IPv6, Noise, Kademlia (`/szn/kad/1`) with the SQLite record store and the
-    announce budget, identify, mDNS, relay client and server (with the data relay setting), DCUtR, AutoNAT v2, UPnP;
+    announce budget, identify, mDNS, relay client and server (introductions only), DCUtR, AutoNAT v2, UPnP;
   - bootstrap (peer cache and built-in list);
   - the peer protocols in SPEC §9 against the A0 traits, including Negentropy sessions, Find pagination and peer
     exchange, with the fixed limits;
@@ -532,10 +532,11 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 22. **Paths**: two NATed nodes on different sites connect through a relay, then directly by hole punching; no
     connection across sites uses a private address.
 23. **Downloads over the internet**: downloads complete both ways between a home machine and the node behind NAT,
-    direct, hole punched, and relayed only (hole punching off, through a data relay), each with its path and speed.
+    direct and hole punched, each with its path and speed; with hole punching off, a peer reachable only through a
+    relay fails as such.
 24. **TOC lookup**: `szn whois` on a copy of a release finds the record of a node it does not follow.
 25. **Resume**: a download survives a kill of the downloader, a stopped source, and a direct path that breaks (it
-    moves to a relay).
+    goes on once a direct path is back, or from another source).
 26. **LAN**: nodes on two machines of one LAN find each other by mDNS with no bootstrap, sync and download both ways,
     and a third downloads from both at once.
 27. **UPnP**: a node maps its port on the router, a node on the internet connects to the mapped address, and the

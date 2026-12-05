@@ -32,8 +32,6 @@ pub struct Config {
     pub upnp: bool,
     /// Serve as a relay when publicly reachable.
     pub relay_server: bool,
-    /// Relay data with higher circuit limits (off by default).
-    pub data_relay: bool,
     /// Turn relayed connections into direct ones by hole punching (DCUtR).
     pub hole_punching: bool,
     /// Act as a Kademlia server even before AutoNAT confirms reachability (tests on one machine, LAN).
@@ -98,7 +96,6 @@ impl Default for Config {
             mdns: true,
             upnp: true,
             relay_server: true,
-            data_relay: false,
             hole_punching: true,
             assume_reachable: false,
             announce_per_hour: 300,

@@ -58,6 +58,7 @@ ColumnLayout {
         return Fmt.quota(q) + (q.level === "over" ? " · over the limit" : q.level === "near" ? " · near the limit" : "");
     }
     function feedCell(u) {
+        if (u.reach === "relay_only") return { icon: "warning", color: Theme.warn, text: "Only reachable through a relay" };
         if (!u.quota) return "";
         return { icon: u.quota.level === "ok" ? "" : "warning", color: u.quota.level === "over" ? Theme.bad : Theme.warn, text: quotaText(u.quota) };
     }
@@ -155,7 +156,7 @@ ColumnLayout {
                     { key: "who", kind: "avatar", w: 30 },
                     { key: "name", title: "Name", kind: "link", w: 220, stretch: true, min: 140, sortable: true },
                     { key: "records", title: "Records", kind: "num", align: "right", w: 70, sortable: true, desc: true },
-                    { key: "feed", title: "Feed", kind: "state", w: 200 },
+                    { key: "feed", title: "Feed", kind: "state", w: 240 },
                     { key: "limit", title: "Limit", w: 70 }
                 ]
                 cell: function (u, key) {

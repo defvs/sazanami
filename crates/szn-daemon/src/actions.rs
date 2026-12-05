@@ -1,7 +1,7 @@
 //! Identity and curation (SPEC §5, §6): follows and their priority order, profile, follow link, trust and block,
 //! notes, retracts, devices, mirror mode; search.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -20,8 +20,9 @@ use crate::state::Node;
 use crate::views::{self, class_name, device_text, root_text};
 
 /// The keys followed, in priority order, with their quota use (SPEC §6), and the active trusts and blocks of the
-/// identity acted as (`own`).
-pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
+/// identity acted as (`own`). A followed key in `relay_only` gets `reach: "relay_only"`: its feed holders answer only
+/// through a relay (SPEC §8).
+pub fn following(node: &Node, as_: Option<&str>, relay_only: &HashSet<PublicKey>) -> Result<Value> {
     let me = node.resolve_as(as_)?;
     let t = node.store.trust_sets()?;
     let quotas = node.store.replicated()?;
@@ -36,6 +37,9 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
         }
         v["trusts"] = json!(node.store.active_registers(&k, false)?.iter().map(root_text).collect::<Vec<_>>());
         v["blocks"] = json!(node.store.active_registers(&k, true)?.iter().map(root_text).collect::<Vec<_>>());
+        if relay_only.contains(&k) {
+            v["reach"] = json!("relay_only");
+        }
         out.push(v);
     }
     let trusted: Vec<Value> = quotas

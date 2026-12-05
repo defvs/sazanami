@@ -22,7 +22,6 @@ pub const RESTART: &[&str] = &[
     "mdns",
     "upnp",
     "relay_server",
-    "data_relay",
     "hole_punching",
     "assume_reachable",
     "announce_per_hour",

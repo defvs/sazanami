@@ -15,7 +15,7 @@ pub mod transfers;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -72,6 +72,11 @@ pub struct Net {
     stop: watch::Sender<bool>,
     peer_syncs: rounds::PeerSyncs,
     last_sync: Mutex<Option<Value>>,
+    /// The sync rounds running (their lookups and first minute; the peers' syncs go on in [`Self::peer_syncs`]).
+    in_round: AtomicUsize,
+    /// The replicated authors whose feed providers answered only through a relay in the last round that reached them
+    /// (SPEC §8: the peer protocols run on direct connections only).
+    relay_only: Mutex<HashSet<PublicKey>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     me: std::sync::OnceLock<std::sync::Weak<Net>>,
     previews: preview::Previews,
@@ -97,6 +102,9 @@ async fn sync_peer(
                 }
             }
             Err(e) => {
+                if matches!(e, szn_net::feed::SyncError::RelayOnly) {
+                    out["relay_only"] = json!(true);
+                }
                 out["error"] = json!(e.to_string());
                 break;
             }
@@ -127,7 +135,6 @@ fn node_config(node: &Node) -> Result<NodeConfig> {
     cfg.mdns = c.mdns;
     cfg.upnp = c.upnp;
     cfg.relay_server = c.relay_server;
-    cfg.data_relay = c.data_relay;
     cfg.hole_punching = c.hole_punching;
     cfg.assume_reachable = c.assume_reachable;
     cfg.record_budget = c.record_budget;
@@ -194,6 +201,8 @@ impl Net {
             stop,
             peer_syncs: Default::default(),
             last_sync: Mutex::new(None),
+            in_round: AtomicUsize::new(0),
+            relay_only: Mutex::new(HashSet::new()),
             tasks: Mutex::new(Vec::new()),
             me: std::sync::OnceLock::new(),
             previews: Default::default(),
@@ -263,6 +272,13 @@ impl Net {
     /// its own ([`rounds`]); the round reports within a minute, with the peers still syncing as `running`, and wakes
     /// the next round at once when a session stopped at a limit after storing entries (a big feed goes on).
     async fn sync_round(&self) -> Result<Value> {
+        self.in_round.fetch_add(1, Ordering::Relaxed);
+        let r = self.sync_round_inner().await;
+        self.in_round.fetch_sub(1, Ordering::Relaxed);
+        r
+    }
+
+    async fn sync_round_inner(&self) -> Result<Value> {
         let p2p = self.p2p()?;
         let quota = self.quota.clone();
         let plan = tokio::task::spawn_blocking(move || quota.refresh()).await??;
@@ -271,15 +287,19 @@ impl Net {
         let mut lookups = tokio::task::JoinSet::new();
         for a in plan.all.iter().chain(&plan.control).chain(&plan.keys).take(FEED_LOOKUPS) {
             let p2p = p2p.clone();
-            let key = DhtKey::feed(a);
-            lookups.spawn(async move { p2p.find_providers(key, PROVIDER_WAIT).await });
+            let (a, key) = (*a, DhtKey::feed(a));
+            lookups.spawn(async move { (a, p2p.find_providers(key, PROVIDER_WAIT).await) });
         }
+        let mut providers: Vec<(PublicKey, Vec<PeerId>)> = Vec::new();
         while let Some(r) = lookups.join_next().await {
-            for p in r.unwrap_or_default().into_iter().filter(|p| *p != me).take(FEED_PROVIDERS) {
-                if !peers.contains(&p) {
-                    peers.push(p);
+            let Ok((a, found)) = r else { continue };
+            let found: Vec<PeerId> = found.into_iter().filter(|p| *p != me).take(FEED_PROVIDERS).collect();
+            for p in &found {
+                if !peers.contains(p) {
+                    peers.push(*p);
                 }
             }
+            providers.push((a, found));
         }
         let sessions = plan.sessions();
         let mut results = Vec::new();
@@ -288,6 +308,7 @@ impl Net {
             results = self.peer_syncs.round(&peers, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t)).await;
         }
         results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
+        self.note_reach(&providers, &results);
         let stored: u64 = results.iter().filter_map(|r| r["stored"].as_u64()).sum();
         if stored > 0 {
             tracing::info!("feed sync: {stored} new entries from {} peers", results.len());
@@ -307,6 +328,21 @@ impl Net {
         });
         *self.last_sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.clone());
         Ok(v)
+    }
+
+    /// Marks the authors whose feed providers all answered "only reachable through a relay", and clears those with
+    /// a provider reached directly; an author whose providers were not found, or are still syncing, keeps its mark.
+    fn note_reach(&self, providers: &[(PublicKey, Vec<PeerId>)], results: &[Value]) {
+        let result = |p: &PeerId| results.iter().find(|r| r["peer"].as_str() == Some(peer_text(p).as_str()));
+        let mut relay_only = self.relay_only.lock().unwrap_or_else(|e| e.into_inner());
+        for (a, found) in providers {
+            let got: Vec<&Value> = found.iter().filter_map(result).collect();
+            if !found.is_empty() && got.len() == found.len() && got.iter().all(|r| r["relay_only"] == true) {
+                relay_only.insert(*a);
+            } else if got.iter().any(|r| r.get("error").is_none() && r["running"] != true) {
+                relay_only.remove(a);
+            }
+        }
     }
 
     // ---- Lookups ----
@@ -710,8 +746,13 @@ impl NetApi for Net {
                 "refused_requests": s.refused_requests.load(std::sync::atomic::Ordering::Relaxed),
             },
             "last_sync": self.last_sync.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            "syncing": self.in_round.load(Ordering::Relaxed) > 0 || self.peer_syncs.busy(),
             "downloads_running": running,
         })
+    }
+
+    fn relay_only(&self) -> HashSet<PublicKey> {
+        self.relay_only.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn peers(&self) -> Value {

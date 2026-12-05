@@ -4,6 +4,7 @@ Sazanami nightly `dev` build, commit `{sha}`
 - **Windows**
   - `{file:sazanami-*-x86_64-windows-setup.exe}`: Windows Installer (for you or all users), including `szn` CLI utility in PATH and the Sazanami GUI application.
   - `{file:sazanami-*-x86_64-windows-portable.zip}`: Windows portable ZIP
+  - `{file:szn-*-x86_64-windows.exe}`: `szn` CLI utility, standalone.
 - **macOS** (Apple Silicon)
   - `{file:sazanami-*-arm64-macos.dmg}`: Drag Sazanami into Applications. For the `szn` CLI utility in Terminal, run File > Install Command Line Tool
 - **Linux** (Requires `glibc >= 2.35`)

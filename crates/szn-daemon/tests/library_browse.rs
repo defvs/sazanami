@@ -17,8 +17,8 @@ use szn_daemon::config::Config;
 use szn_daemon::state::{self, Node, Paths, RootSource};
 use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
 use szn_model::{
-    EntryBody, KeyRole, Note, NoteKind, NoteTarget, PcmFormat, PcmId, Profile, PublicKey, Release, Retract, Trust,
-    key_to_text, version_id,
+    BlobStore, EntryBody, FileRole, KeyRole, Note, NoteKind, NoteTarget, PcmFormat, PcmId, Profile, PublicKey, Release,
+    ReleaseFile, Retract, TagsFile, TagsSnapshot, Trust, key_to_text, version_id,
 };
 use szn_store::{LibraryFile, TrackLocation};
 
@@ -56,6 +56,38 @@ fn release(title: &str, artist: &str, ids: &[PcmId], cd: bool, date: Option<&str
         t.frames = u64::from(t.rate) * 60 * (1 + u64::from(t.n));
     }
     r
+}
+
+/// A tags snapshot of `r` (SPEC §5) with the usual tags of each track's file, and `ALBUMARTISTS` values when given.
+fn tags_snapshot(r: &Release, albumartists: &[&str]) -> Vec<u8> {
+    let files = r
+        .discs
+        .iter()
+        .flat_map(|d| &d.tracks)
+        .map(|t| {
+            let mut c = vec![
+                format!("TITLE={}", t.title.as_deref().unwrap_or_default()),
+                format!("ARTIST={}", t.artist.as_deref().unwrap_or(&r.artist)),
+                format!("ALBUM={}", r.title),
+                format!("ALBUMARTIST={}", r.artist),
+                format!("DATE={}", r.date.as_deref().unwrap_or_default()),
+                format!("TRACKNUMBER={}", t.n),
+                "GENRE=Electronic".to_owned(),
+                "COMMENT=Ripped with care".to_owned(),
+            ];
+            c.extend(albumartists.iter().map(|a| format!("ALBUMARTISTS={a}")));
+            TagsFile {
+                path: t.path.clone(),
+                disc: None,
+                n: None,
+                vendor: b"reference libFLAC 1.4.3 20230623".to_vec(),
+                comments: c.into_iter().map(String::into_bytes).collect(),
+                pictures: Vec::new(),
+                cuesheet: None,
+            }
+        })
+        .collect();
+    TagsSnapshot { v: 1, files }.to_cbor()
 }
 
 fn key_text(k: &PublicKey) -> String {
@@ -730,8 +762,8 @@ fn routes() {
 }
 
 /// Times the routes on a big synthetic store: `SZN_BROWSE_RELEASES` releases (default 5000) of 12 tracks by 60
-/// keys, a third of them in library folders, and 300 folders no one signed; the store goes in `SZN_BROWSE_DIR`
-/// (default: the system temp dir).
+/// keys, each with its tags snapshot (one in ten listing its artists), a third of them in library folders, and 300
+/// folders no one signed; the store goes in `SZN_BROWSE_DIR` (default: the system temp dir).
 #[test]
 #[ignore]
 fn browse_speed() {
@@ -759,6 +791,7 @@ fn browse_speed() {
     let shared = node.store.add_root(&tmp.path().join("shared"), true).unwrap();
     let private = node.store.add_root(&tmp.path().join("private"), false).unwrap();
     let mut tracks = 0;
+    let mut snapshots = Vec::new();
     for i in 0..n {
         let artist = if i % 10 == 0 {
             format!("{} & {}", artists[i % 800], artists[(i * 7) % 800])
@@ -784,6 +817,12 @@ fn browse_speed() {
                 t.artist = Some(format!("{} feat. {}", artists[(i + k) % 800], artists[(i + k + 1) % 800]));
             }
         }
+        // Its tags snapshot, as records carry; those of "A & B" credits list A and B (`ALBUMARTISTS`).
+        let listed = [artists[i % 800].as_str(), artists[(i * 7) % 800].as_str()];
+        let snapshot = tags_snapshot(&r, if i % 10 == 0 { &listed } else { &[] });
+        let blob = node.store.put(&snapshot).unwrap();
+        snapshots.push(blob);
+        r.files.push(ReleaseFile { path: None, role: FileRole::Tags, disc: None, blob, size: snapshot.len() as u64 });
         submit(&node, &ids[i % 60].sign(T0 + 1000 + i as u64, EntryBody::Release(Box::new(r))));
         if i % 3 == 1 {
             let root = if i % 2 == 0 { shared } else { private };
@@ -832,6 +871,21 @@ fn browse_speed() {
     let t = Instant::now();
     catalog::get(&node).unwrap();
     eprintln!("{:<44} {:8.1} ms", "catalog stamp check (warm)", t.elapsed().as_secs_f64() * 1000.0);
+    // About what the cold build spent reading the snapshots (read again here, from a warm page cache).
+    let t = Instant::now();
+    let bytes: usize = snapshots
+        .iter()
+        .map(|h| {
+            let b = node.store.get(h).unwrap().unwrap();
+            TagsSnapshot::from_cbor(&b).unwrap();
+            b.len()
+        })
+        .sum();
+    eprintln!(
+        "{:<44} {:8.1} ms",
+        format!("{} tags snapshots read ({:.1} MB)", snapshots.len(), bytes as f64 / 1e6),
+        t.elapsed().as_secs_f64() * 1000.0
+    );
 
     for q in [
         "",

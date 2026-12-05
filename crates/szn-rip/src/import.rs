@@ -116,6 +116,17 @@ pub fn tag(t: &TagsFile, key: &str) -> Option<String> {
     })
 }
 
+/// The values of every comment `KEY=value` whose key matches (ignoring ASCII case), decoded, in order.
+pub fn tag_values(t: &TagsFile, key: &str) -> Vec<String> {
+    t.comments
+        .iter()
+        .filter_map(|c| {
+            let eq = c.iter().position(|&b| b == b'=')?;
+            c[..eq].eq_ignore_ascii_case(key.as_bytes()).then(|| text::decode_prefer_sjis(&c[eq + 1..]).text)
+        })
+        .collect()
+}
+
 /// The number in a `TRACKNUMBER` or `DISCNUMBER` value (`3`, `03`, `3/12`).
 fn tag_number(v: &str) -> Option<u32> {
     v.split('/').next()?.trim().parse().ok()

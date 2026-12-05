@@ -33,7 +33,8 @@ jobs:
   build:
     needs: check
     if: needs.check.outputs.build == 'true'
-    uses: ./.github/workflows/build.yml
+    # dev's recipe: a scheduled run takes this file from main, which only changes at a release.
+    uses: defvs/sazanami/.github/workflows/build.yml@dev
     with:
       ref: ${{ needs.check.outputs.sha }}
       version: ${{ needs.check.outputs.version }}

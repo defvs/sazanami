@@ -35,7 +35,8 @@ async fn relay_scenario(net: Net) {
     let target = circuit.with(Protocol::P2p(hidden.id()));
     assert_eq!(a.node.connect(target).await.unwrap(), hidden.id());
     let req = Request::Have(HaveRequest::Have { version: None, pcm_ids: vec![], blobs: None });
-    assert!(matches!(a.node.request(hidden.id(), req).await.unwrap(), Response::Have(HaveResponse::Have { .. })));
+    let r = a.node.request(hidden.id(), req).await;
+    assert!(matches!(r, Ok(Response::Have(HaveResponse::Have { .. }))), "{r:?}\n{}", states(&[&a, &hidden]).await);
     let conns = a.node.connected().await.unwrap();
     let info = conns.iter().find(|p| p.peer == hidden.id()).expect("connected");
     eprintln!("[{}] relay: paths to the hidden node: {:?}", net.name(), info.paths);
@@ -77,7 +78,8 @@ async fn auto_relay_scenario(net: Net) {
     assert_eq!(circuit.iter().last(), Some(Protocol::P2p(hidden.id())));
     assert_eq!(a.node.connect(circuit).await.unwrap(), hidden.id());
     let req = Request::Have(HaveRequest::Have { version: None, pcm_ids: vec![], blobs: None });
-    assert!(matches!(a.node.request(hidden.id(), req).await.unwrap(), Response::Have(HaveResponse::Have { .. })));
+    let r = a.node.request(hidden.id(), req).await;
+    assert!(matches!(r, Ok(Response::Have(HaveResponse::Have { .. }))), "{r:?}\n{}", states(&[&a, &hidden]).await);
     let conns = a.node.connected().await.unwrap();
     let info = conns.iter().find(|p| p.peer == hidden.id()).expect("connected");
     assert_eq!(info.paths.len(), info.addrs.len());
@@ -123,4 +125,18 @@ async fn relay_only_scenario(net: Net) {
     a.stop().await;
     hidden.stop().await;
     relay.stop().await;
+}
+
+/// The nodes' reachability, hole punches and connections, for a failure message.
+async fn states(nodes: &[&TestNode]) -> String {
+    let mut out = String::new();
+    for n in nodes {
+        out += &format!(
+            "{}: {:?}\nconnected: {:?}\n",
+            n.id(),
+            n.node.net_status().await.unwrap(),
+            n.node.connected().await.unwrap()
+        );
+    }
+    out
 }

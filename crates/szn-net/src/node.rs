@@ -61,10 +61,13 @@ use crate::wire::{
     HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
 };
 
-/// The built-in bootstrap list (multiaddrs with `/p2p/`): the public nodes.
+/// The built-in bootstrap list (multiaddrs with `/p2p/`): the public nodes, on IPv4 and IPv6. Each address is dialled,
+/// so a node with IPv6 has a peer that sees its IPv6 address (hole punching and AutoNAT start from what peers see).
 pub const BOOTSTRAP: &[&str] = &[
     "/ip4/82.67.155.52/tcp/41000/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
     "/ip4/82.67.155.52/udp/41000/quic-v1/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip6/2a01:e0a:ea3:1aa0:289a:80ff:fe37:26b4/tcp/41000/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip6/2a01:e0a:ea3:1aa0:289a:80ff:fe37:26b4/udp/41000/quic-v1/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
 ];
 
 /// Agent version sent with identify (no user data).

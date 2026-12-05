@@ -43,7 +43,7 @@ jobs:
     needs: [check, build]
     runs-on: ubuntu-latest
     steps:
-      # The release notes list the downloads.
+      # The release notes list the downloads (packaging/nightly-notes.md, filled by packaging/fill-notes.sh).
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.check.outputs.sha }}
@@ -60,7 +60,8 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           ls -l dist
-          { echo "Built from dev at $SHA."; echo; cat packaging/release-notes.md; } > "$RUNNER_TEMP/notes.md"
+          bash packaging/fill-notes.sh packaging/nightly-notes.md "$SHA" dist > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
           gh release delete nightly --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create nightly dist/* --repo "$GITHUB_REPOSITORY" --prerelease --target "$SHA" \
             --title "Nightly $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

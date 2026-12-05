@@ -6,7 +6,7 @@
 //!
 //! For every ZIP: the kind (`cd` for `cd/`, `digital` for `digital/`), the folder and container, every member found
 //! as a track or a file with a role, the scene name's fields, tracks numbered, the log bound to the audio, and the
-//! review highlights (the ripper's paths in the EAC logs, Bandcamp's URL comment).
+//! review highlights (none on the ripper's plain paths in the EAC logs or on Bandcamp's URL comment).
 
 mod common;
 
@@ -96,42 +96,43 @@ fn check(zip: &Path, d: &ReleaseDraft, cd: bool) -> String {
     }
     assert_eq!(d.tracks.len(), r.discs.iter().map(|d| d.tracks.len()).sum::<usize>(), "{name}");
 
-    // Review highlights.
+    // Review highlights: the ripper's plain paths in the logs (`X:\…`) and the Bandcamp URL comment are not personal.
     let logs: Vec<&str> =
         r.files.iter().filter(|f| f.role == FileRole::Log).filter_map(|f| f.path.as_deref()).collect();
     for l in &logs {
         let on = |kind: FindingKind, text: &str| {
             d.findings.iter().any(|f| f.kind == kind && f.file.as_deref() == Some(*l) && f.message.contains(text))
         };
-        assert!(on(FindingKind::PersonalPath, ":\\"), "{name}: no path highlighted in {l}");
         assert!(on(FindingKind::LogMismatch, "The log matches the audio"), "{name}: {l}");
+        let personal: Vec<&str> = d
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Highlight && f.file.as_deref() == Some(*l))
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(personal.iter().all(|m| !m.contains(":\\")), "{name}: a path highlighted in {l}: {personal:?}");
     }
     if !cd {
         let dg = r.digital.as_ref().unwrap();
         let url = dg.url.as_deref().unwrap();
         assert!(url.starts_with("https://") && url.contains(".bandcamp.com"), "{name}: {url}");
-        let tracks: BTreeSet<&str> = r.discs.iter().flat_map(|d| &d.tracks).filter_map(|t| t.path.as_deref()).collect();
         assert!(
-            d.findings.iter().any(|f| f.kind == FindingKind::PersonalUrl
-                && f.severity == Severity::Highlight
-                && f.file.as_deref().is_some_and(|p| tracks.contains(p))
-                && f.message.contains(url)),
-            "{name}: the Bandcamp URL comment is not highlighted"
+            !d.findings.iter().any(|f| f.severity == Severity::Highlight && f.message.contains(url)),
+            "{name}: the Bandcamp URL comment is highlighted"
         );
     }
     assert!(!d.blocked(), "{name}");
     let count = |k: FindingKind| d.findings.iter().filter(|f| f.kind == k).count();
     let score = d.findings.iter().find(|f| f.message.starts_with("Log score")).map(|f| f.message.clone());
     format!(
-        "{:?} discs {} tracks {} files {} findings {} (paths {}, user names {}, urls {}, renamed {}) {}",
+        "{:?} discs {} tracks {} files {} findings {} (user names {}, e-mail addresses {}, renamed {}) {}",
         r.kind,
         r.discs.len(),
         d.tracks.len(),
         r.files.len(),
         d.findings.len(),
-        count(FindingKind::PersonalPath),
         count(FindingKind::PersonalUserName),
-        count(FindingKind::PersonalUrl),
+        count(FindingKind::PersonalEmail),
         count(FindingKind::NameMapped),
         score.unwrap_or_default(),
     )

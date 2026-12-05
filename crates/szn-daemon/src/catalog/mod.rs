@@ -412,6 +412,8 @@ struct Parts {
     tracks: Vec<Trk>,
     locals: Vec<LocalFolder>,
     pcm_rels: HashMap<PcmId, Vec<usize>>,
+    /// Local ids of the library folders a shown version covers, each with that version's release.
+    covered: Vec<(String, usize)>,
     /// Normalised strings so far.
     norms: HashMap<String, String>,
 }
@@ -471,13 +473,17 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
     signed(&mut parts, visible, &t, &lib);
     let reading = !unsigned(&mut parts, &lib, node, tags);
     let here: HashSet<PcmId> = lib.here.keys().copied().collect();
+    let mut by_id: HashMap<String, usize> = parts.rels.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect();
+    for (id, i) in parts.covered.drain(..) {
+        by_id.entry(id).or_insert(i);
+    }
     let mut c = Catalog {
         stamp,
         rel_order: Vec::new(),
         track_order: Vec::new(),
         artist_order: Vec::new(),
         user_order: Vec::new(),
-        by_id: parts.rels.iter().enumerate().map(|(i, r)| (r.id.clone(), i)).collect(),
+        by_id,
         by_version: parts.rels.iter().enumerate().filter_map(|(i, r)| r.version.map(|v| (v, i))).collect(),
         artist_ids: HashMap::new(),
         user_ids: HashMap::new(),
@@ -652,7 +658,9 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
 }
 
 /// Library folders no one signed: those whose tracks no shown version covers (all of the version's tracks are in
-/// the folder, or all of the folder's are in the version). Returns false while their tags are still being read.
+/// the folder, or all of the folder's are in the version). The local id of a covered folder names the version that
+/// covers it, so that a page opened on the folder before it was signed shows the signed release. Returns false while
+/// their tags are still being read.
 fn unsigned(parts: &mut Parts, lib: &Lib<'_>, node: &Node, tags: &Arc<TagCache>) -> bool {
     // Tracks of each shown version, and the versions holding each track.
     let signed = parts.rels.len();
@@ -678,11 +686,19 @@ fn unsigned(parts: &mut Parts, lib: &Lib<'_>, node: &Node, tags: &Arc<TagCache>)
         }
         let near: HashSet<usize> =
             pcms.iter().filter_map(|p| parts.pcm_rels.get(p)).flatten().copied().filter(|&r| r < signed).collect();
-        let covered = near
+        // Several versions can cover a folder (a record of it and someone else's of the same audio): the id names
+        // one signed by one of the node's identities first, then the one with the most of the folder's tracks, then
+        // the first in version order.
+        let covering = near
             .iter()
-            .any(|&r| (!numbered[r].is_empty() && numbered[r].is_subset(&pcms)) || pcms.is_subset(&version_pcms[r]));
-        if !covered {
-            found.push((fi, audio));
+            .copied()
+            .filter(|&r| (!numbered[r].is_empty() && numbered[r].is_subset(&pcms)) || pcms.is_subset(&version_pcms[r]))
+            .max_by_key(|&r| {
+                (parts.rels[r].class == Class::Own, version_pcms[r].intersection(&pcms).count(), std::cmp::Reverse(r))
+            });
+        match covering {
+            Some(r) => parts.covered.push((local_id(lib, folder), r)),
+            None => found.push((fi, audio)),
         }
     }
     // Tags: read what is missing (now when few).
@@ -821,14 +837,7 @@ fn local(
     );
     let kind = if logs_or_cues || (store.is_none() && cd_audio) { "cd" } else { "digital" };
     let thumb = cover(&rel_files).map(|b| (BlobHash(b), true));
-    let id = {
-        let mut h = blake3::Hasher::new();
-        h.update(lib.index.roots[folder.root].path.to_string_lossy().as_bytes());
-        h.update(b"\0");
-        h.update(folder.rel.to_string_lossy().as_bytes());
-        h.update(if folder.zip { b"\0zip" } else { b"\0dir" });
-        format!("local-{}", &h.finalize().to_hex()[..32])
-    };
+    let id = local_id(lib, folder);
     let discs: HashSet<u32> = tracks.iter().map(|t| t.disc).collect();
     let rel = Rel {
         id,
@@ -864,6 +873,16 @@ fn local(
     };
     parts.locals.push(LocalFolder { path, shared: lib.shared(folder), files: rel_files, store });
     parts.push(rel, tracks);
+}
+
+/// The `id` of a folder's local release: `local-` and 32 hex characters, from the library folder and the path.
+fn local_id(lib: &Lib<'_>, folder: &Folder) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(lib.index.roots[folder.root].path.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(folder.rel.to_string_lossy().as_bytes());
+    h.update(if folder.zip { b"\0zip" } else { b"\0dir" });
+    format!("local-{}", &h.finalize().to_hex()[..32])
 }
 
 /// The cover image of a folder: the file `szn import` takes as the cover, else an image named like one.

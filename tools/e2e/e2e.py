@@ -842,7 +842,7 @@ def phase_a(c, i):
 
 
 def check_11(c, i):
-    """Import review: every file shown, the ripper's path highlighted in EAC logs."""
+    """Import review: every file shown; the ripper's plain paths in EAC logs (no user name in them) not highlighted."""
     every, paths, logs_seen = 0, 0, 0
     problems = []
     for s in i.cds + i.digs:
@@ -857,15 +857,17 @@ def check_11(c, i):
             problems.append(f"{len(want - have)} members not shown, {len(have - want)} extra")
         for lg in [f["path"] for f in r["files"] if f.get("role") == "log"]:
             logs_seen += 1
-            hits = [x for x in r["findings"] if x["kind"] == "PersonalPath" and x.get("file") == lg and x.get("span")]
-            if hits and any(x["severity"] == "highlight" for x in hits):
+            held = any(":\\" in x for x in r.get("texts", {}).get(lg, []))
+            marked = [x["message"] for x in r["findings"] if x["severity"] == "highlight" and x.get("file") == lg
+                      and ":\\" in x["message"]]
+            if held and not marked:
                 paths += 1
             else:
-                problems.append("a log without a highlighted path")
+                problems.append(f"{lg}: " + (f"paths highlighted {marked[:2]}" if marked else "no path in the log"))
     n = len(i.cds) + len(i.digs)
     ok = every == n and paths == logs_seen and logs_seen >= len(i.cds)
-    result(11, ok, f"{every}/{n} imports list every member of their ZIP; {paths}/{logs_seen} logs have the ripper's "
-           f"path highlighted" + (f"; problems: {problems[:3]}" if problems else ""))
+    result(11, ok, f"{every}/{n} imports list every member of their ZIP; {paths}/{logs_seen} logs hold the ripper's "
+           f"paths without highlighting them" + (f"; problems: {problems[:3]}" if problems else ""))
 
 
 def check_1(c, i):

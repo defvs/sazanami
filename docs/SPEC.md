@@ -1356,14 +1356,16 @@ What the catalog holds:
   from (as `GET /api/releases` picks it, without corrections); and one per library folder (or ZIP) with audio that no
   shown version covers. A version covers a folder when all its numbered tracks are in the folder, or all the
   folder's tracks are in the version.
-- Local releases (those folders): `id` is `local-` and 32 hex characters (from the library folder and the path). The
-  title, artist, date, label and catalog number come from the files' tags (the most common value; the artist from
-  `ALBUMARTIST`, else the one track artist, else "Various Artists" when the tracks name several), else from the
-  folder's name ("Artist - Title", or the folder as the title and the folder above it as the artist). Tracks are
-  the files in name order; a disc image's come from its cue sheet. `kind` is `cd` when the folder has a log or a
-  cue sheet, or all tracks are 16/44.1 and no tag names a store; else `digital`. Tags are read once per file and
-  kept by path, size and time. With more than 64 files to read, the catalog is built without them, they are read
-  in the background, and answers carry `reading: true` until all are read.
+- Local releases (those folders): `id` is `local-` and 32 hex characters (from the library folder and the path). Once a
+  shown version covers the folder (it was signed), that id names the version's release in `GET /api/release/{id}`: one
+  signed by the node's identities first, then the one holding most of the folder's tracks, then the first in version
+  order. The title, artist, date, label and catalog number come from the files' tags (the most common value; the artist
+  from `ALBUMARTIST`, else the one track artist, else "Various Artists" when the tracks name several), else from the
+  folder's name ("Artist - Title", or the folder as the title and the folder above it as the artist). Tracks are the
+  files in name order; a disc image's come from its cue sheet. `kind` is `cd` when the folder has a log or a cue sheet,
+  or all tracks are 16/44.1 and no tag names a store; else `digital`. Tags are read once per file and kept by path, size
+  and time. With more than 64 files to read, the catalog is built without them, they are read in the background, and
+  answers carry `reading: true` until all are read.
 - Release classes: `own` (a record by one of the node's identities), `local` (a folder no one signed), `shared`
   (a track of it in a shared library folder), `unshared` (tracks in library folders, none shared), `net` (no track
   in a library folder).
@@ -1497,8 +1499,11 @@ be decoded again.
   track's `INDEX 00` (a pre-gap ripped as a file of its own) is not a track and blocks signing.
 - **Import review**, before signing:
   - shows every file of the release with its role;
-  - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL
-    highlighted;
+  - shows the log and the tags snapshot, with what is likely personal highlighted: user names (the folder after `Users`,
+    `Documents and Settings` or `home` in a path, except the generic `Public`, `Default`, `Default User`, `All Users`,
+    `Administrator`, `Admin`, `User`, `Owner`, `Guest` and `Shared`, case aside) and e-mail addresses (in URLs too).
+    Plain paths (`Z:\Music\…`) and URLs are not highlighted: logs nearly always hold paths, and store files the store's
+    URLs;
   - lets the user drop files, edit fields and edit the tags of the audio files (Tag fixes, below). The log bytes
     and the audio are never changed.
 - **Tag fixes** go into the record first; writing them into the files is a second step behind the setting

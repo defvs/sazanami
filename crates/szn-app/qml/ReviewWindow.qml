@@ -85,8 +85,24 @@ Win {
         list.sort((a, b) => ((order[a.f.severity] ?? 4) - (order[b.f.severity] ?? 4)) || a.i - b.i);
         return list.map((x) => x.f);
     }
-    // The node's "highlight" is something to look at before sharing (a file path, a user name, an e-mail address or a
-    // URL in a log or a tag), not good news.
+    // Listed one per row: problems (blocking, warning) first, then notes. The node's "highlight" is something to look
+    // at before sharing (a user name or an e-mail address in a log or a tag), not good news: those fold into one line
+    // that Show opens, the same text in the same file once (a log names its ripper's user name on every track).
+    readonly property var problems: w.findings.filter((f) => f.severity === "blocking" || f.severity === "warning")
+    readonly property var notes: w.findings.filter((f) => !["blocking", "warning", "highlight"].includes(f.severity))
+    readonly property var personal: {
+        const seen = new Set();
+        const out = [];
+        for (const f of w.findings) {
+            const k = (f.file || "") + "\n" + (f.message || "");
+            if (f.severity === "highlight" && !seen.has(k)) {
+                seen.add(k);
+                out.push(f);
+            }
+        }
+        return out;
+    }
+    property bool showPersonal: false
     readonly property var sevIcon: ({ blocking: "error", warning: "warning", highlight: "info", info: "info" })
     readonly property var sevColor: ({ blocking: Theme.bad, warning: Theme.warn, highlight: Theme.warn, info: Theme.link })
     readonly property int discCount: w.v ? new Set((w.v.tracks || []).map((t) => t.disc)).size : 0
@@ -172,6 +188,7 @@ Win {
             w.filePaths = [];
             w.tagPaths = [];
             w.signAs = App.asKey();
+            w.showPersonal = false;
             tabBar.currentIndex = 0;
         }
         w.load();
@@ -577,40 +594,77 @@ Win {
                     width: parent.width
                     spacing: 2
                     Repeater {
-                        model: w.findings
-                        RowLayout {
-                            id: fr
-                            required property var modelData
-                            readonly property var file: w.fileMap[fr.modelData.file || ""] || null
-                            readonly property bool gone: !!fr.file && !!fr.file.dropped
-                            objectName: "review-finding"
-                            width: findCol.width
-                            height: Theme.rowH
-                            spacing: 6
-                            Icon {
-                                Layout.leftMargin: 4
-                                name: w.sevIcon[fr.modelData.severity] || "info"
-                                color: w.sevColor[fr.modelData.severity] || Theme.link
-                                color2: Theme.base
-                                size: 14
-                                opacity: fr.gone ? 0.4 : 1
-                            }
-                            T {
-                                Layout.fillWidth: true
-                                text: fr.modelData.message || ""
-                                muted: fr.gone
-                                font.strikeout: fr.gone
-                            }
-                            Link {
-                                objectName: "review-finding-file"
-                                visible: !!fr.modelData.file
-                                active: !!fr.file
-                                Layout.maximumWidth: 360
-                                elide: Text.ElideMiddle
-                                text: (fr.modelData.file || "") + (fr.modelData.span ? ":" + fr.modelData.span.line : "")
-                                onClicked: w.showFile(fr.modelData.file)
-                            }
+                        model: w.problems
+                        delegate: findingRow
+                    }
+                    RowLayout {
+                        objectName: "review-personal"
+                        visible: w.personal.length > 0
+                        width: findCol.width
+                        height: Theme.rowH
+                        spacing: 6
+                        Icon {
+                            Layout.leftMargin: 4
+                            name: w.sevIcon.highlight
+                            color: w.sevColor.highlight
+                            color2: Theme.base
+                            size: 14
                         }
+                        T {
+                            objectName: "review-personal-text"
+                            text: w.personal.length === 1 ? "1 thing to check" : w.personal.length + " things to check"
+                        }
+                        Link {
+                            objectName: "review-personal-toggle"
+                            text: w.showPersonal ? "Hide" : "Show"
+                            onClicked: w.showPersonal = !w.showPersonal
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Repeater {
+                        model: w.showPersonal ? w.personal : []
+                        delegate: findingRow
+                    }
+                    Repeater {
+                        model: w.notes
+                        delegate: findingRow
+                    }
+                }
+            }
+            Component {
+                id: findingRow
+                RowLayout {
+                    id: fr
+                    required property var modelData
+                    readonly property var file: w.fileMap[fr.modelData.file || ""] || null
+                    readonly property bool gone: !!fr.file && !!fr.file.dropped
+                    objectName: "review-finding"
+                    width: findCol.width
+                    height: Theme.rowH
+                    spacing: 6
+                    Icon {
+                        Layout.leftMargin: 4
+                        name: w.sevIcon[fr.modelData.severity] || "info"
+                        color: w.sevColor[fr.modelData.severity] || Theme.link
+                        color2: Theme.base
+                        size: 14
+                        opacity: fr.gone ? 0.4 : 1
+                    }
+                    T {
+                        objectName: "review-finding-text"
+                        Layout.fillWidth: true
+                        text: fr.modelData.message || ""
+                        muted: fr.gone
+                        font.strikeout: fr.gone
+                    }
+                    Link {
+                        objectName: "review-finding-file"
+                        visible: !!fr.modelData.file
+                        active: !!fr.file
+                        Layout.maximumWidth: 360
+                        elide: Text.ElideMiddle
+                        text: (fr.modelData.file || "") + (fr.modelData.span ? ":" + fr.modelData.span.line : "")
+                        onClicked: w.showFile(fr.modelData.file)
                     }
                 }
             }

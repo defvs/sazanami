@@ -16,8 +16,8 @@ In:
 - Digital releases: store, URL, original file hashes, corroboration.
 - Tags snapshot (raw comments and vendor, CUESHEET block), embedded pictures, every release file with its relative
   path, ZIP shape, thumbnails; downloads rebuild the release as a folder or ZIP; optional curator corrections.
-- Import review: every file shown; paths, user names, e-mail addresses and URLs in logs and the tags snapshot
-  highlighted; files can be dropped before signing.
+- Import review: every file shown; user names and e-mail addresses in logs and the tags snapshot highlighted;
+  files can be dropped before signing.
 - Identity: root key (optional passphrase, 24-word recovery phrase), device keys with neutral default labels,
   revocation with keep lists, several identities per node, joining an identity without its root key, profile, follow
   links, bech32m keys and 80-bit fingerprints.
@@ -313,13 +313,13 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
   appended to the previous track; their TOCs give one `toc_id` per disc.
 - Cues: separate and embedded, INDEX 00/01, HTOA, data tracks, Shift-JIS, UTF-8 with and without BOM, UTF-16; the
   owner's lossy-ANSI cues naming `.wav` files map to the FLAC tracks.
-- Importer: each of the 11 sample ZIPs gives a `ReleaseDraft` with the right kind, `folder` (ZIP name),
-  `container` (one top folder for the CD ZIPs, none for Bandcamp), a role for every file, the scene name parsed (date,
-  catalog, Latin title), tracks numbered, the ripper's path in each EAC log and the Bandcamp URL comment found as
-  review findings. A synthetic ZIP with CP932 names (no UTF-8 flag) decodes them and keeps the raw bytes; members with
-  an absolute or `..` name are refused. Synthetic image + cue rips (A1's generator) slice into the same `pcm_id`s as
-  the track rip of the same disc. Name mapping calls A3's function (until merged, a test stub checked against
-  `paths.json`).
+- Importer: each of the 11 sample ZIPs gives a `ReleaseDraft` with the right kind, `folder` (ZIP name), `container`
+  (one top folder for the CD ZIPs, none for Bandcamp), a role for every file, the scene name parsed (date, catalog,
+  Latin title), tracks numbered, and no review finding on the ripper's plain paths in the EAC logs or on the Bandcamp
+  URL comment (once both were highlighted). A synthetic ZIP with CP932 names (no UTF-8 flag) decodes them and keeps
+  the raw bytes; members with an absolute or `..` name are refused. Synthetic image + cue rips (A1's generator) slice
+  into the same `pcm_id`s as the track rip of the same disc. Name mapping calls A3's function (until merged, a test
+  stub checked against `paths.json`).
 - Fuzz targets: the EAC and XLD log parsers, the cue parser, ZIP name decoding.
 
 **A3 model and store**
@@ -502,7 +502,8 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
    katakana, full-width or half-width, and by the Latin title from the folder name.
 10. **Downloads**: a daemon killed mid-download resumes without fetching verified pieces again; a cancelled download
     leaves no files behind; a download larger than the free space is refused before it starts.
-11. **Import review**: importing a sample shows every file, and highlights the ripper's path in the EAC log.
+11. **Import review**: importing a sample shows every file, and does not highlight the ripper's plain paths in the
+    EAC log (only user names and e-mail addresses are highlighted).
 12. **Download layouts**: a templated album download with `[...]` around a missing label leaves no empty folder; a
     single track downloads into its album folder with the extras, and a second one into the same folder leaves them
     as they are; a fixed folder gets no extras; `--extras`, `--no-extras` and `--skip` pick the extras;

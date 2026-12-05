@@ -218,13 +218,7 @@ pub fn apply(
         draft.findings.retain(|x| {
             !(x.file.as_deref() == Some(p)
                 && x.message.starts_with("tag ")
-                && matches!(
-                    x.kind,
-                    FindingKind::PersonalPath
-                        | FindingKind::PersonalUserName
-                        | FindingKind::PersonalEmail
-                        | FindingKind::PersonalUrl
-                ))
+                && matches!(x.kind, FindingKind::PersonalUserName | FindingKind::PersonalEmail))
         });
         draft.findings.extend(personal::scan_comments(p, &f.comments));
     }

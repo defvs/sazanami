@@ -109,10 +109,11 @@ the files are as downloaded), and corroboration by trusted buyers.
   the original tags. The release page always shows them.
 - The importer also makes a small **thumbnail** (about 15 KB) from the cover for search results and lists.
 - **Import review**: before signing, the importer sees every file of the release, the log and the tags snapshot, with
-  anything that looks like a file path, user name, e-mail address or URL highlighted. Logs often hold the ripper's
-  Windows paths and cannot be edited without breaking their checksum; store ZIPs may hold buyer-specific files. The
-  user can drop a file before signing, fix the release's details, and fix the tags of any audio file or set one tag
-  on all of them.
+  what is likely personal highlighted: a user name (the folder after `Users` or `home` in a path) and an e-mail address.
+  Logs often hold the ripper's Windows paths, with the user name, and cannot be edited without breaking their checksum;
+  store ZIPs may hold buyer-specific files. Plain paths and URLs are not highlighted: nearly every log holds paths, and
+  a long list of them hid what mattered. The user can drop a file before signing, fix the release's details, and fix the
+  tags of any audio file or set one tag on all of them.
 - **Tag fixes** go into the record's tags snapshot, so everyone who downloads the release gets them. A setting, on by
   default, writes them into the user's own files too: only the changed tags, through a copy beside the file that is
   decoded and checked to hold the same audio (same `pcm_id`) before it replaces the original; a ZIP is rewritten
@@ -329,21 +330,22 @@ Default order, with the reasons shown to the user:
   (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
   text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
   and its review opens.
-- The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made,
-  one request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then
-  it reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most
-  serious first. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
+- The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made, one
+  request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then it
+  reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most serious
+  first; the personal ones (user names, e-mail addresses) fold into one line ("2 things to check") that Show opens, so
+  that problems stay in view. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
   restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
-  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds
-  other files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it),
-  signs as the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with
-  the draft as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes
-  into my files" is on, and its row in the tracks list shows the warning mark even after an edit; the record takes
-  the fix all the same. A file found only on signing to take no tags (its ID3v2 tag would lose a frame) is left as
-  it is, and the status line says so after "Signed …" (from the files the sign answer's `rewritten` leaves out). A
-  log, cue or playlist of an import opens in the text window from the import's `texts`, since an import's files are
-  not stored before signing. In a short window the findings box gives up rows (one at least) so that the Release
-  tab still shows its fields and a two-line comment.
+  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds other
+  files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it), signs as
+  the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with the draft
+  as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes into my files"
+  is on, and its row in the tracks list shows the warning mark even after an edit; the record takes the fix all the
+  same. A file found only on signing to take no tags (its ID3v2 tag would lose a frame) is left as it is, and the status
+  line says so after "Signed …" (from the files the sign answer's `rewritten` leaves out). A log, cue or playlist of an
+  import opens in the text window from the import's `texts`, since an import's files are not stored before signing. In a
+  short window the findings box gives up rows (one at least) so that the Release tab still shows its fields and a
+  two-line comment.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
   node's daemon is not running it starts it (`szn` beside the app, from an AppImage a copy of it in the
   data folder, else from `PATH`), and on quit it stops only a daemon it started. With "Keep sharing when the window

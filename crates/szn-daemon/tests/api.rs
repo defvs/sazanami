@@ -299,27 +299,16 @@ fn library_import_and_record() {
     assert_eq!((release["kind"].as_str(), release["folder"].as_str()), (Some("cd"), Some(ALBUM)));
     assert_eq!(release["discs"][0]["cd"]["layout"], "tracks");
     assert_eq!(release["discs"][0]["cd"]["toc"].as_array().unwrap().len(), 3);
-    // Findings: the log's paths highlighted, the log bound to the audio, its score.
+    // Findings: the log bound to the audio, its score; its paths (C:\Rips\…) name no user, so nothing personal.
     let findings = v["findings"].as_array().unwrap();
     let kinds: Vec<(&str, &str)> =
         findings.iter().map(|f| (f["severity"].as_str().unwrap(), f["kind"].as_str().unwrap())).collect();
-    let mut want = vec![("highlight", "PersonalPath"); 4];
-    want.extend([("info", "LogMismatch"), ("info", "LogDeduction"), ("info", "Other")]);
-    assert_eq!(kinds, want, "{}", v["findings"]);
+    assert_eq!(kinds, [("info", "LogMismatch"), ("info", "LogDeduction"), ("info", "Other")], "{}", v["findings"]);
     assert!(findings.iter().all(|f| f["file"] == log.as_str()));
     let messages: Vec<&str> = findings.iter().map(|f| f["message"].as_str().unwrap()).collect();
-    assert_eq!(
-        messages[4..],
-        ["The log matches the audio (6 values checked)", "Log score 100", "The log has no checksum"]
-    );
+    assert_eq!(messages, ["The log matches the audio (6 values checked)", "Log score 100", "The log has no checksum"]);
     let lines = v["texts"][&log].as_array().unwrap();
-    for (f, track) in findings[1..4].iter().zip(&rip.tracks[1..]) {
-        let path = format!("C:\\Rips\\{ARTIST} - {ALBUM}\\{}.wav", track.file.strip_suffix(".flac").unwrap());
-        assert_eq!(f["message"], format!("file path: {path}"));
-        let (line, start, end) = (&f["span"]["line"], &f["span"]["start"], &f["span"]["end"]);
-        let text = lines[line.as_u64().unwrap() as usize - 1].as_str().unwrap();
-        assert_eq!(&text[start.as_u64().unwrap() as usize..end.as_u64().unwrap() as usize], path, "{f}");
-    }
+    assert!(lines.iter().any(|l| l.as_str().unwrap().contains("Filename C:\\Rips\\")), "the log holds paths");
     assert!(v["texts"][&log].as_array().unwrap().len() > 20 && v["texts"][&cue].as_array().unwrap().len() > 10);
     assert_eq!(v["tags"].as_array().unwrap().len(), 4, "one tags element per audio file");
 
@@ -466,6 +455,43 @@ fn library_import_and_record() {
     assert_eq!(d.get("/api/import/candidates")["candidates"][0]["records"], json!([entry]));
     let msg = d.post_refused("/api/library/add", json!({ "path": d.data }), 400);
     assert_eq!(msg, "a library folder cannot hold the node's data folder or be inside it");
+    d.stop();
+}
+
+/// A library folder no one signed is a local release (`local-…`); once signed, its local id names the signed
+/// release, so a release page opened on the folder shows the record (class `own`) and no longer offers to sign it.
+#[test]
+fn signed_folder_keeps_its_local_id() {
+    let d = Daemon::start("");
+    let lib = d.dir("lib");
+    let spec = tidewater(Layout::Tracks, Codec::FlacInternal);
+    write_rip(&lib.join(ALBUM), &spec).unwrap();
+    let lib = szn_sys::path::canonical(&lib).unwrap();
+    let rip_dir = lib.join(ALBUM);
+    d.post("/api/library/add", json!({ "path": lib, "shared": true }));
+    let releases = |d: &Daemon| d.get("/api/browse?kind=releases")["items"].as_array().cloned().unwrap_or_default();
+    let mut rows = Vec::new();
+    let found = wait_for(common::daemon::SLOW, || {
+        rows = releases(&d);
+        rows.len() == 1 && rows[0]["tracks"] == 4
+    });
+    assert!(found.is_some(), "{rows:?}");
+    let local = rows[0]["id"].as_str().unwrap().to_owned();
+    assert!(local.starts_with("local-") && rows[0]["class"] == "local", "{}", rows[0]);
+    let page = d.get(&format!("/api/release/{local}"));
+    assert_eq!((page["id"].as_str(), page["class"].as_str()), (Some(local.as_str()), Some("local")));
+
+    let (id, v) = d.import(&rip_dir);
+    assert_eq!(v["state"], "ready", "{v}");
+    let s = d.post(&format!("/api/import/{id}/sign"), json!({}));
+    let version = s["version"].as_str().unwrap();
+    let rows = releases(&d);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0]["id"].as_str(), rows[0]["class"].as_str()), (Some(version), Some("own")));
+    let page = d.get(&format!("/api/release/{local}"));
+    assert_eq!((page["id"].as_str(), page["class"].as_str()), (Some(version), Some("own")), "{page}");
+    assert_eq!(page["record"], s["entry"]);
+    assert_eq!(page["path"], json!(rip_dir));
     d.stop();
 }
 

@@ -1,8 +1,9 @@
 """Checks of the review window (Sign and Edit): a copied CD rip folder and a store ZIP opened as a drop opens them, the
-header, findings and tabs, a field edit, dropping a file, tag edits with "Set on all tracks", a file whose tags the
-node cannot write, a blocked import, Discard, Sign; then Edit of the signed release and "Sign replacement". What the
-window shows is compared with what bob's node answers (`/api/import/{id}`, its tags, the signed records), and the
-files on disk are read back. Runs after the other modules: it signs releases and shares a folder."""
+header, findings (the personal ones folded into one line) and tabs, a field edit, dropping a file, tag edits with "Set
+on all tracks", a file whose tags the node cannot write, a blocked import, Discard, Sign; then Edit of the signed
+release and "Sign replacement"; Sign… on the page of a release in the library, which then shows Edit…. What the window
+shows is compared with what bob's node answers (`/api/import/{id}`, its tags, the signed records), and the files on
+disk are read back. Runs after the other modules: it signs releases and shares a folder."""
 
 import hashlib
 import math
@@ -12,17 +13,22 @@ import zipfile
 from pathlib import Path
 
 import seed
+from checks_library import first_tile, home, release_loaded
 from driver import Fail, need
 from helpers import js_str
 
 ORDER = 90
-STEPS = ["review_rip", "review_tags", "review_blocked", "review_zip", "review_sign", "review_edit", "review_kept"]
+STEPS = ["review_rip", "review_tags", "review_blocked", "review_zip", "review_sign", "review_edit", "review_kept",
+         "review_from_page"]
 
 # What the steps hand on: the rip's import, its signed record, …
 S = {}
 
 UNWRITABLE = "This FLAC file has more than one VORBIS_COMMENT block."
 LABEL = "Borrowed Drive Records"
+# What the rip gives away: its log's folder holds the ripper's user name, a tag an e-mail address.
+USER = "bob"
+EMAIL = "bob.rips@example.org"
 TITLE_FIX = "Fixed Title"
 DATE_ALL = "2001"
 EVENT = "Spring Session"
@@ -191,12 +197,42 @@ def shoot(t, name, iid, tab, then=None, views=None):
 # ---- The steps ----
 
 def make_rip(t):
-    """A copy of bob's CD rip outside his library folders, its second track holding two VORBIS_COMMENT blocks."""
+    """A copy of bob's CD rip outside his library folders, its second track holding two VORBIS_COMMENT blocks; its log
+    ripped to a folder in his user folder, its last track's comment his e-mail address."""
     d = work(t) / "CD Rip"
     if not d.exists():
         seed.copy(t.st["paths"]["my_rip"], d)
-        two_comment_blocks(sorted(d.glob("*.flac"))[1])
+        tracks = sorted(d.glob("*.flac"))
+        two_comment_blocks(tracks[1])
+        log = next(d.glob("*.log"))
+        text = seed.read_log(log)
+        need("C:\\Rips\\" in text, "no rip folder in the log")
+        seed.write_log(log, text.replace("C:\\Rips\\", f"C:\\Users\\{USER}\\Music\\Rips\\"))
+        subprocess.run(["metaflac", f"--set-tag=COMMENT=Ripped by {EMAIL}", str(tracks[-1])], check=True)
     return d
+
+
+def personal_rows(v):
+    """The rows of the review's "things to check": the node's highlights, the same text in the same file once."""
+    out = []
+    for f in v["findings"]:
+        if f["severity"] == "highlight" and (f.get("file"), f["message"]) not in [(x.get("file"), x["message"]) for x in out]:
+            out.append(f)
+    return out
+
+
+def finding_rows(app):
+    """The finding rows shown, top to bottom: [message, file link]."""
+    return app.js("return d.findAll('review-finding').sort((a, b) => a.y - b.y).map((x) => "
+                  "[d.within(x, 'review-finding-text').text, (d.within(x, 'review-finding-file') || { text: '' }).text]);")
+
+
+def show_personal(app, on):
+    """Opens or folds the review's things to check."""
+    if review(app, "return r.showPersonal;") != on:
+        app.click("review-personal-toggle")
+        app.frame()
+    need(review(app, "return r.showPersonal;") == on, f"things to check {'shown' if on else 'folded'}")
 
 
 def check_review_rip(t):
@@ -216,9 +252,29 @@ def check_review_rip(t):
     need(facts.startswith("CD · ") and f"{len(v['tracks'])} tracks" in facts and "FLAC 16/44.1" in facts, f"facts {facts!r}")
     need(app.js("return d.find('review-path').text;") == str(rip), "the path")
     need(review(app, "return r.title;") == title, "the window's title")
-    # Findings, most serious first.
-    shown = app.js("return d.findAll('review-finding').length;")
-    need(shown == len(v["findings"]) and shown > 0, f"{shown} findings shown, node {len(v['findings'])}")
+    # Findings, most serious first; the personal ones (the user name in the log, the e-mail address in a tag; not the
+    # log's paths) folded into one line.
+    order = {"blocking": 0, "warning": 1, "info": 3}
+    listed = sorted([f for f in v["findings"] if f["severity"] != "highlight"], key=lambda f: order.get(f["severity"], 4))
+    personal = personal_rows(v)
+    log_name = next(f["path"] for f in v["files"] if f.get("role") == "log")
+    kinds = sorted({(f["file"] == log_name, f["message"]) for f in personal})
+    need(kinds == [(False, f"tag e-mail address: {EMAIL}"), (True, f"user name: {USER}")], f"personal findings {kinds}")
+    need(not any(":\\" in f["message"] for f in v["findings"]), "a path among the findings")
+    need(app.js("return d.find('review-personal-text').text;") == f"{len(personal)} things to check", "the folded line")
+    need(not review(app, "return r.showPersonal;"), "things to check folded at first")
+    row = lambda f: [f["message"], (f.get("file") or "") + (f":{f['span']['line']}" if f.get("span") else "")]
+    shown = finding_rows(app)
+    problems = [row(f) for f in listed if f["severity"] in ("blocking", "warning")]
+    notes = [row(f) for f in listed if f["severity"] not in ("blocking", "warning")]
+    need(shown == problems + notes and shown, f"rows {shown}, node {problems + notes}")
+    show_personal(app, True)
+    need(app.js("return d.find('review-personal-toggle').text;") == "Hide", "Hide")
+    shown = finding_rows(app)
+    need(shown == problems + [row(f) for f in personal] + notes, f"rows {shown}, node {problems}, {personal}, {notes}")
+    show_personal(app, False)
+    need(app.js("return d.find('review-personal-toggle').text;") == "Show", "Show")
+    need(len(finding_rows(app)) == len(problems + notes), "folded again")
     # Signing: the folder is outside the library folders.
     share = app.js("const c = d.find('review-share'); return c ? [c.text, c.checked] : null;")
     need(share == [f"Add {rip} to the library and share it", True], f"share box {share}")
@@ -235,6 +291,8 @@ def check_review_rip(t):
     got = t.api(f"/api/import/{iid}")["release"].get("label")
     need(got == LABEL, f"label on the node: {got!r}")
     shoot(t, "review-release", iid, 0)
+    shoot(t, "review-personal", iid, 0, then=lambda a: show_personal(a, True))
+    show_personal(app, False)
 
     # Files: every file of the release, View of the log, Drop and Keep.
     app.click("review-tab-files")
@@ -273,7 +331,7 @@ def check_review_rip(t):
         at = review(app, "return [r.tabs.currentIndex, r.filesTable.rowAt(r.filesTable.current)];")
         need(at[0] == 1 and target.startswith(at[1]), f"the link {target} showed {at}")
     t.guard(app)
-    return (f"review {iid} of {rip.name}: {len(v['tracks'])} tracks, {shown} findings, label set, {len(paths)} files, "
+    return (f"review {iid} of {rip.name}: {len(v['tracks'])} tracks, {len(problems + notes)} findings and {len(personal)} things to check, label set, {len(paths)} files, "
             f"{photo} dropped" + (f", link {target}" if target else ""))
 
 
@@ -411,6 +469,10 @@ def check_review_zip(t):
     need(facts.startswith("Digital · 3 tracks"), f"facts {facts!r}")
     store = app.js("const f = d.find('review-field-store'); return f ? f.text : null;")
     need(store == v["release"]["digital"]["store"], f"Store field {store!r}, node {v['release']['digital']}")
+    # The store's URL in the tags is not personal: nothing to check.
+    need(not any(f["severity"] == "highlight" for f in v["findings"]), f"findings {v['findings']}")
+    need(not app.has(name="review-personal"), "a line of things to check")
+    need(len(finding_rows(app)) == len(v["findings"]), f"rows {finding_rows(app)}, node {v['findings']}")
     share = app.js("const c = d.find('review-share'); return c ? [c.text, c.checked] : null;")
     need(share == [f"Add {z.parent} to the library and share it", True], f"share box {share}")
     app.fill("review-field-store", "Example Store")
@@ -594,3 +656,52 @@ def check_review_kept(t):
     need(titles == ["Night Ferry (Live)"], f"record titles {titles}")
     t.guard(app)
     return f"review {iid}: {f.name} refused its tags on signing; {msg}"
+
+
+def check_review_from_page(t):
+    """Sign… on the page of a release in the library that no one signed (a rip copied into bob's inbox folder): the
+    review opens; once signed, the page shows the record, with Edit… in place of Sign…."""
+    app = t.app
+    inbox = Path(t.st["paths"]["bob_inbox"])
+    d = inbox / "Page Rip"
+    shutil.rmtree(d, ignore_errors=True)
+    seed.copy(t.st["paths"]["second_rip"], d)
+    t.api("/api/library/scan", {"path": str(inbox)})
+    rel = None
+    for _ in range(300):
+        items = t.api("/api/browse?kind=releases&show=local&limit=500")["items"]
+        rel = next((x for x in items if x.get("path") and Path(x["path"]) == d), None)
+        if rel:
+            break
+        app.idle()
+    need(rel is not None, f"{d} is not a local release")
+    home(app)
+    app.fill("search", rel["title"])
+    app.wait("results", f"return Nav.query === {js_str(rel['title'])} && !d.find('results').loading;")
+    app.idle()
+    first_tile(app, f"x.r.id === {js_str(rel['id'])}")
+    release_loaded(app, rel["id"])
+    need(app.has(name="release-sign") and not app.has(name="release-edit"), "Sign… on a release no one signed")
+    iid = open_review(t, "d.click(d.find('release-sign'))")
+    v = t.api(f"/api/import/{iid}")
+    need(v["path"] == str(d), f"review of {v['path']}")
+    if app.js("const c = d.find('review-share'); return !!c && c.checked;"):
+        app.click("review-share")
+    app.click("review-sign")
+    app.wait("signed and closed", "return !d.shell().review.visible;", 120)
+    v = t.api(f"/api/import/{iid}")
+    need(v["state"] == "signed", f"state {v['state']}")
+    entry = v["entry"]
+    msg = app.js("return App.message;")
+    need(msg.startswith("Signed ") and msg.endswith("."), f"status {msg!r}")
+    # The page: the same id, now the record.
+    page = t.api(f"/api/release/{rel['id']}")
+    need(page["class"] == "own" and page["record"] == entry, f"page {page['id']}: {page['class']}, {page.get('record')}")
+    app.wait("the page showing the record", f"const pg = d.find('release-page'); return !!pg && pg.rid === {js_str(rel['id'])} "
+             f"&& !!pg.r && pg.r.class === 'own' && pg.r.record === {js_str(entry)};", 30)
+    app.idle()
+    need(app.has(name="release-edit"), "no Edit… after signing")
+    need(not app.has(name="release-sign"), "Sign… still shown after signing")
+    t.guard(app)
+    t.shoot("release-signed-here", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    return f"{rel['title']}: Sign… on its page → review {iid} → signed {entry[:12]}; the page shows Edit…; {msg}"

@@ -760,7 +760,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `api_host_names` | none | extra names accepted in the Host header |
 | `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
 | `p2p_external` | none | addresses peers reach this node at that it cannot find out (a port forwarded by hand, or mapped to another port by a host): confirmed and tested (§8) |
-| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>` |
+| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>`; `[]` for none |
 | `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
 | `data_relay` | off | relay data with higher circuit limits |
 | `hole_punching` | on | turn relayed connections into direct ones (DCUtR) |

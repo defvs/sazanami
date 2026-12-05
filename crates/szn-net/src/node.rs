@@ -61,8 +61,11 @@ use crate::wire::{
     HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
 };
 
-/// The built-in bootstrap list (multiaddrs with `/p2p/`). Empty until public nodes exist (Phase C).
-pub const BOOTSTRAP: &[&str] = &[];
+/// The built-in bootstrap list (multiaddrs with `/p2p/`): the public nodes.
+pub const BOOTSTRAP: &[&str] = &[
+    "/ip4/82.67.155.52/tcp/41000/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip4/82.67.155.52/udp/41000/quic-v1/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+];
 
 /// Agent version sent with identify (no user data).
 const AGENT: &str = "sazanami/0.1";
@@ -1953,7 +1956,8 @@ impl Node {
         for (p, addrs) in cached {
             let _ = swarm.dial(DialOpts::peer_id(p).addresses(addrs).build());
         }
-        for a in &cfg.bootstrap {
+        // A public node has itself in the built-in list.
+        for a in cfg.bootstrap.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2p(peer_id))) {
             if let Err(e) = swarm.dial(a.clone()) {
                 tracing::warn!("bootstrap {a}: {e}");
             }

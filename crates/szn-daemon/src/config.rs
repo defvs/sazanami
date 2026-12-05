@@ -23,7 +23,8 @@ pub struct Config {
     /// Addresses peers can reach this node at that it cannot find out by itself (multiaddrs): a port forwarded by
     /// hand, or mapped by a host to another port. Announced at once, and tested by AutoNAT.
     pub p2p_external: Vec<String>,
-    /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start.
+    /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start. Default: the
+    /// built-in list ([`szn_net::node::BOOTSTRAP`]); `[]` for none.
     pub bootstrap: Vec<String>,
     /// Find peers on the LAN by mDNS.
     pub mdns: bool,
@@ -93,7 +94,7 @@ impl Default for Config {
             api_host_names: Vec::new(),
             p2p_listen: Vec::new(),
             p2p_external: Vec::new(),
-            bootstrap: Vec::new(),
+            bootstrap: szn_net::node::BOOTSTRAP.iter().map(|a| a.to_string()).collect(),
             mdns: true,
             upnp: true,
             relay_server: true,
@@ -219,6 +220,18 @@ mod tests {
         let round = toml::to_string(&Config::default()).unwrap();
         assert!(toml::from_str::<Config>(&round).is_ok());
         assert_eq!((c.download_name.as_str(), c.download_extras.as_str(), c.download_embed_cover), ("", "auto", false));
+    }
+
+    #[test]
+    fn bootstrap_is_the_built_in_list_unless_given() {
+        let c = Config::default();
+        assert!(!c.bootstrap.is_empty());
+        for a in &c.bootstrap {
+            let m: libp2p::Multiaddr = a.parse().unwrap_or_else(|e| panic!("{a}: {e}"));
+            assert!(m.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2p(_))), "{a} has no /p2p/");
+        }
+        let none: Config = toml::from_str("bootstrap = []").unwrap();
+        assert!(none.bootstrap.is_empty());
     }
 
     #[test]

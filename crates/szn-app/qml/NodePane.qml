@@ -110,8 +110,6 @@ ColumnLayout {
             SettingCheck { settings: np.settings; key: "hole_punching"; text: "Hole punching" }
             Gap {}
             SettingCheck { settings: np.settings; key: "relay_server"; text: "Relay for other peers when reachable" }
-            Gap {}
-            SettingCheck { settings: np.settings; key: "data_relay"; text: "Relay downloads too" }
             Name { text: "Upload slots" }
             SettingNum { settings: np.settings; key: "upload_slots"; from: 1; to: 64 }
             Name { text: "Upload limit" }

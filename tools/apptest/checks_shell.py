@@ -107,6 +107,14 @@ def check_shell(t):
     synced = app.js("return App.message;")
     app.click("status-message")
     app.wait("cleared", "return App.message === '';", 5)
+    # The spinner at the status line's start while feeds sync: a sync asked from the menu, or the node's own rounds
+    # (`syncing` in the status).
+    need(isinstance(t.api("/api/status")["net"].get("syncing"), bool), "no syncing in the node's status")
+    asked = lambda a: a.js("d.find('shell').syncing = true; return true;")
+    asked(app)
+    app.wait("the sync spinner", "return d.find('status-syncing').visible;", 5)
+    t.shoot("status-syncing", views=[("light", (1440, 900)), ("dark", (800, 600))], prepare=asked)
+    app.js("d.find('shell').syncing = false; return true;")
     # The status line's message: news in the text colour, an error in the error colour; a click clears it.
     for fn, colour in [("say", "windowText"), ("fail", "bad")]:
         app.js(f"App.{fn}({js_str('<b>' + fn + '</b> from the app test')}); return true;")
@@ -114,7 +122,7 @@ def check_shell(t):
         app.click("status-message")
         app.wait("cleared", "return App.message === '';", 5)
     return (f"tabs {seen} by click and from View, the player and status line on each ({peers}); View → Filters; "
-            f"File → Sync Now ({synced!r}); the status message for news and errors")
+            f"File → Sync Now ({synced!r}), the sync spinner; the status message for news and errors")
 
 
 def check_theme(t):

@@ -41,6 +41,8 @@ pub struct App {
 pub trait NetApi: Send + Sync + transfers::NetTransfers {
     /// Network status (peer ID, addresses, peers, announces, serving).
     fn status(&self) -> Value;
+    /// The followed or replicated authors whose feed holders answer only through a relay (SPEC §8).
+    fn relay_only(&self) -> std::collections::HashSet<szn_model::PublicKey>;
     /// Connected peers.
     fn peers(&self) -> Value;
     /// Dials an address.
@@ -668,7 +670,8 @@ async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>, Json(_): Js
 
 async fn follows(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || actions::following(&node, q.as_.as_deref())).await?))
+    let relay_only = app.net.as_ref().map(|n| n.relay_only()).unwrap_or_default();
+    Ok(Json(blocking(move || actions::following(&node, q.as_.as_deref(), &relay_only)).await?))
 }
 
 #[derive(Deserialize)]

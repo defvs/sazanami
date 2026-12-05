@@ -8,6 +8,7 @@
 
 pub mod announce;
 mod autonat;
+mod direct;
 pub mod download;
 pub mod dstore;
 pub mod feed;
@@ -18,6 +19,7 @@ pub mod node;
 pub mod origin;
 pub mod outboard;
 pub mod pieces;
+mod punch;
 pub mod reach;
 pub mod records;
 pub mod serve;

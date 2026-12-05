@@ -1,13 +1,18 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// The status bar: the last error, the peers connected, the download and upload rates (`/api/status`).
+// The status bar: a spinner while feeds sync, the last error, the peers connected, the download and upload rates
+// (`/api/status`).
 Rectangle {
     id: sb
     readonly property var st: App.status || ({})
     readonly property bool net: !!st.net && st.net.running !== false
     readonly property int peers: net ? (Number(st.net.connected) || 0) : 0
+    // A sync asked from the menu is running.
+    property bool asked: false
+    readonly property bool syncing: asked || (net && st.net.syncing === true)
     implicitHeight: Theme.rowH + 2
     color: Theme.window
     Rectangle { width: parent.width; height: 1; color: Theme.line }
@@ -17,6 +22,17 @@ Rectangle {
         anchors.leftMargin: 8
         anchors.rightMargin: 8
         spacing: 12
+        BusyIndicator {
+            id: spin
+            objectName: "status-syncing"
+            visible: sb.syncing
+            running: visible
+            padding: 0
+            Layout.preferredWidth: 16
+            Layout.preferredHeight: 16
+            HoverHandler { id: spinHover }
+            Tip { parent: spin; text: "Syncing feeds"; shown: spinHover.hovered }
+        }
         T {
             objectName: "status-message"
             Layout.fillWidth: true

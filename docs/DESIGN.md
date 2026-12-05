@@ -242,9 +242,13 @@ Default order, with the reasons shown to the user:
 - Known peers are remembered between restarts.
 - A short list of bootstrap addresses ships with the app; it is dialled in parallel with the remembered peers. Finding
   peers through BitTorrent's mainline DHT comes later.
-- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down. Hole punching
-  fails in about 30 % of attempts between NATed peers, and default relays carry only 128 KiB per connection, so
-  volunteers can turn on a data relay mode with higher limits.
+- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down. A relay
+  carries only the introduction (identify, hole punching, DHT); feeds and audio go on direct connections. A feed
+  answer with its small files outgrows the 128 KiB a default relay carries per connection, and a relay that carried
+  data would carry other people's downloads. Hole punching fails in about 30 % of attempts between NATed peers: the
+  feed of a peer nobody can reach directly gets around through the nodes that can (its other followers, mirrors),
+  and the app says when a followed key is reachable only through a relay. IPv6, UPnP and hole punching make most
+  pairs reachable.
 - Nodes listen on IPv6 as well as IPv4: many Japanese connections reach the internet natively over IPv6 and share
   IPv4 behind the ISP's NAT.
 - A node learns whether it is reachable rather than assuming it: peers on the internet dial back the addresses it is
@@ -255,8 +259,7 @@ Default order, with the reasons shown to the user:
   internet test public addresses.
 - Measured on a home fibre line with rented boxes in Sweden (public) and Oregon (behind NAT): hole punching between
   the home NAT and the box's NAT worked in under a second whenever the path was open; a download from Oregon ran at
-  8 to 9 MB/s direct and about 4 MB/s through a data relay in Sweden; a download whose direct path broke moved to the
-  relay and finished. Unreachable nodes take one relay reservation within about 20 s of starting.
+  8 to 9 MB/s direct. Unreachable nodes take one relay reservation within about 20 s of starting.
 
 ## Transfer
 

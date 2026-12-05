@@ -50,6 +50,11 @@ impl PeerSyncs {
         l
     }
 
+    /// A peer's sync is running or waiting for its turn.
+    pub fn busy(&self) -> bool {
+        self.locks.lock().unwrap_or_else(|e| e.into_inner()).values().any(|l| l.strong_count() > 0)
+    }
+
     /// Runs `sync` with each of `peers`, each in a task given to `spawn`. A peer still syncing from an earlier round
     /// is waited for up to `times.wait`, then reported `running`; a peer's sync that passes `times.peer_max` is
     /// stopped (`error: "timed out"`, `more: true`). Returns within `times.wait` of the tasks' start: the results of

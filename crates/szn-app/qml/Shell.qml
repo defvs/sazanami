@@ -138,7 +138,7 @@ Item {
         }
 
         MiniPlayer { Layout.fillWidth: true }
-        StatusLine { Layout.fillWidth: true }
+        StatusLine { Layout.fillWidth: true; asked: shell.syncing }
     }
 
     function quit() {

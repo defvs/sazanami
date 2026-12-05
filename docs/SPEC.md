@@ -501,8 +501,7 @@ holds each public node's IPv4 and IPv6 addresses, and every address is dialled: 
 sees its IPv6 address, which hole punching and AutoNAT start from. Publicly
 reachable nodes:
 - listen on IPv4 and IPv6, TCP and QUIC;
-- run a libp2p relay server with the default limits;
-- optionally run a data relay (setting, off by default) with higher circuit limits.
+- run a libp2p relay server with the default limits (2 minutes, 128 KiB per circuit).
 
 **Reachability**:
 - A node has the addresses peers see it at (identify) tested by AutoNAT v2; an address a peer dialled back is
@@ -524,12 +523,19 @@ reachable nodes:
   addresses go out with identify and in its provider records. A circuit address is made of a public address of the
   relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
   relay is on the LAN: peers outside that network could not use a LAN one.
-- DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
+- DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. A
+  hole punch offers the addresses peers saw this node at and its confirmed ones (a node confirmed from the start, by
+  `p2p_external` or `assume_reachable`, has no address that a peer reported). Once a
   direct connection to a peer opens, its relayed connections are closed (one that comes while a direct one is open
   stays: the peer could not use the direct one), and a request whose connection closed is sent again once over the
   other (not `/szn/feed/1` rounds, which have state: the whole sync starts again once).
-- Relays with the default limits (2 minutes, 128 KiB per circuit) carry DHT, identify and feed traffic but not audio;
-  a data relay (`data_relay`: 1 hour, 4 GiB per circuit) relays downloads.
+- A relay carries introductions only: identify, DCUtR and Kademlia. The peer protocols (`/szn/feed/1`, recs, have,
+  audio, blob) run on direct connections only: they are not offered on a relayed connection (a peer that asks over
+  one is refused at protocol negotiation), and a request to a peer connected only through a relay waits up to 30 s
+  for a hole punch (none with `hole_punching` off), then fails "only reachable through a relay". A feed sync that
+  failed that way reports `relay_only: true` for the peer; an author whose feed providers all answered so in a
+  round is shown as only reachable through a relay until a round reaches one of them directly. Its feed gets here
+  when a node that can reach it holds it (a follower or a mirror, which announce it as a provider too).
 - UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container
   bridges or VPNs), TCP and UDP. A stopping node removes its mappings.
 
@@ -586,7 +592,9 @@ Semantics:
   - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
     a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
-    `more: true` when a session stopped at a limit, `error`, or only `running: true` for a peer still syncing.
+    `more: true` when a session stopped at a limit, `error` (with `relay_only: true` when the peer is reachable only
+    through a relay), or only `running: true` for a peer still syncing. `GET /api/status` gives `syncing`: a round
+    or a peer's sync is running.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
@@ -766,7 +774,6 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `p2p_external` | none | addresses peers reach this node at that it cannot find out (a port forwarded by hand, or mapped to another port by a host): confirmed and tested (§8) |
 | `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>`; `[]` for none |
 | `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
-| `data_relay` | off | relay data with higher circuit limits |
 | `hole_punching` | on | turn relayed connections into direct ones (DCUtR) |
 | `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
@@ -786,7 +793,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
 
 These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
-`bootstrap`, `mdns`, `upnp`, `relay_server`, `data_relay`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
+`bootstrap`, `mdns`, `upnp`, `relay_server`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
 `announce_tick_secs`, `record_budget`, `rescan_minutes`, `watch`, `track_cache_bytes`, `outboard_cache_bytes`,
 `accuraterip`, `ffmpeg` and `ffprobe`. The others, changed with `POST /api/settings` (Local API, below), are used at
 once.
@@ -1147,7 +1154,8 @@ Feed quotas (§6):
   limit_entries}`: the followed key it is charged to, how many keys share it, what they hold together and the
   budget; `shared` is true when `measure`, `used` and `of` are the budget's. `pool` is `null` for other authors.
   `quota` is `null` for the node's identities and for authors the node does not replicate.
-- `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key; `GET
+- `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key, and `reach:
+  "relay_only"` with a followed key whose feed providers answer only through a relay (§8); `GET
   /api/key/{key}` gives `quota`. `GET /api/status` and `POST /api/sync` give `quota_warnings`: the authors `near`
   or `over`, each with its author fields and `quota`.
 - `POST /api/limit` sets the limit of a followed or trusted author: `limit` is a number of bytes, a size text

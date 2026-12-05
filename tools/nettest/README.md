@@ -53,7 +53,7 @@ desktop, a public box and a box behind NAT.
 | `upload` | local folder whose `szn` and `szn-fixtures` are copied to `bin` first (when the sha256 differs) |
 | `home` | folder on the host's local disk: rips, downloads (`home/dl`), logs, state. `~/` and `{name}` are expanded |
 | `data` | the node's data dir (SQLite: local disk only); default `home/data` |
-| `config` | extra `config.toml` keys (`p2p_listen`, `p2p_external`, `relay_server`, `data_relay`, `hole_punching`, `mdns`, `upnp`, `assume_reachable`, `upload_rate`, …). nettest sets `api_listen 127.0.0.1:0`, `accuraterip false`, `download_dir`, small caches, `sync_interval_secs 15`, `announce_tick_secs 2`, `rescan_minutes 0`, `watch false`, `mdns false`, `upnp false`, and `bootstrap` (unless given here) |
+| `config` | extra `config.toml` keys (`p2p_listen`, `p2p_external`, `relay_server`, `hole_punching`, `mdns`, `upnp`, `assume_reachable`, `upload_rate`, …). nettest sets `api_listen 127.0.0.1:0`, `accuraterip false`, `download_dir`, small caches, `sync_interval_secs 15`, `announce_tick_secs 2`, `rescan_minutes 0`, `watch false`, `mdns false`, `upnp false`, and `bootstrap` (unless given here) |
 | `bootstrap` | `true`: the other nodes get this node's addresses as `bootstrap` |
 | `bootstrap_addrs` | the addresses to give for it (default: its `p2p_external` and listen addresses; loopback only when every node is on this machine) |
 | `expect` | reachability verdict expected: `public`, `private` or `unknown` (check 19) |

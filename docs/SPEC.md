@@ -519,7 +519,9 @@ reachable nodes:
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
 - A node that is not public listens through up to 2 connected peers that offer a relay, one reservation at a time; a
   relay whose reservation failed or closed is left alone for 2 minutes. It stops once it is public. Its circuit
-  addresses go out with identify and in its provider records.
+  addresses go out with identify and in its provider records. A circuit address is made of a public address of the
+  relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
+  relay is on the LAN: peers outside that network could not use a LAN one.
 - DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
   direct connection to a peer opens, its relayed connections are closed (one that comes while a direct one is open
   stays: the peer could not use the direct one), and a request whose connection closed is sent again once over the

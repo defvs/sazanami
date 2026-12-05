@@ -1302,23 +1302,13 @@ impl Task {
             }
             kept.push(a);
         }
-        // A peer offering a relay, connected directly: an address to reach it (the connection's when this node
-        // dialled it, else one it reported on the same IP, else any public one).
+        // A peer offering a relay, connected directly: the address this node's circuit addresses through it are
+        // made of (`reach::relay_address`: a public one when known).
         let hop = info.protocols.contains(&relay::HOP_PROTOCOL_NAME);
         let direct = self.conns.get(&peer).and_then(|c| c.get(&conn)).filter(|c| c.kind != PathKind::Relayed);
         match direct {
             Some(c) if hop => {
-                let ip = ip_of(&c.addr);
-                let addr = if c.dialer {
-                    Some(c.addr.clone())
-                } else {
-                    kept.iter()
-                        .filter(|a| !is_relayed(a))
-                        .find(|a| ip.is_some() && ip_of(a) == ip)
-                        .or_else(|| kept.iter().find(|a| reach::scope(a) == reach::Scope::Global))
-                        .cloned()
-                };
-                if let Some(a) = addr {
+                if let Some(a) = reach::relay_address(&c.addr, c.dialer, &kept) {
                     let a =
                         if a.iter().any(|p| matches!(p, Protocol::P2p(_))) { a } else { a.with(Protocol::P2p(peer)) };
                     if self.reach.relay_peers.insert(peer, a).is_none() {

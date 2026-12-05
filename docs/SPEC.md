@@ -1348,8 +1348,9 @@ profile's about), where they stay. Output to a pipe or a file is left as the dae
 The app's library pages use `GET /api/browse`, `GET /api/release/{id}` and `GET /api/artist`. They read a catalog the
 daemon keeps in memory: the releases the library shows with their tracks, the artists their credits name, and the
 users the node knows. The next request after a change builds it again: a change to the records, the trust sets, the
-node's identities, the profiles or the library index, or tags read in the background. `catalog` in `GET
-/api/status` changes with each such change without building it.
+node's identities, the profiles, the library index or the stored blobs (a record's tags snapshot can arrive after
+it), or tags read in the background. `catalog` in `GET /api/status` changes with each such change without building
+it.
 
 What the catalog holds:
 - Releases: one per version with a visible record by an author who is not blocked, from the record `get` rebuilds
@@ -1370,12 +1371,28 @@ What the catalog holds:
   (a track of it in a shared library folder), `unshared` (tracks in library folders, none shared), `net` (no track
   in a library folder).
 - Artists: each release's artist and each track's artist (the release's when the track has none), split into names.
-  "feat.", "ft.", "featuring", "vs." and a bracketed "(feat. …)" always split. "&", ",", "and", "x", "×", "/",
-  "+", "、", ";" and "with" split only when a part is a name the library credits alone somewhere and no two unknown
-  parts are side by side: "Simon & Garfunkel" and "Earth, Wind & Fire" stay one name; "Kōzō Arai & Anaïs Ferrand"
-  is two when "Anaïs Ferrand" is credited alone. "Various Artists", "VA", "Unknown Artist" and the like name no
-  one. Two names are one artist when their §11 forms are equal; the most common spelling is shown. An artist's
-  `releases` are those whose artist names it, `appears` those where only tracks do.
+  - Listed credits: a file may list a credit's artists one per value, as MusicBrainz Picard writes them: `ARTISTS`
+    for its `ARTIST`, `ALBUMARTISTS` for its `ALBUMARTIST` (ID3v2 `TXXX`, APEv2 and MP4 freeform tags of these
+    names map to them, §12). The files read are those of the tags snapshots of the records shown, when held, and
+    those of local releases. A credit with such a list splits into the list's names, as the list spells them,
+    wherever the library credits it (§11 form); when several lists are found for one credit, the first is used
+    (records by version, then local folders).
+  - A list is used only when it matches its credit (a list left over from tags edited since is not): in §11 forms,
+    the values are found in the credit in their order without overlapping; before the first and after the last
+    there is nothing but spaces and punctuation; between two there is at least one character and at most 64
+    bytes, made of spaces, punctuation and the join words `feat`, `ft`, `featuring`, `vs`, `versus`, `and`, `x`,
+    `with`, `w`, `cv`, `pres`, `presents`, `meets`, `meet`, `und`, `et`, `y`, `e`, `con`, `avec`, `mit`,
+    `starring`, or of one other word alone (between spaces, or in characters from U+3000 on, as "と"). A list of
+    one value holding `/` is also tried as values joined by `/` (how Picard writes several values in ID3v2.3).
+    Lists of more than 64 values and credits of more than 2,048 bytes are not read.
+  - Other credits split by rules. "feat.", "ft.", "featuring", "vs." and a bracketed "(feat. …)" always split.
+    "&", ",", "and", "x", "×", "/", "+", "、", ";" and "with" split only when a part is a name the library credits
+    alone somewhere and no two unknown parts are side by side: "Simon & Garfunkel" and "Earth, Wind & Fire" stay
+    one name; "Kōzō Arai & Anaïs Ferrand" is two when "Anaïs Ferrand" is credited alone. The names of lists count
+    as credited alone, and one of them stays whole in any credit; the pieces of a listed credit do not count.
+  - "Various Artists", "VA", "Unknown Artist" and the like name no one. Two names are one artist when their §11
+    forms are equal; the most common spelling is shown. An artist's `releases` are those whose artist names it,
+    `appears` those where only tracks do.
 - Users: the node's identities (class `own`), followed keys (`followed`, with `priority`), trusted (`trusted`) and
   blocked (`blocked`) keys, and the other authors of visible records (`other`).
 
@@ -1568,7 +1585,10 @@ be decoded again.
 | AIFF text chunks (AIFF) | `NAME` TITLE, `AUTH` ARTIST, `(c) ` COPYRIGHT, `ANNO` COMMENT (one per chunk), before the ID3v2 tag |
 | RIFF INFO (WAV) | `INAM` TITLE, `IART` ARTIST, `IPRD` ALBUM, `ICRD` DATE, `IGNR` GENRE, `ICMT` COMMENT, `ITRK` TRACKNUMBER |
 
-Other keys keep their name upper-cased. Values are written as UTF-8.
+Other keys keep their name upper-cased. Values are written as UTF-8. A field of several values (NUL-separated in
+ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: MusicBrainz Picard's `TXXX:ARTISTS`,
+APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
+`ALBUMARTISTS`).
 
 ## Appendix A. Golden test vectors
 

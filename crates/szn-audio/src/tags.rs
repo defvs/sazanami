@@ -529,4 +529,38 @@ mod tests {
         assert_eq!(t.file.pictures[0].desc, b"c.jpg");
         assert_eq!(t.pictures[0], b"\xff\xd8\xff\xe0");
     }
+
+    /// MusicBrainz Picard's multi-valued artist tags keep their names, one comment per value: ID3v2 `TXXX:ARTISTS`
+    /// and `TXXX:ALBUMARTISTS`, APEv2 `Artists`, MP4 `----:com.apple.iTunes:ARTISTS`.
+    #[test]
+    fn picard_artist_lists() {
+        let syncsafe =
+            |n: usize| [(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f];
+        let mut frames = Vec::new();
+        for (desc, value) in [("Artists", "A\0B"), ("ALBUMARTISTS", "C\0D")] {
+            let mut data = vec![3u8];
+            data.extend_from_slice(desc.as_bytes());
+            data.push(0);
+            data.extend_from_slice(value.as_bytes());
+            frames.extend_from_slice(b"TXXX");
+            frames.extend_from_slice(&syncsafe(data.len()));
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(&data);
+        }
+        let mut tag = b"ID3\x04\x00\x00".to_vec();
+        tag.extend_from_slice(&syncsafe(frames.len()));
+        tag.extend_from_slice(&frames);
+        let mut t = Tags::empty();
+        add_id3(&mut t, &parse_id3_bytes(&tag).unwrap().unwrap());
+        let want: Vec<Vec<u8>> = ["ARTISTS=A", "ARTISTS=B", "ALBUMARTISTS=C", "ALBUMARTISTS=D"]
+            .iter()
+            .map(|c| c.as_bytes().to_vec())
+            .collect();
+        assert_eq!(t.file.comments, want);
+
+        assert_eq!(ape_name(&"Artists".to_uppercase()), "ARTISTS");
+        assert_eq!(ape_name("ALBUMARTISTS"), "ALBUMARTISTS");
+        let ident = lofty::mp4::AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: "ARTISTS".into() };
+        assert_eq!(mp4_name(&ident).as_deref(), Some("ARTISTS"));
+    }
 }

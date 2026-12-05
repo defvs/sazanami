@@ -1,5 +1,6 @@
 //! Library folders no one signed: their tags, read once per file (in the background when there are many) and kept
-//! by file, size and time; and what their folder names say until then.
+//! by file, size and time; and what their folder names say until then. Also the artist lists of records' tags
+//! snapshots, read once per snapshot.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -8,9 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use szn_audio::Analyzer;
-use szn_model::{AudioAnalyzer, FileRef, TagsFile};
+use szn_model::{AudioAnalyzer, BlobHash, BlobStore, FileRef, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot};
 use szn_rip::cue::{self, CueSheet};
-use szn_rip::import::tag;
+use szn_rip::import::{tag, tag_values};
+
+use super::credits::{self, Listed};
 
 /// At most this many files have their tags read while the catalog is built; more are read in the background.
 pub(crate) const READ_NOW: usize = 64;
@@ -31,6 +34,24 @@ pub(crate) struct FileTags {
     pub store: Option<String>,
     /// For a disc image: title and performer of each track of its cue sheet, in order.
     pub cue: Vec<(Option<String>, Option<String>)>,
+    /// Credits with the names the file lists for them ([`lists`]).
+    pub lists: Vec<Listed>,
+}
+
+/// A file's credits with the names it lists for them, where the list matches ([`credits::listed`]): MusicBrainz
+/// Picard's `ARTISTS` for `ARTIST`, and `ALBUMARTISTS` for `ALBUMARTIST`.
+pub(crate) fn lists(t: &TagsFile) -> Vec<Listed> {
+    [(&["ARTIST"][..], "ARTISTS"), (&["ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST"][..], "ALBUMARTISTS")]
+        .into_iter()
+        .filter_map(|(credit, list)| {
+            let values = tag_values(t, list);
+            if values.is_empty() {
+                return None;
+            }
+            let credit = first(t, credit)?;
+            Some((credit.clone(), credits::listed(&credit, &values)?))
+        })
+        .collect()
 }
 
 /// A file as last seen: where, size and time.
@@ -57,6 +78,8 @@ pub(crate) struct Job {
 #[derive(Default)]
 pub(crate) struct TagCache {
     map: Mutex<HashMap<TagKey, Arc<FileTags>>>,
+    /// The [`lists`] of the files of records' tags snapshots, by snapshot.
+    snapshots: Mutex<HashMap<BlobHash, Arc<[Listed]>>>,
     /// Bumped when tags read in the background arrive.
     generation: AtomicU64,
     busy: AtomicBool,
@@ -79,6 +102,34 @@ impl TagCache {
     /// Forgets the files not in `keep`.
     pub fn retain(&self, keep: &HashSet<&TagKey>) {
         self.map.lock().unwrap().retain(|k, _| keep.contains(k));
+    }
+
+    /// The [`lists`] of the files of these tags snapshots, each read once from `blobs` when held (at most
+    /// [`TAGS_SNAPSHOT_MAX`] bytes; one that cannot be read lists nothing); the others are forgotten.
+    pub fn snapshot_lists(&self, blobs: &dyn BlobStore, hashes: &[BlobHash]) -> Vec<Listed> {
+        let mut map = self.snapshots.lock().unwrap();
+        let mut out = Vec::new();
+        for h in hashes {
+            if let Some(l) = map.get(h) {
+                out.extend(l.iter().cloned());
+                continue;
+            }
+            let held = blobs.size(h).ok().flatten();
+            if held.is_none_or(|n| n > TAGS_SNAPSHOT_MAX) {
+                continue;
+            }
+            let Ok(Some(b)) = blobs.get(h) else { continue };
+            let mut seen = HashSet::new();
+            let l: Arc<[Listed]> = TagsSnapshot::from_cbor(&b)
+                .map(|s| s.files.iter().flat_map(lists).filter(|l| seen.insert(l.clone())).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into();
+            out.extend(l.iter().cloned());
+            map.insert(*h, l);
+        }
+        let keep: HashSet<&BlobHash> = hashes.iter().collect();
+        map.retain(|h, _| keep.contains(h));
+        out
     }
 
     /// Reads the tags of `jobs`: now when they are few (the answer is true), else in the background unless a reading
@@ -157,6 +208,7 @@ fn read_one(analyzer: &Analyzer, job: &Job) -> FileTags {
         n: number(first(t, &["TRACKNUMBER"])),
         store,
         cue: Vec::new(),
+        lists: lists(t),
     };
     if job.image {
         let embedded = t.cuesheet.as_deref().and_then(CueSheet::from_flac_block);

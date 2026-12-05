@@ -416,6 +416,10 @@ struct Parts {
     covered: Vec<(String, usize)>,
     /// Normalised strings so far.
     norms: HashMap<String, String>,
+    /// The tags snapshots of the records shown.
+    snapshots: Vec<BlobHash>,
+    /// Credits with the names files of local releases list for them.
+    lists: Vec<(String, Vec<String>)>,
 }
 
 impl Parts {
@@ -499,7 +503,9 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
         splitter: Mutex::new(Splitter::default()),
         reading,
     };
-    artists(&mut c);
+    let mut lists = tags.snapshot_lists(&*node.blobs, &parts.snapshots);
+    lists.append(&mut parts.lists);
+    artists(&mut c, &lists);
     c.user_ids = c.users.iter().enumerate().map(|(i, u)| (u.key, i)).collect();
     let mut order: Vec<usize> = (0..c.rels.len()).collect();
     order.sort_by(|&a, &b| query::rel_cmp(&c, a, b, query::Sort::Artist, false));
@@ -539,6 +545,7 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
         let records = recs.len();
         let best = recs.swap_remove(0);
         let r = &best.release;
+        parts.snapshots.extend(crate::net::jobs::tags_to_read(r).map(|f| f.blob));
         let own = authors.iter().any(|a| t.is_local(a));
         // Where its tracks are here: the folder holding most of them.
         let mut held = 0;
@@ -796,6 +803,7 @@ fn local(
         read.push(ft);
     }
     tracks.sort_by_key(|(d, n, o, _)| (*d, *n, *o));
+    parts.lists.extend(read.iter().flat_map(|t| t.lists.iter().cloned()));
     let (guess_title, guess_artist) = local::guess(&folder.rel);
     let pick = |f: fn(&FileTags) -> Option<&String>| {
         local::most_common(read.iter().filter_map(|t| f(t.as_ref()).map(String::as_str)))
@@ -903,10 +911,11 @@ fn cover(files: &[(String, u64, Option<[u8; 32]>, bool)]) -> Option<[u8; 32]> {
         .and_then(|f| f.2)
 }
 
-/// The artists the releases' and tracks' credits name.
-fn artists(c: &mut Catalog) {
-    let mut sp = Splitter::new(
+/// The artists the releases' and tracks' credits name; `lists` are credits with the names their files list.
+fn artists(c: &mut Catalog, lists: &[(String, Vec<String>)]) {
+    let mut sp = Splitter::with_lists(
         c.rels.iter().map(|r| r.artist.as_str()).chain(c.tracks.iter().filter_map(|t| t.artist.as_deref())),
+        lists,
     );
     let mut spellings: Vec<HashMap<String, usize>> = Vec::new();
     let mut ids: HashMap<String, usize> = HashMap::new();

@@ -37,9 +37,10 @@ pub struct LibraryIndex {
 }
 
 impl Store {
-    /// Text that changes when the visible records, the trust sets, the node's identities, the profiles or the library
-    /// index may have changed (counts and highest row IDs of the tables they come from, the follows in order, the
-    /// folders with their sharing, the files' sizes and times). Cheap next to reading them.
+    /// Text that changes when the visible records, the trust sets, the node's identities, the profiles, the library
+    /// index or the stored blobs may have changed (counts and highest row IDs of the tables they come from, the
+    /// follows in order, the folders with their sharing, the files' sizes and times, the count and newest time of the
+    /// stored blobs). Cheap next to reading them.
     pub fn catalog_stamp(&self) -> Result<String> {
         let g = self.reader_fresh()?;
         let (a, b, c): (String, String, String) = g
@@ -55,7 +56,8 @@ impl Store {
                    (SELECT count(*) || ',' || ifnull(max(id), 0) || ',' || total(size) || ',' || total(mtime)
                       FROM library_files) || ','
                      || (SELECT count(*) FROM track_locations) || ','
-                     || (SELECT ifnull(max(rowid), 0) FROM track_locations)",
+                     || (SELECT ifnull(max(rowid), 0) FROM track_locations) || ','
+                     || (SELECT count(*) || ',' || ifnull(max(added), 0) FROM blobs)",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )

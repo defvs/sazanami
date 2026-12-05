@@ -105,8 +105,12 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
 /// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
-/// How often waiting requests are checked against [`PUNCH_WAIT`].
+/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`].
 const PUNCH_TICK: Duration = Duration::from_secs(2);
+/// How long requests wait for a direct connection after the relayed connection closed while hole punching ran: the
+/// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
+/// hole-punched connection does.
+const PUNCH_TWIN: Duration = Duration::from_secs(reach::PUNCH_TWIN_SECS);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -644,7 +648,7 @@ struct Task {
     announce_tick: Duration,
     reach: ReachState,
     hole_punching: bool,
-    /// Peers connected only through a relay: since when, and whether hole punching failed (SPEC §8).
+    /// Peers connected only through a relay, or whose relayed connection closed while hole punching ran (SPEC §8).
     punch: HashMap<PeerId, Punch>,
 }
 
@@ -657,10 +661,19 @@ enum Way {
     NotConnected,
 }
 
-/// A peer connected only through a relay.
+/// A peer connected only through a relay: since when, and whether hole punching failed.
 struct Punch {
     since: Instant,
     failed: bool,
+    /// When the relayed connection closed with no other left, hole punching still running: requests wait
+    /// [`PUNCH_TWIN`] for the hole-punched connection.
+    relay_closed: Option<Instant>,
+}
+
+impl Punch {
+    fn start() -> Self {
+        Self { since: Instant::now(), failed: false, relay_closed: None }
+    }
 }
 
 /// A request in flight.
@@ -1092,7 +1105,9 @@ impl Task {
                 return;
             }
             Way::NotConnected => {
-                self.dial_for(peer);
+                if !self.awaiting_twin(&peer) {
+                    self.dial_for(peer);
+                }
                 return;
             }
         }
@@ -1139,6 +1154,12 @@ impl Task {
         !self.hole_punching || self.punch.get(peer).is_none_or(|p| p.failed || p.since.elapsed() >= PUNCH_WAIT)
     }
 
+    /// The relayed connection to `peer` closed while hole punching ran, lately: the hole-punched connection may be on
+    /// its way.
+    fn awaiting_twin(&self, peer: &PeerId) -> bool {
+        self.punch.get(peer).and_then(|p| p.relay_closed).is_some_and(|t| t.elapsed() < PUNCH_TWIN)
+    }
+
     /// Answers every request waiting for `peer` with `err`.
     fn fail_waiting(&mut self, peer: PeerId, err: RequestError) {
         let mut failed = 0;
@@ -1161,16 +1182,24 @@ impl Task {
         Proto::ALL.iter().any(|p| self.out.get(&(*peer, *p)).is_some_and(|q| !q.waiting.is_empty()))
     }
 
-    /// Fails the requests that waited [`PUNCH_WAIT`] for a direct connection.
+    /// Fails the requests that waited [`PUNCH_WAIT`] for a direct connection, or [`PUNCH_TWIN`] for the hole-punched
+    /// connection after the relayed one closed.
     fn expire_punch_waits(&mut self) {
-        let over: Vec<PeerId> = self
-            .punch
-            .keys()
-            .filter(|p| self.has_waiting(p) && self.way(p) == Way::Relayed && self.punch_over(p))
-            .copied()
-            .collect();
-        for p in over {
+        let mut relay_only = Vec::new();
+        let mut closed = Vec::new();
+        for p in self.punch.keys() {
+            match self.way(p) {
+                Way::Relayed if self.has_waiting(p) && self.punch_over(p) => relay_only.push(*p),
+                Way::NotConnected if !self.awaiting_twin(p) => closed.push(*p),
+                _ => {}
+            }
+        }
+        for p in relay_only {
             self.fail_waiting(p, RequestError::RelayOnly);
+        }
+        for p in closed {
+            self.punch.remove(&p);
+            self.fail_waiting(p, RequestError::ConnectionClosed);
         }
     }
 
@@ -1333,7 +1362,10 @@ impl Task {
                     self.drop_relayed(peer_id);
                 } else if self.way(&peer_id) == Way::Relayed {
                     // DCUtR starts on this connection; requests wait for it (`pump`).
-                    self.punch.entry(peer_id).or_insert(Punch { since: Instant::now(), failed: false });
+                    let p = self.punch.entry(peer_id).or_insert_with(Punch::start);
+                    if p.relay_closed.is_some() {
+                        *p = Punch::start();
+                    }
                 }
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Ok(peer_id));
@@ -1345,9 +1377,11 @@ impl Task {
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
                 self.reach.hole_punched.remove(&connection_id);
+                let mut relayed = false;
                 if let Some(c) = self.conns.get_mut(&peer_id) {
                     // The other end may close a relayed connection for a hole-punched one before that reaches here.
-                    if c.remove(&connection_id).is_some_and(|c| c.kind == PathKind::Relayed) {
+                    relayed = c.remove(&connection_id).is_some_and(|c| c.kind == PathKind::Relayed);
+                    if relayed {
                         self.reach.hole_seen(peer_id);
                     }
                     if c.is_empty() {
@@ -1357,6 +1391,12 @@ impl Task {
                 }
                 self.update_origin(peer_id);
                 match self.way(&peer_id) {
+                    // Requests wait a little for the hole-punched connection (`PUNCH_TWIN`).
+                    Way::NotConnected if relayed && !self.punch_over(&peer_id) => {
+                        if let Some(p) = self.punch.get_mut(&peer_id) {
+                            p.relay_closed = Some(Instant::now());
+                        }
+                    }
                     Way::NotConnected => {
                         self.punch.remove(&peer_id);
                         self.fail_waiting(peer_id, RequestError::ConnectionClosed);
@@ -1371,9 +1411,11 @@ impl Task {
                     let _ = w.send(Err(error.to_string()));
                 }
                 // The dial for waiting requests (or the one under way when they came) failed. A failed hole punch
-                // dial leaves the relayed connection: that is DCUtR's event.
+                // dial leaves the relayed connection: that is DCUtR's event; or, the relayed connection closed, the
+                // other end's hole-punched connection may still come (`PUNCH_TWIN`).
                 if let Some(p) = peer_id
                     && self.way(&p) == Way::NotConnected
+                    && !self.awaiting_twin(&p)
                 {
                     self.fail_waiting(p, RequestError::Dial);
                 }
@@ -1594,8 +1636,13 @@ impl Task {
                     if !renewal {
                         tracing::info!("relay {relay_peer_id} accepted a reservation");
                     }
+                    // The address as announced, `<relay>/p2p-circuit/p2p/<self>`, before the listener reports it.
+                    let me = *self.swarm.local_peer_id();
                     for l in self.reach.relay_listeners.values_mut().filter(|l| l.relay == relay_peer_id) {
                         l.reserved = true;
+                        if !matches!(l.addr.iter().last(), Some(Protocol::P2p(_))) {
+                            l.addr.push(Protocol::P2p(me));
+                        }
                     }
                 }
                 e => tracing::debug!("relay client: {e:?}"),

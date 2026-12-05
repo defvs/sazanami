@@ -28,7 +28,9 @@ async fn relay_scenario(net: Net) {
         assert!(t0.elapsed() < Duration::from_secs(10), "does not listen through the relay");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let a = TestNode::start(net, "relay-a").await;
+    // A Kademlia client: the relay does not hand A's address to the hidden node in a lookup, so the hidden node cannot
+    // dial A directly, and the hole punch is the only way to a direct connection.
+    let a = TestNode::builder(net, "relay-a").kad_client().start().await;
     // A knows only the circuit address: the relay introduces them, the request waits for the hole punch.
     let target = circuit.with(Protocol::P2p(hidden.id()));
     assert_eq!(a.node.connect(target).await.unwrap(), hidden.id());
@@ -96,7 +98,8 @@ async fn relay_only_scenario(net: Net) {
     let mut hb = TestNode::builder(net, "ronly-b").listen_only(vec![circuit]);
     hb.cfg.hole_punching = false;
     let hidden = hb.start().await;
-    let mut ab = TestNode::builder(net, "ronly-a");
+    // A listens nowhere, so that the hidden node cannot dial it: they have only the relayed connection.
+    let mut ab = TestNode::builder(net, "ronly-a").listen_only(vec![]);
     ab.cfg.hole_punching = false;
     let a = ab.start().await;
     assert_eq!(a.node.connect(hidden.addr()).await.unwrap(), hidden.id());

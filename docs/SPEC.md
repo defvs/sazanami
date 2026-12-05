@@ -532,7 +532,10 @@ reachable nodes:
 - A relay carries introductions only: identify, DCUtR and Kademlia. The peer protocols (`/szn/feed/1`, recs, have,
   audio, blob) run on direct connections only: they are not offered on a relayed connection (a peer that asks over
   one is refused at protocol negotiation), and a request to a peer connected only through a relay waits up to 30 s
-  for a hole punch (none with `hole_punching` off), then fails "only reachable through a relay". A feed sync that
+  for a hole punch (none with `hole_punching` off), then fails "only reachable through a relay". The end that gets
+  the hole-punched connection first closes the relayed one, which can reach the other end before its own
+  hole-punched connection does: a relayed connection that closes while a punch runs leaves the requests waiting
+  10 s more for a direct connection, then they fail as a closed connection. A feed sync that
   failed that way reports `relay_only: true` for the peer; an author whose feed providers all answered so in a
   round is shown as only reachable through a relay until a round reaches one of them directly. Its feed gets here
   when a node that can reach it holds it (a follower or a mirror, which announce it as a provider too).

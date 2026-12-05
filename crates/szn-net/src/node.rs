@@ -19,6 +19,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use libp2p::core::Transport as _;
 use libp2p::core::transport::{ListenerId, PortUse};
 use libp2p::core::{Endpoint, Multiaddr as CoreAddr};
 use libp2p::identity::Keypair;
@@ -1936,9 +1937,14 @@ fn build_swarm(
     let audio_timeout = cfg.audio_timeout;
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
-        .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
-        .map_err(|e| err(&e))?
         .with_quic()
+        .with_other_transport(|key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(crate::tcp::Tcp::new(tcp::Config::default().nodelay(true))
+                .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default()))
+        })
+        .map_err(|e| err(&e))?
         .with_dns()
         .map_err(|e| err(&e))?
         .with_relay_client(noise::Config::new, yamux::Config::default)

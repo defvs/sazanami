@@ -24,6 +24,7 @@ pub mod reach;
 pub mod records;
 pub mod serve;
 pub mod served;
+mod tcp;
 pub mod wire;
 
 pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats};

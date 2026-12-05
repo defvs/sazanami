@@ -496,7 +496,9 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
   (`Find`), then providers of `szn/v1/toc` when a TOC is known.
 - Single orphan tracks are not announced.
 
-**Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. Publicly
+**Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. The built-in list
+holds each public node's IPv4 and IPv6 addresses, and every address is dialled: a node with IPv6 then has a peer that
+sees its IPv6 address, which hole punching and AutoNAT start from. Publicly
 reachable nodes:
 - listen on IPv4 and IPv6, TCP and QUIC;
 - run a libp2p relay server with the default limits;

@@ -518,8 +518,10 @@ reachable nodes:
 - Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
   LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
-- A node that is not public listens through up to 2 connected peers that offer a relay, one reservation at a time; a
-  relay whose reservation failed or closed is left alone for 2 minutes. It stops once it is public. Its circuit
+- A node with no public IPv4 address or DNS name confirmed listens through up to 2 connected peers that offer a
+  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes. It stops
+  once one is confirmed. A node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
+  and peers on IPv4 only reach it through them. Its circuit
   addresses go out with identify and in its provider records. A circuit address is made of a public address of the
   relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
   relay is on the LAN: peers outside that network could not use a LAN one.

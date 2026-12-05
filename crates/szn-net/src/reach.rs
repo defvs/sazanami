@@ -195,6 +195,18 @@ pub fn reachability<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>, publ
     }
 }
 
+/// Whether peers on IPv4 reach the node without a relay: a public IPv4 address or a DNS name of it is confirmed.
+/// Nearly every peer has IPv4, not every one IPv6: a node public on IPv6 only (its IPv4 behind a router with no open
+/// port) still listens through relays, so that peers on IPv4 only can reach it and hole punch.
+pub fn public_on_ipv4<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
+    confirmed.into_iter().any(|a| match a.iter().next() {
+        Some(Protocol::Ip4(_)) => scope(a) == Scope::Global,
+        Some(Protocol::Ip6(ip)) => ip.to_ipv4_mapped().is_some() && scope(a) == Scope::Global,
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dnsaddr(_)) => true,
+        _ => false,
+    })
+}
+
 /// Whether the node is reachable directly on some network (a confirmed external address that is not a relay
 /// circuit, on a LAN or the internet): it then serves the DHT.
 pub fn directly_reachable<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
@@ -338,6 +350,13 @@ mod tests {
         assert_eq!(reachability([&wan], 3), Reachability::Public);
         assert_eq!(reachability([&lan, &circuit], 1), Reachability::Private);
         assert_eq!(reachability([&lan], 0), Reachability::Unknown);
+        let v6 = m("/ip6/2a01:e0a::1/tcp/1");
+        assert_eq!(reachability([&v6, &lan], 0), Reachability::Public);
+        assert!(!public_on_ipv4([&v6, &lan, &circuit]), "public on IPv6 only");
+        assert!(public_on_ipv4([&v6, &wan]));
+        assert!(public_on_ipv4([&m("/ip6/::ffff:82.1.2.3/tcp/1")]));
+        assert!(public_on_ipv4([&m("/dns/node.example.org/tcp/1")]));
+        assert!(!public_on_ipv4([&m("/dns6/node.example.org/tcp/1")]));
         assert!(directly_reachable([&circuit, &lan]));
         assert!(!directly_reachable([&circuit]));
         assert_eq!(relay_of(&circuit).unwrap().to_string(), "12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn");

@@ -873,6 +873,7 @@ impl Task {
         let confirmed: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
         let direct = self.assume_reachable || reach::directly_reachable(&confirmed);
         let public = self.assume_reachable || self.reachability() == Reachability::Public;
+        let public_v4 = self.assume_reachable || reach::public_on_ipv4(&confirmed);
         if self.reach.kad_auto {
             let want = if direct { kad::Mode::Server } else { kad::Mode::Client };
             if self.kad().mode() != want {
@@ -885,8 +886,8 @@ impl Task {
         {
             r.set_status(Some(if public { relay::Status::Enable } else { relay::Status::Disable }));
         }
-        if public && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
-            tracing::info!("publicly reachable: no longer listening through relays");
+        if public_v4 && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
+            tracing::info!("publicly reachable on IPv4: no longer listening through relays");
             let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
             for id in ids {
                 self.swarm.remove_listener(id);
@@ -898,10 +899,11 @@ impl Task {
         reach::reachability(self.swarm.external_addresses(), self.reach.public_failed.len())
     }
 
-    /// Listens through relays while no public address is confirmed: up to [`RELAYS_WANTED`] connected peers that
-    /// offer a relay, one at a time, leaving alone for a while those whose reservation failed.
+    /// Listens through relays while no public IPv4 address is confirmed ([`reach::public_on_ipv4`]): up to
+    /// [`RELAYS_WANTED`] connected peers that offer a relay, one at a time, leaving alone for a while those whose
+    /// reservation failed.
     fn reserve_relays(&mut self) {
-        if !self.reach.auto_relay || self.assume_reachable || self.reachability() == Reachability::Public {
+        if !self.reach.auto_relay || self.assume_reachable || reach::public_on_ipv4(self.swarm.external_addresses()) {
             return;
         }
         let now = Instant::now();

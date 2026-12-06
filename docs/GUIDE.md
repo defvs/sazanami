@@ -33,7 +33,8 @@ you go by.
 shown.](guide/who-you-see.svg)
 
 You see the releases signed by the people you follow, and by the people they trust. Here you follow Mika and Odile,
-so you see their releases and those of Ren, Sami and Tove.
+so you see their releases and those of Ren, Sami and Tove. Untick **From trusted users** in the Library's filters to
+hide Ren, Sami and Tove and the releases only they signed.
 
 Trust reaches one step only. Ren trusts Ugo, but you don't follow Ren, so Ugo's releases stay out of your library.
 Follow Ren and they appear.

@@ -325,8 +325,9 @@ Default order, with the reasons shown to the user:
   Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
 - One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
   download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
-  narrow it to one kind, a filter pane (by mark, type, format and years; the marks shown are kept across restarts) and pages for a release, an artist and a
-  user, with back and forward. The status the app polls names a version of the library (`catalog`): when it changes
+  narrow it to one kind, a filter pane (by mark, type, format and years, and whether what trusted users alone bring
+  is shown; the marks and that choice are kept across restarts) and pages for a release, an artist and a user, with
+  back and forward. The status the app polls names a version of the library (`catalog`): when it changes
   (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
   text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
   and its review opens.

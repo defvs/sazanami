@@ -1370,6 +1370,10 @@ What the catalog holds:
 - Release classes: `own` (a record by one of the node's identities), `local` (a folder no one signed), `shared`
   (a track of it in a shared library folder), `unshared` (tracks in library folders, none shared), `net` (no track
   in a library folder).
+- Brought by trust alone: a release with no track in a library folder whose visible records' authors (blocked ones
+  left out) include a trusted key that is not followed (§6) and no followed key (the node's identities included). A
+  version that a followed key and a trusted one both signed is not, nor is one with a track here (a folder it
+  covers, a download); authors of the class `other` count for nothing either way. Such releases are all `net`.
 - Artists: each release's artist and each track's artist (the release's when the track has none), split into names.
   - Listed credits: a file may list a credit's artists one per value, as MusicBrainz Picard writes them: `ARTISTS`
     for its `ARTIST`, `ALBUMARTISTS` for its `ALBUMARTIST` (ID3v2 `TXXX`, APEv2 and MP4 freeform tags of these
@@ -1421,12 +1425,13 @@ Rows:
   equals `q`, 70 when it starts with it, 50 when it holds it, 35 when one of its words starts with the first word
   of `q`, else 20. A release takes the higher of its title's score and 0.6 of its artist's.
 - Filters: `kind` is `all` (default), `releases`, `tracks`, `users` or `artists`. `show` lists the release classes
-  kept (default all five); `blocked` in it also lists blocked users. `type` keeps release kinds, `format` formats
+  kept (all five when it lists none), `trusted` to keep the releases brought by trust alone, and `blocked` to also
+  list blocked users; without `show`, all five classes and `trusted`. `type` keeps release kinds, `format` formats
   (`bits/kHz`), `from` and `to` years (inclusive; releases without a date are left out). `by` keeps releases with a
   visible record by that key. `artist` keeps the releases whose artist or tracks name that artist, and the tracks
   that credit it; with `kind=artists`, only that artist. Tracks follow their release's filters; an artist is listed
   when one of its releases passes. `class` picks the user classes (`own`, `followed`, `trusted`, `blocked`, `other`;
-  default the first three, and `blocked` when `show` has it).
+  default `own` and `followed`, `trusted` when `show` keeps it, and `blocked` when `show` has it).
 - Order: `sort` is `relevance` (default), `title`, `artist`, `date`, `release` or `length`; `desc` (`true` or `1`)
   reverses it. Relevance is by score, ties in the default order; without `q` it is the default order: releases by
   artist then title, tracks by artist then the release's date, disc and number, artists and users by name. `title`

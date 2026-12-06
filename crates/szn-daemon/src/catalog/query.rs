@@ -20,7 +20,8 @@ pub struct BrowseQuery {
     pub q: Option<String>,
     /// `all` (default), `releases`, `tracks`, `users` or `artists`.
     pub kind: Option<String>,
-    /// Release classes kept, comma-separated (default all five); `blocked` also shows blocked users.
+    /// Release classes kept, comma-separated (default all five), with `trusted` (keeps what trusted keys alone bring,
+    /// and the trusted users) and `blocked` (also shows blocked users); without it, all five and `trusted`.
     pub show: Option<String>,
     /// Release kinds kept (`cd,digital,vinyl,cassette,other`).
     #[serde(rename = "type")]
@@ -39,7 +40,8 @@ pub struct BrowseQuery {
     pub by: Option<String>,
     /// Releases and tracks crediting this artist.
     pub artist: Option<String>,
-    /// User classes kept (`own,followed,trusted,blocked,other`; default the first three).
+    /// User classes kept (`own,followed,trusted,blocked,other`; default the first two, `trusted` and `blocked` as
+    /// `show` keeps them).
     pub class: Option<String>,
     /// How many to skip.
     #[serde(default)]
@@ -101,6 +103,8 @@ fn list(v: Option<&str>, name: &str, allowed: &[&str]) -> Result<Option<HashSet<
 /// The filters on releases.
 pub(crate) struct Filter {
     classes: HashSet<Class>,
+    /// Keep the releases trusted keys alone bring.
+    trusted: bool,
     kinds: Option<HashSet<String>>,
     formats: Option<HashSet<String>>,
     from: Option<i32>,
@@ -114,13 +118,15 @@ pub(crate) struct Filter {
 
 impl Filter {
     fn new(c: &Catalog, q: &BrowseQuery) -> Result<(Filter, bool)> {
-        let show = list(q.show.as_deref(), "show", &["net", "local", "shared", "unshared", "own", "blocked"])?;
+        let show =
+            list(q.show.as_deref(), "show", &["net", "local", "shared", "unshared", "own", "trusted", "blocked"])?;
         let mut classes: HashSet<Class> =
             show.iter().flatten().filter_map(|s| Class::from_name(s)).collect::<HashSet<_>>();
         if classes.is_empty() {
             classes = Class::ALL.into_iter().collect();
         }
         let blocked = show.as_ref().is_some_and(|s| s.contains("blocked"));
+        let trusted = show.as_ref().is_none_or(|s| s.contains("trusted"));
         let year = |v: Option<&str>, name: &str| -> Result<Option<i32>> {
             match v.map(str::trim).filter(|v| !v.is_empty()) {
                 None => Ok(None),
@@ -137,6 +143,7 @@ impl Filter {
         Ok((
             Filter {
                 classes,
+                trusted,
                 kinds: list(q.type_.as_deref(), "type", &["cd", "digital", "vinyl", "cassette", "other"])?,
                 formats,
                 from: year(q.from.as_deref(), "from")?,
@@ -153,6 +160,9 @@ impl Filter {
     fn passes(&self, c: &Catalog, i: usize, format: bool, artist: bool) -> bool {
         let r = &c.rels[i];
         if !self.classes.contains(&r.class) || self.kinds.as_ref().is_some_and(|k| !k.contains(r.kind)) {
+            return false;
+        }
+        if r.trusted_only && !self.trusted {
             return false;
         }
         if format
@@ -344,7 +354,10 @@ pub fn browse(node: &Node, c: &Catalog, q: &BrowseQuery) -> Result<Value> {
     let user_classes = match list(q.class.as_deref(), "class", &["own", "followed", "trusted", "blocked", "other"])? {
         Some(cl) => cl,
         None => {
-            let mut d: HashSet<String> = ["own", "followed", "trusted"].map(String::from).into();
+            let mut d: HashSet<String> = ["own", "followed"].map(String::from).into();
+            if f.trusted {
+                d.insert("trusted".into());
+            }
             if show_blocked {
                 d.insert("blocked".into());
             }

@@ -89,6 +89,8 @@ pub(crate) struct Rel {
     pub seconds: f64,
     pub size: u64,
     pub class: Class,
+    /// Brought by trust alone: no track of it here, a trusted author that is not followed and no followed one.
+    pub trusted_only: bool,
     /// The thumbnail blob (a stored blob), or the cover file of a local folder (`true`).
     pub thumb: Option<(BlobHash, bool)>,
     /// The library folder (or ZIP) holding it here, and whether that folder is shared.
@@ -610,6 +612,11 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
                 });
             }
         }
+        // Brought by trust alone (SPEC §10): no track here and no followed author (the node's identities included),
+        // a trusted one. Unknown authors count for nothing either way.
+        let trusted_only = held == 0
+            && authors.iter().any(|a| t.class(a) == AuthorClass::Trusted)
+            && !authors.iter().any(|a| matches!(t.class(a), AuthorClass::Own | AuthorClass::Followed));
         let class = if own {
             Class::Own
         } else if held == 0 {
@@ -651,6 +658,7 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
             seconds: all.iter().map(|t| seconds(t.frames, t.rate)).sum(),
             size,
             class,
+            trusted_only,
             thumb: r.files.iter().find(|f| f.role == FileRole::Thumb).map(|f| (f.blob, false)),
             folder,
             added_ms,
@@ -870,6 +878,7 @@ fn local(
         seconds: tracks.iter().map(|t| t.seconds).sum(),
         size: rel_files.iter().map(|f| f.1).sum(),
         class: Class::Local,
+        trusted_only: false,
         thumb,
         folder: Some((path.clone(), lib.shared(folder))),
         added_ms: folder.files.iter().map(|&i| lib.index.files[i].1.mtime_ms).max().unwrap_or(0),

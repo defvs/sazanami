@@ -3,7 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// The search's filters: classes (with their marks), type, format, years.
+// The search's filters: classes (with their marks) and what trusted users alone bring, type, format, years.
 ScrollView {
     id: f
     objectName: "filter-pane"
@@ -11,7 +11,7 @@ ScrollView {
     clip: true
 
     // A class's swatch: a cover square for the classes the cover itself shows, the mark alone, full size, for the
-    // others.
+    // others; a shield for what trusted users alone bring.
     component Swatch: Item {
         id: sw
         property string cls: ""
@@ -26,10 +26,16 @@ ScrollView {
             border.color: Theme.frame
         }
         Mark {
-            visible: !sw.cover
+            visible: !sw.cover && sw.cls !== "trusted"
             cls: sw.cls
             tip: false
             onCover: false
+            size: 18
+            anchors.centerIn: parent
+        }
+        Icon {
+            visible: sw.cls === "trusted"
+            name: "trusted"
             size: 18
             anchors.centerIn: parent
         }
@@ -86,7 +92,7 @@ ScrollView {
             ColumnLayout {
                 spacing: 0
                 Repeater {
-                    model: Nav.classOrder
+                    model: Nav.showOrder
                     delegate: Flag {
                         required property string modelData
                         group: "classes"

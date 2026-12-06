@@ -17,9 +17,9 @@ QtObject {
     property string category: "all"
     property bool filtersShown: store.filters
     onFiltersShownChanged: store.filters = filtersShown
-    // Classes shown (kept across restarts), kinds shown, formats left out ("16/44.1" …: the formats come from the
-    // node), years (0: any).
-    property var classes: ({ net: true, local: true, shared: true, unshared: true, own: true })
+    // Classes shown and `trusted` (what trusted users alone bring shown), kept across restarts; kinds shown, formats
+    // left out ("16/44.1" …: the formats come from the node), years (0: any).
+    property var classes: ({ net: true, local: true, shared: true, unshared: true, own: true, trusted: true })
     onClassesChanged: {
         const j = JSON.stringify(classes);
         if (store.classes !== j) store.classes = j;
@@ -48,14 +48,16 @@ QtObject {
     }
 
     readonly property var classOrder: ["net", "local", "shared", "unshared", "own"]
-    // The classes in the filter pane's words (also the marks' hover text).
+    // The filter pane's Show group: the classes, then what trusted users alone bring.
+    readonly property var showOrder: classOrder.concat(["trusted"])
+    // The Show group's words (for the classes, also the marks' hover text).
     readonly property var classNames: ({ net: "On the network", local: "Here, unsigned", shared: "Here, shared",
-        unshared: "Here, not shared", own: "Signed by you" })
+        unshared: "Here, not shared", own: "Signed by you", trusted: "From trusted users" })
     readonly property var kindOrder: ["cd", "digital", "vinyl", "cassette"]
 
-    // The classes stored as JSON, over all shown for a class it does not hold.
+    // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too).
     function readClasses(json) {
-        const m = { net: true, local: true, shared: true, unshared: true, own: true };
+        const m = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
         try {
             const s = JSON.parse(json || "{}");
             for (const k in m) if (typeof s[k] === "boolean") m[k] = s[k];
@@ -73,7 +75,7 @@ QtObject {
         formatsOff = m;
     }
     function resetFilters() {
-        classes = { net: true, local: true, shared: true, unshared: true, own: true };
+        classes = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
         kinds = { cd: true, digital: true, vinyl: true, cassette: true };
         formatsOff = {};
         yearFrom = 0;
@@ -89,8 +91,10 @@ QtObject {
     // The filters and sort as `/api/browse` takes them (filters only when they leave something out).
     function params() {
         const p = {};
+        // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it).
         const cl = classOrder.filter((c) => classes[c]);
-        if (cl.length < classOrder.length) p.show = cl.length ? cl.join(",") : "none";
+        if (cl.length < classOrder.length || !classes.trusted)
+            p.show = cl.length ? cl.concat(classes.trusted ? ["trusted"] : []).join(",") : "none";
         const ki = kindOrder.filter((k) => kinds[k]);
         if (ki.length < kindOrder.length) p.type = ki.length ? ki.join(",") : "none";
         const off = Object.keys(formatsOff).filter((f) => formatsOff[f]);

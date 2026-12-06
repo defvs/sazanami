@@ -4,7 +4,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -436,7 +436,8 @@ fn browse_classes_filters_sorts_and_pages() {
     assert_eq!(u, want);
     assert_eq!(users("kind=users&class=blocked"), [(key_text(&k.x.key()), "blocked".to_owned())]);
     assert_eq!(users("kind=users&class=other"), [(key_text(&k.c.key()), "other".to_owned())]);
-    assert_eq!(users("kind=users&show=net,local,shared,unshared,own,blocked").len(), 4);
+    assert_eq!(users("kind=users&show=net,local,shared,unshared,own,trusted,blocked").len(), 4);
+    assert_eq!(users("kind=users&show=net,local,shared,unshared,own,blocked").len(), 3, "trusted left out");
     let alice = browse(&node, "kind=users&q=alice");
     assert_eq!(alice["items"][0]["name"], "Alice Archive");
     assert_eq!(alice["items"][0]["records"], 4);
@@ -529,6 +530,137 @@ fn retracted_and_superseded_records() {
     let withdrawn = sign(15, rel("Withdrawn", 14, Some(kept)));
     sign(16, EntryBody::Retract(Retract { entry: withdrawn }));
     assert_eq!(titles(&browse(&node, "kind=releases")["items"]), ["Kept Title", "Second Take"]);
+}
+
+/// `show` without `trusted` leaves out what trusted keys alone bring (SPEC §10, Library browsing): their releases
+/// that no followed key signed and that are not here, the tracks and artists of those, and the trusted users.
+#[test]
+fn browse_without_trusted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = node_in(tmp.path());
+    // A followed; B trusted by the node; D trusted through A; C unknown.
+    let (a, b, c, d) = (TestIdentity::new(41), TestIdentity::new(42), TestIdentity::new(43), TestIdentity::new(44));
+    for (i, id) in [&a, &b, &c, &d].into_iter().enumerate() {
+        submit(&node, &id.device_entry(T0 + i as u64));
+    }
+    node.store.follow(&a.key()).unwrap();
+    actions::register(&node, "trust", &key_text(&b.key()), None, None).unwrap();
+    submit(&node, &a.sign(T0 + 10, EntryBody::Trust(Trust { key: d.key(), note: None })));
+    let sign = |id: &TestIdentity, ts: u64, r: &Release| {
+        submit(&node, &id.sign(T0 + ts, EntryBody::Release(Box::new(r.clone()))))
+    };
+    let rel = |title: &str, artist: &str, n: u16| release(title, artist, &pcms(n, 2), false, Some("2010"), (48000, 16));
+    sign(&a, 100, &rel("Followed Album", "Alpha Band", 51));
+    // B's alone, in a format no other release has, a track crediting A's artist too.
+    let mut only = release("Trusted Only", "Beta Solo", &pcms(52, 2), false, Some("2011"), (192000, 24));
+    only.discs[0].tracks[1].artist = Some("Beta Solo feat. Alpha Band".into());
+    sign(&b, 101, &only);
+    // B's, and A's record of the same version.
+    let pick = rel("Shared Pick", "Gamma Trio", 53);
+    sign(&b, 102, &pick);
+    sign(&a, 103, &pick);
+    sign(&d, 104, &rel("Through Ada", "Delta Duo", 54));
+    // B's with its tracks here.
+    sign(&b, 105, &rel("On Disk", "Epsilon", 55));
+    let root = node.store.add_root(&tmp.path().join("music"), false).unwrap();
+    for (i, p) in pcms(55, 2).into_iter().enumerate() {
+        put(&node, root, &format!("On Disk/{:02}.flac", i + 1), p, PcmFormat { rate: 48000, bits: 16, channels: 2 });
+    }
+    // B's and the unknown C's; C's alone; the node's own.
+    let stranger = rel("With Stranger", "Zeta", 56);
+    sign(&b, 106, &stranger);
+    sign(&c, 107, &stranger);
+    sign(&c, 108, &rel("Stranger Shores", "Eta", 57));
+    node.publish(EntryBody::Release(Box::new(rel("Mine", "Theta", 58)))).unwrap();
+
+    let mut all = titles(&browse(&node, "kind=releases&limit=500")["items"]);
+    all.sort();
+    let want_all = [
+        "Followed Album",
+        "Mine",
+        "On Disk",
+        "Shared Pick",
+        "Stranger Shores",
+        "Through Ada",
+        "Trusted Only",
+        "With Stranger",
+    ];
+    assert_eq!(all, want_all);
+    for q in ["show=trusted", "show=net,local,shared,unshared,own,trusted"] {
+        assert_eq!(browse(&node, &format!("kind=releases&{q}"))["total"], 8, "{q}");
+    }
+    const OFF: &str = "show=net,local,shared,unshared,own";
+    let v = browse(&node, &format!("kind=releases&limit=500&{OFF}"));
+    let mut kept = titles(&v["items"]);
+    kept.sort();
+    assert_eq!(kept, ["Followed Album", "Mine", "On Disk", "Shared Pick", "Stranger Shores"], "{v}");
+    let row = |title: &str| v["items"].as_array().unwrap().iter().find(|r| r["title"] == title).unwrap().clone();
+    let pick_row = row("Shared Pick");
+    assert_eq!((pick_row["records"].as_u64(), pick_row["class"].as_str()), (Some(2), Some("net")));
+    assert_eq!(pick_row["signer"]["key"], key_text(&a.key()), "the followed key's record is the one shown");
+    assert_eq!(row("On Disk")["class"], "unshared");
+    assert_eq!(v["formats"], json!(["16/48"]), "the formats of the releases kept");
+    assert_eq!(browse(&node, "kind=releases")["formats"], json!(["16/48", "24/192"]));
+    // With the classes: `net` alone, then with `trusted`.
+    let mut net = titles(&browse(&node, "kind=releases&show=net")["items"]);
+    net.sort();
+    assert_eq!(net, ["Followed Album", "Shared Pick", "Stranger Shores"]);
+    assert_eq!(browse(&node, "kind=releases&show=net,trusted")["total"], 6);
+
+    // Tracks follow their release.
+    assert_eq!(browse(&node, "kind=tracks&limit=500")["total"], 16);
+    let t = browse(&node, &format!("kind=tracks&limit=500&{OFF}"));
+    assert_eq!(t["total"], 10, "{t}");
+    let on: BTreeSet<String> =
+        t["items"].as_array().unwrap().iter().map(|x| x["release"]["title"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(on.into_iter().collect::<Vec<_>>(), kept);
+
+    // Artists: those only the releases left out credit go; one credited elsewhere too stays.
+    let artists = |q: &str| {
+        let mut n = names(&browse(&node, &format!("kind=artists&limit=500{q}"))["items"]);
+        n.sort();
+        n
+    };
+    assert_eq!(artists(""), ["Alpha Band", "Beta Solo", "Delta Duo", "Epsilon", "Eta", "Gamma Trio", "Theta", "Zeta"]);
+    assert_eq!(artists(&format!("&{OFF}")), ["Alpha Band", "Epsilon", "Eta", "Gamma Trio", "Theta"]);
+
+    // Users: the trusted keys go (B, and D through A), unless asked for by class.
+    let users = |q: &str| -> Vec<String> {
+        let mut u: Vec<String> = browse(&node, &format!("kind=users{q}"))["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["key"].as_str().unwrap().to_owned())
+            .collect();
+        u.sort();
+        u
+    };
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    let me = node.identity_text();
+    assert_eq!(users(""), sorted(vec![me.clone(), key_text(&a.key()), key_text(&b.key()), key_text(&d.key())]));
+    assert_eq!(users(&format!("&{OFF}")), sorted(vec![me.clone(), key_text(&a.key())]));
+    assert_eq!(users(&format!("&{OFF}&class=trusted")), sorted(vec![key_text(&b.key()), key_text(&d.key())]));
+
+    // Everything at once: no best hit, release, track or artist of B's alone.
+    let beta = browse(&node, &format!("q=beta solo&{OFF}"));
+    assert!(beta["best"].as_array().unwrap().is_empty(), "{beta}");
+    for part in ["releases", "tracks", "artists", "users"] {
+        assert_eq!(beta[part]["total"], 0, "{part}: {beta}");
+    }
+    assert_eq!(browse(&node, "q=beta solo")["releases"]["total"], 1);
+
+    // Followed, B brings its releases again; D is still trusted only.
+    node.store.follow(&b.key()).unwrap();
+    let mut kept = titles(&browse(&node, &format!("kind=releases&limit=500&{OFF}"))["items"]);
+    kept.sort();
+    assert_eq!(
+        kept,
+        ["Followed Album", "Mine", "On Disk", "Shared Pick", "Stranger Shores", "Trusted Only", "With Stranger"]
+    );
+    assert_eq!(users(&format!("&{OFF}")), sorted(vec![me, key_text(&a.key()), key_text(&b.key())]));
 }
 
 #[test]

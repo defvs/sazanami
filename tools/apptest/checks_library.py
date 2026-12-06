@@ -9,7 +9,7 @@ from driver import Fail, need
 from helpers import js_str
 
 ORDER = 30
-STEPS = ["library_start", "search", "chips", "filters", "marks", "sorts", "release_page", "table_edges", "history",
+STEPS = ["library_start", "search", "chips", "filters", "hide_trusted", "marks", "sorts", "release_page", "table_edges", "history",
          "artist_page", "user_page", "context_menus", "tracks_chip", "notes", "people", "hostile"]
 
 
@@ -162,10 +162,10 @@ def check_filters(t):
     t.shoot("filters", filters=True)
     before = grid(app, "release-tile", "r.class") or []
     app.click("filter-net")
-    app.wait("net left out", "return Nav.params().show === 'local,shared,unshared,own';")
+    app.wait("net left out", "return Nav.params().show === 'local,shared,unshared,own,trusted';")
     app.wait("the grid", "const g = d.find('results-grid'); return !!g && !d.find('results').loading;")
     app.idle()
-    want = browse(t, kind="releases", limit=60, show="local,shared,unshared,own")
+    want = browse(t, kind="releases", limit=60, show="local,shared,unshared,own,trusted")
     shown = grid(app, "release-tile", "r.id") or []
     need(shown == [x["id"] for x in want["items"]][:len(shown)], "the grid without net")
     classes = set(grid(app, "release-tile", "r.class") or [])
@@ -175,7 +175,7 @@ def check_filters(t):
     app.click("filter-cd")
     app.wait("cd left out", "return Nav.params().type === 'digital,vinyl,cassette';")
     app.idle()
-    types = set(x["kind"] for x in browse(t, kind="releases", limit=60, show="local,shared,unshared,own",
+    types = set(x["kind"] for x in browse(t, kind="releases", limit=60, show="local,shared,unshared,own,trusted",
                                           type="digital,vinyl,cassette")["items"])
     need("cd" not in types, f"types {types}")
     years = sorted({x.get("year") for x in browse(t, kind="releases", limit=500)["items"] if x.get("year")})
@@ -209,6 +209,63 @@ def check_filters(t):
     return (f"net unticked: {len(shown)} releases, none from the network; CD unticked; from {year}: {len(got)}; "
             f"after a restart net still unticked, CD and years cleared; Reset: {len(after)} again; every class "
             f"unticked: Nothing found.")
+
+
+def check_hide_trusted(t):
+    """From trusted users unticked: dave (trusted through carol, followed by no one) leaves the users and his own
+    version of Harbor Lights the releases; alice's version, which dave signed too, stays. Kept across a restart."""
+    app = t.app
+    home(app)
+    off = "net,local,shared,unshared,own"
+    dave = t.st["nodes"]["dave"]["key"]
+    his, hers = t.st["records"]["harbor_dave"]["version"], t.st["records"]["harbor_alice"]["version"]
+
+    def keys(kind, field, **params):
+        return [x[field] for x in browse(t, kind=kind, limit=500, **params)["items"]]
+
+    need({his, hers} <= set(keys("releases", "id")), "dave's or alice's Harbor Lights missing with every box ticked")
+    need(dave in keys("users", "key"), "dave not among the users with every box ticked")
+    need(app.js("return d.find('filter-trusted').checked && d.find('filter-trusted').text === 'From trusted users';"),
+         "From trusted users not ticked at the start")
+    app.click("filter-trusted")
+    app.wait("trusted left out", f"return Nav.params().show === {js_str(off)};")
+    app.wait("the results", "return !!d.find('results-all') && !d.find('results').loading;", 30)
+    app.idle()
+    want = browse(t, kind="all", limit=24, show=off)
+    parts = []
+    for part, kind, field, key in [("releases", "release-tile", "r.id", "id"), ("users", "user-tile", "u.key", "key"),
+                                   ("artists", "artist-tile", "artist.name", "name")]:
+        shown = in_section(app, part, kind, field) or []
+        api = [x[key] for x in want[part]["items"]]
+        need(shown == api[:len(shown)] and bool(shown) == bool(api), f"{part}: shown {shown[:5]}, the node {api[:5]}")
+        parts.append(f"{part} {len(shown)}/{want[part]['total']}")
+    rels, users = keys("releases", "id", show=off), keys("users", "key", show=off)
+    need(his not in rels, "dave's own Harbor Lights still listed with From trusted users unticked")
+    need(hers in rels, "alice's Harbor Lights (dave signed it too) left out")
+    need(dave not in users, "dave still among the users")
+    need(app.js("return Nav.filtered;"), "Nav.filtered")
+    t.shoot("trusted-off", filters=True)
+    chip(app, "users")
+    chipped = grid(app, "user-tile", "u.key") or []
+    need(chipped and chipped == users[:len(chipped)], f"users: shown {chipped}, the node {users}")
+    t.shoot("trusted-off-users", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True)
+    # After a restart it stays unticked, and the results follow it.
+    t.close(app)
+    app = t.app = t.open(t.bob["data_dir"], "app")
+    t.connected(app, 60)
+    kept = app.js("return [Nav.classes.trusted, Nav.classes.net, Nav.params().show || ''];")
+    need(kept == [False, True, off], f"after a restart (trusted, net, show): {kept}")
+    need(not app.js("return d.find('filter-trusted').checked;"), "From trusted users ticked after a restart")
+    app.wait("the results", "return !!d.find('results-all') && !d.find('results').loading;", 30)
+    app.idle()
+    shown = in_section(app, "users", "user-tile", "u.key") or []
+    need(shown and dave not in shown, f"users after a restart: {shown}")
+    app.click("filter-reset")
+    app.wait("reset", "return !Nav.filtered && Nav.classes.trusted && Nav.params().show === undefined;")
+    home(app)
+    return (f"unticked: {', '.join(parts)} (shown/total) = the node's; dave and his own Harbor Lights gone, alice's "
+            f"(also signed by dave) kept; users chip {len(chipped)} without dave; after a restart still unticked; Reset "
+            f"ticks it again")
 
 
 def check_marks(t):

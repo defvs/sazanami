@@ -170,6 +170,8 @@ Item {
         const into = !j.output && !j.zip && j.out_dir && fileTop && detail && detail.id === r.id
             ? j.out_dir.replace(/[\\/]+$/, "") + (j.out_dir.includes("\\") && !j.out_dir.includes("/") ? "\\" : "/") + fileTop.slice(0, -1) : "";
         out.push(["Saved to", j.output || into || j.out_dir || ""]);
+        // A group's download: in the group's folder, shared with that group alone.
+        if (j.group) out.push(["Shared with", (App.groupNames([j.group])[0] || "") + " only"]);
         out.push(["Size", Fmt.size(j.size !== null && j.size !== undefined ? j.size : j.bytes_total) + " (" + Fmt.plural(nfiles, "file", "files") + ")"]);
         out.push(["Done", Fmt.size(r.done || 0) + " · " + ((r.frac || 0) * 100).toFixed(1) + " %"]);
         if (j.pieces && typeof j.pieces === "object") out.push(["Pieces", Fmt.count(j.pieces.total) + " × " + pieceSize(j.pieces.size) + " · " + Fmt.count(j.pieces.held) + " held"]);

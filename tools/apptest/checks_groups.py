@@ -1,13 +1,32 @@
-"""Checks of private groups in the app. First what a node without a group shows of them: only File → New Group… and
-Join Group… (no Groups section in Settings, the Shared check box in Library folders, no group in the filter pane, no
-"for" in the review window). Runs last: the steps after it make a group on bob's node and change the world."""
+"""Checks of private groups in the app. First what a node in no group shows of them: only File → New Group… and Join
+Group… (no Groups section in Settings, the Shared check box in Library folders, no From in the filter pane, no "for"
+in the review window). Then bob founds a group and invites alice; alice joins in an app of her own; her release
+signed for the group shows in bob's library with the group's mark and passes the From filter; bob shares folders with
+the group, signs a release for it, downloads alice's into the group's folder, and removes her; she forgets the group.
+What the apps show is compared with what the nodes answer. Runs last: it changes the world."""
 
-from driver import need
+import json
+import urllib.error
+import urllib.request
+
+import seed
+from checks_downloads import wait_api, window
+from checks_library import chip, grid, home, hover_tip, release_loaded
+from checks_review import open_review, review
+from checks_settings import confirm, pick, rows, section
+from driver import Fail, need
+from helpers import js_str, menu, szn
 
 ORDER = 95
-STEPS = ["groups_none"]
+STEPS = ["groups_none", "groups_create", "groups_join", "groups_from", "groups_folders", "groups_sign",
+         "groups_download", "groups_remove"]
 
-# What the steps hand on: the group's id, the invite link, …
+GROUP = "Listening Club"
+# alice's release for the group, and bob's.
+ALICE_ALBUM = ("Velvet Static", "Private Pressing", ["Low Light", "Backroom", "Closing Time"])
+BOB_ALBUM = ("Quiet Hours", "Night Tapes", ["Porch", "Streetlamp"])
+
+# What the steps hand on: the group's id, the invite link, alice's app, …
 S = {}
 
 
@@ -19,8 +38,74 @@ def file_menu(app):
     app.idle()
 
 
+def groups_pane(app):
+    section(app, "groups")
+    app.wait("the groups", "const t = d.find('groups-table'); return !!t && t.count > 0;")
+    app.idle()
+
+
+def alice(t):
+    return t.st["nodes"]["alice"]
+
+
+def node_api(t, name, path, body=None):
+    """A seeded node's API (as `szn` uses it)."""
+    node = t.st["nodes"][name]
+    req = urllib.request.Request(node["api"] + path, method="POST" if body is not None else "GET")
+    req.add_header("Authorization", "Bearer " + open(node["token_file"]).read().strip())
+    req.add_header("User-Agent", "sazanami-apptest")
+    data = None
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+        data = json.dumps(body).encode()
+    try:
+        with urllib.request.urlopen(req, data=data, timeout=60) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raise Fail(f"{name} {path}: {e.code} {e.read()[:300]!r}") from e
+
+
+def alice_api(t, path, body=None):
+    return node_api(t, "alice", path, body)
+
+
+def group_of(api, gid):
+    return api(f"/api/groups/{gid}")
+
+
+def folder_row(t, path):
+    return next((f for f in t.api("/api/library")["folders"] if f["path"] == str(path)), None)
+
+
+def album(t, who, spec, seed_n):
+    """A made-up digital release in a folder of its own under the scratch folder (made once)."""
+    artist, title, tracks = spec
+    d = t.scratch / "groups" / who / f"{artist} - {title}"
+    if not d.exists():
+        seed.synth_tracks(d, artist, title, tracks, seed_n, 4, "2024")
+    return d
+
+
+def alice_app(t):
+    """alice's app (opened by groups_join)."""
+    if not S.get("alice_app"):
+        raise Fail("alice's app is not open (groups_join did not run)")
+    return S["alice_app"]
+
+
+def sync_both(t):
+    gid = S["gid"]
+    for api in (t.api, lambda p, b=None: alice_api(t, p, b)):
+        try:
+            api(f"/api/groups/{gid}/sync", {})
+        except Fail:
+            pass
+
+
+# ---- The steps ----
+
 def check_groups_none(t):
-    """A node without a group: the File menu's two items, and nothing else of groups anywhere."""
+    """A node in no group: the File menu's two items, and nothing else of groups anywhere."""
     app = t.app
     if _has_route(t):
         need(t.api("/api/groups").get("groups", []) == [], "bob's node has a group already")
@@ -36,19 +121,359 @@ def check_groups_none(t):
     need("groups" not in listed, f"a Groups section without a group: {listed}")
     need(not app.has(name="settings-section-groups"), "a Groups item in the Settings list")
     need(app.has(name="folder-shared") and not app.has(name="folder-share"), "not the Shared check boxes")
-    # The Library's filters: no group.
-    app.js("Nav.home(); Nav.filtersShown = true; return true;")
-    app.wait("the filter pane", "return !!d.find('filter-pane');")
-    need(not app.js("return d.all().some((x) => String(x.objectName).startsWith('filter-group-') && d.shown(x));"),
-         "a group in the filter pane")
+    # The Library's filters: no From.
+    home(app)
+    need(not app.js("const f = d.find('filter-from'); return !!f && d.shown(f);"), "a From group in the filter pane")
+    need(app.js("return Nav.params().show === undefined;"), "a show filter sent")
     need(app.js("return d.shell().review.audiences.length;") == 1, "a group to sign for")
-    return f"File menu: New Group…, Join Group…; Settings sections {listed}; Shared check boxes; no group in the filters"
+    return f"File menu: New Group…, Join Group…; Settings sections {listed}; Shared check boxes; no From in the filters"
 
 
 def _has_route(t):
-    """The node answers `/api/groups` (the backend's routes are in)."""
+    """The node answers `/api/groups` (the node's group routes are in)."""
     try:
         t.api("/api/groups")
         return True
-    except Exception:
+    except Fail:
         return False
+
+
+def check_groups_create(t):
+    """File → New Group…: the name, then the group in Settings and the prompt for its first invite; the link to copy;
+    a second invite cancelled."""
+    app = t.app
+    app.js("Nav.home(); return true;")
+    app.idle()
+    menu(app, "file", "menu-new-group")
+    app.wait("the prompt", "return !!d.find('prompt-field');", 10)
+    need(app.js("return d.find('prompt-heading').text;") == "New group", "the prompt's heading")
+    app.fill("prompt-field", GROUP)
+    t.shoot("prompt-new-group", window="prompt", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    app.click("prompt-ok")
+    app.wait("the invite prompt", "const h = d.find('prompt-heading'); return !!h && h.text.startsWith('Invite someone');", 30)
+    gs = t.api("/api/groups")["groups"]
+    need(len(gs) == 1 and gs[0]["name"] == GROUP and gs[0]["role"] == "founder", f"groups {gs}")
+    g = gs[0]
+    S["gid"] = gid = g["id"]
+    need(g["folder"], f"no group folder: {g}")
+    heading = app.js("return d.find('prompt-heading').text;")
+    need(heading == f"Invite someone to {GROUP}", f"the invite prompt's heading {heading!r}")
+    need(app.js("return d.find('settings-tab').sections[d.find('settings-tab').section];") == "groups", "not at Groups")
+    app.fill("prompt-field", "Alice")
+    app.click("prompt-ok")
+    app.wait("the link", "const l = d.find('group-invite-link'); return !!l && l.text.startsWith('sazanami://');", 30)
+    link = app.js("return d.find('group-invite-link').text;")
+    inv = group_of(t.api, gid)["invites"]
+    need(len(inv) == 1 and inv[0]["link"] == link and inv[0]["name"] == "Alice" and inv[0]["state"] == "open", f"invites {inv}")
+    note = app.js("return d.find('group-invite-note').text;")
+    need(note.startswith("For Alice; works once, until "), f"the note {note!r}")
+    S["link"] = link
+    S["alice_invite"] = inv[0]["id"]
+    # A second invite, cancelled.
+    app.click("group-invite")
+    app.wait("the invite prompt", "return !!d.find('prompt-field');", 10)
+    app.fill("prompt-field", "Spare")
+    app.click("prompt-ok")
+    app.wait("two invites", "const t = d.find('group-invites-table'); return !!t && t.count === 2;", 30)
+    spare = next(x for x in group_of(t.api, gid)["invites"] if x["name"] == "Spare")
+    pick(app, "group-invites-table", "id", spare["id"])
+    app.click("group-invite-cancel")
+    wait_api("the invite cancelled", lambda: next(x for x in group_of(t.api, gid)["invites"] if x["id"] == spare["id"])["state"] == "cancelled", 15)
+    app.wait("cancelled shown", "const t = d.find('group-invites-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).state === 'cancelled') return true; return false;", 15)
+    need(not app.js("const r = d.find('group-invite-row'); return !!r && d.shown(r);"), "a link for a cancelled invite")
+    pick(app, "group-invites-table", "id", S["alice_invite"])
+    app.wait("alice's link", f"return d.find('group-invite-link').text === {js_str(link)};", 10)
+    listed = app.js("return d.find('settings-tab').listed;")
+    need("groups" in listed, f"no Groups section: {listed}")
+    t.shoot("groups-founder", prepare=lambda a: (groups_pane(a), pick(a, "group-invites-table", "id", S["alice_invite"])))
+    return f"group {gid[:12]} {GROUP!r} with its folder; invite for Alice ({link[:24]}…); 'Spare' cancelled"
+
+
+def check_groups_join(t):
+    """alice opens an app on her node: File → Join Group… with the link; waiting for the founder, then in the group,
+    the members as both see them; bob sees the invite used."""
+    gid = S["gid"]
+    app = t.open(alice(t)["data_dir"], "alice")
+    S["alice_app"] = app
+    t.connected(app, 60)
+    need(not app.js("return App.hasGroups;"), "alice is in a group already")
+    menu(app, "file", "menu-join-group")
+    app.wait("the prompt", "return !!d.find('prompt-field');", 10)
+    need(app.js("return d.find('prompt-heading').text;") == "Join a group", "the prompt's heading")
+    app.fill("prompt-field", S["link"])
+    app.click("prompt-ok")
+    app.wait("the group", "const t = d.find('groups-table'); return !!t && t.count === 1;", 30)
+    first = app.js("return App.groups[0].state;")
+    if first == "joining":
+        state = app.js("return d.findAll('groups-table').length ? d.find('groups-table').rowAt(0).state : '';")
+        need(state == "joining", f"state {state}")
+        t.shoot("groups-joining", app=app, views=[("light", (1440, 900))])
+    # Joined: the members, both online.
+    app.wait("joined", "return App.groups.length === 1 && App.groups[0].state === 'joined';", 120)
+    app.wait("two members", "const t = d.find('group-members'); return !!t && t.count === 2;", 60)
+    names = rows(app, "group-members", "name")
+    need(sorted(names) == ["Alice", "Bob"], f"alice sees members {names}")
+    need(not app.has(name="group-invite") and app.has(name="group-leave"), "a member's buttons")
+    need(app.js("return d.find('group-leave').text;") == "Leave group", "Leave group")
+    g = alice_api(t, f"/api/groups/{gid}")
+    need(g["state"] == "joined" and g["role"] == "member" and g["folder"], f"alice's group {g}")
+    # bob: alice online, the invite used by her.
+    bob = t.app
+    groups_pane(bob)
+    bob.wait("alice in bob's members", "const t = d.find('group-members'); return !!t && t.count === 2;", 60)
+    wait_api("alice online at bob's", lambda: any(m["name"] == "Alice" and m["online"] for m in group_of(t.api, gid)["members"]), 60, 1)
+    bob.wait("online shown", "const t = d.find('group-members'); for (let i = 0; i < t.count; i++) { const m = t.rowAt(i); if (m.name === 'Alice' && m.online) return true; } return false;", 20)
+    inv = next(x for x in group_of(t.api, gid)["invites"] if x["id"] == S["alice_invite"])
+    need(inv["state"] == "used" and inv["used_by"] and inv["used_by"]["key"] == alice(t)["key"], f"invite {inv}")
+    t.shoot("groups-member", app=app, prepare=groups_pane, views=[("light", (1440, 900)), ("dark", (800, 600))])
+    t.shoot("groups-founder-joined", prepare=groups_pane, views=[("light", (1440, 900))])
+    t.guard(app)
+    return f"alice {'waited, then ' if first == 'joining' else ''}joined; members {sorted(names)}; Alice online at bob's; invite used"
+
+
+def check_groups_from(t):
+    """alice's release signed for the group, in a folder shared with it only: in bob's library with the group's mark
+    (its hover text naming the group); the From group leaves out the public network or the group."""
+    gid = S["gid"]
+    app = t.app
+    d = album(t, "alice", ALICE_ALBUM, 7101)
+    a_dir = alice(t)["data_dir"]
+    szn(t, "library", "add", d.parent, "--no-share", "--group", gid, data_dir=a_dir)
+    imp = szn(t, "import", d, data_dir=a_dir, timeout=300)
+    signed = szn(t, "import", "--sign", imp["id"], "--group", gid, data_dir=a_dir, timeout=300)
+    S["alice_entry"] = signed["entry"]
+    S["alice_version"] = signed["version"]
+    title = ALICE_ALBUM[1]
+
+    def at_bob():
+        sync_both(t)
+        x = t.api("/api/browse?kind=releases&limit=200&q=" + title.replace(" ", "+"))
+        return next((r for r in x["items"] if r["title"] == title), None)
+    row = wait_api("alice's group release at bob's", at_bob, 120, 2)
+    need(row.get("groups") == [{"id": gid, "name": GROUP}], f"the row's groups {row.get('groups')}")
+    S["alice_release"] = row["id"]
+    # Never on the public network: carol follows alice and does not see it.
+    node_api(t, "carol", "/api/sync", {})
+    theirs = node_api(t, "carol", "/api/browse?kind=releases&limit=200&q=" + title.replace(" ", "+"))["items"]
+    need(not any(r["title"] == title for r in theirs), "carol, in no group, has alice's group release")
+    home(app)
+    chip(app, "releases")
+    app.wait("the group's release", f"return (d.findAll('release-tile') || []).some((x) => !!x.r && x.r.title === {js_str(title)});", 60)
+    i = app.js(f"""const ms = d.findAll('mark'); for (let i = 0; i < ms.length; i++) {{
+        const m = ms[i]; if (m.grouped && m.tip) return i; }} return -1;""")
+    need(i >= 0, "no group mark in the grid")
+    hover_tip(app, "mark", i)
+    tip = app.js("return d.findAll('tip').map((x) => x.text);")
+    need(tip == [f"{GROUP} · On the network"], f"the mark's hover text {tip}")
+    t.shoot("library-group-mark", views=[("light", (1440, 900)), ("dark", (1440, 900))],
+            prepare=lambda a: (chip(a, "releases"), hover_tip(a, "mark", i)))
+    app.cmd({"cmd": "hover", "name": "chip-releases"})
+    app.wait("gone", "return d.findAll('tip').length === 0;", 30)
+    # From: the public network left out: only the group's releases.
+    need(app.js("const f = d.find('filter-from'); return !!f && d.shown(f);"), "no From group")
+    app.click("filter-public")
+    want = f"net,local,shared,unshared,own,trusted,group:{gid}"
+    app.wait("public left out", f"return Nav.params().show === {js_str(want)};")
+    app.wait("the grid", "const g = d.find('results-grid'); return !!g && !d.find('results').loading;")
+    app.idle()
+    shown = grid(app, "release-tile", "r.title") or []
+    need(shown and all(x == title for x in shown), f"with Public unticked: {shown}")
+    t.shoot("filters-from", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True)
+    # The group left out instead: alice's release gone.
+    app.click("filter-public")
+    app.click(f"filter-group-{gid}")
+    app.wait("the group left out", "return Nav.params().show === 'net,local,shared,unshared,own,trusted,public';")
+    app.wait("the grid", "const g = d.find('results-grid'); return !!g && !d.find('results').loading;")
+    app.idle()
+    shown2 = grid(app, "release-tile", "r.title") or []
+    need(title not in shown2 and shown2, f"with the group unticked: {shown2[:5]}")
+    # Both: nothing.
+    app.click("filter-public")
+    app.wait("nothing", "return Nav.params().show === 'none' && !!d.find('nothing-found');", 30)
+    app.click("filter-reset")
+    app.wait("reset", "return !Nav.filtered;")
+    home(app)
+    return f"alice's release at bob's with groups [{GROUP}]; hover {tip[0]!r}; Public unticked: {len(shown)} release(s), all the group's; group unticked: {len(shown2)}, not it"
+
+
+def share_menu(app, path):
+    """The Shared with menu of a library folder, open."""
+    app.js("d.closePopups(); return true;")
+    section(app, "folders")
+    ok = app.js(f"""const t = d.find('folders-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).path === {js_str(str(path))}) {{ t.select(i); return true; }} return false;""")
+    need(ok, f"{path} not in the folders")
+    app.idle()
+    ok = app.js(f"""const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(path))});
+        if (!b) return false; d.click(b); return true;""")
+    need(ok, f"no Shared with button for {path}")
+    app.wait("the menu", "return !!d.find('folder-share-menu') && !!d.find('share-nobody');", 10)
+    app.idle()
+
+
+def share_text(app, path):
+    return app.js(f"""const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(path))});
+        return b ? b.text : null;""")
+
+
+def check_groups_folders(t):
+    """Library folders with a group: "Shared with" in place of the Shared check box; a folder shared with the group,
+    then with everyone too (after a question), then with nobody; adding a folder for the group alone."""
+    gid = S["gid"]
+    app = t.app
+    section(app, "folders")
+    need(app.has(name="folder-share") and not app.has(name="folder-shared"), "not the Shared with buttons")
+    gfolder = t.api("/api/groups")["groups"][0]["folder"]
+    need(share_text(app, gfolder) == GROUP, f"the group folder: {share_text(app, gfolder)!r}")
+    inbox = next(f["path"] for f in t.api("/api/library")["folders"] if not f["shared"] and not f.get("groups"))
+    need(share_text(app, inbox) == "Nobody", f"{inbox}: {share_text(app, inbox)!r}")
+    # With the group.
+    share_menu(app, inbox)
+    t.shoot("folders-share-menu", prepare=lambda a: share_menu(a, inbox), views=[("light", (1440, 900)), ("dark", (800, 600))])
+    app.click(f"share-group-{gid}")
+    wait_api("shared with the group", lambda: folder_row(t, inbox).get("groups") == [gid] and not folder_row(t, inbox)["shared"], 15)
+    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.row && x.row.path === {js_str(inbox)} && x.text === {js_str(GROUP)});", 15)
+    # With everyone too: a question first.
+    share_menu(app, inbox)
+    app.click("share-public")
+    heading = confirm(app, "with everyone?")
+    wait_api("shared with everyone too", lambda: folder_row(t, inbox)["shared"] and folder_row(t, inbox).get("groups") == [gid], 15)
+    both = f"Everyone, {GROUP}"
+    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.row && x.row.path === {js_str(inbox)} && x.text === {js_str(both)});", 15)
+    # With nobody.
+    share_menu(app, inbox)
+    app.click("share-nobody")
+    wait_api("shared with nobody", lambda: not folder_row(t, inbox)["shared"] and not folder_row(t, inbox).get("groups"), 15)
+    # Adding a folder: who to share it with.
+    extra = t.scratch / "groups" / "extra-folder"
+    extra.mkdir(parents=True, exist_ok=True)
+    app.click("folders-add")
+    app.wait("the prompt", "return !!d.find('prompt-share');", 10)
+    need(not app.js("const c = d.find('prompt-check'); return !!c && d.shown(c);"), "the Share it check box with groups")
+    app.fill("prompt-field", str(extra))
+    app.js(f"d.find('prompt-share').value = {js_str(gid)}; return true;")
+    t.shoot("prompt-folder-groups", window="prompt", views=[("light", (1440, 900))])
+    app.click("prompt-ok")
+    app.wait("the prompt closed", "return !d.find('prompt-field');", 20)
+    wait_api("the folder for the group", lambda: (folder_row(t, extra) or {}).get("groups") == [gid] and not folder_row(t, extra)["shared"], 20)
+    app.wait("the new folder", f"return {js_str(GROUP)} === (function () {{ const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(extra))}); return b ? b.text : ''; }})();", 20)
+    app.click("folders-remove")
+    confirm(app, str(extra))
+    return f"group folder: {GROUP!r}; {inbox}: the group, then {both!r} after {heading!r}, then Nobody; a folder added for the group alone"
+
+
+def check_groups_sign(t):
+    """bob's release in a folder shared with the group only: the review signs it for the group by default (no share
+    offer: the folder is shared with it); for everyone asks first; the release page says "for" the group."""
+    gid = S["gid"]
+    app = t.app
+    d = album(t, "bob", BOB_ALBUM, 7202)
+    t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [gid], "scan": False})
+    iid = open_review(t, f"Nav.importPath({js_str(str(d))})")
+    v = t.api(f"/api/import/{iid}")
+    sw = v.get("shared_with") or {}
+    need(not sw.get("public") and sw.get("groups") == [gid], f"shared_with {v.get('shared_with')}")
+    app.wait("for the group", f"return d.shell().review.signFor === {js_str(gid)};", 15)
+    need(app.js("const c = d.find('review-sign-for'); return !!c && d.shown(c);"), "no for")
+    need(not app.js("const c = d.find('review-share'); return !!c && d.shown(c);"), "a share offer for a folder shared with the group")
+    t.shoot("review-for-group", window="review-window", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    # For everyone: a question.
+    review(app, "r.signFor = ''; return true;")
+    app.idle()
+    offer = app.js("const c = d.find('review-share'); return c && d.shown(c) ? c.text : '';")
+    app.click("review-sign")
+    app.wait("the question", "return !!d.find('msgbox-ok');", 10)
+    heading = app.js("return d.find('msgbox-heading').text;")
+    need(heading.endswith(" for everyone?"), f"the question {heading!r}")
+    t.shoot("review-everyone-question", window="msgbox", views=[("light", (1440, 900))])
+    app.click("msgbox-cancel")
+    app.wait("no question", "return !d.find('msgbox-ok');", 10)
+    review(app, f"r.signFor = {js_str(gid)}; return true;")
+    app.idle()
+    app.click("review-sign")
+    app.wait("signed and closed", "return !d.shell().review.visible;", 120)
+    v = t.api(f"/api/import/{iid}")
+    need(v["state"] == "signed", f"state {v['state']}")
+    entry = v["entry"]
+    ent = t.api(f"/api/entries/{entry}")
+    grp = ent.get("group") if isinstance(ent, dict) else None
+    need(grp and grp.get("id") == gid, f"the entry's group {grp}")
+    need(not folder_row(t, d.parent)["shared"], "the folder went public")
+    # The release page.
+    rid = wait_api("the release", lambda: next((r["id"] for r in t.api("/api/browse?kind=releases&limit=200&q=Night+Tapes")["items"] if r["title"] == BOB_ALBUM[1]), None), 30)
+    app.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
+    release_loaded(app)
+    words = app.js("return d.find('release-group').text;")
+    need(words == f" for {GROUP}", f"release-group {words!r}")
+    path = app.js("return d.find('release-path').text;")
+    need(path.endswith(f" · Shared with {GROUP}"), f"release-path {path!r}")
+    t.shoot("release-for-group", prepare=lambda a: (a.js(f"Nav.open('release', {js_str(rid)}); return true;"), release_loaded(a)))
+    return f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, {path.split(' · ')[-1]!r}"
+
+
+def check_groups_download(t):
+    """alice's group release: the download window shows the group's folder (not to be changed) and says it is shared
+    with the group only; the node saves it there."""
+    gid = S["gid"]
+    app = t.app
+    rid = S["alice_release"]
+    gfolder = t.api("/api/groups")["groups"][0]["folder"]
+    app.js(f"d.closePopups(); Nav.reset(); Nav.downloadRequested({js_str(rid)}, []); return true;")
+    window(app)
+    need(app.js("return d.find('download-to').text;") == gfolder, f"Save to {app.js('return d.find(\"download-to\").text;')!r}")
+    need(not app.js("return d.find('download-to').enabled;"), "Save to can be changed")
+    need(app.js("const r = d.find('download-group'); return !!r && d.shown(r);"), "no group note")
+    t.shoot("download-group", window="download-window", views=[("light", (1440, 900)), ("dark", (800, 600))],
+            prepare=lambda a: (a.js(f"Nav.downloadRequested({js_str(rid)}, []); return true;"), window(a)))
+    before = {j["id"] for j in t.api("/api/downloads")["downloads"]}
+    app.js(f"Nav.downloadRequested({js_str(rid)}, []); return true;")
+    window(app)
+    app.click("download-ok")
+    app.wait("the window closed", "return !d.find('download-tracks');", 30)
+    job = wait_api("the job", lambda: next((j for j in t.api("/api/downloads")["downloads"] if j["id"] not in before), None), 30)
+    need((job.get("group") or {}).get("id") == gid, f"the job's group {job.get('group')}")
+    done = wait_api("the job done", lambda: (lambda j: j if j["state"] in ("done", "failed", "cancelled") else None)(
+        next(j for j in t.api("/api/downloads")["downloads"] if j["id"] == job["id"])), 180, 1)
+    need(done["state"] == "done", f"job {done['state']}: {done.get('error')}")
+    out = done.get("output") or done.get("out_dir") or ""
+    need(str(out).startswith(gfolder), f"saved to {out!r}, not under {gfolder}")
+    # The Downloads tab: the job's facts say whom it is shared with.
+    key = f"d:{done['id']}"
+    app.js(f"d.closePopups(); Nav.jobShown({js_str(str(done['id']))}); return true;")
+    app.wait("the job shown", f"return Nav.tab === 1 && d.find('downloads-tab').selKey === {js_str(key)};", 15)
+    app.wait("its facts", "return d.findAll('fact-name').some((x) => x.row[0] === 'Shared with');", 15)
+    fact = app.js("const x = d.findAll('fact-name').find((x) => x.row[0] === 'Shared with'); return x.row[1];")
+    need(fact == f"{GROUP} only", f"Shared with {fact!r}")
+    t.shoot("downloads-group-job", views=[("light", (1440, 900))])
+    app.js("Nav.home(); return true;")
+    return f"Save to {gfolder} (locked), the group note shown; the job ({done['id'][:8]}) done under it"
+
+
+def check_groups_remove(t):
+    """bob removes alice (after a question): his members without her; her app says Removed and offers to forget the
+    group, which takes her back to a node in no group."""
+    gid = S["gid"]
+    app = t.app
+    groups_pane(app)
+    app.wait("the members", "const t = d.find('group-members'); return !!t && t.count === 2;", 30)
+    pick(app, "group-members", "key", alice(t)["key"])
+    app.click("group-remove")
+    heading = confirm(app, f"from {GROUP}?")
+    wait_api("alice removed", lambda: next(m for m in group_of(t.api, gid)["members"] if m["key"] == alice(t)["key"])["state"] == "removed", 15)
+    app.wait("one member", "const t = d.find('group-members'); return !!t && t.count === 1;", 20)
+    a = alice_app(t)
+    wait_api("alice told", lambda: (sync_both(t), alice_api(t, f"/api/groups/{gid}")["state"] == "removed")[1], 120, 2)
+    a.wait("removed shown", "return App.groups.length === 1 && App.groups[0].state === 'removed';", 60)
+    groups_pane(a)
+    state = a.js("return d.find('groups-table').rowAt(0) ? d.find('groups-table').rowAt(0).state : '';")
+    need(state == "removed", f"state {state}")
+    need(a.js("return d.find('group-leave').text;") == "Forget group", "no Forget group")
+    t.shoot("groups-removed", app=a, prepare=groups_pane, views=[("light", (1440, 900))])
+    a.click("group-leave")
+    confirm(a, f"Forget {GROUP}?")
+    a.wait("no group", "return !App.hasGroups;", 30)
+    a.wait("back at the folders", "const s = d.find('settings-tab'); return s.sections[s.section] === 'folders' && !s.listed.includes('groups');", 15)
+    need(alice_api(t, "/api/groups")["groups"] == [], "alice still has the group")
+    t.guard(a)
+    t.close(a)
+    S["alice_app"] = None
+    return f"asked {heading!r}; bob's members: 1; alice saw Removed, forgot the group: no Groups section"

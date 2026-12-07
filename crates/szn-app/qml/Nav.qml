@@ -110,9 +110,10 @@ QtObject {
         const cl = classOrder.filter((c) => classes[c]);
         // With a source left out, the sources kept go too (`public`, `group:<id>`: releases with a record of one).
         const src = sourceKeys.filter((k) => sources[k] !== false);
-        const from = src.length < sourceKeys.length ? src.map((k) => k === "public" ? k : "group:" + k) : [];
-        if (cl.length < classOrder.length || !classes.trusted || from.length > 0 || src.length < sourceKeys.length)
-            p.show = cl.length && src.length ? cl.concat(classes.trusted ? ["trusted"] : [], from).join(",") : "none";
+        const srcOff = src.length < sourceKeys.length;
+        const from = srcOff ? src.map((k) => k === "public" ? k : "group:" + k) : [];
+        if (cl.length < classOrder.length || !classes.trusted || srcOff)
+            p.show = cl.length && (!srcOff || src.length) ? cl.concat(classes.trusted ? ["trusted"] : [], from).join(",") : "none";
         const ki = kindOrder.filter((k) => kinds[k]);
         if (ki.length < kindOrder.length) p.type = ki.length ? ki.join(",") : "none";
         const off = Object.keys(formatsOff).filter((f) => formatsOff[f]);

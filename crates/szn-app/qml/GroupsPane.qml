@@ -106,8 +106,9 @@ ColumnLayout {
     function leave() {
         const id = gid;
         if (!g || founder) return;
-        const joining = gstate === "joining";
-        Nav.ask((joining ? "Stop joining " : "Leave ") + g.name + "?", joining ? "Stop joining" : "Leave",
+        // Leave a group the node is in; stop a join; forget a group it was refused or removed from.
+        const verb = gstate === "joining" ? "Stop joining" : gstate === "joined" ? "Leave" : "Forget";
+        Nav.ask(verb + " " + g.name + "?", verb,
             () => App.send("/api/groups/" + id + "/leave", {}, () => {
                 gp.gid = "";
                 App.reloadGroups(() => { gp.list(); gp.loadDetail(); if (!App.hasGroups) Nav.settingsSection("folders"); });

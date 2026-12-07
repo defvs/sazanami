@@ -31,7 +31,10 @@ DataTable {
         if (!t) return "";
         const r = t.release || {};
         switch (key) {
-        case "mark": return t.class || "";
+        case "mark": {
+            const gs = (t.groups || []).length ? t.groups : r.groups || [];
+            return gs.length ? { cls: t.class || "", groups: gs } : t.class || "";
+        }
         case "cover": return { thumb: t.thumb, class: t.class, id: r.id, title: r.title };
         case "n": return tt.multiDisc ? t.disc + "-" + Fmt.p2(t.n) : t.n;
         case "title": return t.title || "";

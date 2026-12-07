@@ -4,17 +4,21 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// Tab 3: library folders, following and trusts, identity, node and app settings. The node's settings
+// Tab 3: library folders, following and trusts, groups (only once the node has one), identity, node and app settings.
+// The node's settings
 // (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value, fail)` (sent at once), `pending(key)`
 // (changed, used from the next start).
 Item {
     id: st
     objectName: "settings-tab"
     property int section: 0
-    readonly property var sections: ["folders", "follow", "identity", "node"]
-    readonly property var names: ["Library folders", "Following and trusts", "Identity", "Node and app"]
+    readonly property var sections: ["folders", "follow", "groups", "identity", "node"]
+    readonly property var names: ["Library folders", "Following and trusts", "Groups", "Identity", "Node and app"]
+    // The sections in the list: Groups only for a node with a group (or the section shown).
+    readonly property var listed: sections.filter((s, i) => s !== "groups" || App.hasGroups || i === section)
     property alias folders: foldersPane
     property alias follow: followPane
+    property alias groups: groupsPane
     property alias identity: identityPane
     property alias node: nodePane
     property alias prompt: promptWin
@@ -34,7 +38,7 @@ Item {
         App.send("/api/settings", b, (a) => { st.conf = a; if (done) done(); }, (m) => { if (fail) fail(m); else App.fail(m); st.load(); });
     }
 
-    // Shows a section: "folders", "follow", "identity" or "node".
+    // Shows a section: "folders", "follow", "groups", "identity" or "node".
     function show(name) {
         const i = sections.indexOf(name);
         section = i < 0 ? 0 : i;
@@ -61,27 +65,30 @@ Item {
                 anchors.margins: 1
                 clip: true
                 activeFocusOnTab: true
-                model: st.names
-                currentIndex: st.section
-                Keys.onUpPressed: if (st.section > 0) st.section--
-                Keys.onDownPressed: if (st.section < st.names.length - 1) st.section++
+                model: st.listed
+                readonly property int at: st.listed.indexOf(st.sections[st.section])
+                currentIndex: at
+                function go(i) { if (i >= 0 && i < st.listed.length) st.section = st.sections.indexOf(st.listed[i]); }
+                Keys.onUpPressed: go(at - 1)
+                Keys.onDownPressed: go(at + 1)
                 delegate: Rectangle {
                     id: it
                     required property string modelData
                     required property int index
-                    objectName: "settings-section-" + st.sections[index]
+                    readonly property bool on: st.sections[st.section] === modelData
+                    objectName: "settings-section-" + modelData
                     width: ListView.view.width
                     height: Theme.rowH + 6
-                    color: st.section === index ? (list.activeFocus ? Theme.highlight : Theme.selection) : "transparent"
+                    color: on ? (list.activeFocus ? Theme.highlight : Theme.selection) : "transparent"
                     T {
                         anchors.fill: parent
                         anchors.leftMargin: 10
                         anchors.rightMargin: 8
                         verticalAlignment: Text.AlignVCenter
-                        text: it.modelData
-                        color: st.section === it.index && list.activeFocus ? Theme.highlightedText : Theme.windowText
+                        text: st.names[st.sections.indexOf(it.modelData)]
+                        color: it.on && list.activeFocus ? Theme.highlightedText : Theme.windowText
                     }
-                    MouseArea { anchors.fill: parent; onClicked: { st.section = it.index; list.forceActiveFocus(); } }
+                    MouseArea { anchors.fill: parent; onClicked: { list.go(it.index); list.forceActiveFocus(); } }
                 }
             }
             Rectangle { anchors.fill: parent; color: "transparent"; border.color: Theme.frame }
@@ -119,6 +126,7 @@ Item {
                 currentIndex: st.section
                 FoldersPane { id: foldersPane; settings: st; prompt: promptWin }
                 FollowPane { id: followPane }
+                GroupsPane { id: groupsPane; prompt: promptWin }
                 IdentityPane { id: identityPane; revoke: revokeWin }
                 NodePane { id: nodePane; settings: st }
             }

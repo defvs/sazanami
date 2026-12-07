@@ -8,7 +8,7 @@ import net.sazanami.app
 //   link          {text, target} or a string (its own target); no target: plain text
 //   parts         [[text, target or null], …]: links and text on one line (artists of a credit)
 //   progress      {frac 0–1, color, text}
-//   mark          a class ("net", "own", …): its mark, with its meaning on hover
+//   mark          a class ("net", "own", …) or {cls, groups}: its mark, with its meaning on hover
 //   cover         a release row: its cover
 //   avatar        a user row: their picture
 //   state         {icon, color, text}
@@ -154,7 +154,8 @@ Item {
         Item {
             Mark {
                 anchors.centerIn: parent
-                cls: typeof c.value === "string" ? c.value : ""
+                cls: typeof c.value === "string" ? c.value : c.value ? c.value.cls || "" : ""
+                groups: c.value && typeof c.value === "object" ? c.value.groups || [] : []
                 onCover: false
                 size: 14
                 color: c.fg

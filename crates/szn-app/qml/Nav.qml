@@ -24,6 +24,13 @@ QtObject {
         const j = JSON.stringify(classes);
         if (store.classes !== j) store.classes = j;
     }
+    // Where releases come from, once the node is in a group: `public` and each group by id, false when left out;
+    // kept across restarts.
+    property var sources: ({})
+    onSourcesChanged: {
+        const j = JSON.stringify(sources);
+        if (store.sources !== j) store.sources = j;
+    }
     property var kinds: ({ cd: true, digital: true, vinyl: true, cassette: true })
     property var formatsOff: ({})
     property int yearFrom: 0
@@ -43,8 +50,12 @@ QtObject {
         category: "library"
         property bool filters: true
         property string classes: ""
+        property string sources: ""
         // Once the stored values are read.
-        Component.onCompleted: n.classes = n.readClasses(classes)
+        Component.onCompleted: {
+            n.classes = n.readClasses(classes);
+            try { n.sources = JSON.parse(sources || "{}") || {}; } catch (e) {}
+        }
     }
 
     readonly property var classOrder: ["net", "local", "shared", "unshared", "own"]
@@ -54,6 +65,8 @@ QtObject {
     readonly property var classNames: ({ net: "On the network", local: "Here, unsigned", shared: "Here, shared",
         unshared: "Here, not shared", own: "Signed by you", trusted: "From trusted users" })
     readonly property var kindOrder: ["cd", "digital", "vinyl", "cassette"]
+    // The filter pane's From group (none without a group): the public network (and what is here), then the groups.
+    readonly property var sourceKeys: App.sourceGroups.length ? ["public"].concat(App.sourceGroups.map((g) => g.id)) : []
 
     // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too).
     function readClasses(json) {
@@ -78,6 +91,7 @@ QtObject {
         classes = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
         kinds = { cd: true, digital: true, vinyl: true, cassette: true };
         formatsOff = {};
+        sources = {};
         yearFrom = 0;
         yearTo = 0;
     }
@@ -85,6 +99,7 @@ QtObject {
         for (const k in classes) if (!classes[k]) return true;
         for (const k in kinds) if (!kinds[k]) return true;
         for (const k in formatsOff) if (formatsOff[k]) return true;
+        if (sourceKeys.some((k) => sources[k] === false)) return true;
         return yearFrom > 0 || yearTo > 0;
     }
 
@@ -93,8 +108,11 @@ QtObject {
         const p = {};
         // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it).
         const cl = classOrder.filter((c) => classes[c]);
-        if (cl.length < classOrder.length || !classes.trusted)
-            p.show = cl.length ? cl.concat(classes.trusted ? ["trusted"] : []).join(",") : "none";
+        // With a source left out, the sources kept go too (`public`, `group:<id>`: releases with a record of one).
+        const src = sourceKeys.filter((k) => sources[k] !== false);
+        const from = src.length < sourceKeys.length ? src.map((k) => k === "public" ? k : "group:" + k) : [];
+        if (cl.length < classOrder.length || !classes.trusted || from.length > 0 || src.length < sourceKeys.length)
+            p.show = cl.length && src.length ? cl.concat(classes.trusted ? ["trusted"] : [], from).join(",") : "none";
         const ki = kindOrder.filter((k) => kinds[k]);
         if (ki.length < kindOrder.length) p.type = ki.length ? ki.join(",") : "none";
         const off = Object.keys(formatsOff).filter((f) => formatsOff[f]);
@@ -210,6 +228,9 @@ QtObject {
     signal jobShown(string jobId)
     // The Settings tab at a section.
     signal settingsSection(string section)
+    // File → New Group… and Join Group… (`link`: an invite link to fill in, or "").
+    signal newGroupRequested()
+    signal joinGroupRequested(string link)
 
     // Imports a folder or ZIP on the node's machine and opens its review.
     function importPath(path) {

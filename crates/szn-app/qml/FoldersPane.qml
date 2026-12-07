@@ -4,7 +4,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// Library folders: which are shared, adding, rescanning, removing; how they are scanned.
+// Library folders: which are shared (with a group too, once the node has one), adding, rescanning, removing; how they
+// are scanned.
 ColumnLayout {
     id: fp
     objectName: "folders-pane"
@@ -35,10 +36,34 @@ ColumnLayout {
         if (isDownloads(f)) { settings.set("download_dir_shared", on, (m) => { App.fail(m); fp.load(); }, () => fp.load()); return; }
         App.send("/api/library/add", { path: f.path, shared: on, scan: false }, () => fp.load(), (m) => { App.fail(m); fp.load(); });
     }
+    // Shares a folder with everyone (`shared`) and with groups (`groups`, their ids), or neither. A folder shared
+    // with groups only asks before it goes public.
+    function shareWith(f, shared, groups) {
+        if (!f) return;
+        const send = () => {
+            const same = groups.slice().sort().join(",") === (f.groups || []).slice().sort().join(",");
+            if (same) { if (!!f.shared !== shared) fp.setShared(f, shared); return; }
+            // The download folder's public sharing is its setting: its groups change first.
+            const dl = fp.isDownloads(f);
+            App.send("/api/library/add", { path: f.path, shared: dl ? !!f.shared : shared, groups: groups, scan: false },
+                () => { if (dl && !!f.shared !== shared) fp.setShared(f, shared); else fp.load(); }, (m) => { App.fail(m); fp.load(); });
+        };
+        if (shared && !f.shared && (f.groups || []).length)
+            Nav.ask("Share " + f.path + " with everyone?", "Share", send, "Shared with " + App.sharedWith(f) + " now");
+        else send();
+    }
     function add() {
-        prompt.ask({ heading: "Add a library folder", hint: "/path/to/music", checkText: "Share it", okText: "Add", folder: true,
-            accept: (path, shared) => App.send("/api/library/add", { path: path, shared: shared, scan: true },
+        const groups = App.joinedGroups();
+        prompt.ask({ heading: "Add a library folder", hint: "/path/to/music", okText: "Add", folder: true,
+            checkText: groups.length ? "" : "Share it",
+            share: groups.length ? [["public", "Everyone"]].concat(groups.map((g) => [g.id, g.name]), [["", "Nobody"]]) : null,
+            accept: (path, shared) => App.send("/api/library/add", fp.addBody(path, shared),
                 (v) => { fp.prompt.close(); fp.selKey = String(v.path || path); fp.load(); }, (m) => fp.prompt.fail(m)) });
+    }
+    // `shared`: the check box (true or false), or the share choice ("public", a group's id, "").
+    function addBody(path, shared) {
+        if (typeof shared === "boolean") return { path: path, shared: shared, scan: true };
+        return { path: path, shared: shared === "public", groups: shared === "public" || shared === "" ? [] : [shared], scan: true };
     }
     function rescan() {
         if (sel) App.send("/api/library/scan", { path: sel.path }, () => fp.load(), (m) => App.fail(m));
@@ -74,7 +99,8 @@ ColumnLayout {
         model: rows
         columns: [
             { key: "path", title: "Folder", kind: "path", w: 320, stretch: true, min: 200, sortable: true },
-            { key: "shared", title: "Shared", kind: "custom", w: 64, component: sharedCell, sortable: true, desc: true },
+            App.hasGroups ? { key: "shared", title: "Shared with", kind: "custom", w: 170, component: shareCell, sortable: true, desc: true }
+                : { key: "shared", title: "Shared", kind: "custom", w: 64, component: sharedCell, sortable: true, desc: true },
             { key: "tracks", title: "Tracks", kind: "num", align: "right", w: 70, sortable: true, desc: true },
             { key: "bytes", title: "Size", kind: "num", align: "right", w: 84, sortable: true, desc: true },
             { key: "last_scan_ms", title: "Scanned", w: 150, sortable: true, desc: true }
@@ -104,6 +130,94 @@ ColumnLayout {
                 checked: !!sc.row && !!sc.row.shared
                 onToggled: fp.setShared(sc.row, checked)
                 Accessible.name: "Shared"
+            }
+        }
+    }
+    // With groups: whom the folder is shared with, changed from a menu.
+    Component {
+        id: shareCell
+        Item {
+            id: hc
+            property var row
+            property bool selected: false
+            property color fg: Theme.windowText
+            TButton {
+                id: hb
+                objectName: "folder-share"
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.min(implicitWidth, parent.width)
+                height: parent.height - 2
+                padding: 2
+                text: App.sharedWith(hc.row)
+                iconName: hc.row && (hc.row.groups || []).length ? "group" : ""
+                iconColor: hc.fg
+                onClicked: shareMenu.popup(hb, 0, hb.height)
+                contentItem: Row {
+                    spacing: 4
+                    Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: hb.iconName !== ""
+                        name: hb.iconName
+                        size: 14
+                        color: hc.fg
+                    }
+                    PText {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.min(implicitWidth, hc.width - 40)
+                        text: hb.text
+                        elide: Text.ElideRight
+                        color: hc.fg
+                    }
+                    Icon { anchors.verticalCenter: parent.verticalCenter; name: "expand"; size: 10; color: hc.fg }
+                }
+            }
+            Menu {
+                id: shareMenu
+                objectName: "folder-share-menu"
+                readonly property var on: hc.row ? hc.row.groups || [] : []
+                // A triggered item toggles its own check: each is set again from the folder as the menu opens.
+                onAboutToShow: {
+                    for (let i = 0; i < count; i++) {
+                        const it = itemAt(i);
+                        if (it && it.want !== undefined) it.checked = it.want;
+                    }
+                }
+                MItem {
+                    objectName: "share-public"
+                    readonly property bool want: !!hc.row && !!hc.row.shared
+                    text: "Everyone"
+                    checkable: true
+                    checked: want
+                    onTriggered: fp.shareWith(hc.row, !want, shareMenu.on)
+                }
+                MenuSeparator {}
+                Instantiator {
+                    model: App.joinedGroups()
+                    delegate: MItem {
+                        required property var modelData
+                        readonly property bool want: shareMenu.on.indexOf(modelData.id) >= 0
+                        objectName: "share-group-" + modelData.id
+                        text: modelData.name
+                        checkable: true
+                        checked: want
+                        onTriggered: {
+                            const id = modelData.id;
+                            const now = shareMenu.on.filter((x) => x !== id);
+                            fp.shareWith(hc.row, !!hc.row.shared, want ? now : now.concat([id]));
+                        }
+                    }
+                    onObjectAdded: (i, o) => shareMenu.insertItem(2 + i, o)
+                    onObjectRemoved: (i, o) => shareMenu.removeItem(o)
+                }
+                MenuSeparator {}
+                MItem {
+                    objectName: "share-nobody"
+                    readonly property bool want: !!hc.row && !hc.row.shared && !shareMenu.on.length
+                    text: "Nobody"
+                    checkable: true
+                    checked: want
+                    onTriggered: fp.shareWith(hc.row, false, [])
+                }
             }
         }
     }

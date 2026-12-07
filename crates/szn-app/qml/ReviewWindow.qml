@@ -31,6 +31,8 @@ Win {
     property string tagError: ""
     property bool signing: false
     property string signAs: ""
+    // Whom the record is signed for: "" everyone, else a group's id (only once the node has a group).
+    property string signFor: ""
     // Answers for an import opened before are dropped.
     property int gen: 0
     // Requests that change the draft run one at a time, in order: functions taking `done`.
@@ -142,6 +144,44 @@ Win {
         return JSON.stringify(w.state()) !== JSON.stringify(w.snap);
     }
     readonly property var choices: App.identities.map((i) => [i.key, i.name || Fmt.groups(i.fp)])
+    readonly property var audiences: [["", "Everyone"]].concat(App.joinedGroups().map((g) => [g.id, g.name]))
+    // Whom the library folder holding the release is shared with (`shared_with`), or null when none holds it.
+    readonly property var sharedWith: w.v ? w.v.shared_with || null : null
+    // The groups that folder is shared with when it is not shared with everyone.
+    readonly property var folderGroups: w.sharedWith && !w.sharedWith.public ? w.sharedWith.groups || [] : []
+    // The library folders (`GET /api/library`): the deepest one holding the release is the one shared with a group.
+    property var libFolders: []
+    readonly property var holder: {
+        const p = w.v ? String(w.v.path || "") : "";
+        let best = null;
+        for (const f of w.libFolders)
+            if (p === f.path || p.startsWith(f.path.replace(/[\\/]+$/, "") + (Qt.platform.os === "windows" ? "\\" : "/")))
+                if (!best || f.path.length > best.path.length) best = f;
+        return best;
+    }
+    // What the share box offers before signing: {text, body} (`POST /api/library/add`), or null.
+    readonly property var shareOffer: {
+        if (!w.ready || !w.v || w.editing) return null;
+        const s = w.v.sharing;
+        if (!w.signFor) {
+            if (!s) return null;
+            const n = Number(s.others) || 0;
+            return { body: { path: s.folder, shared: true, scan: true },
+                text: s.library ? "Share the library folder " + s.folder
+                    : "Add " + s.folder + " to the library and share it"
+                        + (n > 0 ? ", with the " + Fmt.plural(n, "other file or folder", "other files and folders") + " in it" : "") };
+        }
+        // For a group: the group needs the folder shared with it to fetch the audio.
+        const name = App.groupName(w.signFor);
+        if (w.sharedWith && (w.sharedWith.groups || []).includes(w.signFor)) return null;
+        if (w.holder) return { body: { path: w.holder.path, shared: !!w.holder.shared, groups: (w.holder.groups || []).concat([w.signFor]), scan: true },
+            text: "Share the library folder " + w.holder.path + " with " + name };
+        if (!s || s.library) return null;
+        const n = Number(s.others) || 0;
+        return { body: { path: s.folder, shared: false, groups: [w.signFor], scan: true },
+            text: "Add " + s.folder + " to the library and share it with " + name
+                + (n > 0 ? ", with the " + Fmt.plural(n, "other file or folder", "other files and folders") + " in it" : "") };
+    }
     // The findings shown before their box scrolls: five; in a short window three at most, fewer when the Release tab
     // would not have room for its fields and a two-line comment.
     readonly property int findRows: {
@@ -188,6 +228,8 @@ Win {
             w.filePaths = [];
             w.tagPaths = [];
             w.signAs = App.asKey();
+            w.signFor = "";
+            w.libFolders = [];
             w.showPersonal = false;
             tabBar.currentIndex = 0;
         }
@@ -222,9 +264,16 @@ Win {
                 if (g !== w.gen) return;
                 w.old = s && s.records ? s.records[x.supersedes] || null : null;
                 if (w.old && w.old.author && w.old.author.key) w.signAs = w.old.author.key;
+                // A replacement is for whom the record was.
+                const og = w.old ? w.old.group : null;
+                if (w.old) w.signFor = og ? String(og.id || og) : "";
             }, () => {});
         }
-        shareBox.checked = !!x.sharing && !(x.sharing.others > 0);
+        shareBox.checked = !(x.sharing && x.sharing.others > 0);
+        // A release in a folder shared with one group only is signed for that group unless changed.
+        const sw = x.shared_with;
+        if (!x.edit) w.signFor = sw && !sw.public && (sw.groups || []).length === 1 && App.group(sw.groups[0]) ? sw.groups[0] : "";
+        if (App.hasGroups) App.fetch("/api/library", (v) => { if (g === w.gen) w.libFolders = v.folders || []; }, () => {});
     }
     function tookTags(t) {
         w.tv = t;
@@ -445,6 +494,14 @@ Win {
 
     // ---- Signing ----
 
+    // Signing for everyone a release whose folder is shared with groups only asks first.
+    function signAsked() {
+        if (!w.canSign) return;
+        if (!w.signFor && !w.editing && w.folderGroups.length && App.hasGroups)
+            Nav.confirm("Sign " + (w.fieldNow("title") || w.rel.title || "this release") + " for everyone?", "Sign for everyone",
+                () => w.sign(), "Its folder is shared with " + w.folderGroups.map((id) => App.groupName(id)).join(", ") + " only");
+        else w.sign();
+    }
     function sign() {
         if (!w.canSign) return;
         fieldTimer.stop();
@@ -453,10 +510,11 @@ Win {
         w.signing = true;
         const g = w.gen;
         const title = () => w.fieldNow("title") || w.rel.title || "";
-        const share = shareBox.visible && shareBox.checked ? w.v.sharing : null;
+        const share = shareBox.visible && shareBox.checked && w.shareOffer ? w.shareOffer.body : null;
         const editing = w.editing;
-        // An edit is signed as the author of the record it replaces.
-        const body = editing || !w.signAs ? {} : { as: w.signAs };
+        // An edit is signed as the author of the record it replaces; a record for a group as the node's identity in it.
+        const body = editing || !w.signAs || w.signFor ? {} : { as: w.signAs };
+        if (w.signFor && !editing) body.group = w.signFor;
         w.enqueue((done) => {
             const stop = (m) => {
                 done();
@@ -484,7 +542,7 @@ Win {
                         Nav.changed();
                         w.close();
                     }, (m) => stop(m));
-                    if (share) App.send("/api/library/add", { path: share.folder, shared: true, scan: true }, signNow, (m) => stop(m));
+                    if (share) App.send("/api/library/add", share, signNow, (m) => stop(m));
                     else signNow();
                 });
             });
@@ -1003,16 +1061,9 @@ Win {
             id: shareBox
             objectName: "review-share"
             Layout.fillWidth: true
-            visible: w.ready && !!w.v && !!w.v.sharing && !w.v.edit
+            visible: !!w.shareOffer
             enabled: !w.signing
-            text: {
-                const s = w.v ? w.v.sharing : null;
-                if (!s) return "";
-                if (s.library) return "Share the library folder " + s.folder;
-                const n = Number(s.others) || 0;
-                return "Add " + s.folder + " to the library and share it"
-                    + (n > 0 ? ", with the " + Fmt.plural(n, "other file or folder", "other files and folders") + " in it" : "");
-            }
+            text: w.shareOffer ? w.shareOffer.text : ""
         }
         PText {
             id: errorText
@@ -1032,12 +1083,26 @@ Win {
                 objectName: "review-sign-as"
                 Layout.preferredWidth: 180
                 choices: w.choices
-                value: w.signAs
-                enabled: !w.editing && !w.signing
+                // A record for a group is signed as the node's identity in it.
+                value: w.signFor && App.group(w.signFor) && App.group(w.signFor).as ? App.group(w.signFor).as.key : w.signAs
+                enabled: !w.editing && !w.signing && !w.signFor
                 // Picking sets the list's own value: it follows the window again after.
                 onPicked: (k) => {
                     w.signAs = k;
-                    value = Qt.binding(() => w.signAs);
+                    value = Qt.binding(() => w.signFor && App.group(w.signFor) && App.group(w.signFor).as ? App.group(w.signFor).as.key : w.signAs);
+                }
+            }
+            T { text: "for"; visible: App.hasGroups; Layout.leftMargin: 4 }
+            Combo {
+                objectName: "review-sign-for"
+                visible: App.hasGroups
+                Layout.preferredWidth: 180
+                choices: w.audiences
+                value: w.signFor
+                enabled: !w.editing && !w.signing
+                onPicked: (k) => {
+                    w.signFor = k;
+                    value = Qt.binding(() => w.signFor);
                 }
             }
             Item { Layout.fillWidth: true }
@@ -1059,7 +1124,7 @@ Win {
                 iconName: "sign"
                 highlighted: true
                 enabled: w.canSign
-                onClicked: w.sign()
+                onClicked: w.signAsked()
             }
         }
     }

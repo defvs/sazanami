@@ -86,6 +86,9 @@ Item {
                     enabled: App.connected && !shell.syncing
                     onTriggered: shell.syncNow()
                 }
+                MenuSeparator {}
+                MItem { objectName: "menu-new-group"; text: "&New Group…"; onTriggered: Nav.newGroupRequested() }
+                MItem { objectName: "menu-join-group"; text: "&Join Group…"; onTriggered: Nav.joinGroupRequested("") }
                 // macOS: links the app's szn onto the PATH (the menu bar is the system's there).
                 MItem {
                     objectName: "menu-install-tool"
@@ -186,6 +189,8 @@ Item {
         function onAddIdentityRequested() { addIdentityWin.open(); }
         function onJobShown(id) { Nav.tab = 1; downloadsTab.show(id); }
         function onSettingsSection(section) { Nav.tab = 2; settingsTab.show(section); }
+        function onNewGroupRequested() { settingsTab.groups.create(); }
+        function onJoinGroupRequested(link) { settingsTab.groups.join(link); }
         function onReleaseMenu(r, at, x, y) {
             releaseMenu.r = r;
             if (at) releaseMenu.popup(at, x, y); else releaseMenu.popup();

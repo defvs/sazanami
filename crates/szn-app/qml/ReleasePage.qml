@@ -20,6 +20,8 @@ Flickable {
     readonly property string cls: r ? (r.class || "") : ""
     readonly property var signer: r ? (r.signer || null) : null
     readonly property var folder: r ? (r.folder || null) : null
+    // The group the shown record is signed for ({id, name}: "" for everyone).
+    readonly property string groupName: r && r.group ? App.groupNames([r.group])[0] || "a private group" : ""
     readonly property bool narrow: width < 720
     readonly property real margin: narrow ? 10 : 16
     readonly property real coverSize: narrow ? 132 : 200
@@ -86,10 +88,18 @@ Flickable {
         const t = tracksTable.checkedKeys();
         Nav.downloadRequested(r.id, t);
     }
+    // Shares the folder with everyone (its groups kept), or stops sharing it with anyone.
     function setShared(on) {
-        App.send("/api/library/add", { path: pg.folder.path, shared: on, scan: false }, () => { pg.load(true); Nav.changed(); },
-            (m) => App.fail(m));
+        const b = { path: pg.folder.path, shared: on, scan: false };
+        if (!on && App.hasGroups) b.groups = [];
+        App.send("/api/library/add", b, () => { pg.load(true); Nav.changed(); }, (m) => App.fail(m));
     }
+    function shareWithGroup(id) {
+        const gs = folderGroups.includes(id) ? folderGroups : folderGroups.concat([id]);
+        App.send("/api/library/add", { path: pg.folder.path, shared: !!pg.folder.shared, groups: gs, scan: false },
+            () => { pg.load(true); Nav.changed(); }, (m) => App.fail(m));
+    }
+    readonly property var folderGroups: folder ? folder.groups || [] : []
 
     contentWidth: width
     contentHeight: col.implicitHeight + 2 * margin
@@ -191,6 +201,13 @@ Flickable {
                         font.family: pg.signer && !pg.signer.name ? Theme.mono : Theme.font.family
                         onClicked: Nav.open("user", pg.signer.key)
                     }
+                    // A record signed for a group: only its members see it.
+                    T {
+                        objectName: "release-group"
+                        visible: !!pg.signer && pg.groupName !== ""
+                        muted: true
+                        text: " for " + pg.groupName
+                    }
                     T {
                         visible: !!pg.signer
                         muted: true
@@ -207,7 +224,9 @@ Flickable {
                     visible: !!pg.r && !!pg.r.path
                     muted: true
                     elide: Text.ElideMiddle
-                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? "" : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? ""
+                        : pg.folderGroups.length ? " · Shared with " + App.sharedWith(pg.folder)
+                        : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
                 }
 
                 Flow {
@@ -247,11 +266,37 @@ Flickable {
                         onClicked: Nav.editRelease(pg.r)
                     }
                     PButton {
+                        id: shareB
                         objectName: "release-share"
                         visible: pg.cls === "unshared" && !!pg.folder
-                        text: "Share folder"
+                        text: App.hasGroups ? "Share folder…" : "Share folder"
                         iconName: "upload"
-                        onClicked: Nav.ask("Share " + pg.folder.path + "?", "Share", () => pg.setShared(true), "")
+                        onClicked: {
+                            if (App.hasGroups) shareMenu.popup(shareB, 0, shareB.height);
+                            else Nav.ask("Share " + pg.folder.path + "?", "Share", () => pg.setShared(true), "");
+                        }
+                        // With groups: with everyone, or with a group it is not shared with yet.
+                        Menu {
+                            id: shareMenu
+                            objectName: "release-share-menu"
+                            MItem {
+                                objectName: "release-share-public"
+                                text: "With everyone"
+                                onTriggered: Nav.ask("Share " + pg.folder.path + " with everyone?", "Share", () => pg.setShared(true), "")
+                            }
+                            Instantiator {
+                                model: App.joinedGroups()
+                                delegate: MItem {
+                                    required property var modelData
+                                    objectName: "release-share-group-" + modelData.id
+                                    text: "With " + modelData.name
+                                    enabled: !pg.folderGroups.includes(modelData.id)
+                                    onTriggered: pg.shareWithGroup(modelData.id)
+                                }
+                                onObjectAdded: (i, o) => shareMenu.insertItem(1 + i, o)
+                                onObjectRemoved: (i, o) => shareMenu.removeItem(o)
+                            }
+                        }
                     }
                     PButton {
                         objectName: "release-play"
@@ -306,7 +351,7 @@ Flickable {
                             MItem {
                                 objectName: "menu-stop-sharing"
                                 text: "Stop sharing folder"
-                                enabled: pg.cls === "shared" && !!pg.folder && pg.folder.shared
+                                enabled: !!pg.folder && (pg.cls === "shared" && pg.folder.shared || pg.folderGroups.length > 0)
                                 onTriggered: Nav.ask("Stop sharing " + pg.folder.path + "?", "Stop sharing", () => pg.setShared(false), "")
                             }
                         }
@@ -377,17 +422,20 @@ Flickable {
                 fitRows: true
                 keyField: "record"
                 model: pg.r ? pg.r.versions || [] : []
+                // With groups, who each record is for.
                 columns: [{ key: "who", kind: "avatar", w: 30, sortable: false },
                     { key: "by", title: "Signed by", kind: "link", w: 200, stretch: true, min: 140 },
-                    { key: "signed", title: "Signed", w: 100 }, { key: "kind", title: "Type", w: 80 },
+                    { key: "signed", title: "Signed", w: 100 }].concat(App.hasGroups ? [{ key: "for", title: "For", w: 120 }] : [],
+                    [{ key: "kind", title: "Type", w: 80 },
                     { key: "log", title: "Log", kind: "num", w: 60 }, { key: "ar", title: "AccurateRip", w: 100 },
-                    { key: "version", title: "Audio", w: 140 }]
+                    { key: "version", title: "Audio", w: 140 }])
                 cell: function (x, key) {
                     if (!x) return "";
                     switch (key) {
                     case "who": return x.signer;
                     case "by": return { text: x.signer ? Fmt.userName(x.signer) : "Not signed", target: x.signer ? x.signer.key : "" };
                     case "signed": return x.signed_ms ? Fmt.day(x.signed_ms) : "";
+                    case "for": return x.group ? App.groupNames([x.group])[0] || "" : x.signer ? "Everyone" : "";
                     case "kind": return Fmt.kind(x.kind);
                     case "log": return x.log && x.log.score !== null && x.log.score !== undefined ? x.log.score + " %" : "";
                     case "ar": return !x.log || x.log.accuraterip === null || x.log.accuraterip === undefined ? ""

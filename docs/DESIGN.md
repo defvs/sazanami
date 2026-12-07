@@ -454,19 +454,87 @@ Default order, with the reasons shown to the user:
 
 - The public network is the default. On it, anyone holding the records can derive the DHT keys and list the IPs
   serving a release, as with BitTorrent. Lookups also tell other nodes which tracks a user holds.
-- v2 adds private groups (no friend-to-friend mode):
-  - A group is a secret. An invite carries it; the founder signs a member certificate for each member's key, and
-    group peers talk only to holders of a valid certificate.
-  - The group's records (releases, trusts, notes) are encrypted with a key derived from the secret, the signature
-    inside, so outsiders see neither the content nor the signer.
-  - DHT keys are `HMAC(secret, id)`: without the secret nobody can derive them or tell which release one stands for.
-  - One node key per group, so a member's public node and group nodes cannot be linked by key.
-  - Sharing is per library folder and per group: a folder is shared publicly, with chosen groups, or nowhere. A track
-    fetched in a group lands in a folder shared only with that group, so it is never announced publicly.
-  - Removing a member: the founder revokes the certificate and makes a new secret, sent encrypted to each remaining
-    member. The removed member keeps what they already have.
-  - Limits: members can pass on what they get, members see each other's IPs, and someone watching the DHT can tell
-    that a node takes part in a group, not what it shares.
+- v2 adds private groups: a set of people who share records and audio among themselves only. There is no
+  friend-to-friend mode, and no node ever carries another's data. Exact formats: SPEC §13. (A private group is
+  neither an album group nor an identity several people sign for, above.)
+
+### What runs
+
+- One daemon, as before. It runs the public node exactly as today and, for each group the user is in, one more
+  network node: the group's node.
+- Each group node has its own peer key and its own ports. Members of a group see that group node, not the public
+  node, and cannot tell by key that it belongs to the same person as a public node or as another group's node. (They
+  do see its IP address, which is the computer's; members know who they share with anyway.)
+- A group node uses no DHT, no bootstrap list and no LAN discovery. Groups are small, so members ask each other
+  directly: every group node knows the others from the group's signed records of who runs which node, and dials them.
+  Nothing about a group is ever put on the public DHT.
+- A group node talks only to members. When a peer connects, it must show a certificate: the founder's identity signed
+  it for that member's identity key. A peer without a valid, unrevoked certificate gets nothing but the chance to
+  show one.
+- Hole punching works as on the public network, but only through a reachable member, and only to set up the direct
+  connection. Records and audio never go through a relay. So two members who are both unreachable, with no reachable
+  member between them, cannot connect.
+
+### Joining and leaving
+
+- Only the founder invites. An invite link is for one person, works once and expires after 7 days. It holds the
+  group's ID and name, the founder's identity, the founder's group node's address and a one-time token.
+- When the invitee opens it, their node starts a group node and contacts the founder's. If the founder's node is
+  online, it signs the newcomer's certificate at once; otherwise the invitee's node keeps trying until it is, or the
+  invite expires.
+- Removing a member: the founder signs a revocation. It spreads to every member by the group's sync, and each group
+  node then drops and refuses the removed member's nodes. The removed member keeps what they have; their records stop
+  showing for the others, and come back only if the founder invites them again.
+- Members can always pass on what they get. That is accepted; nothing tries to prevent it.
+
+### No shared group secret
+
+An earlier draft had a secret per group that encrypted its records and hid its DHT keys. With the decisions above it
+has nothing left to do, so there is none:
+- Admission is by certificate. A secret would admit whoever holds it, including someone a member passed it to, and
+  removing a member would mean making and handing out a new one.
+- Records are only ever sent to admitted members, over connections that are already encrypted (Noise), so there is
+  nothing to encrypt with a group key.
+- Groups use no DHT, so there are no keys to hide behind a secret.
+- The invite needs a one-time token that only the founder's node checks, not a secret everyone holds.
+
+### Signing for a group, or for everyone
+
+- A record signed for everyone is as today: public, synced to followers, announced on the DHT.
+- A record signed for a group carries the group's ID inside its signed bytes. The public node refuses it, other
+  groups' nodes refuse it, and only that group's members ever receive it. Because the ID is signed, nobody can turn it
+  into a public record under the author's name. The same album can have a public record and a group record.
+- Group records are releases, notes and retracts. Trust, follows, blocks and profiles stay public only.
+
+### One store, kept apart
+
+- Everything lives in the one store: public entries, and each group's entries marked with their group.
+- The public node sees only public entries: it never sends, announces or looks up a group entry, never takes one from
+  a peer, and does not serve a picture or log that only group records use.
+- A group's node sees only that group's entries (plus the public key entries needed to check signatures), and takes
+  nothing else from its peers.
+- The library pages mix them: a group record shows like any other, with the groups it is in. The app can filter by
+  `public` or by group, next to its existing filters.
+
+### Folders and downloads
+
+- Each library folder is shared publicly, with chosen groups, with both, or with nobody. The public node serves only
+  publicly shared folders, as now; a group's node serves only folders shared with its group.
+- Each group has its own folder, by default in the download folder under `Groups/<name>`, shared with that group
+  only. A download made from a group record runs on the group's node, asks the members only, and lands in that folder.
+  It is never announced publicly, and the public node never serves it.
+
+### What a user without groups sees
+
+Nothing changes. No group node runs; the public node, its sync, announces and downloads work as before. The API
+answers gain empty `groups` fields.
+
+### Limits
+
+- Members can pass on what they get, and see each other's names and IP addresses.
+- The founder's node must be online for someone to join. If the founder loses their identity, the group goes on, but
+  nobody can be invited or removed.
+- A group node connects to every member: groups are meant for tens of people, not thousands.
 - Later: rotating the public node key so announces cannot be linked over time, and lookups that do not reveal the
   exact track.
 

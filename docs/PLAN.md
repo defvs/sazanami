@@ -469,7 +469,17 @@ at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
 ### Phase E: private groups (v2)
 
-As DESIGN, Privacy and private groups, says.
+As DESIGN, Privacy and private groups, says; formats and routes in SPEC §13. Backend in five steps, each its own
+commit: (1) SPEC and DESIGN; (2) create, invite, join with a certificate, group nodes that admit only members, CLI;
+(3) records signed for a group, synced among members only, in the library pages; (4) folders shared with groups,
+downloads inside a group into its folder; (5) removing a member. The app's pages come in parallel, against the
+routes of SPEC §13.
+
+Done when, on three local nodes (a founder and two members) with the owner's samples: the founder makes a group and
+two invites, both members join; an album signed for the group shows on both members and on no public-only node, and
+is not on the DHT; a member downloads it into the group folder, and the public node does not announce or serve it;
+an invite used once is refused a second time; a removed member is refused afterwards; a node in no group behaves as
+before.
 
 ## Acceptance checks (owner's view)
 

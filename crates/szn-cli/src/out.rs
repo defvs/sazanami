@@ -1,7 +1,5 @@
 //! Text output of the `szn` commands (the `--json` output is the API's answer as is).
 
-use std::io::IsTerminal;
-
 use serde_json::Value;
 
 pub fn s(v: &Value) -> &str {
@@ -14,7 +12,7 @@ pub fn short(v: &Value) -> String {
 }
 
 fn color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    std::env::var_os("NO_COLOR").is_none() && szn_sys::term::stdout_colours()
 }
 
 /// Marks text: reverse video on a terminal, `[[…]]` elsewhere.
@@ -76,13 +74,18 @@ pub fn count(n: u64) -> String {
     out
 }
 
-/// What an author uses of its quota, on the measure closest to its limit: `812 MB of 1 GB`.
+/// What an author uses of its quota, on the measure closest to its limit: `812 MB of 1 GB`; for a trusted key
+/// closer to the budget it shares, the budget's: `812 MB of 1 GB, shared by 40 trusted keys`.
 pub fn quota(q: &Value) -> String {
     let (used, of) = (q["used"].as_u64().unwrap_or(0), q["of"].as_u64().unwrap_or(0));
-    match s(&q["measure"]) {
+    let text = match s(&q["measure"]) {
         "entries" => format!("{} of {} entries", count(used), count(of)),
         "per_day" => format!("{} of {} entries in one day", count(used), count(of)),
         _ => format!("{} of {}", size(used), size(of)),
+    };
+    match q["pool"]["keys"].as_u64() {
+        Some(n) if q["shared"] == true => format!("{text}, shared by {} trusted keys", count(n)),
+        _ => text,
     }
 }
 
@@ -252,8 +255,13 @@ pub fn sync(v: &Value) {
         return;
     }
     for p in v["peers"].as_array().into_iter().flatten() {
+        if p["running"] == true {
+            println!("{}  still syncing", s(&p["peer"]));
+            continue;
+        }
+        let more = if p["more"] == true { ", more at the next round" } else { "" };
         let err = p["error"].as_str().map(|e| format!("  ! {e}")).unwrap_or_default();
-        println!("{}  {} new entries{err}", s(&p["peer"]), p["stored"]);
+        println!("{}  {} new entries{more}{err}", s(&p["peer"]), p["stored"]);
     }
     if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
         println!("No peers to sync with.");
@@ -461,8 +469,10 @@ fn span_at(span: &Value, k: &str) -> usize {
     span[k].as_u64().unwrap_or(0) as usize
 }
 
-/// A line with byte ranges marked.
+/// A line with byte ranges marked; its pieces cleaned for a terminal ([`crate::clean`]: the ranges are byte offsets
+/// into the line as the API gave it).
 fn highlight(line: &str, marks: &[(usize, usize, String)]) -> String {
+    let piece = |t: &str| if crate::clean::stdout() { crate::clean::line(t) } else { t.to_owned() };
     let mut marks: Vec<&(usize, usize, String)> = marks
         .iter()
         .filter(|(a, b, _)| a < b && *b <= line.len() && line.is_char_boundary(*a) && line.is_char_boundary(*b))
@@ -474,11 +484,11 @@ fn highlight(line: &str, marks: &[(usize, usize, String)]) -> String {
         if *a < at {
             continue;
         }
-        out.push_str(&line[at..*a]);
-        out.push_str(&mark(&line[*a..*b], sev));
+        out.push_str(&piece(&line[at..*a]));
+        out.push_str(&mark(&piece(&line[*a..*b]), sev));
         at = *b;
     }
-    out.push_str(&line[at..]);
+    out.push_str(&piece(&line[at..]));
     out
 }
 
@@ -863,5 +873,11 @@ mod tests {
         assert_eq!(quota_warning(&a).as_deref(), Some("Near quota: Night Choir: 812 MB of 1 GB"));
         let ok = json!({ "fp": "ab12", "quota": { "level": "ok" } });
         assert_eq!(quota_warning(&ok), None);
+        // A trusted key closer to the budget it shares shows the budget's measure.
+        let mut pooled = q("blob_bytes", 850_000_000, 1_000_000_000);
+        pooled["pool"] = json!({ "keys": 40 });
+        assert_eq!(quota(&pooled), "850 MB of 1 GB");
+        pooled["shared"] = json!(true);
+        assert_eq!(quota(&pooled), "850 MB of 1 GB, shared by 40 trusted keys");
     }
 }

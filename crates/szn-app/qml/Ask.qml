@@ -1,4 +1,5 @@
 import QtQuick
+import net.sazanami.app
 
 // A question: a title and buttons. `ask(title, buttons, done)`: `buttons` are {label, value, primary, danger}, the
 // first one is focused; `done(value)` gets the value of the button pressed, or null on Escape.

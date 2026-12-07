@@ -109,9 +109,19 @@ the files are as downloaded), and corroboration by trusted buyers.
   the original tags. The release page always shows them.
 - The importer also makes a small **thumbnail** (about 15 KB) from the cover for search results and lists.
 - **Import review**: before signing, the importer sees every file of the release, the log and the tags snapshot, with
-  anything that looks like a file path, user name, e-mail address or URL highlighted. Logs often hold the ripper's
-  Windows paths and cannot be edited without breaking their checksum; store ZIPs may hold buyer-specific files. The
-  user can drop a file before signing.
+  what is likely personal highlighted: a user name (the folder after `Users` or `home` in a path) and an e-mail address.
+  Logs often hold the ripper's Windows paths, with the user name, and cannot be edited without breaking their checksum;
+  store ZIPs may hold buyer-specific files. Plain paths and URLs are not highlighted: nearly every log holds paths, and
+  a long list of them hid what mattered. The user can drop a file before signing, fix the release's details, and fix the
+  tags of any audio file or set one tag on all of them.
+- **Tag fixes** go into the record's tags snapshot, so everyone who downloads the release gets them. A setting, on by
+  default, writes them into the user's own files too: only the changed tags, through a copy beside the file that is
+  decoded and checked to hold the same audio (same `pcm_id`) before it replaces the original; a ZIP is rewritten
+  with its other members copied as they were. With it off the files are never touched. Either way a store download
+  whose tags were fixed is no longer "as downloaded". A format whose tags cannot be written safely keeps its file and
+  takes the fix in the record only.
+- Editing a published release opens the same review on its folder or ZIP, filled from its record; signing it signs a
+  record superseding the old one. The tracks' audio hashes do not change with tags, so the library keeps one entry.
 - Files are never byte-identical to the original (the audio is re-encoded); the audio, tags, pictures and every
   other file are. Byte-exact rebuilds (re-encoding with the same libFLAC version and settings, checked against the
   original file hash) come later; they would also allow cross-seeding the scene's torrents.
@@ -220,21 +230,26 @@ Default order, with the reasons shown to the user:
   cue, playlist, tags snapshot, record, and a 15 KB thumbnail). Blobs are stored compressed with zstd (logs shrink
   about 6×), so 100k releases come to about 2 GB on disk, about 0.6 GB without thumbnails (a setting).
 - **Spam** stays small: only followed and trusted feeds are replicated, each with a quota on entries and blob bytes
-  (lower for keys trusted by a curator than for keys the user follows). The node warns at 80 % of a quota, and the
-  user can set an author's limit (any size, twice the current one, or back to the default) when a busy feed they
-  want outgrows it. Over its quota an author's other entries wait, but its control entries (devices, revokes,
-  retracts, trusts, blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on
-  every node that replicates the author. Records from unknown keys arrive only when the user looks up a track they
-  own, and are shown as unknown.
+  (lower for keys trusted by a curator than for keys the user follows, and together the keys one curator trusts hold
+  no more than the curator's own quota, however many there are). The node warns at 80 % of a quota, and the user can
+  set an author's limit (any size, twice the current one, or back to the default) when a busy feed they want outgrows
+  it. Over its quota an author's other entries wait, but its control entries (devices, revokes, retracts, trusts,
+  blocks, profile) still arrive, up to twice the quota: a stolen device key is still revoked on every node that
+  replicates the author. Records from unknown keys arrive only when the user looks up a track they own, and are shown
+  as unknown.
 
 ## Bootstrap and reachability
 
 - Known peers are remembered between restarts.
 - A short list of bootstrap addresses ships with the app; it is dialled in parallel with the remembered peers. Finding
   peers through BitTorrent's mainline DHT comes later.
-- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down. Hole punching
-  fails in about 30 % of attempts between NATed peers, and default relays carry only 128 KiB per connection, so
-  volunteers can turn on a data relay mode with higher limits.
+- Publicly reachable nodes act as relays for hole punching, so there is no central relay to take down. A relay
+  carries only the introduction (identify, hole punching, DHT); feeds and audio go on direct connections. A feed
+  answer with its small files outgrows the 128 KiB a default relay carries per connection, and a relay that carried
+  data would carry other people's downloads. Hole punching fails in about 30 % of attempts between NATed peers: the
+  feed of a peer nobody can reach directly gets around through the nodes that can (its other followers, mirrors),
+  and the app says when a followed key is reachable only through a relay ("Blocked by NAT"). IPv6, UPnP and hole punching make most
+  pairs reachable.
 - Nodes listen on IPv6 as well as IPv4: many Japanese connections reach the internet natively over IPv6 and share
   IPv4 behind the ISP's NAT.
 - A node learns whether it is reachable rather than assuming it: peers on the internet dial back the addresses it is
@@ -245,8 +260,7 @@ Default order, with the reasons shown to the user:
   internet test public addresses.
 - Measured on a home fibre line with rented boxes in Sweden (public) and Oregon (behind NAT): hole punching between
   the home NAT and the box's NAT worked in under a second whenever the path was open; a download from Oregon ran at
-  8 to 9 MB/s direct and about 4 MB/s through a data relay in Sweden; a download whose direct path broke moved to the
-  relay and finished. Unreachable nodes take one relay reservation within about 20 s of starting.
+  8 to 9 MB/s direct. Unreachable nodes take one relay reservation within about 20 s of starting.
 
 ## Transfer
 
@@ -265,15 +279,24 @@ Default order, with the reasons shown to the user:
 - A peer announces a version when it holds **any** of its tracks; "have" maps say which pieces it can serve, and also
   list other peers serving the version (peer exchange). A downloader looks up every version that contains the tracks
   it wants, so a CD version and a digital version that share tracks share a swarm.
-- Peers that send data failing verification are dropped. Slow peers are not: piece requests allow 120 s. Upload speed
-  limits and upload slots are settings; requests per peer are capped.
+- Peers that send data failing verification are dropped. Slow peers are not: a piece request may take 120 s, and a
+  peer whose requests time out is backed off and given fewer at a time; only one that times out three times in a row
+  without sending anything is dropped, until the download is resumed. Upload speed limits and upload slots are
+  settings; requests per peer are capped.
 - Downloads resume after a restart without fetching verified pieces again, check free disk space before starting,
-  and can be listed and cancelled.
+  and can be listed, paused (they stay paused across restarts), resumed and cancelled. The node counts what it
+  receives and sends per peer, so the app can show rates, who sends what, and what others fetch from this node.
+- A track can be listened to before it is downloaded: a **preview** fetches it from its start, in order, into the
+  download store, and the node serves it as a WAV file by byte ranges while it arrives (a library track the same
+  way, whatever its format). Previews are small and short-lived: dropped when no one reads them for two minutes,
+  and at start.
 - Each written file is decoded and checked against its `pcm_id` before a download is reported done.
 
 ## Library
 
 - Library folders are added with an explicit choice: shared or not shared. The download folder is a library folder.
+  Only folders shared now are served: copies the node made of their tracks (decoded ZIP members, outboards) are
+  served only while a shared folder holds them, and are dropped when a folder is un-shared or removed.
 - ZIP files are read like folders: audio inside (stored or deflated) is hashed and served without unpacking. Entry
   names without the UTF-8 flag are decoded by detection (CP932 is common); the raw name bytes are kept.
 - Decode every supported file, hash the PCM, and check the file's own MD5 when it has one. Cache by (library root,
@@ -289,29 +312,46 @@ Default order, with the reasons shown to the user:
   them (signer vs. claimed ripper).
 - The node's own data (SQLite, keys, caches) must be on a local disk; the daemon refuses a network file system there,
   because SQLite's locking does not work over it.
-
-## Web page
-
-- `szn daemon` serves one local page at `/` (`szn ui` prints a login link): library, search, release pages, import
-  review, downloads, follows and curators, and the node's identities. Its HTML, CSS and JavaScript are written by
-  hand and built into the binary: no build step, no third-party code, nothing loaded from elsewhere. It uses only the
-  local API, so everything it does can also be done from the CLI.
-- The library shows one card per version, with the record `get` would use; the release page shows that version
-  beside the group's other versions, their records and the ranking reasons.
-- Someone who follows nobody sees their own releases first, then the rips in their library folders that are not
-  signed yet, each of which can be looked up (an orphan lookup of its tracks) or imported.
-- A "Sign as" menu, shown when the node holds more than one identity, picks the identity actions sign as (the CLI's
-  `--as`).
-- Light and dark themes (the system's by default, with a switch); the layout works down to phone widths.
+- The store database runs in WAL mode with one writer connection, under a lock, and up to four read-only
+  connections. A call that only reads takes a read-only connection and never waits for a write: while records arrive
+  and the writer commits and checkpoints (an fsync that can take seconds on a busy disk), status, browsing and search
+  stay quick.
 
 ## Desktop app
 
-- `sazanami` is a native desktop app with the web page's pages and actions: Qt 6 with QML and Qt Quick Controls,
-  from Rust through cxx-qt, linked against the system's Qt. Like the web page it is a client of the local API only
-  and never opens the store, so the two cannot disagree; its requests run off the GUI thread.
+- `sazanami` is a native desktop app: Qt 6 with QML and Qt Quick Controls (the Fusion style, with the desktop's
+  fonts), from Rust through cxx-qt, linked against the system's Qt. Like the CLI it is a client of the local API
+  only and never opens the store, so the two cannot disagree; its requests run off the GUI thread, and long lists are
+  Rust list models that fetch a page at a time as the view scrolls and refresh in place by key.
+- One window with a menu bar, three tabs (Library, Downloads, Settings), a small player and a status line (peers,
+  download and upload rates). The Library is one search over users, releases, tracks and artists, with chips that
+  narrow it to one kind, a filter pane (by mark, type, format and years, and whether what trusted users alone bring
+  is shown; the marks and that choice are kept across restarts) and pages for a release, an artist and a user, with
+  back and forward. The status the app polls names a version of the library (`catalog`): when it changes
+  (a record, a follow, a profile, a library folder), the results shown load again. Reviews, downloads, imports and
+  text files open in their own windows, no larger than the screen. A folder or ZIP dropped on the window is imported
+  and its review opens.
+- The review window shows the node's draft of an import (`/api/import/{id}`) and sends each change as it is made, one
+  request at a time: a field on Enter or when typing stops, a dropped file at once, tags when typing stops (then it
+  reads the draft again, whose fields, track titles and findings follow the tags). Its findings come first, most serious
+  first; the personal ones (user names, e-mail addresses) fold into one line ("2 things to check") that Show opens, so
+  that problems stay in view. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
+  restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
+  Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds other
+  files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it), signs as
+  the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with the draft
+  as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes into my files"
+  is on, and its row in the tracks list shows the warning mark even after an edit; the record takes the fix all the
+  same. A file found only on signing to take no tags (its ID3v2 tag would lose a frame) is left as it is, and the status
+  line says so after "Signed …" (from the files the sign answer's `rewritten` leaves out). A log, cue or playlist of an
+  import opens in the text window from the import's `texts`, since an import's files are not stored before signing. In a
+  short window the findings box gives up rows (one at least) so that the Release tab still shows its fields and a
+  two-line comment.
 - It opens the node in the data folder `szn` uses (`--data-dir`, `SZN_DATA_DIR`), with the folder's token. When that
-  node's daemon is not running it offers to start it (`szn` beside the app, else from `PATH`), and on quit it stops
-  only a daemon it started. A `szn ui` login link reaches a node on another machine instead.
+  node's daemon is not running it starts it (`szn` beside the app, from an AppImage a copy of it in the
+  data folder, else from `PATH`), and on quit it stops only a daemon it started. With "Keep sharing when the window
+  is closed" on (off by default; the first close asks, and the answer becomes the setting), closing the window leaves the node running (the app stays in the tray where there is one) and the
+  next start connects to it; Quit stops both. It connects to the local node only, with its token.
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and
   the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
@@ -320,38 +360,113 @@ Default order, with the reasons shown to the user:
   environment; the words are shown once, and no log or settings file holds them. The root key file is written
   where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
   setting, changed through the API, so a node on another machine keeps its own.
+- The player (the QML singleton `Audio`) is the app's own. It reads a track as a WAV file from the node's
+  `/api/play` through the app's connection, so a node on another machine plays the same; a fetching thread keeps
+  some seconds of bytes ahead of the decoder, so the output never waits on the network, and a track still arriving
+  buffers. symphonia decodes, cpal plays on the system's default output at the track's rate when the output takes
+  it (else a windowed-sinc resampler converts), and with no device a null sink takes the samples at real time.
+  `preload` decodes the next track right after the current one, so it starts without a gap; when it starts by
+  itself `ended` fires and opening it changes nothing. At the end of the last track the player stops at 0 with the
+  track kept (`play` plays it again); `stop` forgets the track. The volume slider's gain is its cube.
+- The Downloads tab is one table of downloads and uploads, a Rust list model keyed `d:<job>` and `u:<upload>` that
+  updates rows in place every second; the filter by state, its counts and the sort are done in the app. Resume is
+  offered for a paused download only, Pause for a running one, and Cancel asks first. An upload row has no progress
+  bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
+  (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
+  below the release folder they all share; until the download is written, "Saved to" is that folder in the download
+  folder.
+- The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
+  example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
+  a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
+  extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
+  /api/files/fetch`) when the node does not hold it.
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
+  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
+  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
+  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
+  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
+  once the node has its profile).
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security
 
 - Every path from a record (folder names, relative paths, file names, ZIP names) must follow strict path rules, or
   the record is invalid. The rules also cover what Windows and SMB shares cannot store, and names that differ only by
-  case. Downloads never write outside the download folder. The importer maps unsafe names before signing and refuses
-  ZIP members with absolute paths or `..`.
-- The local API listens on 127.0.0.1 by default, needs a token (in a header, or in a cookie set through a one-time
-  login link, so the web UI can load images), checks the Host header (DNS rebinding) and sends no CORS headers, so web
-  pages in the user's browser cannot call it. A LAN option exists for headless machines such as a NAS.
-- The web page treats everything from peers (names, titles, file names, logs, cues, notes, profiles, pictures) as
-  hostile. It puts peer data in as text, never as markup; links in notes stay plain text; logs and cues are shown as
-  text. Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a strict
-  Content-Security-Policy (the page's own script and style only, no inline script, no `eval`) and `nosniff`.
+  case. Downloads never write outside the download folder; they write in a private folder with a random name, create
+  every file new and never write through a link. The importer maps unsafe names before signing and refuses ZIP
+  members with absolute paths or `..`.
+- The local API listens on 127.0.0.1 by default, needs the token on every request (no cookie, no login link, no
+  web page), checks the Host header (DNS rebinding) and sends no CORS headers, so web pages in the user's browser
+  cannot call it. The `szn` command and the app never send the token: each request carries a one-time proof made
+  with it, bound to the running daemon, and they take no answer without the daemon's own proof. A program that takes
+  the port of a daemon that died learns nothing it can use and cannot answer in the daemon's name; a daemon removes
+  the `api.json` such a daemon left when it starts, and `szn identity join` signs only the device key it reads from
+  the data folder itself. Other clients may send the token itself in a header. A LAN option exists for headless
+  machines such as a NAS. The `szn` command and the app talk to it directly, never through a proxy set in the
+  environment.
+- Pictures are served only when their bytes are a JPEG or PNG (never SVG). Every answer has a Content-Security-Policy
+  that lets nothing load or run, and `nosniff`.
+- The `szn` command removes control and direction characters from what it prints to a terminal (peer titles, names,
+  notes, paths and logs), so peer text cannot drive the terminal or disguise a name; `--json` and piped output stay
+  as the daemon answered.
 - The desktop app shows peer data only as plain text: every text element is one of its own components that force
   Qt's plain-text format (Qt's default would render HTML), and a test fails on any QML text element without it. It
-  never opens a URL, loads QML only from its own resources, gets pictures only from `/api/image`, and decodes them
-  in Rust with the JPEG and PNG decoders only and size limits.
+  never opens a URL (only a release's own folder, in the file manager), loads QML only from its own resources, gets
+  pictures only from `/api/image`, and decodes them in Rust with the JPEG and PNG decoders only and size limits.
 - Data from peers is decoded only by pure-Rust code (symphonia for FLAC), in a worker that survives a decoder panic,
   with decoded sizes capped and the stream format checked against the record first. Images from peers are decoded
   with size limits. ffmpeg only ever reads the user's own files, and never WavPack hybrid, DSD or float files, which it
-  would decode wrongly without saying so.
-- Message sizes, request counts per peer and decoded sizes are capped. Parsers of peer and file data are fuzzed.
+  would decode wrongly without saying so. The files a download writes besides the release's tracks (logs, scans,
+  other files, whatever their names) are listed by hash, and the library scan only hashes them: they never reach a
+  decoder and never become tracks.
+- Only an author's root key can add to its `device` and `revoke` entries: one signed by any other key is refused
+  without a trace. A `revoke` of a device the author authorised always gets in, whatever the quotas, so a stolen
+  device key can always be stopped.
+- A node stores only what it asked a peer for, with what that needs. Entries anyone can sign in an author's name
+  (unknown signer, invalid) count in the author's quota within a small budget of their own and are forgotten after a
+  week; blobs nothing references are deleted.
+- The logs of peer records are checked within limits: each blob once however many files name it, none larger than a
+  small blob, a capped number and total size per record, a time budget per run, and a scorer whose time grows with
+  the log's size only. A log the checker failed on is not checked again, and a record the daemon died on twice is
+  not tried a third time.
+- Message sizes and the items of each list in a message are capped, so a message never decodes to much more than
+  its size; so are request counts per peer and decoded sizes. A peer gets one whole decode at a time (a track that
+  cannot be read in place, an outboard not computed yet, a deflated ZIP member), and a deflated member read by
+  ranges is inflated once into a cache. Tags snapshots and the pictures a download embeds are capped, large blobs
+  are moved a piece at a time, and a rebuild cut short twice (the node died during it) is not started again.
+  Parsers of peer and file data are fuzzed.
+- The DHT record store counts an IPv4 address exactly and an IPv6 /64 as one address (a peer reached through a relay
+  as the relay's): at most 2 of a key's 20 providers and 10,000 keys per address, and a full key keeps its older
+  providers, so peer IDs made up on one machine cannot push out a key's real providers.
+- Upload slots go only to requests for audio the node holds, and while they are all taken an address over its share
+  gives one up to a waiting address, so peers on one machine cannot keep everyone else waiting.
+- A request counts against its peer until its answer is sent: a peer that reads no answers holds at most 32, and
+  unsent answers of all peers at most 256 MiB. Connections per peer, inbound connections and streams per connection
+  are capped too, so that one peer cannot make a node hold gigabytes.
+- Peers listed in `Have` answers are taken within limits (30 an answer, 200 a download, 16 addresses each, no private
+  addresses, new contacts 2 a second, dropped after three failed tries), so that one answer cannot turn a downloader
+  against another machine or the user's LAN.
+- A peer that answers `Have` and then sends nothing is dropped after three timeout rounds, and what timed out goes to
+  other peers, so that it cannot hold a download back.
 
-## Privacy and private groups (right after the MVP)
+## Privacy and private groups (v2)
 
 - The public network is the default. On it, anyone holding the records can derive the DHT keys and list the IPs
   serving a release, as with BitTorrent. Lookups also tell other nodes which tracks a user holds.
-- Next after the MVP: private groups with a group secret, member certificates, hidden DHT keys (`HMAC(secret, id)`),
-  encrypted records, one node key per group, and a friend-to-friend mode. Sharing is per library folder and per
-  group, so a track fetched in a private group is never announced publicly.
+- v2 adds private groups (no friend-to-friend mode):
+  - A group is a secret. An invite carries it; the founder signs a member certificate for each member's key, and
+    group peers talk only to holders of a valid certificate.
+  - The group's records (releases, trusts, notes) are encrypted with a key derived from the secret, the signature
+    inside, so outsiders see neither the content nor the signer.
+  - DHT keys are `HMAC(secret, id)`: without the secret nobody can derive them or tell which release one stands for.
+  - One node key per group, so a member's public node and group nodes cannot be linked by key.
+  - Sharing is per library folder and per group: a folder is shared publicly, with chosen groups, or nowhere. A track
+    fetched in a group lands in a folder shared only with that group, so it is never announced publicly.
+  - Removing a member: the founder revokes the certificate and makes a new secret, sent encrypted to each remaining
+    member. The removed member keeps what they already have.
+  - Limits: members can pass on what they get, members see each other's IPs, and someone watching the DHT can tell
+    that a node takes part in a group, not what it shares.
 - Later: rotating the public node key so announces cannot be linked over time, and lookups that do not reveal the
   exact track.
 
@@ -389,10 +504,10 @@ Default order, with the reasons shown to the user:
 - **ed25519-dalek** for signatures, **ciborium** for CBOR (with our own canonical check), **bech32** for key text,
   **age** for the root key passphrase.
 - **SQLite** (rusqlite, bundled, FTS5 with trigram) for the library, entries and search.
-- **axum** for the daemon's local HTTP API; the UI is a local web page served by the daemon (plain HTML, CSS and
-  JavaScript, no framework).
+- **axum** for the daemon's local HTTP API.
 - **Qt 6** (QML, Qt Quick Controls) through **cxx-qt** for the desktop app, linked dynamically against the system's
   Qt so that it follows the desktop's fonts, scaling and Wayland or X11.
+- **cpal** for the app's audio output (ALSA, which PipeWire serves, WASAPI, CoreAudio), not Qt Multimedia.
 - **encoding_rs** and **chardetng** for log, cue and ZIP name encodings.
 
 ## Prior art

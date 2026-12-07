@@ -7,6 +7,8 @@ use libp2p::Multiaddr;
 use libp2p::multiaddr::Protocol;
 use serde::Serialize;
 
+use crate::serve::ip_of;
+
 /// Where an address leads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
@@ -105,6 +107,24 @@ pub fn kad_worthy(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
     scope(addr) != Scope::Relayed && keep_reported(addr, via)
 }
 
+/// Whether an address of another peer passed on in a `Have` answer (SPEC §9) is kept, given the remote address of
+/// the connection to the peer that answered. Stricter than [`keep_reported`]: public addresses and names, and relay
+/// circuits through a relay at one, are kept; loopback ones (and circuits through a relay on loopback) only from a
+/// peer connected directly over loopback (this machine); private network addresses never (peers on one LAN find each
+/// other through mDNS).
+pub fn keep_from_have(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
+    let relay_part = |a: &Multiaddr| a.iter().take_while(|p| !matches!(p, Protocol::P2pCircuit)).collect::<Multiaddr>();
+    let s = match scope(addr) {
+        Scope::Relayed => scope(&relay_part(addr)),
+        s => s,
+    };
+    match s {
+        Scope::Global | Scope::Dns => true,
+        Scope::Loopback => via.is_some_and(|v| scope(v) == Scope::Loopback),
+        Scope::Relayed | Scope::Lan | Scope::Unusable => false,
+    }
+}
+
 /// The kind of path a connection takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,10 +195,46 @@ pub fn reachability<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>, publ
     }
 }
 
+/// Whether peers on IPv4 reach the node without a relay: a public IPv4 address or a DNS name of it is confirmed.
+/// Nearly every peer has IPv4, not every one IPv6: a node public on IPv6 only (its IPv4 behind a router with no open
+/// port) still listens through relays, so that peers on IPv4 only can reach it and hole punch.
+pub fn public_on_ipv4<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
+    confirmed.into_iter().any(|a| match a.iter().next() {
+        Some(Protocol::Ip4(_)) => scope(a) == Scope::Global,
+        Some(Protocol::Ip6(ip)) => ip.to_ipv4_mapped().is_some() && scope(a) == Scope::Global,
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dnsaddr(_)) => true,
+        _ => false,
+    })
+}
+
 /// Whether the node is reachable directly on some network (a confirmed external address that is not a relay
 /// circuit, on a LAN or the internet): it then serves the DHT.
 pub fn directly_reachable<'a>(confirmed: impl IntoIterator<Item = &'a Multiaddr>) -> bool {
     confirmed.into_iter().any(|a| matches!(scope(a), Scope::Global | Scope::Dns | Scope::Lan | Scope::Loopback))
+}
+
+/// The address of a relay that this node's circuit addresses are made of (`<it>/p2p-circuit/p2p/<this node>`), given
+/// the direct connection to it (`conn`, dialled by this node or not) and the addresses it reported. A public one, so
+/// that peers outside the relay's network can use them: the connection's when this node dialled a public address,
+/// else a public one the relay reported on the connection's IP, else one on IPv4, else any. For a relay with no
+/// public address (on the LAN): the connection's when dialled, else one it reported on the connection's IP.
+pub fn relay_address(conn: &Multiaddr, dialer: bool, reported: &[Multiaddr]) -> Option<Multiaddr> {
+    let public = |a: &Multiaddr| matches!(scope(a), Scope::Global | Scope::Dns);
+    if dialer && public(conn) {
+        return Some(conn.clone());
+    }
+    let ip = ip_of(conn);
+    let same_ip = |a: &&Multiaddr| ip.is_some() && ip_of(a) == ip;
+    let ip4 = |a: &&Multiaddr| matches!(a.iter().next(), Some(Protocol::Ip4(_)));
+    let direct = || reported.iter().filter(|a| scope(a) != Scope::Relayed);
+    let public_ones = || direct().filter(|a| public(a));
+    public_ones()
+        .find(same_ip)
+        .or_else(|| public_ones().find(ip4))
+        .or_else(|| public_ones().next())
+        .cloned()
+        .or_else(|| dialer.then(|| conn.clone()))
+        .or_else(|| direct().find(same_ip).cloned())
 }
 
 /// The peer ID of the relay of a circuit address (`…/p2p/<relay>/p2p-circuit…`).
@@ -200,6 +256,29 @@ mod tests {
 
     fn m(s: &str) -> Multiaddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn relay_address_is_public_when_one_is_known() {
+        let lan = m("/ip4/192.168.1.3/tcp/41000");
+        let v4 = m("/ip4/82.1.2.3/tcp/41000");
+        let v4q = m("/ip4/82.1.2.3/udp/41000/quic-v1");
+        let v6 = m("/ip6/2a01:e0a::1/tcp/41000");
+        let circuit = m(&format!("/ip4/82.9.9.9/tcp/1/p2p/{}/p2p-circuit", libp2p::PeerId::random()));
+        // Dialled at a public address: that one.
+        assert_eq!(relay_address(&v4q, true, &[lan.clone(), v4.clone()]), Some(v4q.clone()));
+        // Dialled on the LAN (a relay on this node's network): a public one it reported, IPv4 first.
+        let reported = [circuit.clone(), lan.clone(), v6.clone(), v4.clone()];
+        assert_eq!(relay_address(&lan, true, &reported), Some(v4.clone()));
+        assert_eq!(relay_address(&lan, true, &[lan.clone(), v6.clone()]), Some(v6.clone()));
+        // Accepted from a public address: one it reported on that IP.
+        let from = m("/ip4/82.1.2.3/tcp/52000");
+        assert_eq!(relay_address(&from, false, &[v6.clone(), v4.clone()]), Some(v4.clone()));
+        // No public address: the LAN one, dialled or reported on the connection's IP; never a circuit.
+        assert_eq!(relay_address(&lan, true, std::slice::from_ref(&circuit)), Some(lan.clone()));
+        let in_lan = m("/ip4/192.168.1.3/tcp/52000");
+        assert_eq!(relay_address(&in_lan, false, &[circuit.clone(), lan.clone()]), Some(lan.clone()));
+        assert_eq!(relay_address(&in_lan, false, &[circuit]), None);
     }
 
     #[test]
@@ -251,6 +330,16 @@ mod tests {
         assert!(keep_reported(&lo, Some(&lo)) && keep_reported(&lan, Some(&lo)) && kad_worthy(&lo, Some(&lo)));
         assert!(!keep_reported(&m("/ip6/fe80::1/tcp/1"), Some(&lan)));
         assert!(!keep_reported(&lan, None) && keep_reported(&wan, None));
+        // Addresses passed on in `Have` answers: never a private one, loopback only from this machine.
+        assert!(keep_from_have(&wan, Some(&wan)) && keep_from_have(&wan, None));
+        assert!(!keep_from_have(&lan, Some(&lan)) && !keep_from_have(&lan, Some(&lo)));
+        assert!(keep_from_have(&lo, Some(&lo)) && !keep_from_have(&lo, Some(&wan)) && !keep_from_have(&lo, None));
+        assert!(keep_from_have(&circuit, Some(&wan)));
+        assert!(!keep_from_have(
+            &m(&format!("/ip4/192.168.1.2/tcp/1/p2p/{}/p2p-circuit", libp2p::PeerId::random())),
+            Some(&wan)
+        ));
+        assert!(!keep_from_have(&m("/ip6/fe80::1/tcp/1"), Some(&lo)));
     }
 
     #[test]
@@ -261,6 +350,13 @@ mod tests {
         assert_eq!(reachability([&wan], 3), Reachability::Public);
         assert_eq!(reachability([&lan, &circuit], 1), Reachability::Private);
         assert_eq!(reachability([&lan], 0), Reachability::Unknown);
+        let v6 = m("/ip6/2a01:e0a::1/tcp/1");
+        assert_eq!(reachability([&v6, &lan], 0), Reachability::Public);
+        assert!(!public_on_ipv4([&v6, &lan, &circuit]), "public on IPv6 only");
+        assert!(public_on_ipv4([&v6, &wan]));
+        assert!(public_on_ipv4([&m("/ip6/::ffff:82.1.2.3/tcp/1")]));
+        assert!(public_on_ipv4([&m("/dns/node.example.org/tcp/1")]));
+        assert!(!public_on_ipv4([&m("/dns6/node.example.org/tcp/1")]));
         assert!(directly_reachable([&circuit, &lan]));
         assert!(!directly_reachable([&circuit]));
         assert_eq!(relay_of(&circuit).unwrap().to_string(), "12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn");

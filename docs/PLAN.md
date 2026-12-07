@@ -16,8 +16,8 @@ In:
 - Digital releases: store, URL, original file hashes, corroboration.
 - Tags snapshot (raw comments and vendor, CUESHEET block), embedded pictures, every release file with its relative
   path, ZIP shape, thumbnails; downloads rebuild the release as a folder or ZIP; optional curator corrections.
-- Import review: every file shown; paths, user names, e-mail addresses and URLs in logs and the tags snapshot
-  highlighted; files can be dropped before signing.
+- Import review: every file shown; user names and e-mail addresses in logs and the tags snapshot highlighted;
+  files can be dropped before signing.
 - Identity: root key (optional passphrase, 24-word recovery phrase), device keys with neutral default labels,
   revocation with keep lists, several identities per node, joining an identity without its root key, profile, follow
   links, bech32m keys and 80-bit fingerprints.
@@ -26,17 +26,17 @@ In:
 - Library: shared/not-shared folders, scan, watch plus periodic rescan, caches, import of rip folders, ZIPs and store
   downloads, `whois`.
 - Network: libp2p swarm, Kademlia provider records with our own SQLite record store and an announce budget,
-  bootstrap (peer cache and built-in list), relays on public nodes (optional data relay mode), IPv6, Negentropy feed
+  bootstrap (peer cache and built-in list), relays on public nodes for hole punching, IPv6, Negentropy feed
   sync with sessions, record lookup by track/TOC (local, peers, mirrors), pieces with outboards, partial seeding, peer
   exchange, several peers per download, upload limits, per-peer request limits.
 - Downloads: resume after restart (persistent piece state), disk-space check, list and cancel, written files
   checked against `pcm_id`.
 - Local search (SQLite FTS5 trigram, one normalisation for Japanese, Latin fields from folder names).
-- Security: strict CBOR, entry validity rules, path rules, local API token with cookie login and Host check, pure-Rust
+- Security: strict CBOR, entry validity rules, path rules, local API token and Host check, pure-Rust
   decoding of peer data with panic isolation and size caps, fuzzed parsers.
-- Daemon with a local HTTP API; CLI on top; web UI on top of the same API (last).
+- Daemon with a local HTTP API; CLI on top; the desktop app on top of the same API (last).
 
-Right after the MVP: private groups and friend-to-friend.
+v2: private groups (DESIGN, Privacy and private groups). No friend-to-friend mode.
 
 Later:
 - curator topics; the domain check; the fake-lossless warning; mainline DHT bootstrap (with a daily-rotating key);
@@ -50,7 +50,6 @@ Later:
   of one album are separate releases, and only the release group links them (SPEC §7 rule 3 uses `mb_release` only);
 - our own Kademlia implementation (`/szn/kad/2`), batched providing;
 - seek checkpoints for deflated ZIP members;
-- Windows and macOS builds;
 - log signature checks (may slip in if cheap);
 - announcing single orphan tracks, tit-for-tat;
 - HTTP seeds: a version fetched from a URL of FLAC or WAV files (loose or in a ZIP) on a plain web server or bucket,
@@ -101,16 +100,20 @@ crates/szn-model      keys, entries, CBOR, validity rules, record types, path ru
 crates/szn-store      SQLite: library index, entries, blobs, FTS search, groups, trust, ranking, quotas
 crates/szn-net        libp2p swarm, record store, bootstrap, DHT keys, peer protocols, download scheduler,
                       partial seeding, resume
-crates/szn-daemon     daemon, local HTTP API, later the web UI
+crates/szn-daemon     daemon, local HTTP API
 crates/szn-cli        the `szn` binary
 crates/szn-app        the `sazanami` binary: the desktop app (Qt 6 and QML through cxx-qt); README.md lists the
-                      packages it needs
+                      packages it needs and how to build and run it on Linux, Windows and macOS
+crates/szn-sys        what differs by operating system (Linux, macOS, Windows): private files, free space, network
+                      file systems, file names as bytes, terminal input and colours, background programs
 crates/szn-vectors    test helper: loads tests/vectors (dev-dependency only); its tests cross-check every vector
                       against third-party crates
 crates/*/fuzz         cargo-fuzz targets (outside the workspace)
 tools/fixtures        synthetic rip generator
-tools/uitest          tests of the web page (headless Chromium) and seed.py, the seeded world both UI tests use
+tools/uitest          seed.py, the seeded world the app's tests use
 tools/apptest         tests of the desktop app (the real app, offscreen)
+tools/smoke           one run of a built package's programs (CI: the AppImage, the Windows packages, the .dmg)
+packaging             the Linux AppImage and the Windows installer (Inno Setup); built by .github/workflows/build.yml
 tools/vectors         reference script for the golden vectors (Python), README.md for setup
 tests/vectors         golden vectors (SPEC Appendix A)
 tests/fixtures        small synthetic audio; logs/ops: public logs (NOTICE)
@@ -137,7 +140,6 @@ szn identity words <root key file> the 24 recovery words of a root key
 szn device add|revoke|list|entries (add and revoke need the root key file; add shows the device's fingerprint and
                                    asks first, --yes skips; revoke --keep <entries…> | --keep-all)
 szn daemon [--listen <addr>]       run the node
-szn ui                             print a one-time login link for the web page the daemon serves at /
 szn library add <dir> --share|--no-share | list | remove | scan | status   (add on a library folder sets its sharing)
 szn import <dir|zip> [--digital --store <s> --url <u> --as-downloaded]   review, then sign a release record
            [--share|--no-share]    share its folder when it is not shared, or not (else asks y/n, or warns)
@@ -257,7 +259,7 @@ tests read the golden vectors.
   - album groups, trust computation with priority order and quotas, ranking with reasons, supersede and retract.
 - **A4 net** (`szn-net`):
   - libp2p swarm with QUIC/TCP on IPv4 and IPv6, Noise, Kademlia (`/szn/kad/1`) with the SQLite record store and the
-    announce budget, identify, mDNS, relay client and server (with the data relay setting), DCUtR, AutoNAT v2, UPnP;
+    announce budget, identify, mDNS, relay client and server (introductions only), DCUtR, AutoNAT v2, UPnP;
   - bootstrap (peer cache and built-in list);
   - the peer protocols in SPEC §9 against the A0 traits, including Negentropy sessions, Find pagination and peer
     exchange, with the fixed limits;
@@ -311,13 +313,13 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
   appended to the previous track; their TOCs give one `toc_id` per disc.
 - Cues: separate and embedded, INDEX 00/01, HTOA, data tracks, Shift-JIS, UTF-8 with and without BOM, UTF-16; the
   owner's lossy-ANSI cues naming `.wav` files map to the FLAC tracks.
-- Importer: each of the 11 sample ZIPs gives a `ReleaseDraft` with the right kind, `folder` (ZIP name),
-  `container` (one top folder for the CD ZIPs, none for Bandcamp), a role for every file, the scene name parsed (date,
-  catalog, Latin title), tracks numbered, the ripper's path in each EAC log and the Bandcamp URL comment found as
-  review findings. A synthetic ZIP with CP932 names (no UTF-8 flag) decodes them and keeps the raw bytes; members with
-  an absolute or `..` name are refused. Synthetic image + cue rips (A1's generator) slice into the same `pcm_id`s as
-  the track rip of the same disc. Name mapping calls A3's function (until merged, a test stub checked against
-  `paths.json`).
+- Importer: each of the 11 sample ZIPs gives a `ReleaseDraft` with the right kind, `folder` (ZIP name), `container`
+  (one top folder for the CD ZIPs, none for Bandcamp), a role for every file, the scene name parsed (date, catalog,
+  Latin title), tracks numbered, and no review finding on the ripper's plain paths in the EAC logs or on the Bandcamp
+  URL comment (once both were highlighted). A synthetic ZIP with CP932 names (no UTF-8 flag) decodes them and keeps
+  the raw bytes; members with an absolute or `..` name are refused. Synthetic image + cue rips (A1's generator) slice
+  into the same `pcm_id`s as the track rip of the same disc. Name mapping calls A3's function (until merged, a test
+  stub checked against `paths.json`).
 - Fuzz targets: the EAC and XLD log parsers, the cue parser, ZIP name decoding.
 
 **A3 model and store**
@@ -364,7 +366,7 @@ main session merges it into `main` as soon as it passes, and A2 then merges `mai
 
 ### Phase B: integration (one or two agents)
 
-`szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, cookie login, Host check, `--listen`), every
+`szn-daemon` and `szn-cli`: wire the crates, the local HTTP API (token, Host check, `--listen`), every
 CLI command including the import review and `downloads`, end-to-end tests with the harness and the owner's samples.
 `tools/e2e/e2e.py` runs acceptance checks 1–17 and 29 below (13–17 from Phase B2) with local daemons driven through
 `szn` (its header gives the command); `crates/szn-daemon/tests/api.rs` tests the API over HTTP.
@@ -419,12 +421,14 @@ review asks the share question, the download dialog offers the choices of `szn g
 identity for actions that sign (`--as`). `crates/szn-daemon/tests/ui.rs` tests the headers, the login and the
 picture and text routes; `tools/uitest/uitest.py` drives the page in a headless Chromium against local nodes seeded
 by `tools/uitest/seed.py` (made-up releases, some with markup and odd Unicode in every peer field), through every
-page and the main actions, and saves screenshots in both themes at desktop and phone widths.
+page and the main actions, and saves screenshots in both themes at desktop and phone widths. The page, its login
+links and session cookies were removed once the desktop app's new UI (Phase D2) replaced it: the API takes only the
+token.
 
 ### Phase D2: native app
 
 The owner asked for the UI as a native desktop app, not a web page: `sazanami` (`crates/szn-app`). It has every
-page and action of the Phase D web page, which stays as it is: library and search with thumbnails, the first-run
+page and action of the Phase D web page (since removed): library and search with thumbnails, the first-run
 view, release pages (versions, records, ranking reasons, cover and scans, the log viewer with check results,
 suggested corrections, "also on", notes), import review with the share question, downloads (with the choices of `szn
 get`, progress and cancel), follows and curators (with the feed quota warnings and "Double the limit"), identity
@@ -433,8 +437,7 @@ get`, progress and cancel), follows and curators (with the feed quota warnings a
 
 Toolkit: Qt 6 from Rust through cxx-qt (KDAB), with QML and Qt Quick Controls (Fusion style, the system's fonts,
 light and dark from the system with a switch); every crate pinned; the system's Qt linked dynamically. The app is a
-client of the local API only, through `szn-daemon`'s client (the folder's token, or a `szn ui` login link to a node
-on another machine); it starts the node's daemon when asked and stops only a daemon it started. Building `szn` alone
+client of the local API only, through `szn-daemon`'s client (the folder's token); it starts the node's daemon when asked and stops only a daemon it started. Building `szn` alone
 (`-p szn-cli -p szn-fixtures`) needs no Qt.
 
 Peer data is shown only as plain text: text goes only through the app's components that force `Text.PlainText`,
@@ -459,12 +462,14 @@ renderer) against the world `tools/uitest/seed.py` seeds, driving it through a t
 one JSON command per line on stdin, answers on stdout, with Qt's QML test events for clicks and keys). It covers the
 first-start setup from an empty data folder (every way to the identity, every step done and skipped, the words compared
 with `szn identity words`, no word or passphrase in any log or file), every page and the main actions (connecting,
-starting and stopping the daemon, a login link, follow, the quota warnings and their buttons, import review and sign
+starting and stopping the daemon, follow, the quota warnings and their buttons, import review and sign
 with the share question, start and cancel a download, act as a second identity), walks the live item tree for any text
 element not in plain text, fails on QML warnings in the app's log, and saves screenshots of every page in light and dark
 at 800×600 and 1440×900, at device pixel ratio 1 and 2.
 
-### Phase E: private groups (right after the MVP)
+### Phase E: private groups (v2)
+
+As DESIGN, Privacy and private groups, says.
 
 ## Acceptance checks (owner's view)
 
@@ -497,7 +502,8 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
    katakana, full-width or half-width, and by the Latin title from the folder name.
 10. **Downloads**: a daemon killed mid-download resumes without fetching verified pieces again; a cancelled download
     leaves no files behind; a download larger than the free space is refused before it starts.
-11. **Import review**: importing a sample shows every file, and highlights the ripper's path in the EAC log.
+11. **Import review**: importing a sample shows every file, and does not highlight the ripper's plain paths in the
+    EAC log (only user names and e-mail addresses are highlighted).
 12. **Download layouts**: a templated album download with `[...]` around a missing label leaves no empty folder; a
     single track downloads into its album folder with the extras, and a second one into the same folder leaves them
     as they are; a fixed folder gets no extras; `--extras`, `--no-extras` and `--skip` pick the extras;
@@ -527,10 +533,11 @@ Run on the owner's samples, not only on fixtures. The main session runs these it
 22. **Paths**: two NATed nodes on different sites connect through a relay, then directly by hole punching; no
     connection across sites uses a private address.
 23. **Downloads over the internet**: downloads complete both ways between a home machine and the node behind NAT,
-    direct, hole punched, and relayed only (hole punching off, through a data relay), each with its path and speed.
+    direct and hole punched, each with its path and speed; with hole punching off, a peer reachable only through a
+    relay fails as such.
 24. **TOC lookup**: `szn whois` on a copy of a release finds the record of a node it does not follow.
 25. **Resume**: a download survives a kill of the downloader, a stopped source, and a direct path that breaks (it
-    moves to a relay).
+    goes on once a direct path is back, or from another source).
 26. **LAN**: nodes on two machines of one LAN find each other by mDNS with no bootstrap, sync and download both ways,
     and a third downloads from both at once.
 27. **UPnP**: a node maps its port on the router, a node on the internet connects to the mapped address, and the

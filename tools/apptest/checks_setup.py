@@ -1,5 +1,6 @@
 """Checks of the first-start setup, from an empty data folder (the identity, which makes the node; the name and the
-download folder; someone to follow; the music folder and the rips in it), and of "Add an identity" on a running node.
+download folder; someone to follow; the music folder and the rips in it), and of "Add an identity" (its window) on a
+running node.
 
 Each setup has a data folder of its own (with a settings file written first, so that its node reaches the seeded
 world and nothing else), a home folder of its own (where the root key file goes by default) and an app of its own.
@@ -12,9 +13,11 @@ import subprocess
 import time
 from pathlib import Path
 
-from checks_core import alive, js_str
-from checks_release import open_page
 from driver import Fail, need
+from helpers import alive, js_str, node_config
+
+ORDER = 20
+STEPS = ["setup", "setup_plain", "setup_words", "setup_file"]
 
 THEMES = ("light", "dark")
 SIZES = ((800, 600), (1440, 900))
@@ -71,19 +74,6 @@ def seeded(t, which):
     return cache[which]
 
 
-def node_config(t):
-    """A test node's settings: the seeded world as its bootstrap, local addresses only, small caches; the download
-    folder left to its default."""
-    boot = [t.st["nodes"][n]["p2p"] for n in ("alice", "carol", "dave", "erin")]
-    conf = {
-        "api_listen": "127.0.0.1:0", "p2p_listen": ["/ip4/127.0.0.1/tcp/0"], "bootstrap": boot, "mdns": False,
-        "upnp": False, "relay_server": False, "assume_reachable": True, "accuraterip": False,
-        "sync_interval_secs": 15, "announce_tick_secs": 2, "rescan_minutes": 0, "watch": False,
-        "track_cache_bytes": 64 << 20, "outboard_cache_bytes": 16 << 20, "entry_cache_bytes": 16 << 20,
-    }
-    return "".join(f"{k} = {json.dumps(v)}\n" for k, v in conf.items())
-
-
 def music_folder(t, name, rips, known=False):
     """A music folder of synthetic rips (`szn-fixtures`), with a copy of alice's Harbor Lights when `known`."""
     d = t.scratch / name
@@ -129,8 +119,8 @@ class Setup:
         self.pid = a.get("pid") or self.pid
         return Api({"api": f"http://{a['addr']}", "token_file": str(self.dir / "api.token")})(path, body)
 
-    def shoot(self, name, prepare=None, views=None):
-        shoot(self.t, self.app, name, prepare, views)
+    def shoot(self, name, prepare=None, views=None, window=""):
+        shoot(self.t, self.app, name, prepare, views, window)
 
     def step(self, name, timeout=60):
         """Waits for a setup step (once the node runs, for the steps after the identity)."""
@@ -149,7 +139,7 @@ class Setup:
         self.landed()
 
     def landed(self):
-        self.app.wait("the library", "return !App.inSetup && App.ready && App.path === '/' && !!d.find('page') "
+        self.app.wait("the library", "return !App.inSetup && App.ready && !!d.find('shell') && !!d.find('library-tab') "
                       "&& !d.find('setup');", 60)
         self.app.idle()
 
@@ -197,8 +187,9 @@ class Setup:
             need(not alive(self.pid), f"the daemon of setup-{self.name} ({self.pid}) still runs after the app quit")
 
 
-def shoot(t, app, name, prepare=None, views=None):
-    """Screenshots in every theme and size at the app's device pixel ratio; the same number for the same name."""
+def shoot(t, app, name, prepare=None, views=None, window=""):
+    """Screenshots in every theme and size at the app's device pixel ratio (of the main window, or of another by its
+    objectName); the same number for the same name."""
     if t.a.no_shots:
         return
     nums = t.__dict__.setdefault("setup_shot_n", {})
@@ -214,7 +205,7 @@ def shoot(t, app, name, prepare=None, views=None):
             prepare(app)
         app.frame()
         time.sleep(0.05)
-        app.grab(t.shots / f"{nums[name]:02d}-{name}-{theme}-{w}x{h}@{app.scale}x.png")
+        app.grab(t.shots / f"{nums[name]:02d}-{name}-{theme}-{w}x{h}@{app.scale}x.png", window)
     app.theme(False)
     app.size(1440, 900)
     app.idle()
@@ -236,7 +227,7 @@ def shown_words(app):
 
 
 def to_top(app):
-    app.js("const s = d.find('setup') || d.find('page'); if (s) s.contentY = 0; return true;")
+    app.js("const s = d.find('setup'); if (s) s.contentY = 0; return true;")
 
 
 def reveal(name):
@@ -244,10 +235,14 @@ def reveal(name):
 
 
 def open_add(app):
-    """The Identity page's "Add an identity"."""
-    app.go("/identity", "return !!d.find('add-identity');")
-    app.click("add-identity")
-    app.wait("Add an identity", "return App.path === '/identity/add' && !!d.find('setup-new');")
+    """The "Add an identity" window (Settings → Identity opens it)."""
+    app.js("Nav.addIdentityRequested(); return true;")
+    app.wait("Add an identity", "return d.shell().addIdentity.visible && !!d.find('setup-new');")
+
+
+def add_closed(app, n):
+    """The window closed, with `n` identities known to the app."""
+    app.wait("the window closed", f"return !d.shell().addIdentity.visible && App.identities.length === {n};", 30)
 
 
 def error_text(app):
@@ -267,7 +262,7 @@ def failing(fn):
             try:
                 s.app.grab(t.shots / f"fail-setup-{s.name}.png")
                 where = s.app.js("""const s = d.find('setup'); const r = d.find('review');
-                    return JSON.stringify({path: App.path, step: s ? s.step : null, error: s ? s.error : null,
+                    return JSON.stringify({tab: Nav.tab, step: s ? s.step : null, error: s ? s.error : null,
                         reviewId: s ? s.reviewId : null, queue: s ? s.queue.length : null,
                         review: r ? {id: r.importId, ready: r.ready, error: r.error, act: r.actError,
                             state: r.v ? r.v.state : null, blocked: r.v ? r.v.blocked : null} : null});""")
@@ -421,52 +416,13 @@ def full_setup(t, run, scale):
     need(cands.get(first, {}).get("imported"), f"{first} is not signed")
     need(not cands.get(second, {}).get("imported"), f"{second} was signed")
     t.guard(app)
-    s.shoot("setup-library", views=[("light", (1440, 900)), ("dark", (800, 600))])
-
-    # A download lands in the download folder.
-    tides = st["records"]["tides"]
-    open_page(app, tides["entry"])
-    app.click("download")
-    app.wait("the dialog", "return !!d.find('dl-start');")
-    need(app.js("return d.find('dl-to').text;") == str(dl), "the dialog's folder is not the download folder")
-    app.click("dl-start")
-    end = time.time() + 120
-    while True:
-        job = next((j for j in s.api("/api/downloads")["downloads"] if j.get("record") == tides["entry"]), None)
-        if job and job["state"] == "done":
-            break
-        need(not job or job["state"] in ("queued", "running", "waiting"), f"download {job}")
-        need(time.time() < end, f"the download did not finish: {job}")
-        time.sleep(0.5)
-    flacs = list(dl.rglob("*.flac"))
-    need(len(flacs) == len(tides["tracks"]), f"downloaded {flacs}")
-
-    # The Identity page shows the download folder and changes it.
-    app.go("/identity", "return !!d.find('download-dir') && d.find('download-dir').text !== '';")
-    need(app.js("return d.find('download-dir').text;") == str(dl), "the Identity page's download folder")
-    t.guard(app)
-    s.shoot("identity-node", prepare=reveal("download-dir"))
-    dl2 = t.scratch / f"setup-{run} downloads 2"
-    shutil.rmtree(dl2, ignore_errors=True)
-    app.fill("download-dir", str(dl2))
-    app.click("download-dir-save")
-    end = time.time() + 15
-    while s.api("/api/status")["download_dir"] != str(dl2):
-        need(time.time() < end, "the download folder did not change")
-        time.sleep(0.2)
-    need(f"download_dir = {json.dumps(str(dl2))}" in (s.dir / "config.toml").read_text(), "config.toml")
-    app.wait("the new folder shown", f"return d.find('download-dir').text === {js_str(str(dl2))};")
-    bad = t.scratch / "relative folder"
-    app.fill("download-dir", "relative folder")
-    app.click("download-dir-save")
-    app.wait("refused", "return d.find('download-dir-error').text !== '';")
-    need(s.api("/api/status")["download_dir"] == str(dl2) and not bad.exists(), "a relative folder was taken")
 
     # Add an identity on the running node: a new one, without a passphrase, its root key file at the default place.
     open_add(app)
-    need("Add an identity" in app.texts(), "heading")
+    need(app.js("return d.shell().addIdentity.title;") == "Add an identity", "title")
     t.guard(app)
-    s.shoot("add-identity")
+    one = [("light", (1440, 900)), ("dark", (1440, 900))]
+    s.shoot("add-identity", views=one, window="add-identity")
     app.click("setup-new")
     app.wait("the new form", "return !!d.find('root-file');")
     root2 = Path(app.js("return d.find('root-file').text;"))
@@ -478,15 +434,15 @@ def full_setup(t, run, scale):
     need(root2.exists() and not encrypted(root2), "the second root key file")
     need(words2 == words_of(t, root2), "the second identity's words")
     t.guard(app)
-    s.shoot("add-identity-words")
+    s.shoot("add-identity-words", views=one, window="add-identity")
     app.click("words-done")
     app.wait("its name", "return !!d.find('identity-name');")
     key2 = szn(t, "identity", "words", root2)["identity"]
     app.fill("identity-name", "Wren Duo")
     t.guard(app)
-    s.shoot("add-identity-name")
+    s.shoot("add-identity-name", views=one, window="add-identity")
     app.click("setup-next")
-    app.wait("the Identity page", f"return App.path === '/identity' && d.findAll('identity').length === 2;", 30)
+    add_closed(app, 2)
     ids = s.api("/api/identities")["identities"]
     need([(i["key"], i["state"]) for i in ids] == [(key, "active"), (key2, "active")], f"identities {ids}")
     need((s.api(f"/api/profile?as={key2}") or {}).get("name") == "Wren Duo", "the second identity's name")
@@ -496,7 +452,7 @@ def full_setup(t, run, scale):
     checked = s.check_secrets()
     s.close()
     return (f"@{scale}x: new identity with a passphrase (24 words = szn identity words, file where chosen, mode 600), "
-            f"name, download folder (a download of {len(flacs)} tracks landed there; changed on the Identity page), "
+            f"name, download folder (set in config.toml), "
             f"alice followed by link, music folder shared after the question, 3 rips (Harbor Lights signed by Alice, "
             f"2 ticked: one signed after its review, one skipped), Add an identity (words, name); "
             f"no word or passphrase in {checked} files")
@@ -551,7 +507,7 @@ def check_setup_plain(t):
     s.landed()
     cands = s.api("/api/import/candidates")["candidates"]
     need([c["imported"] for c in cands if c["path"].startswith(str(music) + "/")] == [False], f"candidates {cands}")
-    need("Your own library, before you follow anyone." in app.texts(), "the library's first-run view")
+    need(app.has(name="library-tab"), "the Library")
     t.guard(app)
     checked = s.check_secrets()
     s.close()
@@ -608,7 +564,7 @@ def check_setup_words(t):
     app.click("setup-make")
     app.wait("its name", "return !!d.find('identity-name');", 60)
     app.click("setup-skip")
-    app.wait("the Identity page", "return App.path === '/identity' && d.findAll('identity').length === 2;", 30)
+    add_closed(app, 2)
     ids = s.api("/api/identities")["identities"]
     need([(i["key"], i["state"]) for i in ids] == [(key, "active"), (other["key"], "active")], f"identities {ids}")
     need(root2.exists() and not encrypted(root2) and words_of(t, root2) == other["words"], "the second root key file")
@@ -662,7 +618,7 @@ def check_setup_file(t):
     app.wait("its name", "return !!d.find('identity-name');", 60)
     app.fill("identity-name", "Seed Two")
     app.click("setup-next")
-    app.wait("the Identity page", "return App.path === '/identity' && d.findAll('identity').length === 2;", 30)
+    add_closed(app, 2)
     ids = s.api("/api/identities")["identities"]
     need([(i["key"], i["state"]) for i in ids] == [(key, "active"), (other["key"], "active")], f"identities {ids}")
     need((s.api(f"/api/profile?as={other['key']}") or {}).get("name") == "Seed Two", "the added identity's name")

@@ -20,8 +20,21 @@ use szn_model::{
 };
 use szn_net::{BlobSpec, DownloadSpec, Node, NodeConfig, Stores, TrackSpec, outboard, pieces};
 
-/// Where node data dirs go (local disk).
-pub const BASE: &str = "/home/dev/.cache/sazanami/a4";
+/// Where node data dirs go on the dev machine (local disk).
+const DEV_BASE: &str = "/home/dev/.cache/sazanami/a4";
+
+/// Where node data dirs go: `SZN_TEST_DIR`, else `DEV_BASE` where its parent exists, else the system's temp folder
+/// (CI runners; macOS has no `/home/dev`).
+fn base() -> PathBuf {
+    if let Some(d) = std::env::var_os("SZN_TEST_DIR").filter(|d| !d.is_empty()) {
+        return d.into();
+    }
+    let dev = Path::new(DEV_BASE);
+    if dev.parent().is_some_and(|p| p.is_dir()) {
+        return dev.to_path_buf();
+    }
+    std::env::temp_dir().join("szn-harness")
+}
 
 /// A transport and IP version: every scenario runs over all four.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,8 +117,9 @@ pub fn init_log() {
 }
 
 pub fn tempdir(name: &str) -> tempfile::TempDir {
-    std::fs::create_dir_all(BASE).unwrap();
-    tempfile::Builder::new().prefix(&format!("{name}-")).tempdir_in(BASE).unwrap()
+    let base = base();
+    std::fs::create_dir_all(&base).unwrap();
+    tempfile::Builder::new().prefix(&format!("{name}-")).tempdir_in(base).unwrap()
 }
 
 /// Polls `f` every 20 ms until it returns true; panics after `timeout`.
@@ -237,6 +251,9 @@ impl EntryStore for SlowEntries {
         self.pause();
         self.inner.find(query)
     }
+    fn generation(&self) -> Option<u64> {
+        self.inner.generation()
+    }
 }
 
 /// A blob store whose `get` can be slowed down.
@@ -340,6 +357,7 @@ impl Release {
                 .map(|b| BlobSpec { hash: BlobHash(*blake3::hash(b).as_bytes()), size: b.len() as u64 })
                 .collect(),
             peers,
+            preview: false,
         }
     }
 
@@ -406,6 +424,8 @@ pub struct FakeLibrary {
     pub stall_once: Mutex<HashSet<(PcmId, u32)>>,
     /// Pieces served, in order.
     pub served: Mutex<Vec<(PcmId, u32)>>,
+    /// Pieces asked for, in the order the requests arrived (before any delay).
+    pub asked: Mutex<Vec<(PcmId, u32)>>,
 }
 
 impl FakeLibrary {
@@ -439,6 +459,7 @@ impl PieceSource for FakeLibrary {
             return Ok(None);
         }
         let Some(p) = pieces::TrackPiece::new(&track.shape, k) else { return Ok(None) };
+        self.asked.lock().unwrap().push((*pcm_id, k));
         if self.stall_once.lock().unwrap().remove(&(*pcm_id, k)) {
             std::thread::sleep(Duration::from_secs(125));
         }

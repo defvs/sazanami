@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import net.sazanami.app
 
 // A framed box of content (a column).
 Rectangle {
@@ -10,9 +11,10 @@ Rectangle {
     Layout.fillWidth: true
     implicitWidth: col.implicitWidth + 2 * padding
     implicitHeight: col.implicitHeight + 2 * padding
-    color: Theme.surface
+    // Dark fields are wells darker than the window, as dark as the base: on the base they would not show.
+    color: Theme.dark ? Theme.window : Theme.surface
     border.color: Theme.border
-    radius: 8
+    radius: 2
     ColumnLayout {
         id: col
         x: p.padding

@@ -1,14 +1,19 @@
-//! The local HTTP API (SPEC §10, Local API): JSON over HTTP on 127.0.0.1, the routes the `szn` CLI and the web UI
+//! The local HTTP API (SPEC §10, Local API): JSON over HTTP on 127.0.0.1, the routes the `szn` CLI and the app
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
-pub mod ui;
+mod headers;
+mod library;
+pub mod play;
+pub mod prefs;
+mod review;
+pub mod transfers;
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -33,9 +38,11 @@ pub struct App {
 }
 
 /// What the API asks of the network layer.
-pub trait NetApi: Send + Sync {
+pub trait NetApi: Send + Sync + transfers::NetTransfers {
     /// Network status (peer ID, addresses, peers, announces, serving).
     fn status(&self) -> Value;
+    /// The followed or replicated authors whose feed holders answer only through a relay (SPEC §8).
+    fn relay_only(&self) -> std::collections::HashSet<szn_model::PublicKey>;
     /// Connected peers.
     fn peers(&self) -> Value;
     /// Dials an address.
@@ -127,11 +134,7 @@ fn net(app: &App) -> Result<Arc<dyn NetApi>, ApiError> {
 /// The router with every route and the access checks.
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/", get(ui::index))
-        .route("/ui/{file}", get(ui::asset))
-        .route("/login", get(login))
         .route("/api/status", get(status))
-        .route("/api/ui/login", post(login_code))
         .route("/api/shutdown", post(shutdown))
         .route("/api/peers", get(peers))
         .route("/api/peers/connect", post(connect))
@@ -146,6 +149,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/import/{id}/edit", post(import_edit))
         .route("/api/import/{id}/sign", post(import_sign))
         .route("/api/import/{id}/discard", post(import_discard))
+        .route("/api/import/{id}/tags", get(review::tags).post(review::set_tags))
         .route("/api/whois", post(whois_route))
         .route("/api/search", get(search))
         .route("/api/show/{id}", get(show_route))
@@ -157,6 +161,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/image/{hash}", get(image_get))
         .route("/api/text/{hash}", get(text_get))
         .route("/api/releases", get(releases))
+        // Library browsing.
+        .route("/api/browse", get(library::browse))
+        .route("/api/release/{id}", get(library::release))
+        .route("/api/artist", get(library::artist))
         .route("/api/files/fetch", post(files_fetch))
         .route("/api/lookup", post(lookup))
         .route("/api/get", post(get_route))
@@ -177,13 +185,15 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/note", post(note))
         .route("/api/retract", post(retract))
         .route("/api/mirror", post(mirror))
-        .route("/api/settings", post(settings))
         .route("/api/devices", get(devices))
         .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
+        .merge(prefs::routes())
+        .merge(transfers::routes())
+        .merge(play::routes())
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
-        .layer(axum::middleware::from_fn(ui::headers))
+        .layer(axum::middleware::from_fn(headers::headers))
         .with_state(app)
 }
 
@@ -222,33 +232,6 @@ async fn json_errors(req: axum::extract::Request, next: axum::middleware::Next) 
     out
 }
 
-#[derive(Deserialize)]
-struct LoginQuery {
-    t: String,
-}
-
-async fn login(State(app): State<Arc<App>>, Query(q): Query<LoginQuery>) -> Response {
-    match app.auth.login(&q.t) {
-        Some(s) => (
-            [(header::SET_COOKIE, format!("{}={s}; HttpOnly; SameSite=Strict; Path=/", auth::COOKIE))],
-            Redirect::to("/"),
-        )
-            .into_response(),
-        None => ui::login_failed(),
-    }
-}
-
-async fn login_code(State(app): State<Arc<App>>, Json(_): Json<Value>) -> R {
-    let code = app.auth.new_code()?;
-    let addr = app.addr.get().copied().ok_or_else(|| anyhow::anyhow!("not listening"))?;
-    let host = if addr.ip().is_unspecified() || addr.ip().is_loopback() {
-        format!("127.0.0.1:{}", addr.port())
-    } else {
-        addr.to_string()
-    };
-    Ok(Json(json!({ "url": format!("http://{host}/login?t={code}") })))
-}
-
 async fn shutdown(State(app): State<Arc<App>>, Json(_): Json<Value>) -> R {
     app.stop.notify_one();
     Ok(Json(json!({ "stopping": true })))
@@ -269,15 +252,16 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "identities": node.locals().len(),
             "data_dir": node.paths.data,
             "download_dir": node.download_dir(),
-            "download_name": node.config.download_name,
-            "download_extras": node.config.download_extras,
-            "download_embed_cover": node.config.download_embed_cover,
+            "download_name": node.settings().download_name,
+            "download_extras": node.settings().download_extras,
+            "download_embed_cover": node.settings().download_embed_cover,
             "mirror": node.store.mirror()?,
             "library_folders": roots.len(),
             "own_entries": node.store.entries_of(&node.identity, None)?.len(),
             "stored_blobs": blobs, "stored_blob_bytes": blob_bytes,
             "cache_entries": cache_entries, "cache_bytes": cache_bytes,
             "quota_warnings": warnings,
+            "catalog": crate::catalog::version(&node)?,
         }))
     })
     .await?;
@@ -286,6 +270,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
     if let Some(n) = app.net.clone() {
         v["net"] = blocking(move || Ok(n.status())).await?;
     }
+    transfers::add_rates(&app, &mut v).await?;
     Ok(Json(v))
 }
 
@@ -512,7 +497,7 @@ async fn blob_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Resu
         node.blobs.get(&h)?.ok_or_else(|| anyhow::anyhow!("blob not held"))
     })
     .await?;
-    Ok(match ui::image_type(&bytes) {
+    Ok(match headers::image_type(&bytes) {
         Some(mime) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
         None => {
             ([(header::CONTENT_TYPE, "application/octet-stream"), (header::CONTENT_DISPOSITION, "attachment")], bytes)
@@ -538,7 +523,7 @@ async fn image_get(State(app): State<Arc<App>>, Path(hash): Path<String>) -> Res
     })
     .await?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "not held".into()))?;
-    let mime = ui::image_type(&bytes)
+    let mime = headers::image_type(&bytes)
         .ok_or_else(|| ApiError(StatusCode::UNSUPPORTED_MEDIA_TYPE, "not a JPEG or PNG".into()))?;
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "private, max-age=31536000, immutable")], bytes)
         .into_response())
@@ -685,7 +670,8 @@ async fn cancel(State(app): State<Arc<App>>, Path(id): Path<String>, Json(_): Js
 
 async fn follows(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || actions::following(&node, q.as_.as_deref())).await?))
+    let relay_only = app.net.as_ref().map(|n| n.relay_only()).unwrap_or_default();
+    Ok(Json(blocking(move || actions::following(&node, q.as_.as_deref(), &relay_only)).await?))
 }
 
 #[derive(Deserialize)]
@@ -833,18 +819,6 @@ async fn mirror(State(app): State<Arc<App>>, Json(b): Json<OnBody>) -> R {
         n.mirror_changed(on);
     }
     Ok(Json(json!({ "mirror": on })))
-}
-
-/// `POST /api/settings`: settings changed while the daemon runs.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsBody {
-    download_dir: std::path::PathBuf,
-}
-
-async fn settings(State(app): State<Arc<App>>, Json(b): Json<SettingsBody>) -> R {
-    let node = app.node.clone();
-    Ok(Json(blocking(move || crate::settings::set_download_dir(&node, &b.download_dir)).await?))
 }
 
 async fn devices(State(app): State<Arc<App>>, Query(q): Query<AsBody>) -> R {

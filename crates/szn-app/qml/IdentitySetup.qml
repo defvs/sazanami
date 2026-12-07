@@ -194,15 +194,15 @@ ColumnLayout {
             id: saveDlg
             title: "Root key file"
             fileMode: FileDialog.SaveFile
-            currentFolder: "file://" + rootFile.text.replace(/\/[^\/]*$/, "")
-            selectedFile: "file://" + rootFile.text
-            onAccepted: rootFile.text = decodeURIComponent(String(selectedFile).replace(/^file:\/\//, ""))
+            currentFolder: Backend.folderUrl(rootFile.text)
+            selectedFile: Backend.fileUrl(rootFile.text)
+            onAccepted: rootFile.text = Backend.localPath(selectedFile)
         }
         FileDialog {
             id: openDlg
             title: "Root key file"
             fileMode: FileDialog.OpenFile
-            onAccepted: rootFile.text = decodeURIComponent(String(selectedFile).replace(/^file:\/\//, ""))
+            onAccepted: rootFile.text = Backend.localPath(selectedFile)
         }
     }
 
@@ -240,7 +240,7 @@ ColumnLayout {
                     }
                 }
             }
-            TextMetrics { id: numM; font.family: Theme.mono; font.pixelSize: Theme.base; text: "24" }
+            TextMetrics { id: numM; font.family: Theme.mono; font.pixelSize: Theme.px; text: "24" }
         }
         Facts { rows: [["Root key file", s.file]] }
         Muted {

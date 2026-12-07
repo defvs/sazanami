@@ -3,8 +3,8 @@
 //!
 //! Remote provider records do not go through [`kad::store::RecordStore::add_provider`]: Kademlia runs with
 //! `StoreInserts::FilterBoth`, and the node passes each inbound `AddProvider` to [`ProviderStore::add_remote`] with
-//! the IP address of the provider's connection, so that the per-IP cap applies. Value records are refused (Sazanami
-//! uses provider records only).
+//! the address the provider counts against ([`AddrKey`]: its IPv4 address or IPv6 /64, or its relay's), so that the
+//! per-address caps apply. Value records are refused (Sazanami uses provider records only).
 
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -18,7 +18,10 @@ use libp2p::{Multiaddr, PeerId};
 use rusqlite::{Connection, OptionalExtension, params};
 use szn_model::{Error, Result};
 
-use crate::limits::{KEYS_PER_IP, KEYS_PER_PEER, PROVIDER_STALE, PROVIDER_TTL, PROVIDERS_PER_KEY};
+use crate::limits::{
+    KEYS_PER_IP, KEYS_PER_PEER, PROVIDER_STALE, PROVIDER_TTL, PROVIDERS_PER_KEY, PROVIDERS_PER_KEY_PER_ADDR,
+};
+use crate::origin::AddrKey;
 
 /// Unix milliseconds now. Injectable for tests.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -32,8 +35,8 @@ pub fn system_clock() -> Clock {
 pub const ADDRS_PER_PROVIDER: usize = 8;
 /// Longest multiaddr kept, in bytes.
 const ADDR_MAX: usize = 256;
-/// What one stored record costs against the disk budget besides its key, peer ID, IP and addresses: the row and
-/// index overhead.
+/// What one stored record costs against the disk budget besides its key, peer ID, address key and addresses: the row
+/// and index overhead.
 pub const ROW_OVERHEAD: u64 = 64;
 
 pub(crate) fn db_err(e: rusqlite::Error) -> Error {
@@ -55,6 +58,7 @@ pub(crate) fn open_db(path: &Path) -> Result<Connection> {
             expires_ms INTEGER NOT NULL,
             refreshed_ms INTEGER NOT NULL,
             bytes INTEGER NOT NULL,
+            added_ms INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (key, peer)
         ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS providers_expires ON providers (expires_ms);
@@ -75,7 +79,44 @@ pub(crate) fn open_db(path: &Path) -> Result<Connection> {
         ) WITHOUT ROWID;",
     )
     .map_err(db_err)?;
+    // Stores made before the per-address rules: `added_ms` (when the record was first stored), and the address key
+    // of IPv6 providers (their /64, the first 8 bytes).
+    let has_added: bool = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('providers') WHERE name = 'added_ms'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(db_err)?
+        > 0;
+    if !has_added {
+        conn.execute_batch(
+            "ALTER TABLE providers ADD COLUMN added_ms INTEGER NOT NULL DEFAULT 0;
+             UPDATE providers SET added_ms = refreshed_ms;
+             UPDATE providers SET ip = substr(ip, 1, 8) WHERE length(ip) = 16;",
+        )
+        .map_err(db_err)?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS providers_added ON providers (added_ms);").map_err(db_err)?;
     Ok(conn)
+}
+
+/// The per-address limits for a record of `key` to count against `from` (`ipb`, its bytes): the refusal when the
+/// address already has 10,000 keys, or 2 of the key's providers (not for this machine).
+fn addr_caps(tx: &rusqlite::Transaction<'_>, key: &[u8], ipb: &[u8], from: &AddrKey) -> Result<Option<AddOutcome>> {
+    let per_ip: i64 =
+        tx.query_row("SELECT COUNT(*) FROM providers WHERE ip = ?1", [ipb], |r| r.get(0)).map_err(db_err)?;
+    if per_ip as u64 >= KEYS_PER_IP {
+        return Ok(Some(AddOutcome::IpCap));
+    }
+    // Peers on this machine (the local harness and test networks) may hold every place of a key.
+    if !from.is_loopback() {
+        let here: i64 = tx
+            .query_row("SELECT COUNT(*) FROM providers WHERE key = ?1 AND ip = ?2", params![key, ipb], |r| r.get(0))
+            .map_err(db_err)?;
+        if here as usize >= PROVIDERS_PER_KEY_PER_ADDR {
+            return Ok(Some(AddOutcome::KeyAddrCap));
+        }
+    }
+    Ok(None)
 }
 
 /// Concatenated length-prefixed multiaddrs.
@@ -104,28 +145,34 @@ pub(crate) fn unpack_addrs(mut b: &[u8]) -> Vec<Multiaddr> {
     out
 }
 
-fn ip_bytes(ip: IpAddr) -> Vec<u8> {
-    match ip.to_canonical() {
-        IpAddr::V4(v4) => v4.octets().to_vec(),
-        IpAddr::V6(v6) => v6.octets().to_vec(),
-    }
-}
-
 /// What [`ProviderStore::add_remote`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AddOutcome {
     /// A new record.
     Added,
     /// The provider's record for that key was renewed.
     Refreshed,
-    /// The key was full: the record replaced another provider's.
+    /// The key was full: the record replaced the provider with the oldest refresh, older than 24 hours.
     Replaced,
     /// Refused: the provider already has 2,000 keys stored here.
     PeerCap,
-    /// Refused: the provider's IP address already has 10,000 keys stored here.
+    /// Refused: the provider's address already has 10,000 keys stored here.
     IpCap,
+    /// Refused: the provider's address already has 2 of the key's providers (not for this machine).
+    KeyAddrCap,
+    /// Refused: the key has 20 providers, all refreshed in the last 24 hours (the older providers are kept).
+    KeyFull,
+    /// Refused: where the record came from is not known.
+    NoOrigin,
     /// Refused: not a 32-byte key.
     BadKey,
+}
+
+impl AddOutcome {
+    /// Whether the record was refused.
+    pub fn refused(self) -> bool {
+        !matches!(self, Self::Added | Self::Refreshed | Self::Replaced)
+    }
 }
 
 /// Counts for tests and status.
@@ -141,7 +188,7 @@ pub struct StoreStats {
     pub provided: u64,
     /// Records evicted by the budget since start.
     pub evicted: u64,
-    /// Records refused since start (`PeerCap`, `IpCap`, `BadKey`).
+    /// Records refused since start (every [`AddOutcome`] but `Added`, `Refreshed` and `Replaced`).
     pub refused: u64,
 }
 
@@ -186,11 +233,11 @@ impl ProviderStore {
     }
 
     /// The cost of a record against the budget.
-    pub fn record_cost(key: &[u8], peer: &PeerId, ip: Option<IpAddr>, addrs: &[u8]) -> u64 {
+    pub fn record_cost(key: &[u8], peer: &PeerId, from: Option<&AddrKey>, addrs: &[u8]) -> u64 {
         ROW_OVERHEAD
             + key.len() as u64
             + peer.to_bytes().len() as u64
-            + ip.map_or(0, |i| ip_bytes(i).len() as u64)
+            + from.map_or(0, |k| k.to_bytes().len() as u64)
             + addrs.len() as u64
     }
 
@@ -213,35 +260,44 @@ impl ProviderStore {
         n
     }
 
-    /// Stores a provider record received from the network (an inbound `AddProvider`), from a connection with IP
-    /// address `ip` (`None` for a relayed connection: only the per-peer cap applies).
-    pub fn add_remote(&mut self, record: &ProviderRecord, ip: Option<IpAddr>) -> Result<AddOutcome> {
-        let outcome = self.add_remote_inner(record, ip);
-        if let Ok(AddOutcome::PeerCap | AddOutcome::IpCap | AddOutcome::BadKey) = outcome {
+    /// Stores a provider record received from the network (an inbound `AddProvider`) from a provider that counts
+    /// against address `from` (its IPv4 address or IPv6 /64, or for a peer reached through a relay, the relay's;
+    /// `None`: not known, and the record is refused).
+    pub fn add_remote(&mut self, record: &ProviderRecord, from: Option<AddrKey>) -> Result<AddOutcome> {
+        let outcome = self.add_remote_inner(record, from);
+        if outcome.as_ref().is_ok_and(|o| o.refused()) {
             self.refused += 1;
         }
         outcome
     }
 
-    fn add_remote_inner(&mut self, record: &ProviderRecord, ip: Option<IpAddr>) -> Result<AddOutcome> {
+    fn add_remote_inner(&mut self, record: &ProviderRecord, from: Option<AddrKey>) -> Result<AddOutcome> {
         let key = record.key.as_ref();
         if key.len() != 32 {
             return Ok(AddOutcome::BadKey);
         }
+        let Some(from) = from else { return Ok(AddOutcome::NoOrigin) };
         self.prune();
         let now = (self.clock)();
         let peer = record.provider.to_bytes();
-        let ip = ip.map(|i| i.to_canonical());
-        let ipb = ip.map(ip_bytes);
+        let ipb = from.to_bytes();
         let addrs = pack_addrs(&record.addresses);
-        let cost = Self::record_cost(key, &record.provider, ip, &addrs);
+        let cost = Self::record_cost(key, &record.provider, Some(&from), &addrs);
         let expires = now + PROVIDER_TTL.as_millis() as u64;
         let tx = self.conn.transaction().map_err(db_err)?;
-        let old: Option<i64> = tx
-            .query_row("SELECT bytes FROM providers WHERE key = ?1 AND peer = ?2", params![key, peer], |r| r.get(0))
+        let old: Option<(i64, Vec<u8>)> = tx
+            .query_row("SELECT bytes, ip FROM providers WHERE key = ?1 AND peer = ?2", params![key, peer], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(db_err)?;
-        if let Some(old) = old {
+        if let Some((old, old_ip)) = old {
+            // A refresh from another address moves the record there, within that address's limits.
+            if old_ip != ipb
+                && let Some(refused) = addr_caps(&tx, key, &ipb, &from)?
+            {
+                return Ok(refused);
+            }
             tx.execute(
                 "UPDATE providers SET ip = ?3, addrs = ?4, expires_ms = ?5, refreshed_ms = ?6, bytes = ?7
                  WHERE key = ?1 AND peer = ?2",
@@ -258,12 +314,8 @@ impl ProviderStore {
         if per_peer as u64 >= KEYS_PER_PEER {
             return Ok(AddOutcome::PeerCap);
         }
-        if let Some(ipb) = &ipb {
-            let per_ip: i64 =
-                tx.query_row("SELECT COUNT(*) FROM providers WHERE ip = ?1", [ipb], |r| r.get(0)).map_err(db_err)?;
-            if per_ip as u64 >= KEYS_PER_IP {
-                return Ok(AddOutcome::IpCap);
-            }
+        if let Some(refused) = addr_caps(&tx, key, &ipb, &from)? {
+            return Ok(refused);
         }
         let mut outcome = AddOutcome::Added;
         let full: Vec<(Vec<u8>, i64, i64)> = {
@@ -279,20 +331,19 @@ impl ProviderStore {
         };
         let mut freed = 0u64;
         if full.len() >= PROVIDERS_PER_KEY {
-            // The provider with the oldest refresh if older than 24 hours, else a random one.
+            // The provider with the oldest refresh if older than 24 hours; else the providers stored keep their
+            // places, so that new peer IDs cannot push them out.
             let oldest = &full[0];
-            let victim = if now.saturating_sub(oldest.1 as u64) > PROVIDER_STALE.as_millis() as u64 {
-                oldest
-            } else {
-                &full[rand::random_range(0..full.len())]
-            };
-            tx.execute("DELETE FROM providers WHERE key = ?1 AND peer = ?2", params![key, victim.0]).map_err(db_err)?;
-            freed = victim.2 as u64;
+            if now.saturating_sub(oldest.1 as u64) <= PROVIDER_STALE.as_millis() as u64 {
+                return Ok(AddOutcome::KeyFull);
+            }
+            tx.execute("DELETE FROM providers WHERE key = ?1 AND peer = ?2", params![key, oldest.0]).map_err(db_err)?;
+            freed = oldest.2 as u64;
             outcome = AddOutcome::Replaced;
         }
         tx.execute(
-            "INSERT INTO providers (key, peer, ip, addrs, expires_ms, refreshed_ms, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO providers (key, peer, ip, addrs, expires_ms, refreshed_ms, bytes, added_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6)",
             params![key, peer, ipb, addrs, expires as i64, now as i64, cost as i64],
         )
         .map_err(db_err)?;
@@ -302,13 +353,14 @@ impl ProviderStore {
         Ok(outcome)
     }
 
-    /// Evicts the records closest to expiry until the store fits its budget.
+    /// Evicts the records stored last until the store fits its budget: the older providers stay, so that a flood of
+    /// new records cannot push them out.
     fn enforce_budget(&mut self) -> Result<()> {
         while self.bytes > self.budget {
             let rows: Vec<(Vec<u8>, Vec<u8>, i64)> = {
                 let mut st = self
                     .conn
-                    .prepare_cached("SELECT key, peer, bytes FROM providers ORDER BY expires_ms, key, peer LIMIT 64")
+                    .prepare_cached("SELECT key, peer, bytes FROM providers ORDER BY added_ms DESC, key, peer LIMIT 64")
                     .map_err(db_err)?;
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                     .map_err(db_err)?
@@ -368,10 +420,12 @@ impl ProviderStore {
             .unwrap_or(0) as u64
     }
 
-    /// Number of keys stored for an IP address.
+    /// Number of keys stored for an IP address (its IPv4 address, or its IPv6 /64).
     pub fn keys_of_ip(&self, ip: IpAddr) -> u64 {
         self.conn
-            .query_row("SELECT COUNT(*) FROM providers WHERE ip = ?1", [ip_bytes(ip)], |r| r.get::<_, i64>(0))
+            .query_row("SELECT COUNT(*) FROM providers WHERE ip = ?1", [AddrKey::of_ip(ip).to_bytes()], |r| {
+                r.get::<_, i64>(0)
+            })
             .unwrap_or(0) as u64
     }
 
@@ -400,11 +454,11 @@ impl RecordStore for ProviderStore {
     }
 
     /// Called by Kademlia for the node's own records (`start_providing`). Remote records arrive through
-    /// [`ProviderStore::add_remote`]; one that comes here anyway is stored as if relayed (no IP known).
+    /// [`ProviderStore::add_remote`]; one that comes here anyway is refused (where it came from is not known).
     fn add_provider(&mut self, record: ProviderRecord) -> store::Result<()> {
         if record.provider != self.local {
             return match self.add_remote(&record, None) {
-                Ok(AddOutcome::Added | AddOutcome::Refreshed | AddOutcome::Replaced) => Ok(()),
+                Ok(o) if !o.refused() => Ok(()),
                 _ => Err(store::Error::MaxProvidedKeys),
             };
         }
@@ -534,14 +588,19 @@ mod tests {
         ProviderRecord::new(k.clone(), p, vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()])
     }
 
-    const IP: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1)));
+    const IP: Option<AddrKey> = Some(AddrKey::V4([127, 0, 0, 1]));
 
-    fn ip(n: u8) -> Option<IpAddr> {
-        Some(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, n)))
+    fn ip(n: u8) -> Option<AddrKey> {
+        Some(AddrKey::V4([10, 0, 0, n]))
     }
 
+    fn v6(s: &str) -> Option<AddrKey> {
+        Some(AddrKey::of_ip(s.parse().unwrap()))
+    }
+
+    /// Security review M15: a full key keeps its providers; new peer IDs are refused rather than replacing them.
     #[test]
-    fn twenty_per_key_with_replacement() {
+    fn twenty_per_key_older_kept() {
         let mut f = fixture(DEFAULT_RECORD_BUDGET);
         let k = key(1);
         let peers: Vec<PeerId> = (0..20).map(|_| PeerId::random()).collect();
@@ -552,36 +611,26 @@ mod tests {
         // Refreshing a stored provider does not count as a new one.
         assert_eq!(f.store.add_remote(&rec(&k, peers[3]), ip(3)).unwrap(), AddOutcome::Refreshed);
         assert_eq!(f.store.providers(&k).len(), 20);
-        // Full, oldest refresh under 24 hours: a random provider is replaced.
-        let mut replaced_oldest = 0;
-        for _ in 0..30 {
-            let before: Vec<PeerId> = f.store.remote_providers(k.as_ref()).into_iter().map(|(p, _)| p).collect();
-            let newcomer = PeerId::random();
-            assert_eq!(f.store.add_remote(&rec(&k, newcomer), ip(99)).unwrap(), AddOutcome::Replaced);
-            let after: Vec<PeerId> = f.store.remote_providers(k.as_ref()).into_iter().map(|(p, _)| p).collect();
-            assert_eq!(after.len(), 20);
-            assert!(after.contains(&newcomer));
-            let gone: Vec<_> = before.iter().filter(|p| !after.contains(p)).collect();
-            assert_eq!(gone.len(), 1);
-            replaced_oldest += (*gone[0] == before[before.len() - 1]) as u32;
+        // Full, oldest refresh under 24 hours: newcomers are refused, whatever their address.
+        for n in 0..30 {
+            assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(100 + n)).unwrap(), AddOutcome::KeyFull);
             f.now.fetch_add(1000, Ordering::SeqCst);
         }
-        // remote_providers lists newest refresh first, so the last one is the oldest: a random choice rarely hits it
-        // every time.
-        assert!(replaced_oldest < 30);
+        let held: Vec<PeerId> = f.store.remote_providers(k.as_ref()).into_iter().map(|(p, _)| p).collect();
+        assert!(held.len() == 20 && peers.iter().all(|p| held.contains(p)));
+        assert_eq!(f.store.stats().refused, 30);
         // Every stored provider refreshed except one; 25 hours later that one is the oldest and over 24 hours old,
         // so it is the one replaced.
-        let stale = f.store.remote_providers(k.as_ref()).last().unwrap().0;
+        let stale = peers[0];
         f.now.fetch_add(25 * HOUR, Ordering::SeqCst);
-        for (p, _) in f.store.remote_providers(k.as_ref()) {
-            if p != stale {
-                assert_eq!(f.store.add_remote(&rec(&k, p), ip(5)).unwrap(), AddOutcome::Refreshed);
-            }
+        for (i, p) in peers.iter().enumerate().skip(1) {
+            assert_eq!(f.store.add_remote(&rec(&k, *p), ip(i as u8)).unwrap(), AddOutcome::Refreshed);
         }
         let newcomer = PeerId::random();
         assert_eq!(f.store.add_remote(&rec(&k, newcomer), ip(98)).unwrap(), AddOutcome::Replaced);
         let after: Vec<PeerId> = f.store.remote_providers(k.as_ref()).into_iter().map(|(p, _)| p).collect();
         assert!(!after.contains(&stale) && after.contains(&newcomer) && after.len() == 20);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(97)).unwrap(), AddOutcome::KeyFull);
         // Other keys are unaffected; non-32-byte keys are refused.
         assert_eq!(f.store.add_remote(&rec(&key(2), newcomer), ip(98)).unwrap(), AddOutcome::Added);
         assert_eq!(f.store.add_remote(&rec(&RecordKey::new(b"short"), newcomer), IP).unwrap(), AddOutcome::BadKey);
@@ -601,6 +650,49 @@ mod tests {
         assert!(!f.store.remote_providers(k.as_ref()).iter().any(|(p, _)| *p == first));
     }
 
+    /// Security review M15: at most 2 of a key's providers per address, an IPv6 /64 counting as one address; this
+    /// machine excepted.
+    #[test]
+    fn two_per_key_per_address() {
+        let mut f = fixture(DEFAULT_RECORD_BUDGET);
+        let k = key(1);
+        let first = PeerId::random();
+        assert_eq!(f.store.add_remote(&rec(&k, first), ip(1)).unwrap(), AddOutcome::Added);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(1)).unwrap(), AddOutcome::Added);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(1)).unwrap(), AddOutcome::KeyAddrCap);
+        // A refresh from another address moves the record there only within that address's limits, so that refreshes
+        // cannot gather places on one address.
+        let moved = PeerId::random();
+        assert_eq!(f.store.add_remote(&rec(&k, moved), ip(9)).unwrap(), AddOutcome::Added);
+        assert_eq!(f.store.add_remote(&rec(&k, moved), ip(1)).unwrap(), AddOutcome::KeyAddrCap);
+        assert_eq!(f.store.add_remote(&rec(&k, first), ip(9)).unwrap(), AddOutcome::Refreshed);
+        assert_eq!(f.store.add_remote(&rec(&k, first), ip(9)).unwrap(), AddOutcome::Refreshed);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(9)).unwrap(), AddOutcome::KeyAddrCap);
+        assert_eq!(f.store.add_remote(&rec(&k, first), ip(1)).unwrap(), AddOutcome::Refreshed);
+        // IPv4 addresses are exact.
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), ip(2)).unwrap(), AddOutcome::Added);
+        // An IPv6 /64 is one address.
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), v6("2001:db8:1:2::1")).unwrap(), AddOutcome::Added);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), v6("2001:db8:1:2::2")).unwrap(), AddOutcome::Added);
+        let third = f.store.add_remote(&rec(&k, PeerId::random()), v6("2001:db8:1:2:ffff::3")).unwrap();
+        assert_eq!(third, AddOutcome::KeyAddrCap);
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), v6("2001:db8:1:3::1")).unwrap(), AddOutcome::Added);
+        // A relay known only by its peer ID is one address too.
+        let relay = Some(AddrKey::Peer(PeerId::random()));
+        for want in [AddOutcome::Added, AddOutcome::Added, AddOutcome::KeyAddrCap] {
+            assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), relay).unwrap(), want);
+        }
+        // This machine may fill the key; a stored provider can still refresh.
+        for _ in 0..PROVIDERS_PER_KEY - 9 {
+            assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), IP).unwrap(), AddOutcome::Added);
+        }
+        assert_eq!(f.store.add_remote(&rec(&k, PeerId::random()), IP).unwrap(), AddOutcome::KeyFull);
+        assert_eq!(f.store.add_remote(&rec(&k, first), ip(1)).unwrap(), AddOutcome::Refreshed);
+        // Unknown origin: refused.
+        assert_eq!(f.store.add_remote(&rec(&key(2), PeerId::random()), None).unwrap(), AddOutcome::NoOrigin);
+        assert_eq!(f.store.stats().refused, 7);
+    }
+
     #[test]
     fn caps_per_peer_and_ip() {
         let mut f = fixture(DEFAULT_RECORD_BUDGET);
@@ -613,19 +705,18 @@ mod tests {
         assert_eq!(f.store.add_remote(&rec(&key(17), p), ip(1)).unwrap(), AddOutcome::Refreshed);
         assert_eq!(f.store.keys_of_peer(&p), KEYS_PER_PEER);
         // Four more peers on the same IP fill it to 10,000, then the IP is full for everyone.
-        for _ in 0..4 {
+        for j in 1..5 {
             let q = PeerId::random();
             for n in 0..KEYS_PER_PEER as u32 {
-                assert_eq!(f.store.add_remote(&rec(&key(n + 10_000), q), ip(1)).unwrap(), AddOutcome::Added);
+                assert_eq!(f.store.add_remote(&rec(&key(n + j * 10_000), q), ip(1)).unwrap(), AddOutcome::Added);
             }
         }
-        assert_eq!(f.store.keys_of_ip(ip(1).unwrap()), KEYS_PER_IP);
+        assert_eq!(f.store.keys_of_ip(std::net::Ipv4Addr::new(10, 0, 0, 1).into()), KEYS_PER_IP);
         assert_eq!(f.store.add_remote(&rec(&key(1), PeerId::random()), ip(1)).unwrap(), AddOutcome::IpCap);
-        // Another IP, or a relayed connection, is not affected.
+        // Another IP is not affected.
         assert_eq!(f.store.add_remote(&rec(&key(1), PeerId::random()), ip(2)).unwrap(), AddOutcome::Added);
-        assert_eq!(f.store.add_remote(&rec(&key(1), PeerId::random()), None).unwrap(), AddOutcome::Added);
         // IPv4-mapped IPv6 counts as the IPv4 address.
-        let mapped = IpAddr::V6(std::net::Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped());
+        let mapped = AddrKey::of_ip(IpAddr::V6(std::net::Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()));
         assert_eq!(f.store.add_remote(&rec(&key(2), PeerId::random()), Some(mapped)).unwrap(), AddOutcome::IpCap);
         assert_eq!(f.store.stats().refused, 3);
         // Once expired, the records no longer count.
@@ -634,10 +725,11 @@ mod tests {
         assert_eq!(f.store.stats().records, 1);
     }
 
+    /// Security review M15: over the budget, the records stored last go first.
     #[test]
-    fn budget_evicts_closest_to_expiry() {
+    fn budget_evicts_newest() {
         let p0 = PeerId::random();
-        let cost = ProviderStore::record_cost(&[0; 32], &p0, IP, &pack_addrs(&rec(&key(0), p0).addresses));
+        let cost = ProviderStore::record_cost(&[0; 32], &p0, IP.as_ref(), &pack_addrs(&rec(&key(0), p0).addresses));
         let mut f = fixture(cost * 10);
         let peers: Vec<PeerId> = (0..15).map(|_| PeerId::random()).collect();
         for (i, p) in peers.iter().enumerate() {
@@ -647,16 +739,22 @@ mod tests {
         let s = f.store.stats();
         assert_eq!((s.records, s.evicted), (10, 5));
         assert!(s.bytes <= cost * 10);
-        // The five received first (closest to expiry) went.
+        // The ten stored first stayed.
         for (i, p) in peers.iter().enumerate() {
             let held = f.store.remote_providers(key(i as u32).as_ref()).iter().any(|(q, _)| q == p);
-            assert_eq!(held, i >= 5, "record {i}");
+            assert_eq!(held, i < 10, "record {i}");
         }
-        // A refresh moves a record away from expiry.
-        f.store.add_remote(&rec(&key(5), peers[5]), IP).unwrap();
+        // A refresh keeps a record's place.
+        f.store.add_remote(&rec(&key(0), peers[0]), IP).unwrap();
         f.store.add_remote(&rec(&key(99), PeerId::random()), IP).unwrap();
-        assert!(f.store.remote_providers(key(5).as_ref()).iter().any(|(q, _)| *q == peers[5]));
-        assert!(f.store.remote_providers(key(6).as_ref()).is_empty());
+        assert!(f.store.remote_providers(key(0).as_ref()).iter().any(|(q, _)| *q == peers[0]));
+        assert!(f.store.remote_providers(key(99).as_ref()).is_empty());
+        assert_eq!(f.store.stats().records, 10);
+        // Expired records make room again.
+        f.now.fetch_add(49 * HOUR, Ordering::SeqCst);
+        let newcomer = PeerId::random();
+        f.store.add_remote(&rec(&key(99), newcomer), IP).unwrap();
+        assert_eq!(f.store.remote_providers(key(99).as_ref())[0].0, newcomer);
         // The total survives a reopen.
         let path = f._dir.path().join("net.sqlite");
         let bytes = f.store.stats().bytes;
@@ -665,6 +763,32 @@ mod tests {
         let again = ProviderStore::open(&path, PeerId::random(), cost * 10, Arc::new(move || n.load(Ordering::SeqCst)))
             .unwrap();
         assert_eq!(again.stats().bytes, bytes);
+    }
+
+    /// A store made before the per-address rules opens with `added_ms` and IPv6 /64 keys.
+    #[test]
+    fn old_store_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("net.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE providers (key BLOB NOT NULL, peer BLOB NOT NULL, ip BLOB, addrs BLOB NOT NULL,
+                 expires_ms INTEGER NOT NULL, refreshed_ms INTEGER NOT NULL, bytes INTEGER NOT NULL,
+                 PRIMARY KEY (key, peer)) WITHOUT ROWID;",
+            )
+            .unwrap();
+            let ip6: std::net::Ipv6Addr = "2001:db8:1:2::7".parse().unwrap();
+            c.execute(
+                "INSERT INTO providers VALUES (?1, ?2, ?3, x'', 9999999999999, 5, 100)",
+                params![[1u8; 32].as_slice(), PeerId::random().to_bytes(), ip6.octets().as_slice()],
+            )
+            .unwrap();
+        }
+        let s = ProviderStore::open(&path, PeerId::random(), DEFAULT_RECORD_BUDGET, system_clock()).unwrap();
+        assert_eq!(s.keys_of_ip("2001:db8:1:2::1".parse().unwrap()), 1);
+        let added: i64 = s.conn().query_row("SELECT added_ms FROM providers", [], |r| r.get(0)).unwrap();
+        assert_eq!(added, 5);
     }
 
     #[test]

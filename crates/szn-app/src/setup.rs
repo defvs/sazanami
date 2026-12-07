@@ -10,7 +10,7 @@
 use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
@@ -94,11 +94,19 @@ pub struct Made {
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
 pub fn default_root_file() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    root_file_names().find(|p| !p.exists()).unwrap_or_else(|| root_file_names().next().unwrap_or_default())
+}
+
+/// The first of the default root key file names that is a file.
+pub fn found_root_file() -> Option<PathBuf> {
+    root_file_names().find(|p| p.is_file())
+}
+
+/// `~/sazanami-root.key`, `~/sazanami-root-2.key`, … up to 999.
+fn root_file_names() -> impl Iterator<Item = PathBuf> {
+    let home = szn_daemon::config::default_root_key_dir().unwrap_or_default();
     (1..1000)
-        .map(|n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
-        .find(|p| !p.exists())
-        .unwrap_or_else(|| home.join("sazanami-root.key"))
+        .map(move |n| home.join(if n == 1 { "sazanami-root.key".to_owned() } else { format!("sazanami-root-{n}.key") }))
 }
 
 /// Whether a root key file has a passphrase (only its first bytes are read).
@@ -147,12 +155,37 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
     Ok(Made { key, root_key_file, words })
 }
 
+/// Revokes a device of an identity (`szn device revoke <device> --root-key <file> --keep-all`): the root key file is
+/// the identity's, its passphrase goes in `SZN_PASSPHRASE`. Every entry the device signed so far stays valid; what it
+/// signs afterwards is refused everywhere. Answers the revoke entry's ID.
+pub fn revoke(local: &Local, device: &str, file: &Path, passphrase: Secret) -> Result<String> {
+    let file = absolute(file)?;
+    if !file.is_file() {
+        bail!("{}: no such file", file.display());
+    }
+    if device.trim().is_empty() {
+        bail!("no device");
+    }
+    let args: Vec<OsString> = vec![
+        "device".into(),
+        "revoke".into(),
+        device.trim().into(),
+        "--root-key".into(),
+        file.into_os_string(),
+        "--keep-all".into(),
+    ];
+    let v = run_szn(local, &args, &passphrase, None)?;
+    let id = v.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+    forget(v);
+    Ok(id)
+}
+
 fn absolute(p: &Path) -> Result<PathBuf> {
     if p.as_os_str().is_empty() {
         bail!("no root key file");
     }
     let p = match p.strip_prefix("~") {
-        Ok(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        Ok(rest) => dirs::home_dir().unwrap_or_default().join(rest),
         Err(_) => p.to_path_buf(),
     };
     Ok(std::path::absolute(&p)?)
@@ -162,7 +195,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
 /// environment (empty for none), so `szn` never asks at a terminal; the words go to its standard input.
 fn run_szn(local: &Local, args: &[OsString], passphrase: &Secret, words: Option<&Secret>) -> Result<Value> {
     let szn = szn_binary().ok_or_else(|| anyhow!("no `szn` beside this app or on PATH"))?;
-    let mut cmd = Command::new(&szn);
+    let mut cmd = crate::conn::command(&szn);
     cmd.arg("--json");
     if local.given {
         cmd.arg("--data-dir").arg(&local.data_dir);
@@ -222,7 +255,7 @@ mod tests {
         assert_eq!(Source::parse("words").unwrap(), Source::Words);
         assert!(Source::parse("other").is_err());
         assert!(absolute(Path::new("")).is_err());
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = dirs::home_dir().unwrap();
         assert_eq!(absolute(Path::new("~/k.key")).unwrap(), home.join("k.key"));
         assert!(default_root_file().starts_with(&home));
     }

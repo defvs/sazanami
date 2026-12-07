@@ -15,7 +15,6 @@ Page {
     property string step: "identity"
     readonly property bool up: App.connected && App.ready
     property string error: ""
-    title: ""
 
     function next(s) {
         error = "";
@@ -25,7 +24,9 @@ Page {
     }
     function finish() {
         App.inSetup = false;
-        App.go("/", true);
+        // The name may have been set here: "Sign as" and the identity lists show it.
+        App.reloadIdentities();
+        Nav.home();
     }
     // A request that is answered whatever page the app shows meanwhile.
     function call(path, body, ok, fail) {
@@ -64,29 +65,6 @@ Page {
         visible: active
         sourceComponent: IdentitySetup {
             onDone: p.next("name")
-        }
-    }
-    Panel {
-        // A node on another machine instead.
-        visible: p.step === "identity" && !!identityStep.item && identityStep.item.screen === "choice"
-        Heading { level: 3; text: "Another node"; Layout.fillWidth: true }
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 8
-            Field {
-                id: link
-                objectName: "login-link"
-                Layout.fillWidth: true
-                hint: "Login link from szn ui"
-                onAccepted: linkBtn.clicked()
-            }
-            Btn {
-                id: linkBtn
-                objectName: "login"
-                text: "Connect"
-                enabled: link.text.trim() !== ""
-                onClicked: { App.loggedOut = false; Backend.connectLink(link.text.trim()); link.text = ""; }
-            }
         }
     }
 
@@ -180,8 +158,8 @@ Page {
         }
         FolderDialog {
             id: dirDlg
-            currentFolder: "file://" + dirField.text
-            onAccepted: dirField.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
+            currentFolder: Backend.fileUrl(dirField.text)
+            onAccepted: dirField.text = Backend.localPath(selectedFolder)
         }
     }
 
@@ -319,7 +297,7 @@ Page {
         }
         FolderDialog {
             id: musicDlg
-            onAccepted: musicField.text = decodeURIComponent(String(selectedFolder).replace(/^file:\/\//, ""))
+            onAccepted: musicField.text = Backend.localPath(selectedFolder)
         }
     }
 
@@ -333,7 +311,14 @@ Page {
     readonly property var toSign: (rips || []).filter((r) => !r.looking && !r.signers.length && r.tick)
     readonly property bool unsigned: (rips || []).some((r) => !r.looking && !r.signers.length)
 
-    function under(path) { return path === music || path.startsWith(music.replace(/\/$/, "") + "/"); }
+    function under(path) {
+        if (Qt.platform.os !== "windows")
+            return path === music || path.startsWith(music.replace(/\/$/, "") + "/");
+        // Windows: either separator, any case.
+        const norm = (s) => s.replace(/\//g, "\\").toLowerCase();
+        const m = norm(music), q = norm(path);
+        return q === m || q.startsWith(m.replace(/\\$/, "") + "\\");
+    }
     function setRip(i, change) {
         const list = rips.slice();
         list[i] = Object.assign({}, list[i], change);
@@ -350,7 +335,7 @@ Page {
         call("/api/import/candidates", undefined, (v) => {
             p.rips = (v.candidates || []).filter((c) => p.under(c.path)).map((c) => ({
                 cand: c,
-                name: c.path.split("/").filter((x) => x).pop() || c.path,
+                name: App.baseName(c.path),
                 info: p.ripInfo(c),
                 looking: !(c.imported && c.records && c.records.length),
                 signers: c.imported && c.records && c.records.length ? [App.actingName() || "you"] : [],

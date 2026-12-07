@@ -25,7 +25,7 @@ fn blob_store() {
     let h = s.put(&zeros).unwrap();
     assert_eq!(s.read(&h, (2 << 20) + 5, 10).unwrap().unwrap(), vec![0u8; 10]);
     let (count, size) = s.stored_blobs().unwrap();
-    assert_eq!(count, 4);
+    assert_eq!(count, 5, "the shared test's four blobs and the zeros");
     assert!(size > 3 << 20);
 }
 

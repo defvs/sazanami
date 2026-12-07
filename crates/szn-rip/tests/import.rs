@@ -152,7 +152,8 @@ fn cd_track_rip() {
     assert_eq!(d.tracks.len(), 3);
     assert!(matches!(&d.tracks[0].file, FileRef::ZipMember { raw_name, .. } if raw_name.ends_with(b"01 - Track.flac")));
     assert!(has(&d, FindingKind::LogMismatch, Severity::Info, "The log matches the audio (6 values checked)"));
-    assert!(has(&d, FindingKind::PersonalPath, Severity::Highlight, "C:\\rip\\01 - Track.wav"));
+    // The log's paths (C:\rip\…) name no user: nothing to highlight.
+    assert!(d.findings.iter().all(|f| f.severity != Severity::Highlight), "{:?}", d.findings);
     assert!(has(&d, FindingKind::LogDeduction, Severity::Info, "Log score 100"));
     assert!(!d.blocked(), "{:?}", d.findings);
     // Every blob is there once, the tags snapshot decodes to what the draft holds.
@@ -214,10 +215,11 @@ fn bandcamp_zip() {
     for n in [2, 1] {
         let name = format!("Artist - Album - {n:02} Song.flac");
         let t = format!("TRACKNUMBER={n}");
-        let f = fake_file(
-            &["ALBUM=Album", "ARTIST=Artist", &t, "COMMENT=Visit https://artist.bandcamp.com"],
-            &noise(n, 600),
-        );
+        let mut tags = vec!["ALBUM=Album", "ARTIST=Artist", &t, "COMMENT=Visit https://artist.bandcamp.com"];
+        if n == 1 {
+            tags.push("DESCRIPTION=Bought by fan@example.org");
+        }
+        let f = fake_file(&tags, &noise(n, 600));
         m.push((name.into_bytes(), true, f));
     }
     m.push((b"cover.png".to_vec(), true, b"\x89PNGcover".to_vec()));
@@ -234,10 +236,12 @@ fn bandcamp_zip() {
     assert_eq!((t[0].n, t[0].path.as_deref()), (1, Some("Artist - Album - 01 Song.flac")));
     assert_eq!(t[0].crc32, None);
     assert_eq!(roles(&d)[0], (Some("cover.png"), FileRole::Cover));
-    let url = d.findings.iter().find(|f| f.kind == FindingKind::PersonalUrl).unwrap();
-    assert_eq!(url.file.as_deref(), Some("Artist - Album - 01 Song.flac"));
-    assert_eq!(url.severity, Severity::Highlight);
-    assert!(url.message.contains("https://artist.bandcamp.com"));
+    // The store's URL is not personal; the buyer's e-mail address is.
+    let personal: Vec<_> = d.findings.iter().filter(|f| f.severity == Severity::Highlight).collect();
+    assert_eq!(personal.len(), 1, "{personal:?}");
+    assert_eq!(personal[0].kind, FindingKind::PersonalEmail);
+    assert_eq!(personal[0].file.as_deref(), Some("Artist - Album - 01 Song.flac"));
+    assert_eq!(personal[0].message, "tag e-mail address: fan@example.org");
 }
 
 #[test]

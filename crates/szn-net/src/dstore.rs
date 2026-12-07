@@ -15,11 +15,12 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use szn_model::{
-    BlobHash, ContentId, Error, OutboardSlice, PcmFormat, PcmId, PieceAudio, PieceBitmap, PieceSource, Result,
-    TrackHolding, TrackShape, VersionId,
+    BlobHash, BlobStore, ContentId, Error, OutboardSlice, PcmFormat, PcmId, PieceAudio, PieceBitmap, PieceSource,
+    Result, TrackHolding, TrackShape, VersionId,
 };
 
 use crate::feed::hex;
+use crate::limits::PIECE;
 use crate::pieces::piece_count;
 use crate::records::db_err;
 use crate::wire::{Bytes, Fixed, H32, decode, encode};
@@ -44,7 +45,7 @@ pub struct BlobSpec {
 }
 
 /// What to download.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DownloadSpec {
     /// For listings.
     pub label: String,
@@ -57,6 +58,9 @@ pub struct DownloadSpec {
     pub blobs: Vec<BlobSpec>,
     /// Peers to ask besides the DHT (peer ID bytes and multiaddrs), e.g. the peer the record came from.
     pub peers: Vec<(libp2p::PeerId, Vec<libp2p::Multiaddr>)>,
+    /// A preview (a track listened to before it is downloaded): pieces are fetched in order (tracks in the spec's
+    /// order, each from its start), the version is not announced, and the node removes it when it starts.
+    pub preview: bool,
 }
 
 impl DownloadSpec {
@@ -95,8 +99,7 @@ impl DownloadSpec {
 
 /// Free bytes for unprivileged users on the file system of `path`.
 pub fn free_space(path: &Path) -> Result<u64> {
-    let st = rustix::fs::statvfs(path).map_err(|e| Error::Io(e.into()))?;
-    Ok(st.f_bavail.saturating_mul(st.f_frsize))
+    szn_sys::disk::free_space(path).map_err(Error::Io)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +109,8 @@ struct SpecRow {
     tracks: Vec<(H32, u32, u16, u16, u64, Option<u64>)>,
     blobs: Vec<(H32, u64)>,
     peers: Vec<(Bytes, Vec<Bytes>)>,
+    #[serde(default)]
+    preview: bool,
 }
 
 impl From<&DownloadSpec> for SpecRow {
@@ -127,6 +132,7 @@ impl From<&DownloadSpec> for SpecRow {
                 .iter()
                 .map(|(p, a)| (Bytes(p.to_bytes()), a.iter().map(|m| Bytes(m.to_vec())).collect()))
                 .collect(),
+            preview: s.preview,
         }
     }
 }
@@ -155,6 +161,7 @@ impl From<SpecRow> for DownloadSpec {
                     ))
                 })
                 .collect(),
+            preview: r.preview,
         }
     }
 }
@@ -167,6 +174,8 @@ pub type DownloadId = i64;
 pub enum DownloadState {
     /// Fetching (or waiting for peers).
     Running,
+    /// Stopped by the user with its pieces kept; not resumed when the node starts.
+    Paused,
     /// Every piece and blob verified.
     Complete,
     /// Stopped for good, with the reason (e.g. the record's size does not match the data).
@@ -177,6 +186,7 @@ impl DownloadState {
     fn to_row(&self) -> (&'static str, Option<&str>) {
         match self {
             Self::Running => ("running", None),
+            Self::Paused => ("paused", None),
             Self::Complete => ("complete", None),
             Self::Failed(e) => ("failed", Some(e)),
         }
@@ -185,6 +195,7 @@ impl DownloadState {
     fn from_row(state: &str, error: Option<String>) -> Self {
         match state {
             "running" => Self::Running,
+            "paused" => Self::Paused,
             "complete" => Self::Complete,
             _ => Self::Failed(error.unwrap_or_default()),
         }
@@ -208,6 +219,8 @@ pub struct DownloadInfo {
     pub bytes_done: u64,
     /// Bytes of `S` and blobs in all.
     pub bytes_total: u64,
+    /// A preview ([`DownloadSpec::preview`]).
+    pub preview: bool,
 }
 
 /// A piece of a track or blob, kept or to fetch.
@@ -361,13 +374,14 @@ impl DownloadStore {
     /// A download's state and progress.
     pub fn info(&self, id: DownloadId) -> Result<Option<DownloadInfo>> {
         let conn = self.conn.lock().unwrap();
-        let head: Option<(String, String, Option<String>)> = conn
-            .query_row("SELECT label, state, error FROM downloads WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let head: Option<(String, String, Option<String>, Vec<u8>)> = conn
+            .query_row("SELECT label, state, error, spec FROM downloads WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()
             .map_err(db_err)?;
-        let Some((label, state, error)) = head else { return Ok(None) };
+        let Some((label, state, error, spec)) = head else { return Ok(None) };
+        let preview = decode::<SpecRow>(&spec).is_ok_and(|s| s.preview);
         let mut st = conn
             .prepare(
                 "SELECT c.size, (SELECT COUNT(*) FROM pieces p WHERE p.content = c.id),
@@ -390,6 +404,7 @@ impl DownloadStore {
             pieces_total: 0,
             bytes_done: 0,
             bytes_total: 0,
+            preview,
         };
         for (size, n, bytes) in rows {
             info.pieces_total += piece_count(size) as u64;
@@ -428,6 +443,15 @@ impl DownloadStore {
         let mut st = conn.prepare_cached("SELECT k FROM pieces WHERE content = ?1").map_err(db_err)?;
         let rows = st.query_map([id], |r| r.get::<_, u32>(0)).map_err(db_err)?;
         rows.collect::<rusqlite::Result<HashSet<u32>>>().map_err(db_err)
+    }
+
+    /// The shape of a track some download fetches.
+    pub fn track_shape(&self, pcm_id: &PcmId) -> Result<Option<TrackShape>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(match self.kind(&conn, &pcm_id.0)? {
+            Some(ContentKind::Track(shape)) => Some(shape),
+            _ => None,
+        })
     }
 
     fn write_file(&self, id: &[u8; 32], name: &str, parts: &[&[u8]]) -> Result<()> {
@@ -542,7 +566,8 @@ impl DownloadStore {
         self.read_piece_file(&hash.0, k)
     }
 
-    /// A whole blob, if every piece is kept.
+    /// A whole blob, if every piece is kept: for small blobs (at most 1 MiB); larger ones are read by ranges
+    /// ([`DownloadStore::read_blob`]).
     pub fn blob(&self, hash: &BlobHash) -> Result<Option<Vec<u8>>> {
         let kind = {
             let conn = self.conn.lock().unwrap();
@@ -557,6 +582,49 @@ impl DownloadStore {
             }
         }
         Ok(Some(out))
+    }
+
+    /// The size of a blob kept whole (from its pieces' lengths), without reading it.
+    pub fn blob_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(ContentKind::Blob(size)) = self.kind(&conn, &hash.0)? else { return Ok(None) };
+        let (n, len): (u32, i64) = conn
+            .query_row("SELECT count(*), coalesce(sum(len), 0) FROM pieces WHERE content = ?1", [&hash.0], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(db_err)?;
+        Ok((n == piece_count(size)).then_some(len as u64))
+    }
+
+    /// Bytes `[offset, offset + len)` of a blob kept whole (shorter at its end), reading only the pieces they are in.
+    pub fn read_blob(&self, hash: &BlobHash, offset: u64, len: u32) -> Result<Option<Vec<u8>>> {
+        let Some(size) = self.blob_size(hash)? else { return Ok(None) };
+        let end = offset.saturating_add(u64::from(len)).min(size);
+        if offset >= end {
+            return Ok(Some(Vec::new()));
+        }
+        let mut out = Vec::with_capacity((end - offset) as usize);
+        for k in offset / PIECE..=(end - 1) / PIECE {
+            let Some(p) = self.blob_piece(hash, k as u32)? else { return Ok(None) };
+            let base = k * PIECE;
+            let s = (offset.max(base) - base) as usize;
+            let e = (end.min(base + p.len() as u64) - base) as usize;
+            if s > e {
+                return Ok(None);
+            }
+            out.extend_from_slice(&p[s..e]);
+        }
+        Ok(Some(out))
+    }
+
+    /// Stores a blob kept whole in `blobs`, a piece at a time ([`BlobStore::put_pieces`]): a large blob is never in
+    /// memory whole. False when it is not kept whole.
+    pub fn store_blob(&self, hash: &BlobHash, blobs: &dyn BlobStore) -> Result<bool> {
+        let Some(size) = self.blob_size(hash)? else { return Ok(false) };
+        blobs.put_pieces(hash, size, &mut |k| {
+            self.blob_piece(hash, k as u32)?.ok_or_else(|| Error::Io(std::io::ErrorKind::NotFound.into()))
+        })?;
+        Ok(true)
     }
 
     /// Whether a blob is kept whole.
@@ -594,11 +662,7 @@ impl DownloadStore {
         };
         for c in gone {
             if let Ok(id) = <[u8; 32]>::try_from(c.as_slice()) {
-                // A piece write racing the cancel may remove the directory first (see `commit_file`).
-                match fs::remove_dir_all(self.content_dir(&id)) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                    _ => {}
-                }
+                remove_dir_racing(&self.content_dir(&id))?;
             }
         }
         Ok(())
@@ -614,7 +678,7 @@ impl DownloadStore {
             .map_err(db_err)
     }
 
-    /// Versions of downloads holding at least one verified piece, for announcing.
+    /// Versions of downloads holding at least one verified piece, for announcing (previews are not announced).
     pub fn versions_with_pieces(&self) -> Result<Vec<(VersionId, u64)>> {
         let rows: Vec<(i64, Vec<u8>, i64)> = {
             let conn = self.conn.lock().unwrap();
@@ -633,6 +697,9 @@ impl DownloadStore {
             .into_iter()
             .filter_map(|(_, spec, created)| {
                 let spec: DownloadSpec = decode::<SpecRow>(&spec).ok()?.into();
+                if spec.preview {
+                    return None;
+                }
                 Some((spec.version?, created as u64))
             })
             .collect())
@@ -670,6 +737,24 @@ impl PieceSource for DownloadStore {
     }
 }
 
+/// Removes a content directory that piece writes may still be racing (see `commit_file`): a write that lands while
+/// it is being emptied makes the last step fail ("directory not empty", or on Windows a file still open), and the
+/// writer then removes its file, and maybe the directory, itself. So it tries again for a while; gone is done.
+fn remove_dir_racing(dir: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if tries >= 100 => return Err(e.into()),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,6 +769,7 @@ mod tests {
             }],
             blobs: vec![BlobSpec { hash: BlobHash([2; 32]), size: 3_000_000 }],
             peers: vec![(libp2p::PeerId::random(), vec!["/ip4/127.0.0.1/tcp/1".parse().unwrap()])],
+            preview: false,
         }
     }
 
@@ -759,5 +845,33 @@ mod tests {
         assert!(!s.content_path(&ContentId::from(pcm)).exists());
         assert_eq!(s.content_count().unwrap(), 0);
         assert!(s.list().unwrap().is_empty());
+    }
+
+    /// Security review M6: a blob of several pieces is sized, read by ranges and stored in the node's store a piece at
+    /// a time, never whole; one not kept whole is none of these.
+    #[test]
+    fn large_blobs_by_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = DownloadStore::open(dir.path()).unwrap();
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let hash = BlobHash(*blake3::hash(&data).as_bytes());
+        let mut sp = spec();
+        sp.blobs[0] = BlobSpec { hash, size: data.len() as u64 };
+        s.create(&sp, 5).unwrap();
+        let piece = PIECE as usize;
+        let blobs = szn_model::mem::MemBlobStore::new();
+        for k in 0..2 {
+            s.put_blob_piece(&hash, k, &data[k as usize * piece..][..piece]).unwrap();
+        }
+        assert_eq!(s.blob_size(&hash).unwrap(), None);
+        assert_eq!(s.read_blob(&hash, 0, 10).unwrap(), None);
+        assert!(!s.store_blob(&hash, &blobs).unwrap());
+        s.put_blob_piece(&hash, 2, &data[2 * piece..]).unwrap();
+        assert_eq!(s.blob_size(&hash).unwrap(), Some(3_000_000));
+        assert_eq!(s.read_blob(&hash, PIECE - 5, 10).unwrap().unwrap(), data[piece - 5..][..10]);
+        assert_eq!(s.read_blob(&hash, 2_999_990, 100).unwrap().unwrap(), data[2_999_990..]);
+        assert_eq!(s.read_blob(&hash, 3_000_000, 100).unwrap().unwrap(), b"");
+        assert!(s.store_blob(&hash, &blobs).unwrap());
+        assert_eq!(blobs.get(&hash).unwrap().unwrap(), data);
     }
 }

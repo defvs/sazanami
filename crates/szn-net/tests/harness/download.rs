@@ -1,5 +1,5 @@
-//! Downloads: from two peers at once, bad pieces and outboards, partial seeding, resume after a kill, cancel, the
-//! free-space check and timeouts.
+//! Downloads: from two peers at once, bad pieces and outboards, partial seeding, resume after a kill, cancel, pause
+//! and resume, previews, what the seeder logs as served, the free-space check and timeouts.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -21,8 +21,10 @@ over_all_nets!(bad_outboard, bad_outboard_scenario);
 over_all_nets!(partial_seeding, partial_seeding_scenario);
 over_all_nets!(resume_after_kill, resume_scenario);
 over_all_nets!(cancel, cancel_scenario);
+over_all_nets!(pause_resume, pause_scenario);
+over_all_nets!(preview_in_order, preview_scenario);
 over_all_nets!(no_space, no_space_scenario);
-over_all_nets!(timeout_not_failure, timeout_scenario);
+over_all_nets!(one_timeout_keeps_peer, timeout_scenario);
 
 async fn finish(n: &TestNode, id: DownloadId, within: Duration) -> DownloadState {
     tokio::time::timeout(within, n.node.wait_download(id)).await.expect("the download ends in time").unwrap()
@@ -283,6 +285,98 @@ async fn cancel_scenario(net: Net) {
     d.stop().await;
 }
 
+/// A paused download stops fetching and keeps its pieces; resumed, it fetches only what it lacks; the seeder logs what
+/// it served to whom.
+async fn pause_scenario(net: Net) {
+    let r = Release::standard(21);
+    let s = TestNode::start(net, "pause-s").await;
+    let d = TestNode::start(net, "pause-d").await;
+    r.seed(&s);
+    s.lib.piece_delay_ms.store(100, Ordering::Relaxed);
+    let id = d.node.download(r.spec(vec![s.as_peer()])).await.unwrap();
+    until("3 pieces", Duration::from_secs(60), || async {
+        d.node.downloads().await.unwrap().iter().any(|i| i.id == id && i.pieces_done >= 3)
+    })
+    .await;
+    let st = d.node.download_stats(id).unwrap();
+    assert!(st.peers[&s.id()].meter.total() > 0);
+    assert_eq!(st.contents.len(), 5, "three tracks and two blobs");
+    d.node.pause(id).await.unwrap();
+    d.node.pause(id).await.unwrap();
+    assert_eq!(d.node.wait_download(id).await.unwrap(), DownloadState::Paused);
+    let info = d.node.downloads().await.unwrap().into_iter().find(|i| i.id == id).unwrap();
+    assert_eq!(info.state, DownloadState::Paused);
+    assert!(d.node.download_stats(id).unwrap().contents.iter().all(|c| c.in_flight.is_empty()));
+    // Nothing is fetched while paused (requests in flight end within the piece delay).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let n = s.node.serve_stats().pieces_served.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(s.node.serve_stats().pieces_served.load(Ordering::Relaxed), n);
+    let held = d.node.downloads().await.unwrap().into_iter().find(|i| i.id == id).unwrap().pieces_done;
+    assert!(held >= 3, "pieces kept: {held}");
+    // The seeder logs the pieces against the version the downloader asked about.
+    let ups = s.node.uploads(Duration::from_secs(60));
+    let up = ups.iter().find(|u| u.peer == d.id()).expect("an upload to the downloader");
+    assert_eq!(up.version, Some(r.version));
+    assert_eq!(up.tracks.len(), 3);
+    assert!(up.pieces >= 3 && up.bytes > 0);
+    let ids: Vec<[u8; 32]> = r.tracks.iter().map(|t| t.shape.pcm_id.0).collect();
+    assert!(s.node.sent_of(&ids) > 0);
+    assert!(s.node.uploads(Duration::ZERO).is_empty() || ups.len() == 1);
+    s.lib.served.lock().unwrap().clear();
+    s.lib.piece_delay_ms.store(10, Ordering::Relaxed);
+    d.node.resume(id).await.unwrap();
+    assert_eq!(finish(&d, id, Duration::from_secs(120)).await, DownloadState::Complete);
+    r.check_complete(&d);
+    let st = d.node.download_stats(id).unwrap();
+    assert_eq!(st.resumed_pieces, held);
+    assert!(d.node.resume(id).await.is_err(), "a complete download does not resume");
+    assert!(d.node.pause(id).await.is_err(), "nor pause");
+    s.stop().await;
+    d.stop().await;
+}
+
+/// A preview fetches its pieces in order, is not announced, and is removed when the node starts again.
+async fn preview_scenario(net: Net) {
+    let r = Release::standard(22);
+    let s = TestNode::start(net, "prev-s").await;
+    let dir = tempdir(&format!("prev-d-{}", net.name()));
+    let d = TestNode::builder(net, "prev-d").dir(dir.path()).start().await;
+    r.seed(&s);
+    s.lib.piece_delay_ms.store(30, Ordering::Relaxed);
+    let mut spec = r.spec(vec![s.as_peer()]);
+    spec.blobs.clear();
+    spec.tracks.reverse();
+    spec.preview = true;
+    let order: Vec<_> = spec.tracks.iter().map(|t| t.shape.pcm_id).collect();
+    let id = d.node.download(spec).await.unwrap();
+    assert_eq!(finish(&d, id, Duration::from_secs(120)).await, DownloadState::Complete);
+    let arrived = s.lib.asked.lock().unwrap().clone();
+    // With at most 4 requests in flight, a piece is asked before every piece 4 places after it in order. Requests on
+    // separate streams may overtake each other on the way, so the seeder may see one up to 2 places later still.
+    let place: HashMap<(szn_model::PcmId, u32), usize> = order
+        .iter()
+        .flat_map(|p| {
+            let n = r.tracks.iter().find(|t| t.shape.pcm_id == *p).unwrap().s.len() as u64;
+            (0..szn_net::pieces::piece_count(n)).map(move |k| (*p, k))
+        })
+        .enumerate()
+        .map(|(i, x)| (x, i))
+        .collect();
+    let asked: Vec<usize> = arrived.iter().map(|x| place[x]).collect();
+    for (i, a) in asked.iter().enumerate() {
+        assert!(asked[i..].iter().all(|b| *b + 6 > *a), "in order: {asked:?}");
+    }
+    assert!(d.node.download_store().versions_with_pieces().unwrap().is_empty(), "previews are not announced");
+    assert!(d.node.downloads().await.unwrap()[0].preview);
+    d.stop().await;
+    let d = TestNode::builder(net, "prev-d").dir(dir.path()).start().await;
+    assert!(d.node.downloads().await.unwrap().is_empty(), "removed at start");
+    assert_eq!(d.node.download_store().content_count().unwrap(), 0);
+    s.stop().await;
+    d.stop().await;
+}
+
 /// A download that needs more than the free space is refused before it starts, and so is one with an invalid track.
 async fn no_space_scenario(net: Net) {
     let r = Release::standard(16);
@@ -305,8 +399,8 @@ async fn no_space_scenario(net: Net) {
     d.stop().await;
 }
 
-/// A piece request that times out (120 s) is not a failure: the peer is not dropped and the download completes from
-/// it.
+/// A piece request that times out (120 s) backs the peer off but does not drop it: the download completes from it
+/// (SPEC §9: a peer is dropped after three timeout rounds with no data in between).
 async fn timeout_scenario(net: Net) {
     let r = Release::new(17, &[600_000], 2 << 20);
     let s = TestNode::start(net, "timeout-s").await;

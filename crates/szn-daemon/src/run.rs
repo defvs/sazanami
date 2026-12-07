@@ -1,5 +1,5 @@
 //! `szn daemon`: opens the node, serves the local API, runs the library watcher and the background work, and stops
-//! on `POST /api/shutdown`, Ctrl-C or SIGTERM.
+//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows).
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -33,6 +33,10 @@ pub struct ApiFile {
     pub addr: SocketAddr,
     /// The daemon's process ID.
     pub pid: u32,
+    /// A random value made at each start, in the clients' request proofs (SPEC §10, Local API): a proof made for one
+    /// daemon is no use with the next. Empty from a daemon of a version without it.
+    #[serde(default)]
+    pub instance: String,
 }
 
 /// The network layer factory: given the node, starts the network and returns what the API asks of it. `None` runs
@@ -51,12 +55,21 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         .open(paths.lock())
         .with_context(|| format!("{}", paths.lock().display()))?;
     lock.try_lock().map_err(|_| anyhow!("a daemon runs on {} already", paths.data.display()))?;
+    // Left by a daemon that did not stop cleanly: no client may take its address for this daemon's.
+    remove_stale_api_file(&paths.api())?;
+    if keys::open_drive(&paths.data) {
+        tracing::warn!(
+            "{} is on a FAT or exFAT drive, which keeps no permissions: the keys there are readable by anyone with \
+             the drive",
+            paths.data.display()
+        );
+    }
     let node = Node::open(paths, config, config_path)?;
     let listen = opts.listen.unwrap_or(node.config.api_listen);
     if !listen.ip().is_loopback() {
         tracing::warn!(
-            "the API listens on {listen}, not only on this computer: anyone who can reach it and has the token or a \
-             login link controls this node"
+            "the API listens on {listen}, not only on this computer: anyone who can reach it and has the token \
+             controls this node"
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
@@ -77,8 +90,9 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
         }
         None => None,
     };
+    let instance = crate::state::random_hex(16)?;
     let app = Arc::new(App {
-        auth: api::auth::Auth::new(token, node.config.api_host_names.clone()),
+        auth: api::auth::Auth::new(token, instance.clone(), node.config.api_host_names.clone()),
         node: node.clone(),
         addr: std::sync::OnceLock::new(),
         net,
@@ -87,7 +101,7 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
     app.auth.set_port(addr.port());
     let _ = app.addr.set(addr);
     let api_file = node.paths.api();
-    write_api_file(&api_file, &ApiFile { addr, pid: std::process::id() })?;
+    write_api_file(&api_file, &ApiFile { addr, pid: std::process::id(), instance })?;
     let _watcher = crate::library::Watcher::start(node.library.clone())?;
     let workers = Workers::start(node.clone());
     tracing::info!("node {} API on http://{addr}", node.identity_fp());
@@ -120,9 +134,30 @@ async fn sigterm() {
     }
 }
 
-#[cfg(not(unix))]
+/// Ctrl-Break, the console window closing, and the system shutting down (for a daemon run as a service).
+#[cfg(windows)]
 async fn sigterm() {
-    std::future::pending().await
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_shutdown};
+    let (Ok(mut brk), Ok(mut close), Ok(mut shutdown)) = (ctrl_break(), ctrl_close(), ctrl_shutdown()) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = shutdown.recv() => {}
+    }
+}
+
+/// Removes the `api.json` of a daemon that died without removing it (the caller holds the data dir's lock).
+fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {
+            tracing::info!("removed {} left by a daemon that did not stop cleanly", path.display());
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow!("removing {} left by an earlier daemon: {e}", path.display())),
+    }
 }
 
 fn write_api_file(path: &std::path::Path, f: &ApiFile) -> Result<()> {
@@ -192,13 +227,27 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
     let mut authors = sets.followed.clone();
     authors.extend(sets.trusted.iter().filter(|k| !sets.followed.contains(k)));
     let mut n = 0;
-    for id in node.store.records_missing_facts(&authors, 100_000)? {
+    // The record the daemon died on, if any, first (Security review H9: one it died on twice is not tried again).
+    let mut pending = checks::Pending::open(&node.paths.facts_pending());
+    let mut ids = node.store.records_missing_facts(&authors, 100_000)?;
+    if let Some(i) = pending.record().and_then(|p| ids.iter().position(|id| *id == p)) {
+        let id = ids.remove(i);
+        ids.insert(0, id);
+    }
+    for id in ids {
         let Some((_, _, r)) = show::release(node, &id)? else { continue };
         if !checks::facts_ready(&*node.blobs, &r) {
             continue;
         }
         let ar = node.config.accuraterip.then_some(&node.ar);
-        node.store.set_record_facts(&id, checks::record_facts(&*node.blobs, &r, ar))?;
+        let facts = if !checks::has_logs(&r) || pending.start(&id) {
+            checks::record_facts(&*node.blobs, &r, ar)
+        } else {
+            tracing::warn!("the daemon stopped twice while checking the logs of record {}: not checked", id.to_hex());
+            szn_store::RecordFacts::default()
+        };
+        node.store.set_record_facts(&id, facts)?;
+        pending.done();
         n += 1;
     }
     Ok(n)
@@ -206,5 +255,5 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
 
 /// The JSON of `api.json`, for tests.
 pub fn api_file_json(f: &ApiFile) -> serde_json::Value {
-    json!({ "addr": f.addr, "pid": f.pid })
+    json!({ "addr": f.addr, "pid": f.pid, "instance": f.instance })
 }

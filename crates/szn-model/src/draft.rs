@@ -104,14 +104,10 @@ pub enum Severity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FindingKind {
-    /// Something that looks like a file path.
-    PersonalPath,
-    /// Something that looks like a user name.
+    /// Something that looks like a user name (the folder after `Users` or `home` in a path).
     PersonalUserName,
     /// Something that looks like an e-mail address.
     PersonalEmail,
-    /// A URL.
-    PersonalUrl,
     /// A file's own checksum (FLAC MD5, WavPack/TAK/APE MD5) does not match its decoded audio.
     ChecksumMismatch,
     /// The log's values do not match the audio (CRC binding, SPEC §3).

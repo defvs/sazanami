@@ -10,7 +10,7 @@ use clap::Args;
 use serde_json::{Value, json};
 use szn_daemon::client::Client;
 
-use crate::{Ctx, out, pairs};
+use crate::{Ctx, clean, out, pairs};
 
 #[derive(Args)]
 pub struct ImportArgs {
@@ -187,7 +187,7 @@ fn wait(c: &Client, id: u64, quiet: bool) -> Result<Value> {
             return Ok(v);
         }
         if !said && !quiet {
-            eprintln!("Reading and decoding {} …", v["path"].as_str().unwrap_or_default());
+            eprintln!("Reading and decoding {} …", clean::err_text(v["path"].as_str().unwrap_or_default()));
             said = true;
         }
         std::thread::sleep(Duration::from_millis(300));
@@ -283,13 +283,13 @@ fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, as_: Option<&str>,
         Plan::Share => true,
         Plan::Ask => {
             if !shown && let Some(line) = out::not_shared(sharing) {
-                println!("{line}");
+                println!("{}", clean::out_text(&line));
             }
-            ask(&question(sharing))?
+            ask(&clean::out_text(&question(sharing)))?
         }
         Plan::Warn => {
             if let Some(w) = warning(sharing) {
-                eprintln!("{w}");
+                eprintln!("{}", clean::err_text(&w));
             }
             false
         }
@@ -298,7 +298,7 @@ fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, as_: Option<&str>,
         let folder = sharing["folder"].as_str().ok_or_else(|| anyhow::anyhow!("no folder to share"))?;
         let r = c.post("/api/library/add", &json!({ "path": folder, "shared": true, "scan": true }))?;
         if !ctx.json {
-            out::library_added(&r);
+            out::library_added(&clean::out(&r));
         }
     }
     let v = c.post(&format!("/api/import/{id}/sign"), &json!({ "as": as_ }))?;
@@ -328,7 +328,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
         let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
         let edit = |body: Value| -> Result<()> {
             let v = c.post(&format!("/api/import/{id}/edit"), &body)?;
-            out::review(&v, full);
+            out::review(&clean::out(&v), full);
             Ok(())
         };
         let r = match cmd {
@@ -350,7 +350,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
             }
             "f" | "full" => {
                 full = true;
-                c.get(&format!("/api/import/{id}")).map(|v| out::review(&v, true))
+                c.get(&format!("/api/import/{id}")).map(|v| out::review(&clean::out(&v), true))
             }
             _ => {
                 println!("?");
@@ -358,7 +358,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
             }
         };
         if let Err(e) = r {
-            println!("{e:#}");
+            println!("{}", clean::out_text(&format!("{e:#}")));
         }
     }
 }

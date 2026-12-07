@@ -33,22 +33,10 @@ pub fn passphrase(prompt: &str, confirm: bool) -> Result<String> {
 }
 
 fn read_hidden(prompt: &str) -> Result<String> {
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| anyhow!("no terminal to ask for the passphrase; set SZN_PASSPHRASE"))?;
-    let stty = |arg: &str| std::process::Command::new("stty").arg(arg).stdin(tty.try_clone()?).status();
-    let mut w = tty.try_clone()?;
-    write!(w, "{prompt}")?;
-    w.flush()?;
-    let _ = stty("-echo");
-    let mut line = String::new();
-    let r = std::io::BufReader::new(tty.try_clone()?).read_line(&mut line);
-    let _ = stty("echo");
-    writeln!(w)?;
-    r?;
-    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+    szn_sys::term::read_hidden(prompt).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow!("no terminal to ask for the passphrase; set SZN_PASSPHRASE"),
+        _ => e.into(),
+    })
 }
 
 /// Loads a root key file, asking for its passphrase when it is encrypted.
@@ -57,7 +45,8 @@ pub fn load_root(path: &Path) -> Result<SecretKey> {
 }
 
 fn default_root_out() -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join("sazanami-root.key"))
 }
 
@@ -124,9 +113,10 @@ fn root_out(given: Option<PathBuf>, default: impl FnOnce() -> Result<PathBuf>) -
     }
 }
 
-/// `~/sazanami-<fingerprint>.key`, for identities other than the first.
+/// `~/sazanami-<fingerprint>.key` (a portable install: in its folder), for identities other than the first.
 fn default_identity_out(identity: &szn_model::PublicKey) -> Result<PathBuf> {
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
+    let home =
+        szn_daemon::config::default_root_key_dir().ok_or_else(|| anyhow!("no home folder; give --root-key-out"))?;
     Ok(home.join(format!("sazanami-{}.key", fingerprint(identity, KeyRole::Identity))))
 }
 
@@ -226,6 +216,7 @@ fn join(ctx: &Ctx, key: &szn_model::PublicKey, root: Option<&SecretKey>, label: 
         && v["state"] == "waiting"
     {
         let device = szn_daemon::resolve::device_key(v["device"].as_str().unwrap_or_default())?;
+        held_device(&ctx.data_dir, key, &device)?;
         let e = state::sign_root(root, EntryBody::Device(Device { key: device, label }))?;
         c.post("/api/entries", &json!({ "wire": hex::encode(e.to_wire()) }))?;
         let now = identities(&c)?;
@@ -234,6 +225,23 @@ fn join(ctx: &Ctx, key: &szn_model::PublicKey, root: Option<&SecretKey>, label: 
         }
     }
     Ok(v)
+}
+
+/// Refuses a device key that is not the one this node holds for `identity` (`identities/<szn1…>.key` of the data
+/// dir, read here): the root key signs only a key of this node, whatever the API answered.
+fn held_device(data_dir: &Path, identity: &szn_model::PublicKey, device: &szn_model::PublicKey) -> Result<()> {
+    let path = Paths::new(data_dir).device_key(identity);
+    let held = keys::load_device(&path).context("reading this node's device key for the identity")?.public();
+    if held != *device {
+        bail!(
+            "nothing signed: the API answer names device key {}, but this node's key for the identity is {} ({}); \
+             the program answering on the API port may not be this node's daemon",
+            key_to_text(device, KeyRole::Device),
+            key_to_text(&held, KeyRole::Device),
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// `szn identity …`.
@@ -433,4 +441,29 @@ fn full_entry_id(ctx: &Ctx, text: &str) -> Result<EntryId> {
     text.parse::<HexPrefix>().map_err(|_| anyhow!("{text}: not an entry ID"))?;
     let v = ctx.client()?.get(&format!("/api/entries/{}", query(text)))?;
     v["id"].as_str().unwrap_or_default().parse::<EntryId>().map_err(|_| anyhow!("{text}: not an entry ID"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Security review M1: `szn identity join --root-key` signs only the device key this node holds for the identity,
+    /// read from the data dir, not one named by whatever answers on the API port.
+    #[test]
+    fn join_signs_only_the_held_device_key() {
+        let dir = std::env::temp_dir().join(format!("szn-cli-held-device-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::new(&dir);
+        let identity = SecretKey::generate().unwrap().public();
+        let held = SecretKey::generate().unwrap();
+        szn_sys::private::create_dir_all(&paths.identities()).unwrap();
+        keys::save_device(&paths.device_key(&identity), &held).unwrap();
+        assert!(held_device(&dir, &identity, &held.public()).is_ok());
+        let other = SecretKey::generate().unwrap().public();
+        let e = held_device(&dir, &identity, &other).unwrap_err().to_string();
+        assert!(e.starts_with("nothing signed"), "{e}");
+        let unknown = SecretKey::generate().unwrap().public();
+        assert!(held_device(&dir, &unknown, &held.public()).is_err(), "no key held for that identity");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

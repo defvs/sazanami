@@ -1,680 +1,494 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
+import net.sazanami.app
 
-// A release: its cover and facts, suggested corrections, tracks, versions and their records, files, notes, and the
-// releases sharing a track. Another kind of entry shows its facts only.
-Page {
-    id: p
-    property var d: null
+// A release (`GET /api/release/{id}`): cover, title, credits, facts and what can be done with it; then its tracks,
+// versions, files and notes, the other releases holding the same audio, and more by the artist.
+Flickable {
+    id: pg
+    objectName: "release-page"
+    // A release id, or "<id>?record=<entry>" for another record of it.
+    property string rid: ""
+    property var r: null
+    property string rText: ""
     property string error: ""
-    property string fetchError: ""
-    property string fileError: ""
-    property string noteError: ""
-    property bool fetching: false
-    property bool publishing: false
-    // Text files shown (path → text), the one being loaded, and those fetched from peers here.
-    property var texts: ({})
-    property string loadingText: ""
-    property var fetched: ({})
+    property bool loading: false
+    // The download of it under way (from the release, then followed on its own while it runs).
+    property var job: null
+    property alias tabs: tabBar
+    readonly property string cls: r ? (r.class || "") : ""
+    readonly property var signer: r ? (r.signer || null) : null
+    readonly property var folder: r ? (r.folder || null) : null
+    readonly property bool narrow: width < 720
+    readonly property real margin: narrow ? 10 : 16
+    readonly property real coverSize: narrow ? 132 : 200
+    readonly property real tile: narrow ? 110 : 132
+    // Every track in order, each with its release (the queue and the menus need it).
+    readonly property var tracks: {
+        const out = [];
+        if (!r) return out;
+        const rel = { id: r.id, record: r.record, title: r.title, artist: r.artist, year: r.year };
+        for (const d of Array.isArray(r.discs) ? r.discs : [])
+            for (const t of d.tracks || [])
+                out.push(Object.assign({ release: rel, class: r.class, thumb: r.thumb }, t));
+        return out;
+    }
+    readonly property int discCount: r && Array.isArray(r.discs) ? r.discs.length : 0
+    readonly property bool playingThis: !!Player.current && !!Player.current.release && !!r
+        && Player.current.release.id === r.id && (Player.playing || Player.buffering)
 
-    readonly property var rec: d && d.records ? d.records[d.record] || null : null
-    readonly property var files: rec ? rec.files || [] : []
-    readonly property var cover: files.find((f) => f.role === "cover") || null
-    readonly property var pictures: files.filter((f) => f.role === "cover" || f.role === "scan")
-    readonly property var missing: pictures.filter((f) => !f.held)
-    readonly property var scans: pictures.filter((f) => f.held && f !== cover)
-    // The pictures held, the cover first: what the picture dialog goes through.
-    readonly property var held: (cover && cover.held ? [cover] : []).concat(scans)
-    readonly property var logs: files.filter((f) => f.role === "log")
-    readonly property var shownFiles: files.filter((f) => f.path)
-    readonly property var corr: rec && rec.corrections ? rec.corrections : ({ album: {}, tracks: {} })
-    readonly property var tracks: rec ? (rec.discs || []).reduce((all, disc) => all.concat(disc.tracks.map((t) => Object.assign({ disc: disc.n }, t))), []) : []
-    readonly property bool multi: !!rec && (rec.discs || []).length > 1
-    readonly property var notes: d && d.notes ? d.notes.slice().sort((a, b) => b.ts - a.ts) : []
-    title: rec ? rec.shown.title : d && d.entry ? "Entry" : ""
+    onRidChanged: { contentY = 0; tabBar.currentIndex = 0; job = null; load(false); }
+    Component.onCompleted: if (rid !== "") load(false)
 
-    function load() {
-        App.get("/api/show/" + args[0], (v) => { p.error = ""; p.d = v; }, (m) => { p.error = m; });
+    function load(again) {
+        if (rid === "") return;
+        if (!again) { r = null; rText = ""; }
+        error = "";
+        loading = !again;
+        const want = rid;
+        App.get(App.releaseUrl(rid), (v) => {
+            if (want !== pg.rid) return;
+            pg.loading = false;
+            const text = JSON.stringify(v);
+            if (text === pg.rText) return;
+            pg.rText = text;
+            pg.r = v;
+            pg.job = v.job || null;
+        }, (m) => {
+            if (want !== pg.rid) return;
+            pg.loading = false;
+            pg.error = m;
+        });
+    }
+    Connections {
+        target: Nav
+        function onChanged() { pg.load(true); }
     }
 
-    // ---- Facts ----
-
-    readonly property string date: rec ? (corr.album.DATE || rec.date || "") : ""
-    readonly property string label: rec ? (corr.album.LABEL || rec.label || "") : ""
-    readonly property string catalog: rec ? (rec.shown.catalog || "") : ""
-    readonly property string event: rec ? (corr.album.EVENT || rec.event || "") : ""
-    readonly property string kind: rec ? [App.kinds[rec.kind] || rec.kind, rec.digital && rec.digital.store].filter((x) => x).join(" · ") : ""
-    readonly property string trackCount: rec ? (rec.held_tracks ? rec.track_count + " (" + rec.held_tracks + " in your folders)" : String(rec.track_count)) : ""
-
-    function trackNo(t) { return multi ? t.disc + "." + t.n : String(t.n); }
-    function fixed(t, k, v) { return ((corr.tracks || {})[t.pcm_id] || {})[k] || v || ""; }
-
-    // ---- Suggested corrections ----
-
-    readonly property var corrRows: {
-        if (!rec) return [];
-        const rows = [];
-        const orig = { ALBUM: rec.title, ALBUMARTIST: rec.artist, DATE: rec.date, CATALOGNUMBER: rec.catalog, LABEL: rec.label, EVENT: rec.event };
-        for (const [k, v] of Object.entries(corr.album || {})) rows.push([App.fields[k] || k, orig[k] || "", String(v)]);
-        for (const [pcm, m] of Object.entries(corr.tracks || {})) {
-            const t = tracks.find((x) => x.pcm_id === pcm);
-            for (const [k, v] of Object.entries(m)) {
-                const was = t ? (k === "TITLE" ? t.title : k === "ARTIST" ? t.artist : "") : "";
-                rows.push([(t ? "Track " + trackNo(t) + " " : "") + (App.fields[k] || k).toLowerCase(), was || "", String(v)]);
-            }
-        }
-        return rows;
-    }
-    readonly property var corrBy: {
-        const by = [];
-        for (const n of notes.slice().reverse()) if (n.kind === "metadata" && n.applied && !by.some((a) => a.key === n.author.key)) by.push(n.author);
-        return by;
+    function jobState(j) { return !j ? "" : j.state || (j.paused ? "paused" : "running"); }
+    readonly property bool jobLive: ["running", "paused", "rebuilding"].includes(jobState(job))
+    Timer {
+        interval: 1500
+        repeat: true
+        running: pg.visible && pg.jobLive
+        onTriggered: App.get("/api/downloads/" + encodeURIComponent(pg.job.id), (j) => {
+            if (!pg.job || j.id !== pg.job.id) return;
+            const was = pg.jobState(pg.job);
+            pg.job = j;
+            // Done: the release is here now.
+            if (was !== pg.jobState(j) && !pg.jobLive) pg.load(true);
+        }, () => {})
     }
 
-    // ---- Tracks ----
-
-    readonly property bool showArtist: tracks.some((t) => { const a = fixed(t, "ARTIST", t.artist); return a && a !== rec.shown.artist; })
-    readonly property var trackColumns: [{ title: "#", fit: true, right: true }, { title: "Title", weight: 3 }]
-        .concat(showArtist ? [{ title: "Artist", weight: 2 }] : []).concat([{ title: "Length", fit: true, right: true }])
-    readonly property var trackRows: {
-        const rows = [];
-        for (const disc of rec ? rec.discs || [] : []) {
-            if (multi) rows.push({ head: "Disc " + disc.n });
-            for (const t of disc.tracks) {
-                const t2 = Object.assign({ disc: disc.n }, t);
-                rows.push([String(t.n), fixed(t2, "TITLE", t.title)].concat(showArtist ? [fixed(t2, "ARTIST", t.artist)] : [])
-                    .concat([App.length(t.frames, t.rate)]));
-            }
-        }
-        return rows;
-    }
-
-    // ---- Files ----
-
-    function textual(f) {
-        if (f.role === "cue" || f.role === "playlist") return true;
-        return f.role === "other" && /\.(txt|nfo|md|accurip|sfv|ffp|md5|m3u8?|json)$/i.test(f.path || "");
-    }
-    readonly property var fileRows: shownFiles.map((f) => {
-        let act = "";
-        if (f.role === "log") act = { text: "View", to: "/log/" + d.record, name: "file-log" };
-        else if ((f.role === "cover" || f.role === "scan") && f.held) act = { act: "Open", name: "file-open", path: f.path };
-        else if (textual(f)) act = { act: texts[f.path] !== undefined ? "Hide" : "View", name: "file-view", path: f.path, busy: loadingText === f.path };
-        else if (!f.held) act = { text: "not fetched", tone: "muted" };
-        return [f.path, App.roles[f.role] || f.role, App.size(f.size), act];
-    })
-    readonly property var fileDetails: {
-        const m = {};
-        shownFiles.forEach((f, i) => { if (texts[f.path] !== undefined) m[i] = texts[f.path]; });
-        return m;
-    }
-    function fileAct(row, cell) {
-        const f = shownFiles.find((x) => x.path === cell.path);
-        if (!f) return;
-        if (cell.act === "Open") { openPicture(f); return; }
-        fileError = "";
-        const i = shownFiles.indexOf(f);
-        const setText = (t) => {
-            const m = Object.assign({}, texts);
-            if (t === undefined) delete m[f.path]; else m[f.path] = t;
-            texts = m;
-            Qt.callLater(() => filesTable.focusRow(i));
-        };
-        if (texts[f.path] !== undefined) { setText(undefined); return; }
-        loadingText = f.path;
-        const fail = (m) => { loadingText = ""; fileError = m; };
-        const show = () => App.get("/api/text/" + f.blob, (t) => { loadingText = ""; setText(t.text); }, fail);
-        if (f.held || fetched[f.path]) { show(); return; }
-        App.post("/api/files/fetch", { record: d.record, paths: [f.path] }, (r) => {
-            if (!r.files.every((x) => x.held)) { fail("Not found on the connected peers."); return; }
-            fetched[f.path] = true;
-            show();
-        }, fail);
-    }
-
-    // ---- Pictures ----
-
-    function openPicture(f) {
-        const i = held.indexOf(f);
-        if (i < 0) return;
-        pics.show(held.map((x) => ({ blob: x.blob, path: x.path })), i);
-    }
-    function fetchPictures() {
-        fetchError = "";
-        fetching = true;
-        App.post("/api/files/fetch", { record: d.record }, (r) => {
-            fetching = false;
-            if (r.files.some((x) => !x.held)) fetchError = "Not every picture was found on the connected peers.";
-            App.refresh();
-        }, (m) => { fetching = false; fetchError = m; });
-    }
-
-    // ---- Notes ----
-
-    function noteTarget(t) {
-        if (!rec) return "";
-        if (t.entry) return t.entry === d.record ? "this record" : "record " + App.shortId(t.entry);
-        if (t.version) return t.version === rec.version ? "this version" : "version " + App.shortId(t.version);
-        if (t.track) {
-            const x = tracks.find((y) => y.pcm_id === t.track);
-            return x ? "track " + trackNo(x) : "track " + App.shortId(t.track);
-        }
-        if (t.toc) return "disc " + App.shortId(t.toc);
-        return "";
-    }
-    function publish() {
-        noteError = "";
-        const body = { target: noteKind.value === "comment" ? d.record : "version:" + rec.version, kind: noteKind.value };
-        const text = noteText.text.trim();
-        if (text) body.text = text;
-        publishing = true;
-        App.post("/api/note", App.withAs(body), () => {
-            publishing = false;
-            noteText.text = "";
-            App.refresh();
-        }, (m) => { publishing = false; noteError = m; });
-    }
-    function retract(n) {
-        App.confirm("Retract this note?", "Retract", () => {
-            App.post("/api/retract", { entry: n.id, as: n.author.key }, () => App.refresh(), (m) => { p.noteError = m; });
-        }, true);
-    }
-
+    // Download… with the tracks ticked (all when none are).
     function download() {
-        App.get("/api/status", (s) => { App.status = s; dl.start(p.d.record, p.rec, s); }, () => dl.start(p.d.record, p.rec, App.status));
+        const t = tracksTable.checkedKeys();
+        Nav.downloadRequested(r.id, t);
+    }
+    function setShared(on) {
+        App.send("/api/library/add", { path: pg.folder.path, shared: on, scan: false }, () => { pg.load(true); Nav.changed(); },
+            (m) => App.fail(m));
     }
 
-    PictureDialog { id: pics }
-    DownloadDialog { id: dl }
+    contentWidth: width
+    contentHeight: col.implicitHeight + 2 * margin
+    clip: true
+    boundsBehavior: Flickable.StopAtBounds
+    ScrollBar.vertical: ScrollBar { visible: size < 1 }
 
-    Msg { text: p.error }
+    BusyIndicator {
+        x: (pg.width - width) / 2
+        y: 60
+        running: pg.loading && pg.r === null
+        visible: running
+    }
+    T {
+        objectName: "release-error"
+        visible: pg.error !== "" && pg.r === null
+        x: pg.margin
+        y: pg.margin
+        width: pg.width - 2 * pg.margin
+        text: pg.error
+        color: Theme.bad
+        wrapMode: Text.Wrap
+    }
 
-    // ---- Head ----
+    ColumnLayout {
+        id: col
+        visible: pg.r !== null
+        x: pg.margin
+        y: pg.margin
+        width: pg.width - 2 * pg.margin - 12
+        spacing: 12
 
-    GridLayout {
-        id: head
-        objectName: "release-head"
-        visible: !!p.rec
-        readonly property bool wide: width >= 540
-        readonly property real artW: wide ? Math.round(Math.min(260, Math.max(150, width * 0.3))) : Math.min(260, width)
-        Layout.fillWidth: true
-        columns: wide ? 2 : 1
-        columnSpacing: 20
-        rowSpacing: 14
-
-        ColumnLayout {
-            Layout.alignment: Qt.AlignTop
-            Layout.preferredWidth: head.artW
-            Layout.maximumWidth: head.artW
-            spacing: 8
-            Item {
-                id: art
-                readonly property bool big: !!p.cover && p.cover.held
-                objectName: "cover"
-                Layout.preferredWidth: head.artW
-                Layout.preferredHeight: head.artW
-                activeFocusOnTab: big
-                Accessible.role: big ? Accessible.Button : Accessible.Graphic
-                Accessible.name: "Cover"
-                function open() { if (big) p.openPicture(p.cover); }
-                Keys.onReturnPressed: open()
-                Keys.onEnterPressed: open()
-                Keys.onSpacePressed: open()
-                Cover {
-                    id: artPic
-                    objectName: "cover-picture"
-                    anchors.fill: parent
-                    radius: 6
-                    blob: art.big ? p.cover.blob : (p.rec ? p.rec.thumb || "" : "")
-                    seed: p.rec ? p.rec.version : ""
-                    title: p.rec ? p.rec.shown.title : ""
-                }
-                MouseArea {
-                    anchors.fill: parent
-                    enabled: art.big
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: art.open()
-                }
-                FocusRing { target: art }
+        // ---- Header ----
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: pg.narrow ? 12 : 18
+            CoverImg {
+                objectName: "release-cover"
+                Layout.alignment: Qt.AlignTop
+                Layout.preferredWidth: pg.coverSize
+                Layout.preferredHeight: pg.coverSize
+                release: pg.r
+                markSize: 24
             }
-            Flow {
-                visible: p.scans.length > 0
+            ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 8
-                Repeater {
-                    model: p.scans
-                    Item {
-                        id: scan
-                        required property var modelData
-                        readonly property string path: modelData.path
-                        objectName: "scan"
-                        width: Math.floor((head.artW - 16) / 3)
-                        height: width
-                        activeFocusOnTab: true
-                        Accessible.role: Accessible.Button
-                        Accessible.name: modelData.path
-                        Keys.onReturnPressed: p.openPicture(modelData)
-                        Keys.onEnterPressed: p.openPicture(modelData)
-                        Keys.onSpacePressed: p.openPicture(modelData)
-                        Cover {
-                            anchors.fill: parent
-                            blob: scan.modelData.blob
-                            seed: scan.modelData.blob
-                            title: ""
-                        }
-                        MouseArea {
-                            anchors.fill: parent
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: p.openPicture(scan.modelData)
-                        }
-                        FocusRing { target: scan }
+                Layout.alignment: Qt.AlignTop
+                spacing: 4
+                T {
+                    objectName: "release-title"
+                    Layout.fillWidth: true
+                    text: pg.r ? pg.r.title || "" : ""
+                    font.pixelSize: pg.narrow ? Theme.big + 2 : Theme.huge
+                    font.bold: true
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 3
+                }
+                Credits {
+                    objectName: "release-artist"
+                    Layout.fillWidth: true
+                    credit: pg.r ? pg.r.artist || "" : ""
+                    pixelSize: Theme.big
+                }
+                T {
+                    objectName: "release-facts"
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    muted: true
+                    wrapMode: Text.Wrap
+                    text: !pg.r ? "" : [Fmt.kind(pg.r.kind), pg.r.store ? pg.r.store.store : "", pg.r.date, Fmt.trackFacts(pg.r),
+                        Fmt.format(pg.r.bits, pg.r.rate) ? "FLAC " + Fmt.format(pg.r.bits, pg.r.rate) : ""].filter((x) => x).join(" · ")
+                }
+                T {
+                    Layout.fillWidth: true
+                    visible: text !== ""
+                    muted: true
+                    wrapMode: Text.Wrap
+                    text: !pg.r ? "" : [pg.r.label, pg.r.catalog, pg.r.event].filter((x) => x).join(" · ")
+                }
+                // Who signed it.
+                Flow {
+                    objectName: "release-signed"
+                    Layout.fillWidth: true
+                    spacing: 0
+                    T {
+                        visible: !pg.signer
+                        text: "Not signed"
+                        muted: true
+                    }
+                    T {
+                        visible: !!pg.signer
+                        text: "Signed by "
+                        muted: true
+                    }
+                    Link {
+                        objectName: "release-signer"
+                        visible: !!pg.signer
+                        text: Fmt.userName(pg.signer)
+                        font.family: pg.signer && !pg.signer.name ? Theme.mono : Theme.font.family
+                        onClicked: Nav.open("user", pg.signer.key)
+                    }
+                    T {
+                        visible: !!pg.signer
+                        muted: true
+                        text: !pg.r || !pg.signer ? "" : [Fmt.day(pg.r.signed_ms),
+                            Number(pg.r.records) > 1 ? Fmt.plural(Number(pg.r.records), "record", "records") : "",
+                            pg.r.kind === "cd" && pg.r.log && pg.r.log.score !== null && pg.r.log.score !== undefined ? "Log " + pg.r.log.score + " %" : "",
+                            pg.r.kind === "cd" && pg.r.log && pg.r.log.accuraterip ? "AccurateRip" : ""].filter((x) => x).map((x) => " · " + x).join("")
                     }
                 }
-            }
-        }
+                // Where it is.
+                T {
+                    objectName: "release-path"
+                    Layout.fillWidth: true
+                    visible: !!pg.r && !!pg.r.path
+                    muted: true
+                    elide: Text.ElideMiddle
+                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? "" : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                }
 
-        ColumnLayout {
-            Layout.alignment: Qt.AlignTop
-            Layout.fillWidth: true
-            spacing: 4
-            Heading {
-                objectName: "release-title"
-                text: p.rec ? p.rec.shown.title : ""
-                Layout.fillWidth: true
-            }
-            PText {
-                objectName: "release-artist"
-                text: p.rec ? p.rec.shown.artist : ""
-                color: Theme.muted
-                font.pixelSize: Theme.h3
-                wrapMode: Text.Wrap
-                Layout.fillWidth: true
-                Layout.bottomMargin: 6
-            }
-            GridLayout {
-                Layout.fillWidth: true
-                columns: 2
-                columnSpacing: 14
-                rowSpacing: 3
-
-                Muted { text: "Date"; visible: p.date !== "" }
-                PText { text: p.date; visible: p.date !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Label"; visible: p.label !== "" }
-                PText { text: p.label; visible: p.label !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Catalog"; visible: p.catalog !== "" }
-                PText { text: p.catalog; visible: p.catalog !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Event"; visible: p.event !== "" }
-                PText { text: p.event; visible: p.event !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Kind"; visible: p.kind !== "" }
-                PText { text: p.kind; visible: p.kind !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Tracks" }
-                PText { text: p.trackCount; wrapMode: Text.Wrap; Layout.fillWidth: true }
-                Muted { text: "Signed by"; Layout.alignment: Qt.AlignTop }
                 Flow {
+                    Layout.topMargin: 8
                     Layout.fillWidth: true
                     spacing: 6
-                    Author { author: p.rec ? p.rec.author : null }
-                    PText { text: "·"; color: Theme.muted }
-                    PText { text: p.rec ? App.day(p.rec.ts) : "" }
+                    PButton {
+                        objectName: "release-sign"
+                        visible: pg.cls === "local"
+                        enabled: !!pg.r && !!pg.r.path
+                        text: "Sign…"
+                        iconName: "sign"
+                        highlighted: true
+                        font.pixelSize: Theme.big
+                        font.bold: true
+                        leftPadding: 22
+                        rightPadding: 22
+                        topPadding: 9
+                        bottomPadding: 9
+                        iconSize: 16
+                        onClicked: Nav.signRelease(pg.r)
+                    }
+                    PButton {
+                        objectName: "release-download"
+                        visible: pg.cls === "net"
+                        text: "Download…"
+                        iconName: "download"
+                        highlighted: !pg.jobLive
+                        enabled: !pg.jobLive
+                        onClicked: pg.download()
+                    }
+                    PButton {
+                        objectName: "release-edit"
+                        visible: pg.cls === "own"
+                        text: "Edit…"
+                        iconName: "edit"
+                        onClicked: Nav.editRelease(pg.r)
+                    }
+                    PButton {
+                        objectName: "release-share"
+                        visible: pg.cls === "unshared" && !!pg.folder
+                        text: "Share folder"
+                        iconName: "upload"
+                        onClicked: Nav.ask("Share " + pg.folder.path + "?", "Share", () => pg.setShared(true), "")
+                    }
+                    PButton {
+                        objectName: "release-play"
+                        text: pg.playingThis ? "Pause" : "Play"
+                        iconName: pg.playingThis ? "pause" : "play"
+                        enabled: pg.tracks.length > 0
+                        onClicked: {
+                            if (pg.playingThis || (Player.active && Player.current.release && Player.current.release.id === pg.r.id && Player.state === "paused"))
+                                Player.toggle();
+                            else Player.play(pg.tracks, 0);
+                        }
+                    }
+                    PButton {
+                        objectName: "release-open-folder"
+                        visible: !!pg.r && !!pg.r.path
+                        text: "Open folder"
+                        iconName: "folder"
+                        onClicked: if (!Backend.openFolder(pg.r.path)) App.fail("Could not open " + pg.r.path)
+                    }
+                    TButton {
+                        id: moreB
+                        objectName: "release-more"
+                        text: "More"
+                        iconName: "dots"
+                        iconOnly: true
+                        height: implicitHeight
+                        onClicked: moreMenu.popup(moreB, 0, moreB.height)
+                        Menu {
+                            id: moreMenu
+                            MItem {
+                                objectName: "menu-copy-record"
+                                text: "Copy record ID"
+                                enabled: !!pg.r && !!pg.r.record
+                                onTriggered: Backend.copy(pg.r.record)
+                            }
+                            MItem {
+                                objectName: "menu-add-note"
+                                text: "Add a note…"
+                                enabled: !!pg.r && !!pg.r.record
+                                onTriggered: {
+                                    tabBar.currentIndex = 3;
+                                    pg.contentY = Math.max(0, Math.min(pg.contentHeight - pg.height, tabBar.y));
+                                    Qt.callLater(() => { if (notesLoader.item) notesLoader.item.focusNote(); });
+                                }
+                            }
+                            MItem {
+                                objectName: "menu-show-download"
+                                text: "Show in Downloads"
+                                enabled: !!pg.job
+                                onTriggered: Nav.jobShown(String(pg.job.id))
+                            }
+                            MItem {
+                                objectName: "menu-stop-sharing"
+                                text: "Stop sharing folder"
+                                enabled: pg.cls === "shared" && !!pg.folder && pg.folder.shared
+                                onTriggered: Nav.ask("Stop sharing " + pg.folder.path + "?", "Stop sharing", () => pg.setShared(false), "")
+                            }
+                        }
+                    }
                 }
-                Term { objectName: "record-term"; word: "record"; text: "Record"; color: Theme.muted; Layout.alignment: Qt.AlignTop | Qt.AlignLeft }
-                PText { objectName: "record-id"; text: p.d ? App.shortId(p.d.record) : ""; font.family: Theme.mono }
-                Term { objectName: "version-term"; word: "version"; text: "Version"; color: Theme.muted; Layout.alignment: Qt.AlignTop | Qt.AlignLeft }
-                PText { text: p.rec ? App.shortId(p.rec.version) : ""; font.family: Theme.mono }
-                Muted { text: "Comment"; visible: !!p.rec && !!p.rec.comment; Layout.alignment: Qt.AlignTop }
-                PText { text: p.rec ? p.rec.comment || "" : ""; visible: text !== ""; wrapMode: Text.Wrap; Layout.fillWidth: true }
+                // A download of it under way.
+                RowLayout {
+                    objectName: "release-job"
+                    visible: pg.jobLive
+                    Layout.fillWidth: true
+                    spacing: 8
+                    readonly property real part: pg.job && Number(pg.job.size) > 0 ? Number(pg.job.bytes_done) / Number(pg.job.size) : 0
+                    ProgressBar {
+                        Layout.preferredWidth: 220
+                        value: parent.part
+                        indeterminate: pg.jobState(pg.job) === "rebuilding"
+                    }
+                    T {
+                        muted: true
+                        Layout.fillWidth: true
+                        readonly property string pct: (parent.part * 100).toFixed(1) + " %"
+                        text: !pg.job ? "" : pg.jobState(pg.job) === "rebuilding" ? "Checking and writing files"
+                            : pg.jobState(pg.job) === "paused" ? "Paused · " + pct
+                            : pct + " · " + Fmt.speed(Number(pg.job.down_rate) || 0)
+                    }
+                    Link {
+                        text: "Downloads"
+                        onClicked: Nav.jobShown(String(pg.job.id))
+                    }
+                }
             }
+        }
+
+        // ---- Tracks, versions, files, notes ----
+        TabBar {
+            id: tabBar
+            objectName: "release-tabs"
+            Layout.fillWidth: true
+            Layout.topMargin: 6
+            Tab { objectName: "release-tab-tracks"; text: "Tracks" }
+            Tab { objectName: "release-tab-versions"; text: "Versions"; enabled: !!pg.r && (pg.r.versions || []).length > 0 }
+            Tab { objectName: "release-tab-files"; text: "Files"; enabled: !!pg.r && (pg.r.files || []).length > 0 }
+            Tab { objectName: "release-tab-notes"; text: "Notes"; enabled: !!pg.r && !!pg.r.record }
+        }
+        TrackTable {
+            id: tracksTable
+            objectName: "release-tracks"
+            Layout.fillWidth: true
+            Layout.topMargin: -12
+            visible: tabBar.currentIndex === 0
+            fitRows: true
+            showMark: false
+            showCover: false
+            showRelease: false
+            numbered: true
+            multiDisc: pg.discCount > 1
+            checkable: pg.cls === "net"
+            model: pg.tracks
+        }
+        Loader {
+            Layout.fillWidth: true
+            Layout.topMargin: -12
+            active: tabBar.currentIndex === 1
+            visible: active
+            Layout.preferredHeight: item ? item.implicitHeight : 0
+            sourceComponent: DataTable {
+                objectName: "release-versions"
+                fitRows: true
+                keyField: "record"
+                model: pg.r ? pg.r.versions || [] : []
+                columns: [{ key: "who", kind: "avatar", w: 30, sortable: false },
+                    { key: "by", title: "Signed by", kind: "link", w: 200, stretch: true, min: 140 },
+                    { key: "signed", title: "Signed", w: 100 }, { key: "kind", title: "Type", w: 80 },
+                    { key: "log", title: "Log", kind: "num", w: 60 }, { key: "ar", title: "AccurateRip", w: 100 },
+                    { key: "version", title: "Audio", w: 140 }]
+                cell: function (x, key) {
+                    if (!x) return "";
+                    switch (key) {
+                    case "who": return x.signer;
+                    case "by": return { text: x.signer ? Fmt.userName(x.signer) : "Not signed", target: x.signer ? x.signer.key : "" };
+                    case "signed": return x.signed_ms ? Fmt.day(x.signed_ms) : "";
+                    case "kind": return Fmt.kind(x.kind);
+                    case "log": return x.log && x.log.score !== null && x.log.score !== undefined ? x.log.score + " %" : "";
+                    case "ar": return !x.log || x.log.accuraterip === null || x.log.accuraterip === undefined ? ""
+                        : x.log.accuraterip ? "Match" : "No match";
+                    case "version": return x.current ? "Shown" : x.version === pg.r.version ? "Same as shown" : "Other master";
+                    }
+                    return "";
+                }
+                onLinkClicked: (x, key, target) => { if (target) Nav.open("user", target); }
+                onActivated: (x) => {
+                    if (x.current) return;
+                    // Another record of the same audio is this release seen through that record.
+                    if (x.version === pg.r.version) Nav.open("release", pg.r.id.split("?")[0] + "?record=" + x.record);
+                    else Nav.open("release", x.id || x.version);
+                }
+            }
+        }
+        Loader {
+            Layout.fillWidth: true
+            Layout.topMargin: -12
+            active: tabBar.currentIndex === 2
+            visible: active
+            Layout.preferredHeight: item ? item.implicitHeight : 0
+            sourceComponent: DataTable {
+                objectName: "release-files"
+                fitRows: true
+                keyField: "path"
+                model: pg.r ? pg.r.files || [] : []
+                columns: [{ key: "path", title: "File", w: 300, stretch: true, min: 200 }, { key: "role", title: "Type", w: 90 },
+                    { key: "size", title: "Size", kind: "num", w: 90 }]
+                cell: function (f, key) {
+                    if (!f) return "";
+                    if (key === "path") return f.path;
+                    if (key === "role") return Fmt.role(f.role);
+                    if (key === "size") return Fmt.size(f.size);
+                    return "";
+                }
+                sortValue: function (f, key) { return key === "size" ? Number(f.size) || 0 : undefined; }
+                onActivated: (f) => {
+                    if (["log", "cue", "playlist", "other"].includes(f.role)) Nav.textRequested(pg.r.id, f.path);
+                }
+            }
+        }
+        Loader {
+            id: notesLoader
+            Layout.fillWidth: true
+            Layout.topMargin: -6
+            active: tabBar.currentIndex === 3
+            visible: active
+            Layout.preferredHeight: item ? item.implicitHeight : 0
+            sourceComponent: NotesPane {
+                release: pg.r
+                onEdited: pg.load(true)
+            }
+        }
+
+        // ---- Elsewhere ----
+        Section {
+            id: alsoS
+            objectName: "also-on"
+            readonly property var list: pg.r ? pg.r.also_on || [] : []
+            visible: list.length > 0
+            Layout.fillWidth: true
+            Layout.topMargin: 8
+            title: "Also on"
             Flow {
                 Layout.fillWidth: true
-                Layout.topMargin: 10
-                spacing: 12
-                Btn {
-                    id: dlBtn
-                    objectName: "download"
-                    text: "Download"
-                    primary: true
-                    onClicked: p.download()
-                }
-                Link {
-                    objectName: "log-link"
-                    visible: p.logs.length > 0
-                    text: p.logs.length > 1 ? "Logs" : "Log"
-                    to: p.d ? "/log/" + p.d.record : ""
-                    height: dlBtn.height
-                    verticalAlignment: Text.AlignVCenter
-                }
-                Btn {
-                    objectName: "fetch-pictures"
-                    visible: p.missing.length > 0
-                    text: p.missing.length === 1 && p.missing[0].role === "cover" ? "Fetch cover" : "Fetch pictures"
-                    busy: p.fetching
-                    onClicked: p.fetchPictures()
-                }
-            }
-            Msg { text: p.fetchError }
-        }
-    }
-
-    // ---- Suggested corrections ----
-
-    ColumnLayout {
-        visible: p.corrRows.length > 0
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { level: 2; text: "Suggested corrections" }
-        Table {
-            objectName: "corrections"
-            rowName: "correction"
-            columns: [{ title: "Field", fit: true }, { title: "In this record" }, { title: "Suggested" }]
-            rows: p.corrRows
-        }
-        Flow {
-            visible: p.corrBy.length > 0
-            Layout.fillWidth: true
-            spacing: 4
-            Muted { text: "From"; font.pixelSize: Theme.small }
-            Repeater {
-                model: p.corrBy
-                Row {
-                    required property var modelData
-                    required property int index
-                    Author { author: modelData; badge: false; font.pixelSize: Theme.small }
-                    Muted { text: index < p.corrBy.length - 1 ? "," : ""; font.pixelSize: Theme.small }
-                }
-            }
-        }
-    }
-
-    // ---- Tracks ----
-
-    ColumnLayout {
-        visible: !!p.rec
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { level: 2; text: "Tracks" }
-        Table {
-            objectName: "tracks"
-            rowName: "track"
-            columns: p.trackColumns
-            rows: p.trackRows
-        }
-    }
-
-    // ---- Versions ----
-
-    ColumnLayout {
-        visible: !!p.d && !!p.d.versions && p.d.versions.length > 0
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Term {
-            objectName: "versions-term"
-            word: "version"
-            text: "Versions"
-            font.pixelSize: Theme.h2
-            font.weight: Font.DemiBold
-            Accessible.role: Accessible.Heading
-        }
-        Repeater {
-            model: p.d && p.d.versions ? p.d.versions : []
-            Rectangle {
-                id: vb
-                required property var modelData
-                readonly property var v: modelData
-                readonly property bool current: v.records.includes(p.d.record)
-                readonly property var recs: v.records.filter((id) => !!p.d.records[id])
-                objectName: "version"
-                Layout.fillWidth: true
-                implicitHeight: vcol.implicitHeight + 20
-                color: Theme.surface
-                border.color: current ? Theme.accent : Theme.border
-                radius: 8
-                ColumnLayout {
-                    id: vcol
-                    x: 12
-                    y: 10
-                    width: vb.width - 24
-                    spacing: 4
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        PText { text: vb.v.rank + "."; font.weight: Font.Bold }
-                        PText { objectName: "version-id"; text: App.shortId(vb.v.version); font.family: Theme.mono }
-                        Badge { visible: vb.v.preferred; text: "preferred"; y: 2 }
-                        Badge { visible: vb.v.flagged; text: "bad rip"; kind: "blocked"; y: 2 }
-                        Badge { visible: vb.v.verified; text: "verified"; y: 2 }
-                    }
-                    Repeater {
-                        model: vb.v.reasons
-                        RowLayout {
-                            required property var modelData
-                            Layout.fillWidth: true
-                            Layout.leftMargin: 4
-                            spacing: 8
-                            Muted { text: "•"; font.pixelSize: Theme.small; Layout.alignment: Qt.AlignTop }
-                            Muted {
-                                objectName: "reason"
-                                text: modelData.text || ""
-                                font.pixelSize: Theme.small
-                                wrapMode: Text.Wrap
-                                Layout.fillWidth: true
-                            }
-                        }
-                    }
-                    Term {
-                        word: "record"
-                        text: vb.recs.length === 1 ? "Record" : "Records"
-                        color: Theme.muted
-                        font.pixelSize: Theme.small
-                        Layout.topMargin: 4
-                    }
-                    Repeater {
-                        model: vb.recs
-                        RowLayout {
-                            id: vr
-                            required property var modelData
-                            readonly property var r: p.d.records[modelData]
-                            readonly property bool shown: modelData === p.d.record
-                            readonly property bool other: !!p.rec && (r.shown.title !== p.rec.shown.title || r.shown.artist !== p.rec.shown.artist)
-                            objectName: "version-record"
-                            Layout.fillWidth: true
-                            spacing: 8
-                            Author { author: vr.r.author; maxWidth: vcol.width * 0.4 }
-                            Muted { text: App.day(vr.r.ts); font.pixelSize: Theme.small }
-                            PText {
-                                visible: vr.other
-                                text: vr.r.shown.title + " · " + vr.r.shown.artist
-                                font.pixelSize: Theme.small
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
-                            }
-                            Item { visible: !vr.other; Layout.fillWidth: true }
-                            Badge { visible: vr.shown; text: "shown" }
-                            Link {
-                                objectName: "show-record"
-                                visible: !vr.shown
-                                text: "Show"
-                                to: "/release/" + vr.modelData
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- Files ----
-
-    ColumnLayout {
-        visible: p.shownFiles.length > 0
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { level: 2; text: "Files" }
-        Table {
-            id: filesTable
-            objectName: "files"
-            rowName: "file"
-            columns: [{ title: "Path" }, { title: "Role", fit: true }, { title: "Size", fit: true, right: true }, { title: "", fit: true }]
-            rows: p.fileRows
-            details: p.fileDetails
-            onActed: (row, cell) => p.fileAct(row, cell)
-        }
-        Msg { text: p.fileError }
-    }
-
-    // ---- Notes ----
-
-    ColumnLayout {
-        visible: !!p.rec
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { level: 2; text: "Notes" }
-        Muted { visible: p.notes.length === 0; text: "No notes." }
-        ColumnLayout {
-            visible: p.notes.length > 0
-            Layout.fillWidth: true
-            spacing: 0
-            Repeater {
-                model: p.notes
-                ColumnLayout {
-                    id: nt
-                    required property var modelData
-                    required property int index
-                    readonly property var n: modelData
-                    readonly property bool mine: !!App.local(n.author ? n.author.key : "")
-                    objectName: "note"
-                    Layout.fillWidth: true
-                    spacing: 3
-                    Rectangle {
-                        visible: nt.index > 0
-                        Layout.fillWidth: true
-                        Layout.bottomMargin: 7
-                        height: 1
-                        color: Theme.border
-                    }
-                    Flow {
-                        Layout.fillWidth: true
-                        spacing: 8
-                        PText { text: App.noteKinds[nt.n.kind] || nt.n.kind; font.weight: Font.DemiBold }
-                        Muted { text: p.noteTarget(nt.n.target || {}) }
-                        Author { author: nt.n.author; maxWidth: Math.max(120, nt.width * 0.5) }
-                        Muted { text: App.day(nt.n.ts) }
-                        Badge { visible: nt.n.applied && nt.n.kind !== "comment"; text: "applied"; y: 2 }
-                        Link {
-                            objectName: "retract"
-                            visible: nt.mine
-                            text: "Retract"
-                            onClicked: p.retract(nt.n)
-                        }
-                    }
-                    PText {
-                        objectName: "note-text"
-                        visible: !!nt.n.text
-                        text: nt.n.text || ""
-                        wrapMode: Text.Wrap
-                        Layout.fillWidth: true
-                    }
-                    Facts {
-                        visible: !!nt.n.fields
-                        rows: Object.entries(nt.n.fields || {}).map(([k, v]) => [App.fields[k] || k, v])
-                    }
-                    Item { implicitHeight: 7; Layout.fillWidth: true }
-                }
-            }
-        }
-        Panel {
-            objectName: "note-form"
-            Heading { level: 3; text: "Add a note" }
-            Combo {
-                id: noteKind
-                objectName: "note-kind"
-                Layout.preferredWidth: Math.min(260, parent.width)
-                choices: [["comment", "Comment"], ["preferred", "Preferred version"], ["bad_rip", "Bad rip"]]
-                value: "comment"
-            }
-            Area {
-                id: noteText
-                objectName: "note-input"
-                hint: "Note"
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.max(64, implicitHeight)
-                KeyNavigation.tab: publishBtn
-                KeyNavigation.backtab: noteKind
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Item { Layout.fillWidth: true }
-                Btn {
-                    id: publishBtn
-                    objectName: "note-publish"
-                    primary: true
-                    text: App.signing("Publish")
-                    busy: p.publishing
-                    onClicked: p.publish()
-                }
-            }
-            Msg { text: p.noteError }
-        }
-    }
-
-    // ---- Also on ----
-
-    ColumnLayout {
-        visible: !!p.d && !!p.d.also_on && p.d.also_on.length > 0
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { level: 2; text: "Also on" }
-        Repeater {
-            model: p.d && p.d.also_on ? p.d.also_on : []
-            ColumnLayout {
-                id: ao
-                required property var modelData
-                objectName: "also-on"
-                Layout.fillWidth: true
-                spacing: 2
-                PText {
-                    text: (p.multi ? ao.modelData.disc + "." : "") + ao.modelData.n + ". " + (ao.modelData.title || "")
-                    wrapMode: Text.Wrap
-                    Layout.fillWidth: true
-                }
+                spacing: 14
                 Repeater {
-                    model: ao.modelData.records
-                    Flow {
+                    model: alsoS.list
+                    delegate: ReleaseTile {
                         required property var modelData
-                        Layout.fillWidth: true
-                        Layout.leftMargin: 14
-                        spacing: 6
-                        Link { objectName: "also-on-release"; text: modelData.title || ""; to: "/release/" + modelData.entry; font.pixelSize: Theme.small }
-                        Muted { text: "·"; font.pixelSize: Theme.small }
-                        PText { text: modelData.artist || ""; font.pixelSize: Theme.small }
-                        Muted { text: "·"; font.pixelSize: Theme.small }
-                        Author { author: modelData.author; font.pixelSize: Theme.small }
+                        release: modelData
+                        size: pg.tile
                     }
                 }
             }
         }
-    }
-
-    // ---- Another kind of entry ----
-
-    ColumnLayout {
-        visible: !!p.d && !p.d.records && !!p.d.entry
-        Layout.fillWidth: true
-        spacing: Theme.gap
-        Heading { text: "Entry" }
-        GridLayout {
-            readonly property var e: p.d && p.d.entry ? p.d.entry : ({})
+        Section {
+            id: moreS
+            objectName: "more-by"
+            readonly property var list: pg.r ? pg.r.more_by || [] : []
+            readonly property string who: pg.r ? (Fmt.credits(pg.r.artist)[0] || "") : ""
+            visible: list.length > 0
             Layout.fillWidth: true
-            columns: 2
-            columnSpacing: 14
-            rowSpacing: 3
-            Muted { text: "Type" }
-            PText { objectName: "entry-type"; text: parent.e.type || ""; Layout.fillWidth: true; wrapMode: Text.Wrap }
-            Muted { text: "Author" }
-            Author { author: parent.e.author || null }
-            Muted { text: "Date" }
-            PText { text: App.day(parent.e.ts); Layout.fillWidth: true }
-            Muted { text: "ID" }
-            PText { text: parent.e.id || ""; font.family: Theme.mono; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere }
+            Layout.topMargin: alsoS.visible ? 0 : 8
+            title: "More by " + who
+            more: who !== ""
+            onExpand: Nav.open("artist", who)
+            Flow {
+                Layout.fillWidth: true
+                spacing: 14
+                Repeater {
+                    model: moreS.list
+                    delegate: ReleaseTile {
+                        required property var modelData
+                        release: modelData
+                        size: pg.tile
+                    }
+                }
+            }
         }
     }
 }

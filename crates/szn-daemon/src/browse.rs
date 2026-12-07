@@ -1,4 +1,4 @@
-//! What the web UI lists (SPEC §10, Local API): releases one per version with the record `get` would rebuild from,
+//! What the app lists (SPEC §10, Local API): releases one per version with the record `get` would rebuild from,
 //! thumbnails of search hits, and which release files the node holds.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ pub struct ReleasesQuery {
 }
 
 /// How `get` ranks a version's records by author (own, followed in priority order, trusted, the rest).
-fn author_rank(t: &TrustSets, k: &PublicKey) -> usize {
+pub(crate) fn author_rank(t: &TrustSets, k: &PublicKey) -> usize {
     match t.class(k) {
         AuthorClass::Own => 0,
         AuthorClass::Followed => 1 + t.priority(k).unwrap_or(0),

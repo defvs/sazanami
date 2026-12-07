@@ -19,21 +19,22 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use libp2p::core::Transport as _;
 use libp2p::core::transport::{ListenerId, PortUse};
 use libp2p::core::{Endpoint, Multiaddr as CoreAddr};
 use libp2p::identity::Keypair;
 use libp2p::kad::{self, GetProvidersOk, QueryResult};
 use libp2p::multiaddr::Protocol;
-use libp2p::request_response::{self as rr, OutboundRequestId, ProtocolSupport, ResponseChannel};
+use libp2p::request_response::{self as rr, InboundRequestId, OutboundRequestId, ProtocolSupport, ResponseChannel};
 use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{
-    ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, SwarmEvent, THandler, THandlerInEvent,
+    ConnectionDenied, ConnectionId, DialError, FromSwarm, NetworkBehaviour, SwarmEvent, THandler, THandlerInEvent,
     THandlerOutEvent, ToSwarm,
 };
 use libp2p::{
-    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, dcutr, identify, mdns, noise, ping, relay, tcp,
-    upnp, yamux,
+    Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder, autonat, connection_limits, dcutr, identify, mdns, noise,
+    ping, relay, tcp, upnp, yamux,
 };
 use rand::rngs::StdRng;
 use szn_model::{Announce, EntryBundle, FindKeys, PublicKey, SignedEntry};
@@ -41,24 +42,36 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::announce::{self, AnnouncePlan, Announcer};
-use crate::download::{self, Ctx, DownloadError, DownloadStats};
+use crate::direct::DirectOnly;
+use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
 use crate::keys::DhtKey;
 use crate::limits::{
-    AUDIO_TIMEOUT, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET, DEFAULT_UPLOAD_SLOTS, FIND_PAGE, INBOUND_PER_PEER,
-    KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PROVIDER_TTL, SESSIONS_PER_PEER,
+    AUDIO_RESPONSE_MAX, AUDIO_TIMEOUT, CONNECTIONS_PER_PEER, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET,
+    DEFAULT_UPLOAD_SLOTS, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER, KAD_PROTOCOL,
+    OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
+    STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
+use crate::origin::{AddrKey, Origin, Origins, first_ip};
+use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
 use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
+use crate::served::{ServeLog, Upload};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, Codec, FeedRequest, FeedResponse, Fixed,
     HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
 };
 
-/// The built-in bootstrap list (multiaddrs with `/p2p/`). Empty until public nodes exist (Phase C).
-pub const BOOTSTRAP: &[&str] = &[];
+/// The built-in bootstrap list (multiaddrs with `/p2p/`): the public nodes, on IPv4 and IPv6. Each address is dialled,
+/// so a node with IPv6 has a peer that sees its IPv6 address (hole punching and AutoNAT start from what peers see).
+pub const BOOTSTRAP: &[&str] = &[
+    "/ip4/82.67.155.52/tcp/41000/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip4/82.67.155.52/udp/41000/quic-v1/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip6/2a01:e0a:ea3:1aa0:289a:80ff:fe37:26b4/tcp/41000/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+    "/ip6/2a01:e0a:ea3:1aa0:289a:80ff:fe37:26b4/udp/41000/quic-v1/p2p/12D3KooWAvQqwHaD5kAj2xZKzP2NSgs6xNQVeTJ9D5BP3iH7HpLf",
+];
 
 /// Agent version sent with identify (no user data).
 const AGENT: &str = "sazanami/0.1";
@@ -90,6 +103,15 @@ const UPNP_CLEANUP: Duration = Duration::from_secs(10);
 const UPNP_GRACE: Duration = Duration::from_secs(4);
 /// How long a dial (connection, encryption and multiplexing) may take.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
+/// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
+/// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
+const PUNCH_WAIT: Duration = Duration::from_secs(30);
+/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`].
+const PUNCH_TICK: Duration = Duration::from_secs(2);
+/// How long requests wait for a direct connection after the relayed connection closed while hole punching ran: the
+/// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
+/// hole-punched connection does.
+const PUNCH_TWIN: Duration = Duration::from_secs(reach::PUNCH_TWIN_SECS);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -120,10 +142,9 @@ pub struct NodeConfig {
     pub mdns: bool,
     /// UPnP port mapping.
     pub upnp: bool,
-    /// Run a relay server with the default limits (publicly reachable nodes).
+    /// Run a relay server with the default limits (publicly reachable nodes): it carries introductions and hole
+    /// punching, not the peer protocols ([`crate::direct`]).
     pub relay_server: bool,
-    /// Run the relay server as a data relay: circuits of up to 1 hour and 4 GiB instead of the defaults.
-    pub data_relay: bool,
     /// Listen through relays (up to [`RELAYS_WANTED`] of the connected peers that offer it) while no public
     /// address of the node is confirmed.
     pub auto_relay: bool,
@@ -144,6 +165,12 @@ pub struct NodeConfig {
     pub upload_slots: usize,
     /// Upload rate in bytes per second; `None` for unlimited.
     pub upload_rate: Option<u64>,
+    /// Bytes of answers not yet sent, all peers together, past which requests are answered `busy` (SPEC §9;
+    /// [`UNSENT_BUDGET`], lower in tests).
+    pub unsent_budget: u64,
+    /// Request timeout of `/szn/audio/1` ([`AUDIO_TIMEOUT`], lower in tests); a download backs a peer off a quarter
+    /// of it after a timeout (SPEC §9).
+    pub audio_timeout: Duration,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
     /// Resume running downloads at start.
@@ -167,7 +194,6 @@ impl NodeConfig {
             mdns: true,
             upnp: true,
             relay_server: false,
-            data_relay: false,
             auto_relay: true,
             hole_punching: true,
             kad_server: None,
@@ -177,6 +203,8 @@ impl NodeConfig {
             announce_tick: Duration::from_secs(60),
             upload_slots: DEFAULT_UPLOAD_SLOTS,
             upload_rate: None,
+            unsent_budget: UNSENT_BUDGET,
+            audio_timeout: AUDIO_TIMEOUT,
             have_interval: Duration::from_secs(5),
             resume: true,
         }
@@ -200,7 +228,8 @@ pub enum NodeError {
     Stopped,
 }
 
-/// Why a request failed without an answer. None of these count against the peer.
+/// Why a request failed without an answer. None of these mark the peer's data as bad; a download backs the peer off
+/// after them, and drops it after repeated ones (SPEC §9).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     /// No answer within the protocol's timeout.
@@ -215,6 +244,10 @@ pub enum RequestError {
     /// The peer does not speak the protocol.
     #[error("protocol not supported")]
     Unsupported,
+    /// The peer is connected only through a relay and hole punching did not open a direct connection: relays carry
+    /// no requests (SPEC §8).
+    #[error("blocked by NAT")]
+    RelayOnly,
     /// The stream failed (including an answer over the size limit or one that does not decode).
     #[error("stream: {0}")]
     Io(String),
@@ -224,7 +257,7 @@ pub enum RequestError {
 }
 
 impl RequestError {
-    /// A timeout (SPEC §9: never counted as a failure).
+    /// A timeout (SPEC §9: a download backs the peer off, and drops it after three rounds of them).
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout)
     }
@@ -450,33 +483,35 @@ pub enum FindError {
 
 #[derive(NetworkBehaviour)]
 struct Behaviour {
+    limits: connection_limits::Behaviour,
     relay_client: relay::client::Behaviour,
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
     mdns: Toggle<mdns::tokio::Behaviour>,
-    dcutr: Toggle<dcutr::Behaviour>,
+    dcutr: Toggle<HolePunch>,
     autonat_client: crate::autonat::Autonat,
     autonat_server: autonat::v2::server::Behaviour<StdRng>,
     upnp: Toggle<Upnp>,
     kad: kad::Behaviour<ProviderStore>,
-    feed: rr::Behaviour<Codec<FeedRequest, FeedResponse>>,
-    recs: rr::Behaviour<Codec<RecsRequest, RecsResponse>>,
-    have: rr::Behaviour<Codec<HaveRequest, HaveResponse>>,
-    audio: rr::Behaviour<Codec<AudioRequest, AudioResponse>>,
-    blob: rr::Behaviour<Codec<BlobRequest, BlobResponse>>,
+    feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
+    recs: DirectOnly<rr::Behaviour<Codec<RecsRequest, RecsResponse>>>,
+    have: DirectOnly<rr::Behaviour<Codec<HaveRequest, HaveResponse>>>,
+    audio: DirectOnly<rr::Behaviour<Codec<AudioRequest, AudioResponse>>>,
+    blob: DirectOnly<rr::Behaviour<Codec<BlobRequest, BlobResponse>>>,
 }
 
+/// A peer protocol, on direct connections only (SPEC §8).
 fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     protocol: StreamProtocol,
     timeout: Duration,
     refused: &Arc<AtomicU64>,
-) -> rr::Behaviour<Codec<Req, Resp>> {
-    rr::Behaviour::with_codec(
+) -> DirectOnly<rr::Behaviour<Codec<Req, Resp>>> {
+    DirectOnly::new(rr::Behaviour::with_codec(
         Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
-        rr::Config::default().with_request_timeout(timeout),
-    )
+        rr::Config::default().with_request_timeout(timeout).with_max_concurrent_streams(STREAMS_PER_CONNECTION),
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -489,11 +524,24 @@ enum Proto {
 }
 
 impl Proto {
+    const ALL: [Proto; 5] = [Proto::Feed, Proto::Recs, Proto::Have, Proto::Audio, Proto::Blob];
+
     /// The SPEC §9 timeout.
     fn timeout(self) -> Duration {
         match self {
             Self::Audio => AUDIO_TIMEOUT,
             _ => OTHER_TIMEOUT,
+        }
+    }
+
+    /// The protocol's `busy` answer.
+    fn busy(self) -> Response {
+        match self {
+            Self::Feed => Response::Feed(FeedResponse::Busy),
+            Self::Recs => Response::Recs(RecsResponse::Busy),
+            Self::Have => Response::Have(HaveResponse::Busy),
+            Self::Audio => Response::Audio(AudioResponse::Busy),
+            Self::Blob => Response::Blob(BlobResponse::Busy),
         }
     }
 
@@ -532,7 +580,7 @@ enum Command {
     AnnounceNow,
     AnnouncePlan(Option<AnnouncePlan>),
     WithStore(StoreFn),
-    InboundDone { peer: PeerId, conn: ConnectionId, chan: Channel, resp: Response },
+    InboundDone { peer: PeerId, conn: ConnectionId, id: (Proto, InboundRequestId), chan: Channel, resp: Response },
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -575,7 +623,16 @@ struct Task {
     out: HashMap<(PeerId, Proto), OutQueue>,
     pending: HashMap<(Proto, OutboundRequestId), Pending>,
     inbound: HashMap<PeerId, usize>,
+    /// Inbound requests from their arrival until libp2p reports the answer sent or failed: per peer, and each with
+    /// its peer and the bytes of its answer once handed to libp2p (SPEC §9).
+    held: HashMap<PeerId, usize>,
+    unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
+    unsent_bytes: u64,
+    unsent_budget: u64,
+    audio_timeout: Duration,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
+    /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
+    origins: Arc<Origins>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
     /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
@@ -591,6 +648,33 @@ struct Task {
     bootstrapped: bool,
     announce_tick: Duration,
     reach: ReachState,
+    hole_punching: bool,
+    /// Peers connected only through a relay, or whose relayed connection closed while hole punching ran (SPEC §8).
+    punch: HashMap<PeerId, Punch>,
+}
+
+/// How requests can reach a peer now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Direct,
+    /// Connected only through a relay, which carries no requests.
+    Relayed,
+    NotConnected,
+}
+
+/// A peer connected only through a relay: since when, and whether hole punching failed.
+struct Punch {
+    since: Instant,
+    failed: bool,
+    /// When the relayed connection closed with no other left, hole punching still running: requests wait
+    /// [`PUNCH_TWIN`] for the hole-punched connection.
+    relay_closed: Option<Instant>,
+}
+
+impl Punch {
+    fn start() -> Self {
+        Self { since: Instant::now(), failed: false, relay_closed: None }
+    }
 }
 
 /// A request in flight.
@@ -608,6 +692,9 @@ struct Conn {
     addr: Multiaddr,
     kind: PathKind,
     dialer: bool,
+    /// For a relayed connection, the circuit address (`…/p2p/<relay>/p2p-circuit…`): the one dialled, or on the
+    /// listening end the one this node listens on.
+    circuit: Option<Multiaddr>,
 }
 
 /// A relay this node listens through (or asked to).
@@ -696,8 +783,8 @@ macro_rules! on_rr {
     ($self:ident, $ev:expr, $proto:expr, $req:path, $resp:path, $chan:path) => {
         match $ev {
             rr::Event::Message { peer, connection_id, message } => match message {
-                rr::Message::Request { request, channel, .. } => {
-                    $self.on_inbound(peer, connection_id, $req(request), $chan(channel))
+                rr::Message::Request { request_id, request, channel } => {
+                    $self.on_inbound(peer, connection_id, ($proto, request_id), $req(request), $chan(channel))
                 }
                 rr::Message::Response { request_id, response } => {
                     let response = $resp(response);
@@ -708,11 +795,12 @@ macro_rules! on_rr {
             rr::Event::OutboundFailure { request_id, error, .. } => {
                 $self.complete($proto, request_id, Err(RequestError::from(error)))
             }
-            rr::Event::InboundFailure { peer, error, .. } => {
+            rr::Event::InboundFailure { peer, request_id, error, .. } => {
                 tracing::debug!(%peer, "inbound {:?} request failed: {error}", $proto);
                 $self.server.stats.inbound_failures.fetch_add(1, Ordering::Relaxed);
+                $self.answered(($proto, request_id));
             }
-            rr::Event::ResponseSent { .. } => {}
+            rr::Event::ResponseSent { request_id, .. } => $self.answered(($proto, request_id)),
         }
     };
 }
@@ -725,6 +813,11 @@ impl Task {
         cache.tick().await;
         let mut reach = tokio::time::interval(REACH_TICK);
         reach.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Ended feed sessions of every peer are removed, with their sets (SPEC §9).
+        let mut sessions = tokio::time::interval(crate::limits::SESSION_TTL);
+        sessions.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut punch = tokio::time::interval(PUNCH_TICK);
+        punch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         self.update_reach();
         loop {
             tokio::select! {
@@ -742,6 +835,8 @@ impl Task {
                 _ = announce.tick() => self.start_announce(),
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
+                _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
+                _ = punch.tick() => self.expire_punch_waits(),
             }
         }
     }
@@ -778,6 +873,7 @@ impl Task {
         let confirmed: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
         let direct = self.assume_reachable || reach::directly_reachable(&confirmed);
         let public = self.assume_reachable || self.reachability() == Reachability::Public;
+        let public_v4 = self.assume_reachable || reach::public_on_ipv4(&confirmed);
         if self.reach.kad_auto {
             let want = if direct { kad::Mode::Server } else { kad::Mode::Client };
             if self.kad().mode() != want {
@@ -790,8 +886,8 @@ impl Task {
         {
             r.set_status(Some(if public { relay::Status::Enable } else { relay::Status::Disable }));
         }
-        if public && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
-            tracing::info!("publicly reachable: no longer listening through relays");
+        if public_v4 && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
+            tracing::info!("publicly reachable on IPv4: no longer listening through relays");
             let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
             for id in ids {
                 self.swarm.remove_listener(id);
@@ -803,10 +899,11 @@ impl Task {
         reach::reachability(self.swarm.external_addresses(), self.reach.public_failed.len())
     }
 
-    /// Listens through relays while no public address is confirmed: up to [`RELAYS_WANTED`] connected peers that
-    /// offer a relay, one at a time, leaving alone for a while those whose reservation failed.
+    /// Listens through relays while no public IPv4 address is confirmed ([`reach::public_on_ipv4`]): up to
+    /// [`RELAYS_WANTED`] connected peers that offer a relay, one at a time, leaving alone for a while those whose
+    /// reservation failed.
     fn reserve_relays(&mut self) {
-        if !self.reach.auto_relay || self.assume_reachable || self.reachability() == Reachability::Public {
+        if !self.reach.auto_relay || self.assume_reachable || reach::public_on_ipv4(self.swarm.external_addresses()) {
             return;
         }
         let now = Instant::now();
@@ -962,22 +1059,61 @@ impl Task {
                 let store = self.kad().store_mut();
                 disk_write(|| f(store))
             }
-            Command::InboundDone { peer, conn, chan, resp } => {
+            Command::InboundDone { peer, conn, id, chan, mut resp } => {
                 if let Some(n) = self.inbound.get_mut(&peer) {
                     *n = n.saturating_sub(1);
                     if *n == 0 {
                         self.inbound.remove(&peer);
                     }
                 }
+                // The answer counts until libp2p reports it sent or failed (unless that already happened: the
+                // request timed out or its connection closed). One that would go over the budget is not sent.
+                let bytes = resp.payload_len() + 1024;
+                if self.unsent.contains_key(&id) && self.unsent_bytes + bytes > self.unsent_budget && !resp.is_busy() {
+                    self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+                    resp = id.0.busy();
+                }
+                if let Some(e) = self.unsent.get_mut(&id) {
+                    let bytes = resp.payload_len() + 1024;
+                    e.1 = bytes;
+                    self.unsent_bytes += bytes;
+                    self.server.stats.unsent_peak.fetch_max(self.unsent_bytes, Ordering::Relaxed);
+                }
                 self.count(conn, &resp, false);
-                self.respond(chan, resp);
+                if !self.respond(chan, resp) {
+                    self.answered(id);
+                }
             }
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
 
-    /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight.
+    /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight, over a direct connection
+    /// only (SPEC §8): a peer not connected is dialled first, and requests to one connected only through a relay
+    /// wait for hole punching, then fail as [`RequestError::RelayOnly`].
     fn pump(&mut self, peer: PeerId, proto: Proto) {
+        let Some(q) = self.out.get(&(peer, proto)) else { return };
+        if q.waiting.is_empty() {
+            if q.in_flight == 0 {
+                self.out.remove(&(peer, proto));
+            }
+            return;
+        }
+        match self.way(&peer) {
+            Way::Direct => {}
+            Way::Relayed => {
+                if self.punch_over(&peer) {
+                    self.fail_waiting(peer, RequestError::RelayOnly);
+                }
+                return;
+            }
+            Way::NotConnected => {
+                if !self.awaiting_twin(&peer) {
+                    self.dial_for(peer);
+                }
+                return;
+            }
+        }
         let addrs = self.book.lock().unwrap().get(&peer);
         loop {
             let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
@@ -1000,6 +1136,90 @@ impl Task {
         }
     }
 
+    /// Sends the waiting requests of every protocol to `peer` (a connection opened or changed).
+    fn pump_peer(&mut self, peer: PeerId) {
+        for proto in Proto::ALL {
+            self.pump(peer, proto);
+        }
+    }
+
+    fn way(&self, peer: &PeerId) -> Way {
+        match self.conns.get(peer) {
+            None => Way::NotConnected,
+            Some(c) if c.values().any(|c| c.kind != PathKind::Relayed) => Way::Direct,
+            Some(_) => Way::Relayed,
+        }
+    }
+
+    /// Hole punching will not open a direct connection to `peer` (any more): off, failed, out of time, or a relayed
+    /// connection left after a direct one closed (DCUtR runs when a relayed connection opens).
+    fn punch_over(&self, peer: &PeerId) -> bool {
+        !self.hole_punching || self.punch.get(peer).is_none_or(|p| p.failed || p.since.elapsed() >= PUNCH_WAIT)
+    }
+
+    /// The relayed connection to `peer` closed while hole punching ran, lately: the hole-punched connection may be on
+    /// its way.
+    fn awaiting_twin(&self, peer: &PeerId) -> bool {
+        self.punch.get(peer).and_then(|p| p.relay_closed).is_some_and(|t| t.elapsed() < PUNCH_TWIN)
+    }
+
+    /// Answers every request waiting for `peer` with `err`.
+    fn fail_waiting(&mut self, peer: PeerId, err: RequestError) {
+        let mut failed = 0;
+        for proto in Proto::ALL {
+            let Some(q) = self.out.get_mut(&(peer, proto)) else { continue };
+            for (_, reply) in q.waiting.drain(..) {
+                failed += 1;
+                let _ = reply.send(Err(err.clone()));
+            }
+            if q.in_flight == 0 {
+                self.out.remove(&(peer, proto));
+            }
+        }
+        if failed > 0 {
+            tracing::debug!(%peer, "{failed} waiting requests failed: {err}");
+        }
+    }
+
+    fn has_waiting(&self, peer: &PeerId) -> bool {
+        Proto::ALL.iter().any(|p| self.out.get(&(*peer, *p)).is_some_and(|q| !q.waiting.is_empty()))
+    }
+
+    /// Fails the requests that waited [`PUNCH_WAIT`] for a direct connection, or [`PUNCH_TWIN`] for the hole-punched
+    /// connection after the relayed one closed.
+    fn expire_punch_waits(&mut self) {
+        let mut relay_only = Vec::new();
+        let mut closed = Vec::new();
+        for p in self.punch.keys() {
+            match self.way(p) {
+                Way::Relayed if self.has_waiting(p) && self.punch_over(p) => relay_only.push(*p),
+                Way::NotConnected if !self.awaiting_twin(p) => closed.push(*p),
+                _ => {}
+            }
+        }
+        for p in relay_only {
+            self.fail_waiting(p, RequestError::RelayOnly);
+        }
+        for p in closed {
+            self.punch.remove(&p);
+            self.fail_waiting(p, RequestError::ConnectionClosed);
+        }
+    }
+
+    /// Dials `peer` for its waiting requests; they go once a connection opens, or fail with the dial.
+    fn dial_for(&mut self, peer: PeerId) {
+        let addrs = self.book.lock().unwrap().get(&peer);
+        let opts = DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build();
+        match self.swarm.dial(opts) {
+            // Already dialling (or connecting): the requests go with that connection.
+            Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
+            Err(e) => {
+                tracing::debug!(%peer, "dial for requests: {e}");
+                self.fail_waiting(peer, RequestError::Dial);
+            }
+        }
+    }
+
     fn send(&mut self, peer: PeerId, req: Request, a: Vec<Multiaddr>) -> OutboundRequestId {
         let b = self.swarm.behaviour_mut();
         match req {
@@ -1015,7 +1235,7 @@ impl Task {
         let Some(Pending { peer, reply, sent, again }) = self.pending.remove(&(proto, id)) else { return };
         if matches!(r, Err(RequestError::ConnectionClosed))
             && let Some(req) = again
-            && self.conns.contains_key(&peer)
+            && self.way(&peer) == Way::Direct
             && !reply.is_closed()
         {
             tracing::debug!(%peer, "{proto:?} request: connection closed, sending it again over another");
@@ -1026,7 +1246,8 @@ impl Task {
         }
         // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
         // out, which can reach us before our timer does. A stream failing once the timeout has passed is a timeout.
-        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= proto.timeout() {
+        let timeout = if proto == Proto::Audio { self.audio_timeout } else { proto.timeout() };
+        if matches!(r, Err(RequestError::Io(_))) && sent.elapsed() >= timeout {
             r = Err(RequestError::Timeout);
         }
         let _ = reply.send(r);
@@ -1036,26 +1257,58 @@ impl Task {
         self.pump(peer, proto);
     }
 
-    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress.
-    fn on_inbound(&mut self, peer: PeerId, conn: ConnectionId, req: Request, chan: Channel) {
-        let n = self.inbound.entry(peer).or_default();
-        if *n >= INBOUND_PER_PEER {
+    /// An inbound request: answered off the swarm task, or `busy` when the peer already has 8 in progress or 32
+    /// whose answers are not sent yet, or when the answers not yet sent to all peers reached their budget.
+    fn on_inbound(
+        &mut self,
+        peer: PeerId,
+        conn: ConnectionId,
+        id: (Proto, InboundRequestId),
+        req: Request,
+        chan: Channel,
+    ) {
+        let making = self.inbound.get(&peer).copied().unwrap_or(0);
+        let held = self.held.get(&peer).copied().unwrap_or(0);
+        if making >= INBOUND_PER_PEER {
             self.server.stats.busy_inbound.fetch_add(1, Ordering::Relaxed);
             let busy = req.busy();
             self.respond(chan, busy);
             return;
         }
-        *n += 1;
+        // Refused while less than the largest audio answer is left of the budget, so that requests are not answered
+        // only to have the answer replaced by `busy` below.
+        if held >= INBOUND_HELD_PER_PEER || self.unsent_bytes + AUDIO_RESPONSE_MAX > self.unsent_budget {
+            self.server.stats.busy_unsent.fetch_add(1, Ordering::Relaxed);
+            let busy = req.busy();
+            self.respond(chan, busy);
+            return;
+        }
+        *self.inbound.entry(peer).or_default() += 1;
+        *self.held.entry(peer).or_default() += 1;
+        self.unsent.insert(id, (peer, 0));
         let (server, tx) = (self.server.clone(), self.tx.clone());
         tokio::spawn(async move {
             let resp = server.handle(peer, req).await;
             if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(Command::InboundDone { peer, conn, chan, resp });
+                let _ = tx.send(Command::InboundDone { peer, conn, id, chan, resp });
             }
         });
     }
 
-    fn respond(&mut self, chan: Channel, resp: Response) {
+    /// libp2p reported the answer to an inbound request sent, or the request failed.
+    fn answered(&mut self, id: (Proto, InboundRequestId)) {
+        let Some((peer, bytes)) = self.unsent.remove(&id) else { return };
+        self.unsent_bytes = self.unsent_bytes.saturating_sub(bytes);
+        if let Some(n) = self.held.get_mut(&peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.held.remove(&peer);
+            }
+        }
+    }
+
+    /// Hands an answer to libp2p; `false` if its stream is gone.
+    fn respond(&mut self, chan: Channel, resp: Response) -> bool {
         let b = self.swarm.behaviour_mut();
         let sent = match (chan, resp) {
             (Channel::Feed(c), Response::Feed(r)) => b.feed.send_response(c, r).is_ok(),
@@ -1068,6 +1321,7 @@ impl Task {
         if !sent {
             tracing::debug!("a response could not be sent (stream gone)");
         }
+        sent
     }
 
     fn on_swarm(&mut self, ev: SwarmEvent<BehaviourEvent>) {
@@ -1097,25 +1351,40 @@ impl Task {
                     through_hole,
                     hole_lately,
                 );
+                let circuit = endpoint.is_relayed().then(|| match &endpoint {
+                    libp2p::core::ConnectedPoint::Dialer { address, .. } => address.clone(),
+                    libp2p::core::ConnectedPoint::Listener { local_addr, .. } => local_addr.clone(),
+                });
                 tracing::debug!(%peer_id, "connected ({}) {addr}", kind.name());
-                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer });
+                self.conns.entry(peer_id).or_default().insert(connection_id, Conn { addr, kind, dialer, circuit });
+                self.update_origin(peer_id);
                 // A relayed connection that comes while a direct one is open stays: the peer could not use the direct
                 // one (a path that broke, which this end has not noticed yet).
                 if kind != PathKind::Relayed {
+                    self.punch.remove(&peer_id);
                     self.drop_relayed(peer_id);
+                } else if self.way(&peer_id) == Way::Relayed {
+                    // DCUtR starts on this connection; requests wait for it (`pump`).
+                    let p = self.punch.entry(peer_id).or_insert_with(Punch::start);
+                    if p.relay_closed.is_some() {
+                        *p = Punch::start();
+                    }
                 }
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Ok(peer_id));
                 }
+                self.pump_peer(peer_id);
                 if !self.bootstrapped && self.routing_peers() > 0 {
                     self.bootstrapped = self.kad().bootstrap().is_ok();
                 }
             }
             SwarmEvent::ConnectionClosed { peer_id, connection_id, .. } => {
                 self.reach.hole_punched.remove(&connection_id);
+                let mut relayed = false;
                 if let Some(c) = self.conns.get_mut(&peer_id) {
                     // The other end may close a relayed connection for a hole-punched one before that reaches here.
-                    if c.remove(&connection_id).is_some_and(|c| c.kind == PathKind::Relayed) {
+                    relayed = c.remove(&connection_id).is_some_and(|c| c.kind == PathKind::Relayed);
+                    if relayed {
                         self.reach.hole_seen(peer_id);
                     }
                     if c.is_empty() {
@@ -1123,10 +1392,35 @@ impl Task {
                         self.reach.relay_peers.remove(&peer_id);
                     }
                 }
+                self.update_origin(peer_id);
+                match self.way(&peer_id) {
+                    // Requests wait a little for the hole-punched connection (`PUNCH_TWIN`).
+                    Way::NotConnected if relayed && !self.punch_over(&peer_id) => {
+                        if let Some(p) = self.punch.get_mut(&peer_id) {
+                            p.relay_closed = Some(Instant::now());
+                        }
+                    }
+                    Way::NotConnected => {
+                        self.punch.remove(&peer_id);
+                        self.fail_waiting(peer_id, RequestError::ConnectionClosed);
+                    }
+                    // Only relayed connections left: no hole punching runs on them now.
+                    Way::Relayed => self.fail_waiting(peer_id, RequestError::RelayOnly),
+                    Way::Direct => {}
+                }
             }
-            SwarmEvent::OutgoingConnectionError { connection_id, error, .. } => {
+            SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Err(error.to_string()));
+                }
+                // The dial for waiting requests (or the one under way when they came) failed. A failed hole punch
+                // dial leaves the relayed connection: that is DCUtR's event; or, the relayed connection closed, the
+                // other end's hole-punched connection may still come (`PUNCH_TWIN`).
+                if let Some(p) = peer_id
+                    && self.way(&p) == Way::NotConnected
+                    && !self.awaiting_twin(&p)
+                {
+                    self.fail_waiting(p, RequestError::Dial);
                 }
             }
             SwarmEvent::NewListenAddr { listener_id, address } => {
@@ -1202,23 +1496,13 @@ impl Task {
             }
             kept.push(a);
         }
-        // A peer offering a relay, connected directly: an address to reach it (the connection's when this node
-        // dialled it, else one it reported on the same IP, else any public one).
+        // A peer offering a relay, connected directly: the address this node's circuit addresses through it are
+        // made of (`reach::relay_address`: a public one when known).
         let hop = info.protocols.contains(&relay::HOP_PROTOCOL_NAME);
         let direct = self.conns.get(&peer).and_then(|c| c.get(&conn)).filter(|c| c.kind != PathKind::Relayed);
         match direct {
             Some(c) if hop => {
-                let ip = ip_of(&c.addr);
-                let addr = if c.dialer {
-                    Some(c.addr.clone())
-                } else {
-                    kept.iter()
-                        .filter(|a| !is_relayed(a))
-                        .find(|a| ip.is_some() && ip_of(a) == ip)
-                        .or_else(|| kept.iter().find(|a| reach::scope(a) == reach::Scope::Global))
-                        .cloned()
-                };
-                if let Some(a) = addr {
+                if let Some(a) = reach::relay_address(&c.addr, c.dialer, &kept) {
                     let a =
                         if a.iter().any(|p| matches!(p, Protocol::P2p(_))) { a } else { a.with(Protocol::P2p(peer)) };
                     if self.reach.relay_peers.insert(peer, a).is_none() {
@@ -1283,10 +1567,18 @@ impl Task {
                 if let Some(c) = self.conns.get_mut(&peer).and_then(|c| c.get_mut(&id)) {
                     c.kind = PathKind::HolePunched;
                 }
+                self.punch.remove(&peer);
                 self.drop_relayed(peer);
+                self.pump_peer(peer);
             }
             Err(err) => {
                 tracing::info!(%peer, "hole punch failed: {err}");
+                if let Some(p) = self.punch.get_mut(&peer) {
+                    p.failed = true;
+                }
+                if self.way(&peer) == Way::Relayed {
+                    self.fail_waiting(peer, RequestError::RelayOnly);
+                }
                 self.reach.hp_failed += 1;
                 let msg = format!("{peer}: {err}");
                 self.reach.hp_errors.push_front(msg);
@@ -1347,8 +1639,13 @@ impl Task {
                     if !renewal {
                         tracing::info!("relay {relay_peer_id} accepted a reservation");
                     }
+                    // The address as announced, `<relay>/p2p-circuit/p2p/<self>`, before the listener reports it.
+                    let me = *self.swarm.local_peer_id();
                     for l in self.reach.relay_listeners.values_mut().filter(|l| l.relay == relay_peer_id) {
                         l.reserved = true;
+                        if !matches!(l.addr.iter().last(), Some(Protocol::P2p(_))) {
+                            l.addr.push(Protocol::P2p(me));
+                        }
                     }
                 }
                 e => tracing::debug!("relay client: {e:?}"),
@@ -1374,10 +1671,11 @@ impl Task {
         match e {
             kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(mut record) } } => {
                 // Kademlia accepts a provider record only from the provider itself.
-                let (via, ip) = self.provider_origin(&record.provider);
+                let origin = self.origin_of(&record.provider);
+                let via = origin.as_ref().map(|o| o.via.clone());
                 record.addresses.retain(|a| reach::keep_reported(a, via.as_ref()));
                 let store = self.kad().store_mut();
-                match disk_write(|| store.add_remote(&record, ip)) {
+                match disk_write(|| store.add_remote(&record, origin.map(|o| o.key))) {
                     Ok(outcome) => tracing::trace!("provider record from {}: {outcome:?}", record.provider),
                     Err(e) => tracing::warn!("record store: {e}"),
                 }
@@ -1452,17 +1750,29 @@ impl Task {
         self.conns.get(peer)?.values().find_map(|c| ip_of(&c.addr))
     }
 
-    /// Where a provider record from `peer` came from: the remote address of a connection to it (a direct one
-    /// first), and the IP its records count against: the peer's, or for a peer reached through a relay, the relay's
-    /// (SPEC §8, "Provider records").
-    fn provider_origin(&self, peer: &PeerId) -> (Option<Multiaddr>, Option<std::net::IpAddr>) {
-        let Some(c) = self.conns.get(peer) else { return (None, None) };
+    /// Where a connected peer is (SPEC §8 "Record store", §9 "Upload slots"): the remote address of a connection to it
+    /// (a direct one first; else the circuit address of a relayed one), and the address it counts against: its IPv4
+    /// address or IPv6 /64, or for a peer reached only through a relay, the relay's (the IP of this node's connection
+    /// to the relay; else the IP in the circuit address; else the relay's peer ID). A peer behind a relay cannot be
+    /// told apart from the others behind it, so they share the relay's limits.
+    fn origin_of(&self, peer: &PeerId) -> Option<Origin> {
+        let c = self.conns.get(peer)?;
         if let Some(d) = c.values().find(|c| c.kind != PathKind::Relayed) {
-            return (Some(d.addr.clone()), ip_of(&d.addr));
+            let key = ip_of(&d.addr).map_or(AddrKey::Peer(*peer), AddrKey::of_ip);
+            return Some(Origin { via: d.addr.clone(), key });
         }
-        let Some(r) = c.values().next() else { return (None, None) };
-        let ip = reach::relay_of(&r.addr).and_then(|relay| self.direct_ip(&relay));
-        (Some(r.addr.clone()), ip)
+        let r = c.values().next()?;
+        let via = r.circuit.clone().unwrap_or_else(|| r.addr.clone());
+        let relay = reach::relay_of(&via);
+        let ip = relay.and_then(|relay| self.direct_ip(&relay)).or_else(|| first_ip(&via));
+        let key = ip.map_or(AddrKey::Peer(relay.unwrap_or(*peer)), AddrKey::of_ip);
+        Some(Origin { via, key })
+    }
+
+    /// Updates the shared origin of `peer` after its connections changed.
+    fn update_origin(&mut self, peer: PeerId) {
+        let o = self.origin_of(&peer);
+        self.origins.set(peer, o);
     }
 
     /// Computes the announce plan off the swarm task (the announce source reads the stores).
@@ -1597,7 +1907,7 @@ fn load_peer_cache(store: &ProviderStore) -> Vec<(PeerId, Vec<Multiaddr>)> {
         .collect()
 }
 
-/// Loads `<data_dir>/node.key`, or creates it (mode 0600).
+/// Loads `<data_dir>/node.key`, or creates it (private: mode 0600, or an owner-only access list on Windows).
 fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
     let path = data_dir.join("node.key");
     match fs::read(&path) {
@@ -1606,12 +1916,10 @@ fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
             let k = Keypair::generate_ed25519();
             let bytes = k.to_protobuf_encoding().map_err(|e| NodeError::Libp2p(e.to_string()))?;
             let tmp = data_dir.join("node.key.tmp");
-            let mut f = {
-                use std::os::unix::fs::OpenOptionsExt;
-                fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?
-            };
+            let mut f = szn_sys::private::create(&tmp)?;
             f.write_all(&bytes)?;
             f.sync_all()?;
+            drop(f);
             fs::rename(&tmp, &path)?;
             Ok(k)
         }
@@ -1626,13 +1934,19 @@ fn build_swarm(
     refused: Arc<AtomicU64>,
 ) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
-    let (mdns_on, upnp_on, relay_on, data_relay, kad_mode, dcutr_on) =
-        (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.data_relay, cfg.kad_server, cfg.hole_punching);
+    let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
+        (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.kad_server, cfg.hole_punching);
+    let audio_timeout = cfg.audio_timeout;
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
-        .with_tcp(tcp::Config::default().nodelay(true), noise::Config::new, yamux::Config::default)
-        .map_err(|e| err(&e))?
         .with_quic()
+        .with_other_transport(|key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(crate::tcp::Tcp::new(tcp::Config::default().nodelay(true))
+                .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+                .authenticate(noise::Config::new(key)?)
+                .multiplex(yamux::Config::default()))
+        })
+        .map_err(|e| err(&e))?
         .with_dns()
         .map_err(|e| err(&e))?
         .with_relay_client(noise::Config::new, yamux::Config::default)
@@ -1656,18 +1970,18 @@ fn build_swarm(
             // automatic mode: that one counts relay circuit addresses as reachable.
             kad.set_mode(Some(if kad_mode == Some(true) { kad::Mode::Server } else { kad::Mode::Client }));
             let relay_server = relay_on.then(|| {
-                let mut rc = relay::Config::default();
-                if data_relay {
-                    rc.max_circuit_duration = Duration::from_secs(3600);
-                    rc.max_circuit_bytes = 4 << 30;
-                }
-                let mut r = relay::Behaviour::new(id, rc);
+                let mut r = relay::Behaviour::new(id, relay::Config::default());
                 // Offered once the node is known to be public (`Task::update_reach`).
                 r.set_status(Some(relay::Status::Disable));
                 r
             });
             let mdns = if mdns_on { Some(mdns::tokio::Behaviour::new(mdns::Config::default(), id)?) } else { None };
+            let limits = connection_limits::ConnectionLimits::default()
+                .with_max_established_per_peer(Some(CONNECTIONS_PER_PEER))
+                .with_max_pending_incoming(Some(PENDING_INCOMING))
+                .with_max_established_incoming(Some(ESTABLISHED_INCOMING));
             Ok(Behaviour {
+                limits: connection_limits::Behaviour::new(limits),
                 relay_client,
                 relay_server: relay_server.into(),
                 identify: identify::Behaviour::new(
@@ -1675,7 +1989,7 @@ fn build_swarm(
                 ),
                 ping: ping::Behaviour::default(),
                 mdns: mdns.into(),
-                dcutr: dcutr_on.then(|| dcutr::Behaviour::new(id)).into(),
+                dcutr: dcutr_on.then(|| HolePunch::new(id)).into(),
                 autonat_client: crate::autonat::Autonat::new(),
                 autonat_server: autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()),
                 upnp: upnp_on.then(Upnp::default).into(),
@@ -1683,7 +1997,7 @@ fn build_swarm(
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
                 have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused),
-                audio: rr_behaviour(crate::wire::AUDIO, AUDIO_TIMEOUT, &refused),
+                audio: rr_behaviour(crate::wire::AUDIO, audio_timeout, &refused),
                 blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused),
             })
         })
@@ -1700,7 +2014,7 @@ fn build_swarm(
 }
 
 struct Running {
-    cancel: watch::Sender<bool>,
+    cancel: watch::Sender<Stop>,
     stats: Arc<Mutex<DownloadStats>>,
     done: watch::Receiver<Option<DownloadState>>,
     handle: Option<JoinHandle<()>>,
@@ -1758,7 +2072,12 @@ struct Inner {
     pex: Arc<Pex>,
     book: Arc<Mutex<AddressBook>>,
     serve_stats: Arc<ServeStats>,
+    uploads: Arc<Uploads>,
+    served: Arc<ServeLog>,
     have_interval: Duration,
+    audio_timeout: Duration,
+    origins: Arc<Origins>,
+    dials: Arc<DialBudget>,
     downloads: Mutex<HashMap<DownloadId, Running>>,
     sessions: SessionIds,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -1774,6 +2093,13 @@ pub struct Node {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, NodeError> {
     tokio::task::spawn_blocking(f).await.map_err(|e| NodeError::Io(std::io::Error::other(e)))
+}
+
+/// A download store call off the async threads.
+async fn store_call<T: Send + 'static>(
+    f: impl FnOnce() -> szn_model::Result<T> + Send + 'static,
+) -> Result<T, DownloadError> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(|e| szn_model::Error::Invalid(e.to_string()))??)
 }
 
 fn now_ms() -> u64 {
@@ -1827,21 +2153,28 @@ impl Node {
         for (p, addrs) in cached {
             let _ = swarm.dial(DialOpts::peer_id(p).addresses(addrs).build());
         }
-        for a in &cfg.bootstrap {
+        // A public node has itself in the built-in list.
+        for a in cfg.bootstrap.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2p(peer_id))) {
             if let Err(e) = swarm.dial(a.clone()) {
                 tracing::warn!("bootstrap {a}: {e}");
             }
         }
         let pex = Arc::new(Pex::default());
+        let origins = Arc::new(Origins::default());
+        let uploads = Arc::new(Uploads::new(cfg.upload_slots, cfg.upload_rate));
+        let served = Arc::new(ServeLog::default());
         let server = Arc::new(Server {
             stores: stores.clone(),
             dstore: dstore.clone(),
             sessions: Default::default(),
             pex: pex.clone(),
             book: book.clone(),
-            uploads: Uploads::new(cfg.upload_slots, cfg.upload_rate),
+            uploads: uploads.clone(),
+            origins: origins.clone(),
             local: peer_id,
             stats: serve_stats.clone(),
+            log: served.clone(),
+            decodes: Default::default(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(None));
@@ -1854,7 +2187,13 @@ impl Node {
             out: HashMap::new(),
             pending: HashMap::new(),
             inbound: HashMap::new(),
+            held: HashMap::new(),
+            unsent: HashMap::new(),
+            unsent_bytes: 0,
+            unsent_budget: cfg.unsent_budget,
+            audio_timeout: cfg.audio_timeout,
             conns: HashMap::new(),
+            origins: origins.clone(),
             dials: HashMap::new(),
             queries: HashMap::new(),
             providing: HashSet::new(),
@@ -1869,6 +2208,8 @@ impl Node {
             bootstrapped: false,
             announce_tick: cfg.announce_tick,
             reach,
+            hole_punching: cfg.hole_punching,
+            punch: HashMap::new(),
         };
         let handle = tokio::spawn(task.run());
         let node = Self {
@@ -1882,13 +2223,27 @@ impl Node {
                 pex,
                 book,
                 serve_stats,
+                uploads,
+                served,
                 have_interval: cfg.have_interval,
+                audio_timeout: cfg.audio_timeout,
+                origins,
+                dials: Arc::default(),
                 downloads: Mutex::default(),
                 sessions: SessionIds::default(),
                 status,
                 task: Mutex::new(Some(handle)),
             }),
         };
+        // Previews are not kept across restarts.
+        let ds = node.inner.dstore.clone();
+        blocking(move || -> szn_model::Result<()> {
+            for i in ds.list()?.into_iter().filter(|i| i.preview) {
+                ds.remove(i.id)?;
+            }
+            Ok(())
+        })
+        .await??;
         if cfg.resume {
             let ds = node.inner.dstore.clone();
             let running = blocking(move || ds.ids(Some(&DownloadState::Running))).await??;
@@ -1977,6 +2332,7 @@ impl Node {
         let mut again = true;
         loop {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let relay_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let guard = self.inner.sessions.take(peer).await;
             let req = self.req.clone();
             let r = feed::sync_typed(
@@ -1988,6 +2344,7 @@ impl Node {
                 |m| {
                     let req = req.clone();
                     let closed = closed.clone();
+                    let relay_only = relay_only.clone();
                     async move {
                         match req.request(peer, Request::Feed(m)).await {
                             Ok(Response::Feed(r)) => Ok(r),
@@ -1995,6 +2352,9 @@ impl Node {
                             Err(e) => {
                                 if e == RequestError::ConnectionClosed {
                                     closed.store(true, Ordering::Relaxed);
+                                }
+                                if e == RequestError::RelayOnly {
+                                    relay_only.store(true, Ordering::Relaxed);
                                 }
                                 Err(e.to_string())
                             }
@@ -2004,6 +2364,9 @@ impl Node {
             )
             .await;
             drop(guard);
+            if matches!(r, Err(SyncError::Request(_))) && relay_only.load(Ordering::Relaxed) {
+                return Err(SyncError::RelayOnly);
+            }
             if again && matches!(r, Err(SyncError::Request(_))) && closed.load(Ordering::Relaxed) {
                 tracing::debug!(%peer, "feed sync: connection closed, starting again");
                 again = false;
@@ -2143,18 +2506,26 @@ impl Node {
             book: self.inner.book.clone(),
             local: self.peer_id,
             have_interval: self.inner.have_interval,
+            audio_timeout: self.inner.audio_timeout,
+            origins: self.inner.origins.clone(),
+            dials: self.inner.dials.clone(),
         }
     }
 
     fn spawn_download(&self, id: DownloadId, spec: DownloadSpec) {
         let stats = Arc::new(Mutex::new(DownloadStats::default()));
-        let (cancel, cancel_rx) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(Stop::Go);
         let (done_tx, done) = watch::channel(None);
         let ctx = self.ctx();
         let st = stats.clone();
         let handle = tokio::spawn(async move {
+            let stop = cancel_rx.clone();
             let r = download::run(ctx, id, spec, st, cancel_rx).await;
-            let _ = done_tx.send(Some(r.unwrap_or_else(|| DownloadState::Failed("cancelled".into()))));
+            let r = r.unwrap_or_else(|| match *stop.borrow() {
+                Stop::Pause => DownloadState::Paused,
+                _ => DownloadState::Failed("cancelled".into()),
+            });
+            let _ = done_tx.send(Some(r));
         });
         self.inner.downloads.lock().unwrap().insert(id, Running { cancel, stats, done, handle: Some(handle) });
     }
@@ -2163,6 +2534,86 @@ impl Node {
     pub async fn downloads(&self) -> Result<Vec<DownloadInfo>, NodeError> {
         let ds = self.inner.dstore.clone();
         Ok(blocking(move || ds.list()).await??)
+    }
+
+    /// Pauses a running download: the scheduler stops, its verified pieces stay, and its state is
+    /// [`DownloadState::Paused`] (not resumed when the node starts). Waiters of the download get `Paused`. Pausing a
+    /// paused download does nothing; one that already ended is refused.
+    pub async fn pause(&self, id: DownloadId) -> Result<(), DownloadError> {
+        let running = self
+            .inner
+            .downloads
+            .lock()
+            .unwrap()
+            .get_mut(&id)
+            .map(|r| (r.cancel.clone(), r.handle.take(), r.done.clone()));
+        let Some((cancel, handle, done)) = running else {
+            return match self.state_of(id).await? {
+                DownloadState::Paused => Ok(()),
+                s => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+            };
+        };
+        let _ = cancel.send(Stop::Pause);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+        let ended = done.borrow().clone();
+        match ended {
+            Some(DownloadState::Paused) | None => {
+                let ds = self.inner.dstore.clone();
+                store_call(move || ds.set_state(id, &DownloadState::Paused)).await?;
+                Ok(())
+            }
+            Some(s) => Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+        }
+    }
+
+    /// Resumes a paused download (or a running one this node does not run, e.g. after a start without resume): its
+    /// scheduler starts again from the pieces kept, as after a restart.
+    pub async fn resume(&self, id: DownloadId) -> Result<(), DownloadError> {
+        let running = self.inner.downloads.lock().unwrap().get(&id).is_some_and(|r| r.done.borrow().is_none());
+        if running {
+            return Ok(());
+        }
+        match self.state_of(id).await? {
+            DownloadState::Paused | DownloadState::Running => {}
+            s => return Err(DownloadError::NotRunning(id, format!("{s:?}"))),
+        }
+        let ds = self.inner.dstore.clone();
+        let spec = store_call(move || {
+            ds.set_state(id, &DownloadState::Running)?;
+            ds.spec(id)
+        })
+        .await?
+        .ok_or(DownloadError::Unknown(id))?;
+        self.spawn_download(id, spec);
+        Ok(())
+    }
+
+    async fn state_of(&self, id: DownloadId) -> Result<DownloadState, DownloadError> {
+        let ds = self.inner.dstore.clone();
+        let info = store_call(move || ds.info(id)).await?;
+        info.map(|i| i.state).ok_or(DownloadError::Unknown(id))
+    }
+
+    /// Changes the upload slots and rate (`None`: unlimited) while the node runs.
+    pub fn set_upload_limits(&self, slots: usize, rate: Option<u64>) {
+        self.inner.uploads.set(slots, rate);
+    }
+
+    /// Peers sent pieces within `within`, per peer and version.
+    pub fn uploads(&self, within: Duration) -> Vec<Upload> {
+        self.inner.served.uploads(within)
+    }
+
+    /// Bytes of these tracks and blobs sent to peers since the node started.
+    pub fn sent_of(&self, ids: &[[u8; 32]]) -> u64 {
+        self.inner.served.sent_of(ids)
+    }
+
+    /// Bytes per second sent to peers (all uploads).
+    pub fn upload_rate(&self) -> u64 {
+        self.inner.served.rate()
     }
 
     /// Waits until a download completes or fails.
@@ -2192,7 +2643,7 @@ impl Node {
     pub async fn cancel(&self, id: DownloadId) -> Result<(), DownloadError> {
         let running = self.inner.downloads.lock().unwrap().remove(&id);
         if let Some(mut r) = running {
-            let _ = r.cancel.send(true);
+            let _ = r.cancel.send(Stop::Cancel);
             if let Some(h) = r.handle.take() {
                 let _ = h.await;
             }
@@ -2208,7 +2659,7 @@ impl Node {
     pub async fn shutdown(self) {
         let running: Vec<Running> = self.inner.downloads.lock().unwrap().drain().map(|(_, r)| r).collect();
         for mut r in running {
-            let _ = r.cancel.send(true);
+            let _ = r.cancel.send(Stop::Cancel);
             if let Some(h) = r.handle.take() {
                 let _ = h.await;
             }

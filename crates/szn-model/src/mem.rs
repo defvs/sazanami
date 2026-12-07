@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::audio::{PieceAudio, PieceSource, TrackHolding};
 use crate::entry::SignedEntry;
@@ -151,18 +152,26 @@ pub struct MemEntryStore {
     meta: Box<MetaFn>,
     entries: Mutex<BTreeMap<EntryId, (SignedEntry, EntryMeta)>>,
     invalid: Mutex<HashSet<EntryId>>,
+    /// Bumped by every change ([`EntryStore::generation`]).
+    generation: AtomicU64,
 }
 
 impl MemEntryStore {
     /// A store that learns entries' authors, timestamps and references with `meta`.
     pub fn new(meta: impl Fn(&SignedEntry) -> Result<EntryMeta> + Send + Sync + 'static) -> Self {
-        Self { meta: Box::new(meta), entries: Mutex::default(), invalid: Mutex::default() }
+        Self {
+            meta: Box::new(meta),
+            entries: Mutex::default(),
+            invalid: Mutex::default(),
+            generation: AtomicU64::new(0),
+        }
     }
 
     /// Records an ID as invalid (and drops the entry if held).
     pub fn mark_invalid(&self, id: EntryId) {
         self.entries.lock().unwrap().remove(&id);
         self.invalid.lock().unwrap().insert(id);
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Number of held entries.
@@ -225,7 +234,12 @@ impl EntryStore for MemEntryStore {
             return Ok(InsertOutcome::Rejected(RejectReason::Encoding));
         };
         self.entries.lock().unwrap().insert(id, (entry.clone(), meta));
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(InsertOutcome::Stored)
+    }
+
+    fn generation(&self) -> Option<u64> {
+        Some(self.generation.load(Ordering::Acquire))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

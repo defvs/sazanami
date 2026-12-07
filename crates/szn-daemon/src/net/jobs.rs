@@ -2,13 +2,15 @@
 //! node lacks of a record (tracks not in the library, files not held) through `szn-net`, then rebuilds the release
 //! into the download folder, adds it to the library and frees the download store.
 //!
-//! Jobs are kept in `<data dir>/downloads.json`, so that a restarted daemon picks up the downloads `szn-net` resumes
-//! and the results of finished ones stay listed.
+//! Unfinished jobs (running, paused, rebuilding) are kept in `<data dir>/downloads.json`, so that a restarted daemon
+//! picks up the downloads `szn-net` resumes (a paused one stays paused); finished ones (done, failed, cancelled) are
+//! kept in memory only, until `POST /api/downloads/clear` or the next start.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -17,7 +19,7 @@ use szn_audio::naming::Template;
 use szn_audio::rebuild::{Extras, Layout, Options, PieceAudioSource, TrackAudio};
 use szn_model::{
     BlobHash, BlobStore, ContentId, EntryId, FileRole, OutboardSlice, OutboardStore, PcmFormat, PcmId, Release,
-    ReleaseFile, TagsSnapshot, TrackShape, version_id,
+    ReleaseFile, TAGS_SNAPSHOT_MAX, TagsSnapshot, TrackShape, version_id,
 };
 use szn_net::dstore::DownloadStore;
 use szn_net::{BlobSpec, DownloadError, DownloadSpec, DownloadState, TrackSpec};
@@ -66,7 +68,7 @@ pub struct Job {
     /// `--embed-cover` or the `download_embed_cover` setting.
     #[serde(default)]
     pub embed_cover: bool,
-    /// `running` (fetching), `rebuilding`, `done`, `failed`, `cancelled`.
+    /// `running` (fetching), `paused`, `rebuilding`, `done`, `failed`, `cancelled`.
     pub state: String,
     /// The folder or ZIP written.
     pub output: Option<PathBuf>,
@@ -102,6 +104,37 @@ pub struct Job {
     pub resumed_pieces: u64,
     /// Per peer: pieces and bytes received (kept when the download ends).
     pub sources: BTreeMap<String, (u64, u64)>,
+    /// The size of the release written: estimated from the record until it is written (the tracks' `orig.size` for
+    /// a file of one track, else 0.6 × its PCM bytes; the files' sizes), then the bytes written.
+    #[serde(default)]
+    pub size: u64,
+    /// The tracks and blobs fetched (hex), for the bytes of them served to others.
+    #[serde(default)]
+    pub contents: Vec<String>,
+    /// Their sizes (a track's `S` bytes, a blob's bytes), for the pieces map of a job whose pieces are gone.
+    #[serde(default)]
+    pub content_sizes: Vec<u64>,
+    /// The tracks of the release.
+    #[serde(default)]
+    pub release_tracks: usize,
+    /// The staging folder (its name in `out_dir`) of the rebuild running or last started: one left by a run that did
+    /// not end (the daemon died) is removed before the next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<String>,
+    /// Rebuild runs started and not ended (an orderly stop does not count): at [`REBUILD_STARTS`], a job found
+    /// `rebuilding` at start fails instead of starting again.
+    #[serde(default)]
+    pub rebuild_starts: u32,
+}
+
+/// Rebuild runs of a job that may be cut short by the daemon dying before it fails for good (SPEC §10).
+pub const REBUILD_STARTS: u32 = 2;
+
+impl Job {
+    /// Whether the job has ended (done, failed or cancelled).
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "failed" | "cancelled")
+    }
 }
 
 /// Jobs written when `zip` could be `null`.
@@ -113,26 +146,30 @@ fn auto() -> String {
     "auto".into()
 }
 
-/// The jobs, persisted.
+/// The jobs: unfinished ones persisted, finished ones in memory.
 pub struct Jobs {
     path: PathBuf,
     list: Mutex<Vec<Job>>,
+    next: std::sync::atomic::AtomicU64,
 }
 
 impl Jobs {
-    /// Loads `downloads.json`.
+    /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
     pub fn open(path: PathBuf) -> Result<Self> {
-        let list = match std::fs::read(&path) {
+        let mut list: Vec<Job> = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, list: Mutex::new(list) })
+        list.retain(|j| !j.finished());
+        let next = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        Ok(Self { path, list: Mutex::new(list), next: next.into() })
     }
 
     fn save(&self, list: &[Job]) -> Result<()> {
+        let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(list)?)?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&keep)?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -140,10 +177,20 @@ impl Jobs {
     /// Adds a job, giving it the next ID.
     pub fn add(&self, mut job: Job) -> Result<Job> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        job.id = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
+        job.id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         list.push(job.clone());
         self.save(&list)?;
         Ok(job)
+    }
+
+    /// Drops the finished jobs; returns how many.
+    pub fn clear(&self) -> Result<usize> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let before = list.len();
+        list.retain(|j| !j.finished());
+        let n = before - list.len();
+        self.save(&list)?;
+        Ok(n)
     }
 
     /// Changes a job.
@@ -164,6 +211,27 @@ impl Jobs {
     /// Every job, oldest first.
     pub fn all(&self) -> Vec<Job> {
         self.list.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Fails the jobs found `rebuilding` whose rebuild was started [`REBUILD_STARTS`] times without ending (the
+    /// daemon died during it, as it would again): they are not started again. Returns them.
+    pub fn fail_interrupted(&self) -> Result<Vec<Job>> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut failed = Vec::new();
+        for j in list.iter_mut().filter(|j| j.state == "rebuilding" && j.rebuild_starts >= REBUILD_STARTS) {
+            j.state = "failed".into();
+            j.error = Some(format!(
+                "the rebuild was cut short {} times (the node stopped during it, perhaps for lack of memory); it is not \
+                 started again",
+                j.rebuild_starts
+            ));
+            j.finished_ms = Some(now_ms());
+            failed.push(j.clone());
+        }
+        if !failed.is_empty() {
+            self.save(&list)?;
+        }
+        Ok(failed)
     }
 }
 
@@ -282,7 +350,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
     };
     // The settings give the defaults of a folder download; a ZIP is written whole, as published.
     let zip = req.zip.unwrap_or(false);
-    let c = &node.config;
+    let c = &node.settings();
     let name = match req.name.as_deref() {
         Some(t) => t,
         None if zip => "",
@@ -326,6 +394,12 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         fetched_ms: None,
         resumed_pieces: 0,
         sources: BTreeMap::new(),
+        size: 0,
+        contents: Vec::new(),
+        content_sizes: Vec::new(),
+        release_tracks: r.discs.iter().map(|d| d.tracks.len()).sum(),
+        staging: None,
+        rebuild_starts: 0,
     };
     Ok((job, r))
 }
@@ -353,6 +427,8 @@ pub fn options(node: &Node, job: &Job, record: &EntryId, release: &Release) -> R
         extras: Extras::parse(&job.extras).map_err(|e| anyhow!("{e}"))?,
         skip: job.skip.clone(),
         embed_cover: job.embed_cover,
+        staging: job.staging.clone(),
+        cancel: None,
     })
 }
 
@@ -361,9 +437,17 @@ pub fn tags_file(release: &Release) -> Option<&ReleaseFile> {
     release.files.iter().find(|f| f.role == FileRole::Tags)
 }
 
-/// The release's tags snapshot, if `blobs` holds it.
+/// The release's tags snapshot file, unless it is over [`TAGS_SNAPSHOT_MAX`] (it is then neither fetched nor read).
+pub fn tags_to_read(release: &Release) -> Option<&ReleaseFile> {
+    tags_file(release).filter(|f| f.size <= TAGS_SNAPSHOT_MAX)
+}
+
+/// The release's tags snapshot, if `blobs` holds it and it is not over [`TAGS_SNAPSHOT_MAX`].
 pub fn load_tags(blobs: &dyn BlobStore, release: &Release) -> Result<Option<TagsSnapshot>> {
-    let Some(f) = tags_file(release) else { return Ok(None) };
+    let Some(f) = tags_to_read(release) else { return Ok(None) };
+    if !blobs.size(&f.blob)?.is_some_and(|n| n <= TAGS_SNAPSHOT_MAX) {
+        return Ok(None);
+    }
     match blobs.get(&f.blob)? {
         Some(b) => Ok(Some(TagsSnapshot::from_cbor(&b).map_err(|e| anyhow!("the tags snapshot: {e}"))?)),
         None => Ok(None),
@@ -393,6 +477,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
     let mut blobs = Vec::new();
     let mut sizeless = Vec::new();
     let (mut n_tracks, mut n_files) = (0, 0);
+    job.size = planned.files.iter().map(|f| file_size(f, &tracks_by_id)).sum();
     let mut need = |hash: BlobHash, size: Option<u64>| -> Result<()> {
         if seen_blobs.insert(hash) && node.store.size(&hash)?.is_none() {
             match size {
@@ -414,7 +499,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         }
         if let Some((hash, size)) = f.blob {
             n_files += 1;
-            if job.zip || !same_file(&job.out_dir.join(&f.path), &hash) {
+            if job.zip || !same_file(&szn_sys::path::join_rel(&job.out_dir, &f.path), &hash) {
                 need(hash, Some(size))?;
             }
         }
@@ -422,21 +507,44 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
             need(*p, sizes.get(p).copied())?;
         }
     }
-    if let Some(t) = tags_file(release) {
+    if let Some(t) = tags_to_read(release) {
         need(t.blob, Some(t.size))?;
     }
     job.tracks = n_tracks;
     job.tracks_fetched = tracks.len();
     job.files = n_files;
     job.files_fetched = blobs.len();
+    job.contents = tracks
+        .iter()
+        .map(|t| hex::encode(t.shape.pcm_id.0))
+        .chain(blobs.iter().map(|b| hex::encode(b.hash.0)))
+        .collect();
+    job.content_sizes = tracks.iter().map(|t| t.shape.s_len()).chain(blobs.iter().map(|b| b.size)).collect();
     let spec = (!tracks.is_empty() || !blobs.is_empty()).then(|| DownloadSpec {
         label: job.title.clone(),
         version: Some(version_id(release)),
         tracks,
         blobs,
         peers: Vec::new(),
+        preview: false,
     });
     Ok(Plan { job, spec, sizeless })
+}
+
+/// The estimated size of a planned file: the blob's, or the track's `orig.size` for a file of one track, else 0.6 ×
+/// the PCM bytes of its tracks.
+pub fn file_size(f: &szn_audio::rebuild::PlannedFile, tracks: &BTreeMap<PcmId, &szn_model::Track>) -> u64 {
+    if let Some((_, size)) = f.blob {
+        return size;
+    }
+    let ts: Vec<&szn_model::Track> = f.tracks.iter().filter_map(|id| tracks.get(id).copied()).collect();
+    match ts.as_slice() {
+        [t] if t.orig.is_some() => t.orig.map_or(0, |o| o.size),
+        ts => ts
+            .iter()
+            .map(|t| t.frames.saturating_mul(u64::from(t.channels) * u64::from(t.bits.div_ceil(8))) * 6 / 10)
+            .sum(),
+    }
 }
 
 /// Free bytes where `dir` is, or would be created.
@@ -453,18 +561,15 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 /// Refuses a download that does not fit (SPEC §10: 2 × the estimate + 1 GiB, and the `download_keep_free` setting).
 pub fn check_space(node: &Node, out_dir: &Path, spec: &DownloadSpec) -> Result<()> {
     let free = free_space_at(out_dir)?;
-    let needed = spec.space_needed().saturating_add(node.config.download_keep_free);
+    let keep_free = node.settings().download_keep_free;
+    let needed = spec.space_needed().saturating_add(keep_free);
     if free < needed {
         bail!(
             "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",
             out_dir.display(),
             gib(needed),
             gib(spec.estimate()),
-            if node.config.download_keep_free > 0 {
-                format!(" + {} kept free by the settings", gib(node.config.download_keep_free))
-            } else {
-                String::new()
-            },
+            if keep_free > 0 { format!(" + {} kept free by the settings", gib(keep_free)) } else { String::new() },
             gib(free)
         );
     }
@@ -510,7 +615,7 @@ impl BlobStore for RebuildBlobs<'_> {
     fn size(&self, hash: &BlobHash) -> szn_model::Result<Option<u64>> {
         match self.store.size(hash)? {
             Some(s) => Ok(Some(s)),
-            None => Ok(self.downloads.blob(hash)?.map(|b| b.len() as u64)),
+            None => self.downloads.blob_size(hash),
         }
     }
 
@@ -524,11 +629,7 @@ impl BlobStore for RebuildBlobs<'_> {
     fn read(&self, hash: &BlobHash, offset: u64, len: u32) -> szn_model::Result<Option<Vec<u8>>> {
         match self.store.read(hash, offset, len)? {
             Some(b) => Ok(Some(b)),
-            None => Ok(self.downloads.blob(hash)?.map(|b| {
-                let start = (offset as usize).min(b.len());
-                let end = start.saturating_add(len as usize).min(b.len());
-                b[start..end].to_vec()
-            })),
+            None => self.downloads.read_blob(hash, offset, len),
         }
     }
 
@@ -551,24 +652,57 @@ impl TrackAudio for ChainAudio<'_> {
     }
 }
 
-/// Rebuilds a job's release into its folder.
+/// Removes the staging folder a rebuild of the job left in its output folder when it did not end (the daemon died).
+pub fn remove_staging(job: &Job) {
+    let Some(name) = job.staging.as_deref() else { return };
+    if !name.starts_with(".szn-") || szn_model::paths::check_component(name).is_err() {
+        return;
+    }
+    let path = job.out_dir.join(name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        && let Err(e) = std::fs::remove_dir_all(&path)
+    {
+        tracing::warn!("removing {}: {e}", path.display());
+    }
+}
+
+/// Records the files a rebuild writes besides the release's tracks (extras), before they are written, so that the
+/// library scan never reads them as audio (SPEC §10).
+pub fn record_extras(node: &Node, release: &Release, tags: Option<&TagsSnapshot>, opts: &Options) -> Result<()> {
+    let planned = szn_audio::rebuild::plan_files(release, tags, opts)?;
+    let extras: Vec<([u8; 32], u64)> = planned.files.iter().filter_map(|f| f.blob).map(|(h, s)| (h.0, s)).collect();
+    Ok(node.store.add_download_extras(&extras)?)
+}
+
+/// Rebuilds a job's release into its folder; setting `cancel` stops it at its next step, having placed nothing.
 pub fn rebuild(
     node: &Node,
     job: &Job,
     library: &dyn szn_model::PieceSource,
     downloads: &DownloadStore,
+    cancel: Arc<AtomicBool>,
 ) -> Result<szn_audio::rebuild::Rebuilt> {
     let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
     let (_, _, release) = show::release(node, &record)?.ok_or_else(|| anyhow!("the record is no longer valid"))?;
     let blobs = RebuildBlobs { store: &*node.store, downloads };
     let tags = load_tags(&blobs, &release)?;
-    let opts = options(node, job, &record, &release)?;
+    let mut opts = options(node, job, &record, &release)?;
+    opts.cancel = Some(cancel);
+    record_extras(node, &release, tags.as_ref(), &opts)?;
     let decoder = szn_audio::pieces::FlacPieceDecoder;
     let from_library = PieceAudioSource { pieces: library, decoder: &decoder, outboards: None };
     let obs = StoreOutboards(downloads);
     let from_downloads = PieceAudioSource { pieces: downloads, decoder: &decoder, outboards: Some(&obs) };
     let audio = ChainAudio(vec![&from_library, &from_downloads]);
-    Ok(szn_audio::rebuild::rebuild(&node.analyzer, &release, tags.as_ref(), &audio, &blobs, &job.out_dir, &opts)?)
+    let mut r =
+        szn_audio::rebuild::rebuild(&node.analyzer, &release, tags.as_ref(), &audio, &blobs, &job.out_dir, &opts)?;
+    if let Some(f) = tags_file(&release).filter(|f| f.size > TAGS_SNAPSHOT_MAX) {
+        r.notes.insert(
+            0,
+            format!("the tags snapshot is {} bytes, over the limit of {TAGS_SNAPSHOT_MAX}: not used", f.size),
+        );
+    }
+    Ok(r)
 }
 
 /// A job as the API shows it. `live` adds the progress of a running download.
@@ -580,12 +714,15 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
         "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
-        "bytes_total": j.bytes_total, "bytes_done": if j.state == "done" { j.bytes_total } else { 0 },
+        "bytes_total": j.bytes_total, "bytes_done": if matches!(j.state.as_str(), "rebuilding" | "done") { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
         "resumed_pieces": j.resumed_pieces, "download": j.download,
         "sources": j.sources.iter().map(|(p, (pieces, bytes))| json!({ "peer": p, "pieces": pieces, "bytes": bytes }))
             .collect::<Vec<_>>(),
         "peers": j.sources.values().filter(|(p, _)| *p > 0).count(),
+        "size": j.size, "added_ms": j.started_ms,
+        "what": if j.chosen.is_empty() || j.chosen.len() == j.release_tracks { "release" } else { "tracks" },
+        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null,
     });
     if let Some(l) = live
         && let Some(o) = l.as_object()
@@ -601,6 +738,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
 pub fn state_text(s: &DownloadState) -> &'static str {
     match s {
         DownloadState::Running => "running",
+        DownloadState::Paused => "paused",
         DownloadState::Complete => "complete",
         DownloadState::Failed(_) => "failed",
     }
@@ -628,5 +766,51 @@ mod tests {
         let jobs: Vec<Job> = serde_json::from_str(old).unwrap();
         assert!(!jobs[0].zip && jobs[0].name.is_none() && jobs[0].chosen.is_empty());
         assert_eq!(jobs[0].extras, "auto");
+    }
+
+    /// Security review M6: a job found `rebuilding` at start after two runs of its rebuild were cut short (the node
+    /// died during them) becomes `failed`, with an error that says so, and its staging folder can go; a job cut short
+    /// once, or saved before runs were counted, is started again.
+    #[test]
+    fn rebuilds_cut_short_twice_fail() {
+        let t = tempfile::tempdir().unwrap();
+        let job = r#"{"id":1,"download":7,"record":"r","version":"v","title":"t","out_dir":"/x","zip":null,
+            "image":false,"apply_corrections":false,"replace":false,"state":"rebuilding","output":null,"error":null,
+            "missing":[],"notes":[],"tracks":1,"tracks_fetched":1,"files":0,"files_fetched":0,"bytes_total":0,
+            "started_ms":0,"finished_ms":null,"fetched_ms":null,"resumed_pieces":0,"sources":{}}"#;
+        let old: Job = serde_json::from_str(job).unwrap();
+        assert_eq!(old.rebuild_starts, 0);
+        let staging = ".szn-0123456789abcdef0123456789abcdef";
+        std::fs::create_dir(t.path().join(staging)).unwrap();
+        std::fs::write(t.path().join(staging).join("0.part"), b"partial").unwrap();
+        let list: Vec<Job> = (0..3u32)
+            .map(|starts| Job {
+                id: u64::from(starts) + 1,
+                rebuild_starts: starts,
+                out_dir: t.path().to_path_buf(),
+                staging: (starts == REBUILD_STARTS).then(|| staging.to_string()),
+                ..old.clone()
+            })
+            .collect();
+        let path = t.path().join("downloads.json");
+        std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+
+        let jobs = Jobs::open(path.clone()).unwrap();
+        let failed = jobs.fail_interrupted().unwrap();
+        assert_eq!(failed.iter().map(|j| j.id).collect::<Vec<_>>(), [3]);
+        let j = jobs.get(3).unwrap();
+        assert_eq!(j.state, "failed");
+        assert!(j.error.as_deref().unwrap().contains("cut short 2 times"), "{:?}", j.error);
+        assert!(j.finished_ms.is_some());
+        for id in [1, 2] {
+            assert_eq!(jobs.get(id).unwrap().state, "rebuilding");
+        }
+        remove_staging(&failed[0]);
+        assert!(!t.path().join(staging).exists());
+        assert!(jobs.fail_interrupted().unwrap().is_empty());
+
+        let again = Jobs::open(path).unwrap().all();
+        let left: Vec<(u64, &str)> = again.iter().map(|j| (j.id, j.state.as_str())).collect();
+        assert_eq!(left, [(1, "rebuilding"), (2, "rebuilding")]);
     }
 }

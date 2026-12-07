@@ -1,5 +1,5 @@
 <RCC>
   <qresource prefix="/sazanami">
-    <file alias="icon.png">../../szn-daemon/ui/icon.png</file>
+    <file alias="icon.png">icon.png</file>
   </qresource>
 </RCC>

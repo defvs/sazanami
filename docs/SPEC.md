@@ -195,6 +195,10 @@ An entry is valid when all of these hold:
    invalid. Retracts are permanent.
 8. The entry is not "from the future" (see Clocks).
 
+A `device` or `revoke` entry signed by a key other than its author's (rule 3) is refused with the signature check of
+rule 1: only the author's own signature counts for them. It is neither stored nor recorded as invalid, and the peer
+that sent it is dropped for the session, so no other key can add to an author's key entries.
+
 Entries with an unknown `type` are valid when rules 1–3 and 8 hold; they are stored and relayed, not interpreted. An
 unknown value in a known enum: a file `role` reads as `other`, a release `kind` reads as `other`, and a `note` with an
 unknown `kind` or `target` variant is ignored.
@@ -276,7 +280,13 @@ The avatar is a JPEG or PNG of at most 256 KiB and travels with the profile.
   copied as raw bytes, even when they are not UTF-8 or have no `=`. PICTURE fields are copied verbatim, never
   recomputed (the CD samples have 0×0). FLAC comments named `METADATA_BLOCK_PICTURE` or `COVERART` stay in
   `comments`. Non-FLAC tags map to Vorbis comment names (§12).
-- The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover.
+  A node reads a snapshot of at most 16 MiB (`size` in the record; a larger one is not fetched or read: downloads
+  get tags from the record and say so) and at most 262,144 CBOR items, counting every map, array, string and integer
+  (one with more is malformed). The importer warns about a snapshot over either limit.
+- The `thumb` file (no path) is a JPEG of at most 256 px on its longest side, made from the cover the same way on
+  every system, so that the same cover gives the same bytes: the cover is decoded (a JPEG without processor-specific
+  code), shrunk with a Lanczos3 filter when a side is over 256 px (the image crate's resampling, with a portable
+  sine), put on white where it is transparent, and encoded at quality 85.
 
 A release is invalid unless:
 - `discs[].n` are strictly increasing, starting at 1; at most 99 discs;
@@ -333,16 +343,27 @@ releases supersede one record and are themselves not superseded, all of them are
   follows are stored or published for them. Like the main identity, each of them counts as followed: its `trust`
   and `block` entries apply (one level), its notes count, and its records are trusted.
 - Replicated feeds = `followed` ∪ `trusted` (the node's identities included), with per-author quotas. Quotas count the
-  entries in the reconciliation set (§9), the small blobs they reference, and the entries on the busiest UTC day by
-  `ts` among those held. The node's identities are never pruned from the unknown-author cache.
+  entries held (in the reconciliation set (§9), pending, or signed by a revoked device), the small blobs they
+  reference, and the entries on the busiest UTC day by `ts` among those held. The node's identities are never pruned
+  from the unknown-author cache.
 
 | Author | Entries | Small blobs | Entries per UTC day |
 |---|---|---|---|
 | the user (every identity the node holds) | no limit | no limit | no limit |
 | followed | 200,000 | 1 GB | 20,000 |
 | trusted, not followed | 20,000 | 100 MB | 2,000 |
+| the trusted keys charged to one followed key, together (on top of their own) | that key's limit (200,000 by default) | that key's limit (1 GB by default) | no limit |
 | with a limit `S` set by the user | ⌈S / 5,000⌉ | `S` | ⌈S / 50,000⌉ |
 
+- **Trusted keys share.** A key trusted and not followed is charged to the first followed key in the priority order
+  whose `trust` names it. The keys charged to one followed key share a budget: together they hold at most that
+  key's entry and small-blob limits in force (its own limit if the user set one, else 200,000 entries and 1 GB), on
+  top of each key's own quota. So the keys a followed key trusts cost no more together than the followed key
+  itself, however many there are. A key that one of the node's identities trusts first, or whose limit the user
+  set, keeps its own quota only. Raising the followed key's limit raises the budget. A key's level is the higher of
+  its quota's and its budget's; over either, it is synced as over its quota (only control entries, below; only
+  `device` and `revoke` at twice the budget). The warning shows the budget's measure when the budget is the reason
+  for it (higher than the key's own level, or both `near` and the budget closer).
 - **Limits set by the user.** The user can set a limit for a followed or trusted author, as a size `S` of small
   blobs (1 byte to 2^63 − 1; sizes are decimal, 1 GB = 10^9 bytes). The entry and per-day limits scale with it as in
   the defaults, which the formulas give back for 1 GB and 100 MB. The node keeps it with the author (`store.sqlite`,
@@ -360,8 +381,18 @@ releases supersede one record and are themselves not superseded, all of them are
   register (only the active one counts) with one avatar blob of at most 1 MiB.
 - **Bounded cost.** Control entries are taken while the author holds fewer than twice its entry limit and twice its
   small-blob limit; past that, only `device` and `revoke`. A node takes at most 1,000 `device` and `revoke`
-  entries of an author with a quota (held or recorded as invalid). Root-signed entries otherwise go in whatever the
-  quota (other entries depend on them).
+  entries of an author with a quota (held or recorded as invalid; only the author can sign them, §5). A `revoke` of a
+  device key the author has authorised and not revoked yet is always taken, whatever the quota and that cap: it is
+  what stops a stolen device. Root-signed entries otherwise go in whatever the quota (other entries depend on them).
+- **Pending entries.** Anyone can sign an entry in an author's name with a key the author never authorised, or one
+  the author revoked, or that breaks a validity rule (§5). Of each replicated author, the node's identities included,
+  a node takes at most 1,000 entries whose signer it does not know or that wait for a keep list or are invalid by
+  revocation, and recorded invalid entries, together; and at most 4 MiB of the bytes of those it keeps. Honest peers
+  never send such entries (an answer carries the `device` and `revoke` entries its entries need). Entries whose
+  signer is unknown and recorded invalid IDs are forgotten 7 days after they came, whatever the author, unless the
+  user kept them; a later answer may bring them back. Seven days give a `device` entry that comes late (another peer,
+  a later round) time to come, while bounding how long forged entries hold the budget. The others stay: only the
+  author's own `revoke` makes them.
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
   again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
@@ -404,6 +435,23 @@ Order, with the reasons shown:
 4. Number of distinct trusted **authors** (not signers) with a record of this version.
 5. Best log score.
 
+**Log checks.** The node checks in the background the logs of the records of the user and of followed and trusted
+authors (the facts for 3 and 5, kept in the store), and those of any record for `szn whois` and `szn log`. Records
+come from peers, so these checks have fixed limits, far above what a real release needs:
+- each log blob is read and scored once, however many files, tracks or records name it;
+- a log whose held blob is larger than a small blob (1 MiB, §9) is not read, whatever size the record states;
+- at most 1,000 `log` files of a record, and at most 32 MiB of its distinct logs in all (in the order of its files,
+  whichever disc is asked for), are checked;
+- one run of checks (one record's logs in the background, one `whois` or `log` request) reads at most 32 MiB of logs
+  and starts no log after 20 s;
+- a log the checker fails on (it stops with an error, or takes more than 10 s) is not checked again while the daemon
+  runs;
+- the background check writes the record it is on to `facts.pending` in the data folder until the record's facts are
+  stored; a record the daemon stopped on twice (killed or crashed) gets empty facts instead of a third try.
+
+A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
+score; its facts are stored all the same, so the background check does not take it again.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
@@ -420,10 +468,16 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 | `szn/v1/mirror` | none (the key is `BLAKE3("szn/v1/mirror")`) | nodes in mirror mode |
 
 **Record store**:
-- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records closest to expiry.
-- At most 20 providers per key. When a key is full, a new provider replaces the existing one with the oldest refresh
-  if it is older than 24 hours, else a random one.
-- At most 2,000 keys stored per remote peer ID and 10,000 per remote IP address.
+- The limits below count addresses this way: an IPv4 address exactly, an IPv6 address by its /64; a provider
+  connected only through a relay counts as the relay's address (the IP of this node's own connection to the relay,
+  else the IP in the circuit address, else the relay's peer ID). A record whose provider is not connected is refused.
+- No fixed cap on the number of keys; a disk budget (setting, default 1 GB) evicts the records stored last, so that a
+  flood of new records cannot push out the older ones (a refresh keeps a record's place).
+- At most 20 providers per key, and at most 2 of them per address (this machine excepted: local test networks). When
+  a key is full, a new provider replaces the one with the oldest refresh if that refresh is older than 24 hours; else
+  it is refused and the older providers are kept.
+- At most 2,000 keys stored per remote peer ID and 10,000 per address.
+- A refresh from another address moves the record to that address only within that address's limits.
 
 **Announcing**:
 - Republish every 22 hours; provider records live 48 hours.
@@ -442,11 +496,12 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
   (`Find`), then providers of `szn/v1/toc` when a TOC is known.
 - Single orphan tracks are not announced.
 
-**Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. Publicly
+**Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. The built-in list
+holds each public node's IPv4 and IPv6 addresses, and every address is dialled: a node with IPv6 then has a peer that
+sees its IPv6 address, which hole punching and AutoNAT start from. Publicly
 reachable nodes:
 - listen on IPv4 and IPv6, TCP and QUIC;
-- run a libp2p relay server with the default limits;
-- optionally run a data relay (setting, off by default) with higher circuit limits.
+- run a libp2p relay server with the default limits (2 minutes, 128 KiB per circuit).
 
 **Reachability**:
 - A node has the addresses peers see it at (identify) tested by AutoNAT v2; an address a peer dialled back is
@@ -463,15 +518,29 @@ reachable nodes:
 - Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
   LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
-- A node that is not public listens through up to 2 connected peers that offer a relay, one reservation at a time; a
-  relay whose reservation failed or closed is left alone for 2 minutes. It stops once it is public. Its circuit
-  addresses go out with identify and in its provider records.
-- DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. Once a
+- A node with no public IPv4 address or DNS name confirmed listens through up to 2 connected peers that offer a
+  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes. It stops
+  once one is confirmed. A node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
+  and peers on IPv4 only reach it through them. Its circuit
+  addresses go out with identify and in its provider records. A circuit address is made of a public address of the
+  relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
+  relay is on the LAN: peers outside that network could not use a LAN one.
+- DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. A
+  hole punch offers the addresses peers saw this node at and its confirmed ones (a node confirmed from the start, by
+  `p2p_external` or `assume_reachable`, has no address that a peer reported). Once a
   direct connection to a peer opens, its relayed connections are closed (one that comes while a direct one is open
   stays: the peer could not use the direct one), and a request whose connection closed is sent again once over the
   other (not `/szn/feed/1` rounds, which have state: the whole sync starts again once).
-- Relays with the default limits (2 minutes, 128 KiB per circuit) carry DHT, identify and feed traffic but not audio;
-  a data relay (`data_relay`: 1 hour, 4 GiB per circuit) relays downloads.
+- A relay carries introductions only: identify, DCUtR and Kademlia. The peer protocols (`/szn/feed/1`, recs, have,
+  audio, blob) run on direct connections only: they are not offered on a relayed connection (a peer that asks over
+  one is refused at protocol negotiation), and a request to a peer connected only through a relay waits up to 30 s
+  for a hole punch (none with `hole_punching` off), then fails "blocked by NAT". The end that gets
+  the hole-punched connection first closes the relayed one, which can reach the other end before its own
+  hole-punched connection does: a relayed connection that closes while a punch runs leaves the requests waiting
+  10 s more for a direct connection, then they fail as a closed connection. A feed sync that
+  failed that way reports `relay_only: true` for the peer; an author whose feed providers all answered so in a
+  round is shown as "Blocked by NAT" until a round reaches one of them directly. Its feed gets here
+  when a node that can reach it holds it (a follower or a mirror, which announce it as a provider too).
 - UPnP maps the listen ports of the address the machine reaches the internet from (its default route; not container
   bridges or VPNs), TCP and UDP. A stopping node removes its mappings.
 
@@ -479,16 +548,18 @@ reachable nodes:
 private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
 machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
 never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
-count against the IP address of the relay (the per-IP cap above).
+count against the relay's address (the record store limits above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
-relay. Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
+relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
 that opens while a relayed or hole-punched connection to it is open, or within 10 s of a hole punch with it or of the
 close of a relayed connection to it, counts as hole punched.
 
 ## 9. Peer protocols
 
-libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`; semantics:
+libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`. A message
+over its size, or with a list longer than its cap (Limits, below), is undecodable: the receiver resets the stream.
+Semantics:
 
 - **`/szn/feed/1`**: Negentropy set reconciliation.
   - Items are `(ts, entry_id)`.
@@ -503,22 +574,53 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
     copy of its set up to 10 s old, so an initiator starting a reconciliation takes the session ID it used least
     recently.
     `frame_size_limit` = 60,000.
+  - The responder keeps at most 1,024 sessions of all peers together, and their sets take at most 256 MiB together
+    (40 bytes an entry); a new session over the same authors and `types` as another shares its set when that set is
+    under 10 s old and the responder's store has not changed since it was read. A new session past either limit is
+    answered `busy` and not kept; the initiator tries again at its next round. Every minute the responder removes
+    the sessions that have ended, and the sets no session uses.
   - A typed session: a message may also carry `types`, at most 16 entry `type` names of at most 64 bytes each
     (more is a bad request). The set is then only the authors' entries of those types. Nodes use it for authors over
     their quotas (§6). An initiator drops for the session a peer whose `Get` answer in a typed session holds an
     asked-for entry of another type. A responder that does not know the field ignores it and answers with the full
     set, so a typed session with it ends that way.
-  - Then `Get {entry_ids}` returns the entries, with the device and revoke entries they need (§5), and the small
-    blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`, keep lists and avatars, each at most 1 MiB.
+  - Then `Get {entry_ids}` (at most 1,000 IDs; more is a bad request) returns the entries, with the device and
+    revoke entries they need (§5), and the small blobs they reference: `log`, `cue`, `playlist`, `tags`, `thumb`,
+    keep lists and avatars, each at most 1 MiB. The responder builds the answer entry by entry in the order asked,
+    each with what it needs that the answer does not carry yet, and stops before the response size or a list's cap;
+    a first entry that does not fit with its blobs goes with those that fit. The initiator asks again for the
+    rest.
+  - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
+    fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
+    for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
+    at a limit after storing entries.
+  - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
+    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
+    `more: true` when a session stopped at a limit, `error` (with `relay_only: true` when the peer is reachable only
+    through a relay), or only `running: true` for a peer still syncing. `GET /api/status` gives `syncing`: a round
+    or a peer's sync is running.
+  - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
+    (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
+    that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
+    does not know. Anything else in an answer is left out.
 - **`/szn/recs/1`**: `Find {pcm_ids | toc_ids, authors_first?: [key], cursor?}` returns entries (any author) that
   mention them, at most 200 per response, plus a cursor and the device and revoke entries they need. Entries by
-  `authors_first` come first, then the responder's own trusted authors. Receivers keep entries by authors outside
-  their replicated feeds in a cache (LRU, 30 days, size setting) and keep them only when the user acts on them
-  (follow, download, import).
+  `authors_first` come first, then the responder's own trusted authors; a node sends its first 10,000 followed
+  authors there. The answer is built as for `Get`, and the cursor follows the last entry sent. Receivers keep only
+  the entries that mention an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like
+  synced ones (§6). They keep entries by authors outside their replicated feeds in a cache (LRU, 30 days, size
+  setting) and keep them only when the user acts on them (follow, download, import). The cache counts its entries'
+  bytes and stored small blobs, and 128 bytes per recorded invalid ID; it is pruned to its size after each peer's
+  answers.
+- **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
+  since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
+  included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.
 - **`/szn/have/1`**: `Have {version?, pcm_ids, blobs?}` returns:
   - per track, complete or a bitmap of the pieces the peer can serve;
   - per blob, held or not;
-  - when `version` is given, up to 30 other peers known to serve it (peer ID and addresses).
+  - when `version` is given, up to 30 other peers known to serve it (peer ID and at most 16 addresses, only those
+    the asker keeps under the rules for peers from `Have` answers below).
 - **`/szn/audio/1`**:
   - `Outboard {id, offset, len}`, with `id` a `pcm_id` or blob hash and `len` ≤ 4 MiB, returns `{size, data}`:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
@@ -543,8 +645,25 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
   that version.
 - Downloaders serve verified pieces from their download store at once (stored as the `first_frame` and FLAC stream
   received, served without re-encoding), and from the finished files afterwards.
-- A peer that sends data failing verification is dropped for the rest of the download. Timeouts never count as
-  failures; a stream that fails once the request's timeout has passed (the responder gave up first) is a timeout.
+- From its library a node serves (pieces, outboards, blobs, `Have` answers, announces) only the tracks and files of
+  library folders shared now. The copies it keeps (the materialised track cache, the outboard cache, the inflated ZIP
+  members) are served only while a shared folder holds the track or file, and are dropped when a folder is un-shared
+  or removed. Playback and rebuilds read every library folder.
+- A peer that sends data failing verification is dropped for the rest of the download.
+- A stream that fails once the request's timeout has passed (the responder gave up first) is a timeout. Requests to
+  a peer that time out together count as one round. After a round the peer is backed off a quarter of the timeout
+  (30 s for `/szn/audio/1`), doubled after each further round, and takes fewer `/szn/audio/1` and `/szn/blob/1`
+  requests at a time (2, then 1). Data from it that passes its checks starts its count over; the third round in a
+  row drops it for the download. What timed out is not asked of that peer again while another peer holds it. A
+  resumed or restarted download gives dropped peers a new chance.
+- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
+  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
+- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
+  first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
+  address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
+  private ones (peers on one LAN find each other through mDNS). An address goes into the address book only for a
+  peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and then 2 a
+  second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the download.
 
 **Limits** (fixed, not settings):
 
@@ -554,26 +673,66 @@ libp2p request-response, CBOR messages, one protocol per concern. Field names ar
 | response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
-| requests in flight to one peer | 4 per protocol |
+| requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
+| timeout rounds in a row before a peer is dropped for a download | 3 |
+| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
+| first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |
+| inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
+| answers not yet sent, all peers together | 256 MiB; requests are refused as busy once less than 4 MiB of it is left, and an answer that would go over it is replaced by `busy` |
+| streams open on one connection, per protocol, both ways together | 32; more inbound streams are dropped |
+| connections to one peer | 8 |
+| inbound connections | 2,048 open, 128 being set up |
+| `Get` | 1,000 entry IDs |
+| feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
+| feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
+| one peer's feed syncs of a round | 30 minutes |
+| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
+| whole decodes per asking peer (an `Outboard` not computed yet, a `PieceAudio` of a track that cannot be read in place and is not in the track cache, a `PieceBlob` of a deflated ZIP member not inflated yet) | 1 at a time; the others wait for it, at most the `/szn/audio/1` timeout, then are answered busy |
 
-Upload slots (default 8 peers) and the upload rate are settings.
+**Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
+- A request takes a slot only when the node holds what it asks for; the others are answered (`not_found`) without
+  one.
+- A peer keeps its slot 3 s after a request that was served, so that a downloader between requests is not pushed
+  out; after one that was not, the slot is free at once.
+- Peers count by address: an IPv4 address exactly, an IPv6 address by its /64. A peer connected only through a relay
+  counts as the relay's address (as in the record store, §8): its own address is not known, and the peers behind one
+  relay share its slots.
+- One address alone may hold every slot. While every slot is taken and an address with less than its share (the
+  slots divided by the addresses holding a slot or waiting) has been refused one in the last 3 s, the address furthest
+  over its share gives one up: a lingering slot at once, else one that takes no more requests and, once those in
+  progress end, is kept 3 s for the waiting address.
 
 ## 10. Local files, downloads and API
 
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device keys, blobs,
-  outboard cache, materialised track cache, download store). Every command takes `--data-dir` for tests and multiple
-  local nodes; with it, the config is `config.toml` in that folder (or `--config <file>`).
-- The data dir must be on a local file system. At start the daemon checks the file system type and refuses to run on
-  NFS, SMB/CIFS or FUSE network file systems. Library folders may be on network mounts.
+  outboard cache, materialised track cache, download store). On macOS both are in `~/Library/Application
+  Support/sazanami/`. On Windows the config is `%APPDATA%\sazanami\config.toml` and the data
+  `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). Every command
+  takes `--data-dir` for tests and multiple local nodes; with it, the config is `config.toml` in that folder (or
+  `--config <file>`).
+- **Portable**: when a file named `portable` is beside the running program (`szn` or `sazanami`, its folder as the
+  system reports the running executable), the default data folder is `data` in that folder, the config is
+  `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
+  that folder (not the home folder), and the desktop app keeps its own settings in `data/app/` (INI files, with Qt's
+  compiled QML cache in `data/app/qmlcache/`). `--data-dir`, `--config` and their variables still win. The Windows
+  portable zip has the file. It runs from a FAT or exFAT drive too (most USB sticks), where its key files cannot be
+  private (below).
+- The data dir must be on a local file system. At start the daemon checks and refuses to run on a network file
+  system: on Linux NFS, SMB/CIFS or a FUSE network file system (the type in `/proc/mounts`), on macOS a file system
+  not marked local, on Windows a network drive (a mapped drive letter or a `\\server\share` path). Library folders
+  may be on network mounts.
 - `szn init` writes the root key to a separate file the user is told to move offline (optionally passphrase-encrypted,
-  §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are mode 0600.
+  §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are private
+  (below).
   `szn init --recover` writes the root key file back from the words and sets the node up with it; `szn init
   --root-key <file>` sets it up as one more device of an existing identity.
 - **Identities**: the identity `szn init` set up is the node's main identity (`meta` key `identity` in the store); it
   cannot be changed. More identities are added with `szn identity new` (a new root key, its words, and a device key)
   or `szn identity join` (an identity made elsewhere: the node makes a device key for it; with `--root-key` or
-  `--recover` the CLI also signs its `device` entry, otherwise the root key holder adds it with `szn device add`).
+  `--recover` the CLI also signs its `device` entry, after checking that the device key the daemon names is the one
+  in `identities/<szn1…>.key` of the data folder, otherwise the root key holder adds it with `szn device add`).
   Each identity has its own device key in `identities/`, listed in the store's `identities` table. The main
   identity's follows drive browsing, search, ranking and downloads, with every identity of the node counted as
   followed (§6); every identity's feed is replicated without a quota, announced (`szn/v1/feed`, and `szn/v1/toc` and
@@ -585,16 +744,30 @@ Upload slots (default 8 peers) and the upload rate are settings.
 
 | File | What |
 |---|---|
-| `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache |
-| `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (mode 0600) |
-| `api.token` | the API token (mode 0600) |
+| `store.sqlite` | entries, blobs, library index, follows, limits per author (§6), trust, notes, unknown-author cache (SQLite in WAL mode, with `store.sqlite-wal` and `store.sqlite-shm` next to it while the daemon runs) |
+| `identities/<szn1…>.key` | this node's device key for each identity it holds, named by the identity key (private) |
+| `api.token` | the API token (private) |
 | `daemon.lock` | locked by the running daemon: one daemon per data folder |
-| `api.json` | `{addr, pid}` of the running daemon's API, for the CLI |
+| `api.json` | `{addr, pid, instance}` of the running daemon's API, for the CLI and the app (Local API, below) |
 | `daemon.log` | the output of a daemon the desktop app started (appended) |
-| `downloads.json` | download jobs (below) |
+| `downloads.json` | the unfinished download jobs (below) |
+| `facts.pending` | the record whose logs the background check is on, and how many times it started on it (§7, Log checks) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
-| `cache/tracks/`, `cache/outboards/` | the materialised track cache and the outboard cache |
+| `cache/tracks/`, `cache/outboards/`, `cache/members/` | the materialised track cache, the outboard cache, and deflated ZIP members inflated once for range reads |
 | `tmp/` | work files |
+
+**Private** files (key files, the root key file `szn init` writes, `api.token`) and folders (the data folder and the
+folders it makes in it) are created so that only their owner can read them: on Unix mode 0600 for files and 0700 for
+folders; on Windows a protected access list (nothing inherited from above) giving full access to the user, SYSTEM and
+the Administrators group, inherited by what a folder holds (what a user's profile folder has). A key file other
+users can read is refused with a message saying how to fix it: on Unix any group or other permission bit; on Windows
+an access list entry for anyone else, or no access list at all (a FAT or exFAT drive, such as most USB sticks).
+The one exception is a portable install (above) reading a key file on a file system that cannot keep files private,
+FAT or exFAT: on Windows a volume without persistent access lists, on Linux a `vfat`, `msdos` or `exfat` mount (as
+`/proc/mounts` names it), on macOS an `msdos` or `exfat` one. Whoever holds such a drive can read every file on it
+anyway, so the key file is taken as it is, and at start the daemon writes one line in its log (`daemon.log` when the
+app started it) saying the keys in its data folder are readable by anyone with the drive; the app says nothing. A key
+file other users can read on any other file system is refused, portable or not.
 
 Settings (`config.toml`, every key optional; an unknown key is an error):
 
@@ -604,24 +777,31 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `api_host_names` | none | extra names accepted in the Host header |
 | `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
 | `p2p_external` | none | addresses peers reach this node at that it cannot find out (a port forwarded by hand, or mapped to another port by a host): confirmed and tested (§8) |
-| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>` |
+| `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>`; `[]` for none |
 | `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
-| `data_relay` | off | relay data with higher circuit limits |
 | `hole_punching` | on | turn relayed connections into direct ones (DCUtR) |
 | `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
 | `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
 | `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
 | `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
-| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes |
+| `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes (an eighth of `track_cache_bytes` holds inflated ZIP members; a member larger than that is read in place) |
+| `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
+| `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |
 | `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
+
+These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
+`bootstrap`, `mdns`, `upnp`, `relay_server`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
+`announce_tick_secs`, `record_budget`, `rescan_minutes`, `watch`, `track_cache_bytes`, `outboard_cache_bytes`,
+`accuraterip`, `ffmpeg` and `ffprobe`. The others, changed with `POST /api/settings` (Local API, below), are used at
+once.
 
 ### Downloads
 
@@ -641,14 +821,25 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
 - `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
-  partial files.
+  partial files. A running download can be paused (`POST /api/downloads/{id}/pause`): it stops asking peers, the
+  pieces already verified stay, and it fetches nothing until it is resumed (`/resume`), which starts it again from
+  those pieces, as after a restart. A paused download stays paused across restarts, and it can be cancelled. A
+  download being rebuilt can be cancelled too: the rebuild stops at its next step, its staging folder is removed,
+  nothing is placed, and its pieces are deleted (a cancel that comes while the files are renamed into place is too
+  late: the job ends `done`).
 - A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
   `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States: `running`
   (fetching; tracks and files already in the library, in files still on disk, are not fetched), `rebuilding`
   (everything is here; writing), then `done` (with the output path, the files written, those left as they were, what
-  is missing and notes), `failed` (with the error) or `cancelled`. A restarted daemon picks up `running` jobs where
-  they were and starts `rebuilding` ones again. When the rebuild is done, the folders written to (or the ZIP) are
-  scanned into the library and the download's pieces are deleted.
+  is missing and notes), `failed` (with the error) or `cancelled`; `paused` is a `running` job that fetches nothing.
+  A restarted daemon picks up `running` jobs where they were, keeps `paused` ones paused and starts `rebuilding` ones
+  again, unless two runs of the rebuild were cut short (the daemon died during them, perhaps for lack of memory; the
+  job counts its runs in `rebuild_starts`, and a run stopped by an orderly stop does not count): such a job becomes
+  `failed`, with an error that says so, its staging folder is removed and its pieces are left as for any failed job.
+  When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
+  download's pieces are deleted. Only unfinished jobs (`running`, `paused`, `rebuilding`) are written to
+  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Job numbers
+  keep counting up while the daemon runs and start again after the highest unfinished one.
 - The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
   fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
   fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the
@@ -697,6 +888,15 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
   `--skip <glob>` (repeatable) leaves out the extras whose release path matches: a glob without `/` (`*.m3u`,
   `Cover.jpg`, `Scans`) is matched against each name in the path, one with `/` (`Scans/*`) against the path and each
   of its folders; `*` and `?` stay within a name, `**` crosses folders, case is ignored.
+- The node keeps a list of the extras downloads write (their BLAKE3 and size, in the store; recorded before they are
+  written, by every download: any layout, `--to`, `--replace`, `--zip`, some tracks only, and files added when
+  missing ones arrive). The library scan indexes a file with those bytes as a non-audio file, hashed only, whatever
+  its name and wherever it is in the library (moved, renamed, or a ZIP member): it is never read as audio (no
+  format detection, tag reading, cue matching or decoding, so no external decoder), never sliced, and never becomes
+  a track, and a cue sheet among the extras is not used to slice other files. A file changed afterwards (other
+  bytes) is the user's own and is read as usual. Bytes the library already holds as an audio file with tracks are
+  not added to the list, so that a record cannot hide the user's own files. The download's tracks are FLAC the node
+  wrote and checked, and are read as usual.
 - `--embed-cover` (default: the `download_embed_cover` setting; `--no-embed-cover`) embeds the release's cover (the
   first file of role `cover`) as a front-cover PICTURE (type 3, MIME type from its bytes, width and height read from
   the image, first among the pictures) in each audio file that has no front cover of its own; those that have one
@@ -707,12 +907,21 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 ### Rebuilding the release
 
 - Output goes to the output folder in the layout above, or to `<container.zip>` with `--zip`. Nothing appears there
-  until it has been written and checked. For a folder, each file is written to a hidden name in its destination
-  folder (`.szn-<nonce>-<i>.part`); once every file is written and every audio file checked, each is compared with
-  a file already at its path (the same bytes: left as it is; other bytes: an error unless replacing, and then no
-  file is placed) and renamed into place. Folders made for files that were not written are removed. A ZIP is built
-  in a hidden folder beside it and renamed into place; a ZIP already there with the same bytes is left as it is, one
-  with other bytes is an error unless replacing (a rebuild run again when missing files have arrived).
+  until it has been written and checked. Files are written in a **staging folder** made for each run in the output
+  folder (the download dir or the `--to` folder, so that the final rename stays on one file system):
+  `.szn-<32 hex digits>`, a name from the system's random source that must not exist yet, mode 0700 on Unix (on
+  Windows it inherits the output folder's access list, which a private one would leave on the files moved out of
+  it). Each file in it is created new (`<i>.part`; never through a link: `O_EXCL` and `O_NOFOLLOW` on Unix,
+  `CREATE_NEW` on Windows). The staging folder is removed with what it holds when the run ends, after an error or a
+  cancel too; one left by a run that did not end (the daemon died) is removed before the job's next run (its name is
+  kept in the job). For a folder, once every file is written and every audio file checked, each is compared with
+  what is at its path, looked at without following a link (a regular file with the same bytes: left as it is; other
+  bytes, a link or anything else: an error unless replacing, and then no file is placed), and renamed into place. A
+  destination below a mount point (another file system) is copied beside it under a random name, created new, then
+  renamed. Folders below the output folder that are links are refused: files are never placed through one. Folders
+  made for files that were not written are removed. A ZIP is built in the staging folder and renamed into place; a
+  ZIP already there with the same bytes is left as it is, one with other bytes is an error unless replacing (a
+  rebuild run again when missing files have arrived).
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
@@ -723,6 +932,12 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
   ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
 - The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
   `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
+- Pictures embedded in a FLAC file are held whole while it is written. A picture is embedded only when its PICTURE
+  block fits FLAC's limit (2^24 − 1 bytes) and the file's pictures, the cover embedded by `--embed-cover` included,
+  total at most 32 MiB; the others are listed as missing (`picture N (too large)`, `cover to embed (too large)`). The
+  files written at once hold at most 64 MiB of pictures; the others wait. Other files (scans, booklets, covers, logs)
+  are copied a piece of 1 MiB at a time, and a blob over 1 MiB is never held whole when a finished download moves it
+  into the node's store or when it is served.
 - `--layout image` writes the image as defined in §3. For a track-layout rip it writes each `cd` disc as one FLAC
   file, `<artist> - <title>.flac` (` (Disc N)` added on releases of several discs, ` (image i)` when the name or its
   cue's is taken) in the folder of the disc's first track, with a cue of the same name generated from the tracks'
@@ -775,28 +990,60 @@ they all are valid UTF-8, else Shift_JIS (CP932) when it decodes them all and th
 else the detected GBK, Big5, EUC-KR or EUC-JP when it decodes them all, else CP437. The member is read by its raw
 name.
 
+Local file names, the same rules on Linux, macOS and Windows, so that the same files give the same record anywhere:
+- A record path is joined to a local folder component by component, with the system's separator (`\` on Windows).
+  The rules above make every component a valid name on all three systems, and no two paths of a record the same
+  file on a file system that ignores case (Windows; macOS by default) or Unicode normalisation (macOS).
+- At import, local names are read as text, then mapped by the steps above. On Linux and macOS a name is bytes: the
+  names of a folder release are decoded like ZIP names without the UTF-8 flag (one encoding for the release, UTF-8
+  when they all are). macOS names stored decomposed (NFD, as HFS+ does) become NFC by step 2. On Windows a name is
+  UTF-16, taken as it is, except that a lone surrogate (which Windows allows) becomes U+FFFD; `\` and `/` both
+  separate folders.
+- The library index (local, never sent) keeps each local path exactly, so that any file is found again: its bytes on
+  Linux and macOS, WTF-8 (UTF-8 extended to lone surrogates) on Windows.
+- Windows' 260-character path limit does not apply to Sazanami: longer paths are opened with the `\\?\` prefix.
+  Other programs may not open them unless Windows' long paths are turned on (the `LongPathsEnabled` setting).
+
 ### Local API
 
 - HTTP on 127.0.0.1 by default. `--listen <addr>` allows LAN use, with a warning that the token crosses the network
   unencrypted.
-- Every request needs the token from the data folder, either in an `Authorization` header or in a session cookie
-  (`/login` and reads of the page's own files under `/ui/` excepted).
-- `szn ui` prints a one-time login URL (`/login?t=<single-use code>`) that sets an `HttpOnly; SameSite=Strict`
-  session cookie.
+- Every request needs the token from the data folder (`api.token`): a request proof made with it (what the `szn`
+  command and the app send; the token itself never leaves them), or the token in an `Authorization` header (other
+  clients). There is no other way in (no cookie, no login link) and no web page. An answer to a request with a proof
+  carries the daemon's proof, and the `szn` command and the app take no answer without it.
 - Requests that change state must have a JSON content type.
 - The Host header must be `127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>` or a configured name. No CORS
   headers.
+- The `szn` command and the app reach the API directly: they ignore the proxy settings of the environment
+  (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY` and the like), which are for the internet.
 
 Details:
-- The token is 32 random bytes in hex, made by `szn init` (`api.token`). It goes in `Authorization: Bearer <token>`.
-- `POST /api/ui/login` returns `{url}`, a link with a code that works once, within 5 minutes. `GET /login?t=<code>`
-  sets the cookie `szn_session` (`HttpOnly; SameSite=Strict; Path=/`) and redirects to `/`; a used or expired code
-  gets 403. Sessions last until the daemon stops.
-- Answers: 421 for a wrong Host, 401 without a token or session, 415 for a request that changes state without
-  `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405 for
-  an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each with
-  `{"error": "<message>"}`. Every other answer is JSON too (`/`, the login pages, `/ui/…`, `/api/image` and
-  `/api/blobs` excepted).
+- The token is 32 random bytes in hex, made by `szn init` (`api.token`). A client may send it in `Authorization:
+  Bearer <token>`.
+- `api.json` holds `{"addr", "pid", "instance"}`: `instance` is 16 random bytes in hex, new at each daemon start. The
+  daemon writes the file once it listens and removes it when it stops; at start, once it holds `daemon.lock` and
+  before it listens, it removes one left by a daemon that did not stop cleanly.
+- Request proof: `Authorization: SznProof t=<t>,n=<nonce>,p=<proof>`, with `t` the client's time in ms since the Unix
+  epoch (decimal), `nonce` 16 random bytes in hex (lower case), and `proof` 32 bytes in hex:
+  `BLAKE3-keyed(K_req, F(instance) ‖ F(t) ‖ F(nonce) ‖ F(method) ‖ F(host) ‖ F(target))`, where `K_req =
+  BLAKE3-derive_key("sazanami local API 2026 request proof", token)` (the token as its 64 hex characters), `F(x)` is
+  the UTF-8 bytes of `x` after their length as 8 bytes big-endian, `t` and `nonce` are written as in the header,
+  `method` is the HTTP method (`GET`, `POST`), `host` the Host header sent (lower case) and `target` the path with its
+  query, as sent. The daemon takes a proof only for its own `instance`, Host, method and target, only when `t` is
+  within 5 minutes of its clock, and only once (it remembers the nonces of the last 10 minutes, at most 2^20; past
+  that it answers 429). A proof made for a daemon that has stopped is no use with the next one.
+- Answer proof: every answer to a request whose proof matches (refusals included) has the header `Szn-Answer:
+  <hex>` = `BLAKE3-keyed(K_ans, proof ‖ status)`, with `K_ans = BLAKE3-derive_key("sazanami local API 2026 answer
+  proof", token)`, `proof` the request proof's 32 bytes and `status` the HTTP status as 2 bytes big-endian. The `szn`
+  command and the app refuse an answer without it, saying the program answering on the port is not this node's
+  daemon (the app then reads `api.json` again). So a program that listens on the port of a daemon that died gets
+  nothing it can use to reach a daemon, and cannot answer in its name.
+- Answers: 421 for a wrong Host, 401 without the token or with a proof that is malformed, does not match, is too old
+  or was used before, 429 when the daemon remembers too many proofs (above), 415 for a request that changes state
+  without `Content-Type: application/json`, 503 for network operations while the network is not running, 404 and 405
+  for an unknown route or method, 400 for a request that fails (a body or ID the route cannot take included), each
+  with `{"error": "<message>"}`. Every other answer is JSON too (`/api/image`, `/api/blobs` and `/api/play` excepted).
 - IDs in paths and bodies are full hex IDs or prefixes of at least 8 characters the node knows; keys are `szn1…`
   keys or follow links. An entry the store holds but not as valid (pending, signed by a revoked device, invalid,
   refused) is shown only by `entry <id>`, with its status; `show`, `retract` and `--supersedes` refuse it.
@@ -806,7 +1053,7 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
@@ -814,29 +1061,42 @@ Details:
   (`others` 0), or the folder holding the ZIP, and `others` the files and folders directly in it besides the release
   (names starting with `.` left out).
 
-The web page (`szn ui`):
-- `GET /` is the page; it loads `/ui/app.js`, `/ui/style.css` and `/ui/icon.png`. The page and these files are built
-  into the binary; no other name is served under `/ui/` (404). The files under `/ui/` need no session (the login
-  pages use the style sheet); `/` without a session is a page saying to run `szn ui` (401), and a used or expired
-  login code gets a page saying so (403). The files go out with `Cache-Control: no-cache`.
-- Every answer carries `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src
-  'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
+Headers:
+- Every answer carries `Content-Security-Policy: default-src 'none'; base-uri 'none'; form-action 'none';
+  frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`,
   `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control:
-  no-store` unless the route sets its own. No inline script or style, no `eval`.
-- The page puts everything that comes from peers (names, titles, file names, logs, cues, playlists, notes, profiles)
-  in as text, never as markup; links in notes and profiles stay plain text. It shows pictures only through
-  `/api/image`.
+  no-store` unless the route sets its own.
 
 The desktop app (`sazanami`):
 - A client of this API like the CLI: it finds the daemon through `api.json` in the data folder (`--data-dir`,
-  `SZN_DATA_DIR`) and sends `Authorization: Bearer <api.token>`. With a login link instead (any host), it gets the
-  link itself, without following redirects, and sends the `szn_session` cookie the answer sets; a 401 later means
-  the session is gone (the daemon restarted). Its User-Agent is `sazanami-app`.
-- Start: when the folder has a node (`identities/`) but no daemon answers, the app can run `szn [--data-dir <dir>]
+  `SZN_DATA_DIR`) and sends request proofs made with `api.token` (never the token), with the CLI client's User-Agent
+  (`szn-cli`), and takes only answers with the daemon's proof. It connects to the local node only, and it opens no
+  browser.
+- Start: when the folder has a node (`identities/`) but no daemon answers, the app runs `szn [--data-dir <dir>]
   [--config <file>] daemon` (the `szn` beside the app's binary, else from `PATH`), with its output appended to
-  `daemon.log`, and waits up to 90 s for `api.json` to answer. On quit it stops that daemon (`POST
+  `daemon.log`, and waits up to 90 s for `api.json` to answer. On Windows it runs without a console window. From an
+  AppImage (`APPIMAGE` and `APPDIR` set, and that `szn` inside `APPDIR`), it never runs the `szn` inside the image,
+  which goes away when the app quits: it copies it to `<data dir>/bin/szn` (written to a temporary name, then renamed;
+  not written when the bytes are the same) and runs that copy. On quit it stops that daemon (`POST
   /api/shutdown`, then a kill after 20 s); a daemon it did not start is left running.
+- "Keep sharing when the window is closed" (an app setting per data folder, kept in the app's settings file, off by
+  default; the first close of the window while connected asks "Keep sharing" or "Quit", and the answer becomes the
+  setting, so later closes do not ask): closing the window leaves the local daemon running and notes in the app's settings that it did; the
+  window hides to the tray icon (Open, Quit) where the desktop has one, else the app ends. The next start finds that
+  daemon through `api.json` and connects to it, so there is never a second one. File → Quit (and the tray's Quit)
+  stops the daemon the app started or left running, then ends the app; so does closing the window with the setting
+  off. A daemon started another way (a service, `szn daemon` in a terminal) is never stopped by the app.
+- File → Sync Now (F5) asks `POST /api/sync` (one sync round with the connected peers and the feeds' providers, the
+  same as `szn sync`); the status line then says with how many peers and how many new entries, or that there are no
+  peers to sync with. The node also syncs every `sync_interval_secs` and at once after a follow or a connect.
+- macOS: File → Install Command Line Tool… links `/usr/local/bin/szn` to the `szn` inside the app bundle, asking for
+  an administrator's password; the menu bar is the system's there. Other systems have no such item.
+- The Library asks `/api/browse` with `kind=all&limit=24` for the start screen and a search, and with a chip for that
+  kind a page at a time (`offset`, `limit` 60; tracks 200) as the view scrolls. What is shown is refreshed in place,
+  matched by key (a release's `id`, a track's `pcm_id` with its release's `id`, a user's `key`, an artist's `name`),
+  every 30 s while shown and after the app changes something. Pages are opened by the `id` the node gave: a version
+  row's other record as `/api/release/{id}?record=<record>`, a version row without an `id` by its `version`. "Open
+  folder" hands a release's local path to the desktop's file manager; the app opens no URL.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
   init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
   `--root-key <file>`), then starts the daemon as above; "Add an identity" runs `szn --json … identity new|join` the
@@ -851,13 +1111,13 @@ The desktop app (`sazanami`):
 |---|---|---|
 | `GET /api/status` | | `status` |
 | `POST /api/shutdown` | `{}` | `stop` |
-| `POST /api/ui/login` | `{}` | `ui` |
 | `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
 | `POST /api/sync` | `{}` | `sync` |
 | `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
-| `GET /api/import`, `POST /api/import` | `{path, set, drop}` | `import <path>`, `import --list` |
+| `GET /api/import`, `POST /api/import` | `{path, set, drop}`, `{record, path, set, drop}` | `import <path>`, `import --list` |
 | `GET /api/import/candidates` | | `import --candidates` |
 | `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>`, `import --as` |
+| `GET /api/import/{id}/tags`, `POST /api/import/{id}/tags` | `{files: [{path, tags: [{name, value}]}], all: {name, value}}` | (app) |
 | `POST /api/whois` | `{path, member, lookup}` | `whois <file> [--member] [--no-lookup]` |
 | `GET /api/search` | `?q=&limit=` | `search <text>` |
 | `GET /api/show/{id}` | | `show <id>` |
@@ -866,6 +1126,11 @@ The desktop app (`sazanami`):
 | `GET /api/blobs/{hash}`, `POST /api/blobs` | `{hex}` | `device revoke` (keep lists) |
 | `POST /api/get` | `{target, tracks, record, to, zip, name, extras, skip, embed_cover, layout, apply_corrections, replace}` | `get` |
 | `GET /api/downloads`, `POST /api/downloads/{id}/cancel` | `{}` | `downloads [cancel\|wait <id>]` |
+| `GET /api/downloads/{id}`, `POST /api/downloads/{id}/pause`, `/resume`, `POST /api/downloads/clear` | `{}` | (desktop app) |
+| `GET /api/uploads` | | (desktop app) |
+| `GET /api/play/{pcm_id}`, `GET /api/play/{pcm_id}/state` | `?offset=&len=` | (desktop app) |
+| `POST /api/preview`, `POST /api/preview/stop` | `{pcm_ids, record, replace}`, `{}` | (desktop app) |
+| `POST /api/name` | `{template, target, tracks, record, zip}` | (desktop app) |
 | `GET /api/follows`, `POST /api/follow`, `/unfollow`, `/follows/order` | `?as=`; `{key, limit}`, `{key}`, `{keys}` | `follow [--limit <size>]`, `unfollow`, `following [--order]` |
 | `POST /api/limit` | `{key, limit}` | `limit <key> [<size>\|double\|default]` |
 | `GET /api/profile`, `POST /api/profile` | `?as=`; `{name, about, avatar, as}` | `profile [set] [--as]` |
@@ -874,23 +1139,29 @@ The desktop app (`sazanami`):
 | `POST /api/note` | `{target, kind, text, fields, other, as}` | `note` |
 | `POST /api/retract` | `{entry, as}` | `retract` |
 | `POST /api/mirror` | `{on}` | `mirror on\|off` |
-| `POST /api/settings` | `{download_dir}` | `download-dir [<folder>]` |
+| `GET /api/settings`, `POST /api/settings` | `{<key>: <value>, …}` | `download-dir [<folder>]` |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
-| `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | (web page) |
-| `GET /api/key/{key}` | `?as=` | (web page) |
-| `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (web page) |
-| `POST /api/files/fetch` | `{record, paths}` | (web page) |
-| `POST /api/lookup` | `{pcm_ids}` | (web page) |
+| `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | |
+| `GET /api/browse` | `?q=&kind=&show=&type=&format=&from=&to=&sort=&desc=&by=&artist=&class=&offset=&limit=&as=` | (app) |
+| `GET /api/release/{id}`, `GET /api/artist` | `?record=&as=`; `?name=&offset=&limit=&as=` | (app) |
+| `GET /api/key/{key}` | `?as=` | `limit <key>` |
+| `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (app) |
+| `POST /api/files/fetch` | `{record, paths}` | (app) |
+| `POST /api/lookup` | `{pcm_ids}` | (app) |
 
 Feed quotas (§6):
 - `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
-  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom}`. `level` is `ok`, `near` or `over`;
-  `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`. `entries`,
-  `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
+  busiest_day, limit, limit_entries, limit_per_day, default_limit, custom, shared, pool}`. `level` is `ok`, `near`
+  or `over`; `measure` (`entries`, `blob_bytes` or `per_day`) is the one to show, with `used` and its limit `of`.
+  `entries`, `blob_bytes` and `busiest_day` are the three uses; `limit` (bytes of small blobs), `limit_entries` and
   `limit_per_day` the quota in force; `default_limit` the class's default in bytes; `custom` whether the user set
-  the limit. It is `null` for the node's identities and for authors the node does not replicate.
-- `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key; `GET
+  the limit. For a trusted key that shares a budget (§6), `pool` is `{by, keys, entries, blob_bytes, limit,
+  limit_entries}`: the followed key it is charged to, how many keys share it, what they hold together and the
+  budget; `shared` is true when `measure`, `used` and `of` are the budget's. `pool` is `null` for other authors.
+  `quota` is `null` for the node's identities and for authors the node does not replicate.
+- `GET /api/follows` gives `quota`, `entries` and `blob_bytes` with each followed and trusted key, and `reach:
+  "relay_only"` with a followed key whose feed providers answer only through a relay (§8); `GET
   /api/key/{key}` gives `quota`. `GET /api/status` and `POST /api/sync` give `quota_warnings`: the authors `near`
   or `over`, each with its author fields and `quota`.
 - `POST /api/limit` sets the limit of a followed or trusted author: `limit` is a number of bytes, a size text
@@ -899,13 +1170,100 @@ Feed quotas (§6):
   its `quota` and wakes the sync loop. A key that is neither followed nor trusted, one of the node's identities, or
   a limit of 0 is refused (400). `POST /api/follow` takes the same optional `limit`, checked before it follows.
 
-`POST /api/settings` changes settings while the daemon runs; `download_dir` is the only one so far. The folder (an
-absolute path) is made if missing; it may not hold the data folder or be inside it (`<data dir>/downloads` excepted).
-The key is written to the settings file the daemon was started with (made if missing; the file's other lines are kept
-as they are, and nothing is written unless the file then reads back as the same settings with the new value), and
-the folder is used at once: downloads go there, it becomes a library folder (shared by `download_dir_shared`), and
-the previous download folder stops being a library folder when it holds no files (it stays on disk). It answers
-`{download_dir, download_dir_shared}`; an unknown key is refused (400).
+`GET /api/settings` answers `{settings, defaults, restart, pending, download_dir, download_dir_shared}`: `settings`
+has every key of the settings table with the value in use, `defaults` the value of each when it is not set
+(`download_dir`: the default folder), `restart` the keys that take effect at the next start, and `pending` those of
+them changed since the daemon started. Both also have `p2p_port`: the port of `p2p_listen` when it is the default
+list on one port (`/ip4/0.0.0.0/tcp/P`, `/ip4/0.0.0.0/udp/P/quic-v1`, `/ip6/::/tcp/P`, `/ip6/::/udp/P/quic-v1`, in
+any order), 0 when `p2p_listen` is empty (any port), `null` for any other list.
+
+`POST /api/settings` changes one or several settings: `{<key>: <value>, …}` with the keys of the settings table and
+`p2p_port` (0 to 65535; it sets `p2p_listen` to the default list on that port, or empty for 0). Each value is checked
+(type, range, `upload_slots` at least 1, multiaddrs, the name template, the extras kinds); an unknown key, a bad value
+or an empty body is refused (400, the message starts with the key) and nothing is written. The keys given are
+written to the settings file the daemon was started with (made if missing; the file's other lines, comments
+included, are kept as they are; a value of several lines is replaced whole; nothing is written unless the file then
+reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`
+(below), `download_dir_shared` (the download folder's sharing changes), `upload_slots` and `upload_rate` (pieces
+already being served finish), `sync_interval_secs` (from the next round), `entry_cache_bytes`, `download_*` and
+`write_tag_fixes` (from the next download or signing). It answers as `GET`.
+
+A new `download_dir` (an absolute path) is made if missing; it may not hold the data folder or be inside it
+(`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
+`download_dir_shared`), and the previous download folder stops being a library folder when it holds no files (it
+stays on disk). The answer's `download_dir` and `download_dir_shared` (also at the top level, for `szn download-dir`)
+are the folder in use.
+
+For the desktop app:
+- `GET /api/downloads` gives each job `size` (bytes of what is written: estimated from the record until the job is
+  done, as the free-space check does per file: a file's blob size, a one-track file's `orig.size`, else 0.6 × its PCM
+  bytes), `bytes_done` and `bytes_total` (bytes of `S` and blobs fetched and to fetch), `down_rate` and `up_rate`
+  (bytes per second), `uploaded` (bytes of the job's tracks and blobs sent to peers since the daemon started),
+  `peers` (how many sent pieces), `eta_secs`, `added_ms` and `what` (`release`, or `tracks` with `chosen`). Rates are
+  bytes on the wire over the last 5 seconds: piece payloads (the FLAC streams of track pieces, blob bytes), not the
+  bytes of `S` they decode to. `eta_secs` is the `S` and blob bytes left, scaled by the ratio of wire bytes to bytes
+  verified so far, over `down_rate`; `null` before the first piece, while nothing arrives, and when the job is not
+  running.
+- `GET /api/downloads/{id}` adds `files: [{path, size, done, state}]` (the files the job writes, as planned from its
+  options; `state` is `waiting` (nothing of it fetched yet), `arriving`, `held` (all fetched), `written` or `missing`
+  (done jobs: written or not; failed and cancelled jobs: `missing`); `done` is its bytes fetched or written,
+  estimated), `peers: [{peer, address, key, name, pieces, down_rate, up_rate}]` (the peers that sent pieces of it and
+  those fetching its version from this node; `address` is the address of a connection, else one the node knows; `key`
+  and `name` are `null`: a peer ID is not tied to a user key), and `pieces: {size, total, held, map}`: `map` has one
+  character per piece of 1 MiB of what the job fetches, in the order fetched (tracks, then files): `H` held, `A`
+  arriving (asked for; a paused job has none), `M` missing.
+- `POST /api/downloads/{id}/pause` and `/resume` answer the job; pausing a paused job or resuming a running one does
+  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`, `paused`
+  or `rebuilding` job (§10, Downloads) and answers `{cancelled: id}`; a finished job is refused. `POST
+  /api/downloads/clear` drops the finished jobs and answers `{cleared: n}`.
+- `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
+  up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
+  peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a
+  version), newest first. `tracks` and `files` count the tracks and files the peers asked for (by `Have`, else those
+  they fetched pieces of); `what` is `release` when that is every track of the release; `size` is their size as
+  `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload bytes sent;
+  `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after its last
+  piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets a
+  peer's counts 10 minutes after its last piece or request.
+- `GET /api/status` adds `down_rate` (all downloads and previews), `up_rate` (all uploads) and `jobs: {running,
+  paused, done, failed, cancelled, uploading}` (`running` counts `rebuilding` jobs; `uploading` the rows of `GET
+  /api/uploads` that are `uploading`); without a network the rates and `uploading` are 0. `download_name`,
+  `download_extras` and `download_embed_cover` are the settings in use.
+- `POST /api/name {template, target, tracks, record, zip}` answers `{example, folder, error}` for a name template on
+  a release, as `get` would lay it out (`target`, `tracks` and `record` as `get` takes them): `example` is the path of
+  the first track file below the output folder (with `zip`, the ZIP's name), `folder` the album folder; a template or
+  layout the rebuild refuses gives `error` with `example` and `folder` `null` (status 200).
+
+Playing:
+- `GET /api/play/{pcm_id}?offset=&len=` (`pcm_id` the full track ID, here and in `/state`) sends bytes
+  `[offset, offset + len)` (`offset` 0 and `len` 4 MiB when not given; `len` at most 4 MiB, larger is taken as
+  4 MiB) of the track as a WAV file, `Content-Type: audio/wav`, status 200, with `Content-Range: bytes
+  <first>-<last>/<size>` giving the file's size. The file is a RIFF header followed by `S` without its 16-byte header
+  (little-endian, interleaved): 44 bytes of header (`WAVE_FORMAT_PCM`) for 16-bit audio, 68 bytes
+  (`WAVE_FORMAT_EXTENSIBLE`: valid bits, channel mask 0x4 for mono, 0x3 for stereo, the PCM sub-format GUID) for
+  24-bit audio; its size is the header + frames × frame size. Byte `o` past the header is byte `16 + o − header` of
+  `S`.
+- A track held in the library (any format; shared or not) is read at once, decoded piece by piece as serving does,
+  and the range is sent whole. A track not held that a preview or a download fetches gives the bytes that have
+  arrived from `offset` on (the piece holding `offset` and the following ones verified, so fewer than `len`, at least
+  1); when none have arrived it waits up to 5 s and answers 204. The header is always there. An `offset` at or past
+  the file's size is refused with 416, a track neither held nor fetched with 404, a preview that failed with 502
+  when nothing from `offset` on has arrived.
+- `GET /api/play/{pcm_id}/state` gives `{held, size, ready, seconds, state, error}`: `size` is the WAV file's size,
+  `ready` the bytes from the start that can be read now (the header and the pieces verified from the first on;
+  `size` for a held track), `seconds` the track's length; `state` is `held` (in the library), `arriving` (some pieces
+  are here), `waiting` (fetched, nothing here yet), `failed` (with `error`) or `none` (`size` and `seconds` from a
+  record holding the track, or `null`).
+- `POST /api/preview {pcm_ids, record, replace}` fetches tracks to listen to before downloading them: one download
+  marked as a preview, its tracks fetched in the order given, each from its start (a track's pieces wait for its
+  outboard rather than fetch from a later track), from the connected peers and the providers of the version of
+  `record` (default: the first record holding the first track). Tracks held in the library or already in a preview
+  are skipped; `replace` removes the previews there first. A track no record holds is refused (400). It answers
+  `{tracks: [state, with pcm_id]}` for every track given. A preview's pieces stay in the download store (`net/`, not
+  `tmp/`); they are never written as files, and the version is not announced. A preview is removed (the download
+  cancelled, its pieces deleted unless another download holds them) when none of its tracks was read (`/api/play` or
+  its state) for 2 minutes (looked at every 10 s), when `replace` is given, on `POST /api/preview/stop {}` (answers
+  `{stopped: n}`), and when the node starts. Previews are not jobs: `GET /api/downloads` does not list them.
 
 `GET /api/identities` gives `{identities: [{key, fp, name, main, device, device_fp, state}]}`, the main identity
 first; `state` is `active`, `waiting` (no `device` entry for this node's device key yet) or `revoked`. `POST
@@ -913,7 +1271,7 @@ first; `state` is `active`, `waiting` (no `device` entry for this node's device 
 fields with `new`; the daemon then syncs its feed. `GET /api/status` gives the main identity, its device key and
 `identities`, how many the node holds.
 
-For the web page:
+Also:
 - `GET /api/releases` lists releases one per version: versions with a visible record by an author who is not
   blocked, each with the record `get` rebuilds from (own, then followed in priority order, then trusted, then the
   rest; the newest; the lowest entry ID): `{releases: [{version, record, title, artist, kind, date, ts, author,
@@ -926,7 +1284,8 @@ For the web page:
 - `GET /api/key/{key}` gives what the node knows of an identity: its author fields (`key`, `fp`, `class`, `name`,
   `priority`), `profile`, `about` and `avatar` when it has a profile, `link`, `local` (an identity of this node),
   `followed`, `you_trust` and `you_block` (by the identity acted as), its own active `trusts` and `blocks`, the
-  followed keys in `trusted_by` and `blocked_by`, and `records`, how many records by it the node holds.
+  followed keys in `trusted_by` and `blocked_by` (these four as user rows, see Library browsing), and `records`, how
+  many records by it the node holds.
 - `GET /api/image/{hash}` sends a blob the node holds (stored, or a file of a library folder, shared or not) when it
   is a JPEG or PNG by its first bytes, with that content type and `Cache-Control: private, max-age=31536000,
   immutable`; any other blob gets 415, SVG included, and one the node does not hold 404. `GET /api/text/{hash}`
@@ -939,9 +1298,34 @@ For the web page:
 - `POST /api/lookup` runs an orphan lookup (§8) of the tracks given by `pcm_id` and answers `{lookup, records}`:
   `lookup` as `whois` gives it, `records` the visible records holding any of the tracks, blocked authors left out,
   as `{entry, version, title, artist, author, thumb}`.
-- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`. `GET
-  /api/status` adds `download_name`, `download_extras` and `download_embed_cover` from the config. Search hits add
+- `GET /api/follows` adds `own`: the identity acted as (`?as=`) with its active `trusts` and `blocks`; each
+  followed, trusted and blocked author also has `avatar` (its profile picture's blob, or `null`) and `records` (its
+  visible records), which the app's tables show. `GET /api/status` adds `download_name`, `download_extras`,
+  `download_embed_cover` and `catalog` (a short text that changes whenever the library routes' answers may have
+  changed, so the app reloads a page it shows; see Library browsing). Search hits add
   `kind`, `date` and `thumb`; `show` adds `held` to each file (the node holds the blob) and `thumb` to each record.
+
+Imports and their review (§12):
+- `POST /api/import` takes `{path}`, a release folder or a ZIP (a ZIP of a CD rip folder too), or `{record}`, one of
+  the node's own release records: its folder or ZIP (`path` when given, else where the library holds most of its
+  tracks) is imported again and filled from the record (its fields, its tags, the files it left out dropped), with
+  `supersedes` naming it; `set` and `drop` apply after that. Signing it signs a record superseding the old one, as the
+  old one's author unless `as` says otherwise.
+- `GET /api/import/{id}` adds `edit` (an import of a record), `supersedes` (the entry it supersedes, or null) and
+  `edited_tags` (the audio files whose tags differ from the files' as imported).
+- `GET /api/import/{id}/tags` gives `{files: [{path, disc, n, format, tags: [{name, value}], pictures, writable, why,
+  edited, image, tracks}], write_tag_fixes}`, one element per audio file in the tags snapshot's order: an image file
+  once, with `image` true, `disc` and `n` null and every track cut from it in `tracks` (`[{disc, n}]`). `tags` are the
+  file's comments that have a `=`, named as §12 maps them and decoded as the importer decodes tags; `pictures` its
+  embedded pictures `{type, mime, width, height, blob}`; `writable` is false, with `why` saying why in a sentence, for
+  a file tags cannot be written into; `edited` says its tags differ from the file's as imported; `write_tag_fixes` is
+  the setting.
+- `POST /api/import/{id}/tags` takes `files`, the whole tag list wanted for each file given, and `all`, one tag set
+  on every audio file (alone where its name was, else last; an empty value takes the name out), applied after
+  `files`. All of it applies or, on an error, none; it is held in the import until signing, and answers as `GET`. It
+  is refused while the import runs, is being signed or is signed.
+- `POST /api/import/{id}/sign` adds `rewritten` to its answer: the release paths of the files whose tags it wrote
+  (none with `write_tag_fixes` off).
 
 `szn init`, `szn identity words` and the root-key parts of `szn identity new|join` and `szn device add|revoke` run in
 the CLI (the root key never reaches the daemon): it signs `device` and `revoke` entries and hands them over with
@@ -953,7 +1337,146 @@ import's `sharing` is not `null`, signing first shares `folder` with `--share` (
 adds and scans a folder that is not a library folder), signs without it with `--no-share`, asks `[y/N]` naming
 `folder` (and `others` when there are any) when stdin and stdout are terminals and the output is not JSON (no by
 default), and otherwise warns on stderr, naming `folder` and `--share`, and signs without sharing. Every command
-takes `--json` to print the daemon's answers as they are.
+takes `--json` to print the daemon's answers as they are. Without it, text printed to a terminal (standard output or
+standard error, each on its own) has its control characters (C0, DEL, C1) and Unicode direction marks, embeddings,
+overrides and isolates (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069) removed, since peers write most of
+it; tabs and line breaks become spaces, except in text shown on several lines on purpose (a log, a note's text, a
+profile's about), where they stay. Output to a pipe or a file is left as the daemon answered.
+
+### Library browsing
+
+The app's library pages use `GET /api/browse`, `GET /api/release/{id}` and `GET /api/artist`. They read a catalog the
+daemon keeps in memory: the releases the library shows with their tracks, the artists their credits name, and the
+users the node knows. The next request after a change builds it again: a change to the records, the trust sets, the
+node's identities, the profiles, the library index or the stored blobs (a record's tags snapshot can arrive after
+it), or tags read in the background. `catalog` in `GET /api/status` changes with each such change without building
+it.
+
+What the catalog holds:
+- Releases: one per version with a visible record by an author who is not blocked, from the record `get` rebuilds
+  from (as `GET /api/releases` picks it, without corrections); and one per library folder (or ZIP) with audio that no
+  shown version covers. A version covers a folder when all its numbered tracks are in the folder, or all the
+  folder's tracks are in the version.
+- Local releases (those folders): `id` is `local-` and 32 hex characters (from the library folder and the path). Once a
+  shown version covers the folder (it was signed), that id names the version's release in `GET /api/release/{id}`: one
+  signed by the node's identities first, then the one holding most of the folder's tracks, then the first in version
+  order. The title, artist, date, label and catalog number come from the files' tags (the most common value; the artist
+  from `ALBUMARTIST`, else the one track artist, else "Various Artists" when the tracks name several), else from the
+  folder's name ("Artist - Title", or the folder as the title and the folder above it as the artist). Tracks are the
+  files in name order; a disc image's come from its cue sheet. `kind` is `cd` when the folder has a log or a cue sheet,
+  or all tracks are 16/44.1 and no tag names a store; else `digital`. Tags are read once per file and kept by path, size
+  and time. With more than 64 files to read, the catalog is built without them, they are read in the background, and
+  answers carry `reading: true` until all are read.
+- Release classes: `own` (a record by one of the node's identities), `local` (a folder no one signed), `shared`
+  (a track of it in a shared library folder), `unshared` (tracks in library folders, none shared), `net` (no track
+  in a library folder).
+- Brought by trust alone: a release with no track in a library folder whose visible records' authors (blocked ones
+  left out) include a trusted key that is not followed (§6) and no followed key (the node's identities included). A
+  version that a followed key and a trusted one both signed is not, nor is one with a track here (a folder it
+  covers, a download); authors of the class `other` count for nothing either way. Such releases are all `net`.
+- Artists: each release's artist and each track's artist (the release's when the track has none), split into names.
+  - Listed credits: a file may list a credit's artists one per value, as MusicBrainz Picard writes them: `ARTISTS`
+    for its `ARTIST`, `ALBUMARTISTS` for its `ALBUMARTIST` (ID3v2 `TXXX`, APEv2 and MP4 freeform tags of these
+    names map to them, §12). The files read are those of the tags snapshots of the records shown, when held, and
+    those of local releases. A credit with such a list splits into the list's names, as the list spells them,
+    wherever the library credits it (§11 form); when several lists are found for one credit, the first is used
+    (records by version, then local folders).
+  - A list is used only when it matches its credit (a list left over from tags edited since is not): in §11 forms,
+    the values are found in the credit in their order without overlapping; before the first and after the last
+    there is nothing but spaces and punctuation; between two there is at least one character and at most 64
+    bytes, made of spaces, punctuation and the join words `feat`, `ft`, `featuring`, `vs`, `versus`, `and`, `x`,
+    `with`, `w`, `cv`, `pres`, `presents`, `meets`, `meet`, `und`, `et`, `y`, `e`, `con`, `avec`, `mit`,
+    `starring`, or of one other word alone (between spaces, or in characters from U+3000 on, as "と"). A list of
+    one value holding `/` is also tried as values joined by `/` (how Picard writes several values in ID3v2.3).
+    Lists of more than 64 values and credits of more than 2,048 bytes are not read.
+  - Other credits split by rules. "feat.", "ft.", "featuring", "vs." and a bracketed "(feat. …)" always split.
+    "&", ",", "and", "x", "×", "/", "+", "、", ";" and "with" split only when a part is a name the library credits
+    alone somewhere and no two unknown parts are side by side: "Simon & Garfunkel" and "Earth, Wind & Fire" stay
+    one name; "Kōzō Arai & Anaïs Ferrand" is two when "Anaïs Ferrand" is credited alone. The names of lists count
+    as credited alone, and one of them stays whole in any credit; the pieces of a listed credit do not count.
+  - "Various Artists", "VA", "Unknown Artist" and the like name no one. Two names are one artist when their §11
+    forms are equal; the most common spelling is shown. An artist's `releases` are those whose artist names it,
+    `appears` those where only tracks do.
+- Users: the node's identities (class `own`), followed keys (`followed`, with `priority`), trusted (`trusted`) and
+  blocked (`blocked`) keys, and the other authors of visible records (`other`).
+
+Rows:
+- Release row: `{id, version, record, title, artist, kind, date, year, label, catalog, bits, rate, format, discs,
+  tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version (hex) or
+  `local-…`. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
+  original audio files and the other files (a track without its original file counts as PCM). `signer` is the
+  shown record's author as a user row (null for a local release); `records` counts the version's visible records;
+  `path` is the library folder holding most of its tracks, or null; `added_ms` is the newest record's `ts` (local:
+  the newest file's time); `thumb` is the thumbnail blob when held (local: the folder's cover image, when its hash
+  is known).
+- Track row: `{pcm_id, disc, n, title, artist, seconds, size, held, class, thumb, release: {id, title, artist,
+  year}}`. `artist` is the release's when the track has none; `held` means it is in a library folder; `class` and
+  `thumb` are the release's.
+- User row: `{key, fp, name, avatar, class, priority, records}`. `avatar` when held; `records` counts its visible
+  records.
+- Artist row: `{name, releases, appears, tracks, seconds, year, covers}`: counts, the length of its tracks, the year
+  of its newest release, up to four thumbnails of its releases.
+
+`GET /api/browse` searches and lists:
+- `q`: an item matches when every word of the §11 form of `q` is in its text (releases: title, artist, their
+  romanised forms, label, catalog number, event, year; tracks: title, artist, release title; artists: name; users:
+  name, fingerprint, key).
+  The score is 100 when the name (a title, an artist's or user's name; a user without a name: the fingerprint)
+  equals `q`, 70 when it starts with it, 50 when it holds it, 35 when one of its words starts with the first word
+  of `q`, else 20. A release takes the higher of its title's score and 0.6 of its artist's.
+- Filters: `kind` is `all` (default), `releases`, `tracks`, `users` or `artists`. `show` lists the release classes
+  kept (all five when it lists none), `trusted` to keep the releases brought by trust alone, and `blocked` to also
+  list blocked users; without `show`, all five classes and `trusted`. `type` keeps release kinds, `format` formats
+  (`bits/kHz`), `from` and `to` years (inclusive; releases without a date are left out). `by` keeps releases with a
+  visible record by that key. `artist` keeps the releases whose artist or tracks name that artist, and the tracks
+  that credit it; with `kind=artists`, only that artist. Tracks follow their release's filters; an artist is listed
+  when one of its releases passes. `class` picks the user classes (`own`, `followed`, `trusted`, `blocked`, `other`;
+  default `own` and `followed`, `trusted` when `show` keeps it, and `blocked` when `show` has it).
+- Order: `sort` is `relevance` (default), `title`, `artist`, `date`, `release` or `length`; `desc` (`true` or `1`)
+  reverses it. Relevance is by score, ties in the default order; without `q` it is the default order: releases by
+  artist then title, tracks by artist then the release's date, disc and number, artists and users by name. `title`
+  sorts tracks then by artist and releases by artist; `artist` sorts releases then by title; `date` puts the oldest
+  release or track first, and the artist with the newest release first; `release` sorts releases as `title` and
+  tracks by release title, disc and number. Releases and tracks without a date come last either way. Users are
+  always by name.
+- Pages: `offset` and `limit` (1 to 500, default 60) apply to each list. `kind=all` answers `{best, releases,
+  tracks, users, artists, formats, reading}`, each list `{items, total}`. `best` (only with `q`) is up to six rows
+  with `kind` (`release`, `artist`, `user` or `track`): the highest scores, with 3 added for artists, 2 for releases
+  and 1 for users, of at least 35. Other kinds answer `{items, total, next, formats, reading}`; `next` is the offset
+  of the next page, or null. `formats` lists the formats of the releases that the filters other than `format` keep,
+  whatever `q`, by bits then rate.
+
+`GET /api/release/{id}`: `id` is a release's `id`, or a version, release record or track ID as `show` takes them;
+`?record=` shows another visible record of the version. The answer is the release row with the shown record's
+title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
+- `credits` (the artist's names, in order), `event`, `signed_ms` (the record's `ts`), `folder` (`{path, shared}` or
+  null);
+- `store`: `{store, url, as_downloaded}` for a digital record; for a local release the store a tag names, with
+  `url` and `as_downloaded` null; else null;
+- `log`: `{score, accuraterip}`, the log score and AccurateRip match the node checked for the record (else for the
+  version, from the node's own audio), or null (always for a release that is not a CD);
+- `discs`: `[{n, title, tracks: [track row]}]` (`title` null);
+- `files`: `[{path, role, size, blob, held}]`, the original audio files (`role` `audio`; `held` when all their
+  tracks are) and the record's other files, in name order;
+- `versions`: the album group's versions in ranking order, `[{record, version, title, artist, kind, date, signer,
+  class, current, signed_ms, log}]` (`signed_ms` and `log` of the record listed, as for the page);
+- `also_on`: release rows of the other releases holding one of its numbered tracks; `more_by`: up to 60 other
+  releases of its first credited artist, newest first;
+- `notes`: as `show` gives them for every record of the group, each with `retractable` (its author is an identity
+  this node signs for);
+- `corrections`: `[{field, track, current, suggested, by}]`, the followed keys' `metadata` corrections that `get`
+  would apply and that differ from the record; `track` is null for album fields, else `{pcm_id, disc, n}`; `by` is
+  a user row;
+- `job`: the newest running or rebuilding download of the version or record, as `GET /api/downloads` gives it;
+  null when there is none or the network is not running;
+- `can_edit` (the record's author is an identity this node signs for) and `can_sign` (a local release).
+
+For a local release `versions`, `notes` and `corrections` are empty and `log`, `signed_ms` and `job` null.
+
+`GET /api/artist?name=` (any spelling with the same §11 form): the artist row with `releases` and `appears` as
+release rows, newest first, and `tracks` as `{items, total, next}`: its tracks by their release's date (newest
+first), then disc and number, paged by `offset` and `limit` (1 to 500, default 100). A name the library does not
+credit is refused (400).
 
 ## 11. Search normalisation
 
@@ -998,9 +1521,65 @@ be decoded again.
   track's `INDEX 00` (a pre-gap ripped as a file of its own) is not a track and blocks signing.
 - **Import review**, before signing:
   - shows every file of the release with its role;
-  - shows the log and the tags snapshot, with anything that looks like a file path, user name, e-mail address or URL
-    highlighted;
-  - lets the user drop files or edit fields. The audio itself and the log bytes are never changed.
+  - shows the log and the tags snapshot, with what is likely personal highlighted: user names (the folder after `Users`,
+    `Documents and Settings` or `home` in a path, except the generic `Public`, `Default`, `Default User`, `All Users`,
+    `Administrator`, `Admin`, `User`, `Owner`, `Guest` and `Shared`, case aside) and e-mail addresses (in URLs too).
+    Plain paths (`Z:\Music\…`) and URLs are not highlighted: logs nearly always hold paths, and store files the store's
+    URLs;
+  - lets the user drop files, edit fields and edit the tags of the audio files (Tag fixes, below). The log bytes
+    and the audio are never changed.
+- **Tag fixes** go into the record first; writing them into the files is a second step behind the setting
+  `write_tag_fixes` (§10, on by default).
+  - The record: the tags snapshot takes the new values of every name whose values changed (case aside). All values
+    of such a name are replaced together, at the place of its first comment, spelled as the user spelled it; a new
+    name goes last; every other comment keeps its bytes, comments without `=` included. New values are UTF-8. A name
+    is 1 or more printable ASCII characters (0x20 to 0x7D) without `=`; a value holds no NUL; a file's comments stay
+    under 8 MiB. The record's other fields follow: a release `title`, `artist`, `date` or `catalog` that was what
+    the first track's tags gave (`ALBUM`; `ALBUMARTIST`, else `ARTIST`; `DATE`; `CATALOGNUMBER`) takes what the new
+    tags give; a track file's `title` and `artist` take its new `TITLE` and `ARTIST` (tracks cut from an image keep
+    none, as at import); the personal-data findings of the edited files are made again. A store download
+    (`digital`) whose tags were edited is signed with `as_downloaded` false, whether or not the files are rewritten.
+    Downloads rebuild files with the snapshot's tags (§10), so they get the fixes in every case.
+  - The files, with `write_tag_fixes` on: signing first writes the fixes into the files. Only the changed names are
+    written: the pictures, the other tags, the FLAC vendor string and cue sheet, and the audio bytes stay as they
+    were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
+    skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
+    track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
+    the copies renamed over the originals; otherwise the copies are deleted and nothing is signed. A file whose tags
+    changed on disk since the import is refused (import it again); one that already carries the fixes (an earlier
+    signing that failed after writing) is only checked. The record's `orig` of a rewritten file is the new file's.
+    With the setting off the files are never touched.
+  - A ZIP release is rewritten the same way: a new ZIP beside it, the fixed members written anew and every other
+    member copied as it is (compressed bytes, name, time, comment), checked, then renamed over the old ZIP. The record
+    describes the new ZIP.
+  - A disc image with a cue is one audio file: its tags (album-level, as the image's own tags are) are edited and
+    written into the image file; the cue sheet stays as ripped, as the log does. Per-track titles of an image come
+    from the cue and are not edited here.
+  - Where tags go, by format: FLAC, the VORBIS_COMMENT block (one is added when there is none; an ID3v2 tag before
+    `fLaC` is kept). WavPack, APE, TAK and TTA, the APEv2 tag at the end of the file, before an ID3v1 tag (kept; an
+    APEv2 tag is added when there is none); existing items keep their key's spelling and their flags, new names are
+    written as `Title`, `Artist`, `Album`, `Album Artist`, `Year`, `Track`, `Disc`, `Genre`, `Comment`, `Composer`,
+    others as spelled. WAV, the RIFF INFO list for a single value of a name it holds (or of an INFO name when the file
+    has INFO and no ID3v2 tag), the ID3v2 tag otherwise (made when missing). AIFF, the text chunks for `TITLE`,
+    `ARTIST`, `COPYRIGHT` and `COMMENT` when the file has them there, the ID3v2 tag otherwise. MP4, the `ilst` atoms
+    of the table below; `TRACKNUMBER` with `TRACKTOTAL` and `DISCNUMBER` with `DISCTOTAL` share `trkn` and `disk`,
+    numbers up to 65535. An ID3v2 tag that is rewritten is written as ID3v2.4, UTF-8, every frame stored plain (no
+    compression, unsynchronisation or data length indicator); a `WXXX` frame whose description is in UTF-16 is
+    written in UTF-8.
+  - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
+    WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
+    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
+    record takes the fixes.
+  - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
+    IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
+    unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
+    a `POPM` play counter counts by its value; ID3v2.3's `TYER`, `TDAT` and `TIME` count as kept in one `TDRC`
+    holding the same date. An ID3v2.2 tag, or one that cannot be read or written through, counts as losing frames.
+    Tags known to lose frames: one with an encrypted frame; one with a frame ID3v2 allows once per key given twice
+    (two `TIT2`, two `TXXX` of one description), of which one is dropped; an ID3v2.3 tag with a frame both grouped and
+    compressed. The review checks a WAV or AIFF file's ID3v2 tags by writing them anew on their own; writing checks
+    the rewritten copy against the file. A file found to lose frames only on writing is left as it is (its copy
+    deleted) and marked not writable in the review; signing goes on, and `rewritten` leaves it out.
 - Non-FLAC tags map to Vorbis comment names, in source order:
 
 | Source | Mapping |
@@ -1011,7 +1590,10 @@ be decoded again.
 | AIFF text chunks (AIFF) | `NAME` TITLE, `AUTH` ARTIST, `(c) ` COPYRIGHT, `ANNO` COMMENT (one per chunk), before the ID3v2 tag |
 | RIFF INFO (WAV) | `INAM` TITLE, `IART` ARTIST, `IPRD` ALBUM, `ICRD` DATE, `IGNR` GENRE, `ICMT` COMMENT, `ITRK` TRACKNUMBER |
 
-Other keys keep their name upper-cased. Values are written as UTF-8.
+Other keys keep their name upper-cased. Values are written as UTF-8. A field of several values (NUL-separated in
+ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: MusicBrainz Picard's `TXXX:ARTISTS`,
+APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
+`ALBUMARTISTS`).
 
 ## Appendix A. Golden test vectors
 

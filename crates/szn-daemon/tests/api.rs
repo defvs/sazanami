@@ -45,8 +45,8 @@ fn folder(d: &Daemon, path: &Path) -> Value {
     all["folders"].as_array().unwrap().iter().find(|f| f["path"] == json!(path)).cloned().unwrap_or(Value::Null)
 }
 
-/// Access (SPEC §10): the token or a session cookie on every request, the Host header, a JSON content type on
-/// requests that change state, one-time login links, no CORS headers.
+/// Access (SPEC §10): the token on every request (no cookie or other way in), the Host header, a JSON content type on
+/// requests that change state, no web page, no CORS headers.
 #[test]
 fn access_checks() {
     let d = Daemon::start("api_host_names = [\"szn-box.test\"]\n");
@@ -61,7 +61,7 @@ fn access_checks() {
 
     // The token.
     let r = call("GET", "/api/status", &[], None);
-    assert_eq!((r.status, r.json()), (401, json!({ "error": "a token or session is needed" })));
+    assert_eq!((r.status, r.json()), (401, json!({ "error": "the API token is needed" })));
     let mut wrong = d.token.clone().into_bytes();
     let last = wrong.len() - 1;
     wrong[last] = if wrong[last] == b'0' { b'1' } else { b'0' };
@@ -139,44 +139,22 @@ fn access_checks() {
         assert!(r.json()["error"].as_str().is_some_and(|m| !m.is_empty()), "{method} {path} {body:?}: {}", r.body);
     }
 
-    // A one-time login link sets a session cookie.
-    let r = call("POST", "/api/ui/login", &[("Authorization", &bearer), ("Content-Type", "application/json")], {
-        Some("{}")
-    });
-    assert_eq!(r.status, 200, "{}", r.body);
-    let url = r.json()["url"].as_str().unwrap().to_owned();
-    let prefix = format!("http://127.0.0.1:{port}/login?t=");
-    let code = url.strip_prefix(&prefix).unwrap_or_else(|| panic!("{url}")).to_owned();
-    assert!(code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit()), "{code}");
-    let login = format!("/login?t={code}");
-    let r = call("GET", &login, &[("Host", "evil.example")], None);
-    assert_eq!(r.status, 421, "the Host check comes first, and does not use up the code");
-    let r = call("GET", &login, &[], None);
-    assert_eq!(r.status, 303, "{}", r.body);
-    assert_eq!(r.header("location"), Some("/"));
-    let set = r.header("set-cookie").unwrap().to_owned();
-    let mut parts = set.split(';').map(str::trim);
-    let (name, session) = parts.next().unwrap().split_once('=').unwrap();
-    assert_eq!(name, "szn_session");
-    assert!(session.len() == 64 && session.bytes().all(|b| b.is_ascii_hexdigit()), "{set}");
-    let attrs: BTreeSet<String> = parts.map(str::to_ascii_lowercase).collect();
-    assert_eq!(attrs, BTreeSet::from(["httponly".into(), "samesite=strict".into(), "path=/".into()]), "{set}");
-    let cookie = format!("szn_session={session}");
+    // Only the token: a cookie, even one holding the token, is no way in; there is no web page and no login link.
+    let cookie = format!("szn_session={}", d.token);
     let r = call("GET", "/api/status", &[("Cookie", &cookie)], None);
-    assert_eq!((r.status, r.json()["fp"].clone()), (200, status["fp"].clone()), "{}", r.body);
-    let r = call("GET", "/api/status", &[("Cookie", &format!("other=1; {cookie}"))], None);
-    assert_eq!(r.status, 200, "among other cookies");
-    let r = call("GET", "/api/status", &[("Cookie", &format!("szn_session={}", d.token))], None);
-    assert_eq!(r.status, 401, "the token is not a session");
-    let r = call("POST", "/api/mirror", &[("Cookie", &cookie)], Some(on));
-    assert_eq!(r.status, 415, "a session still needs JSON to change state");
-    let r = call("POST", "/api/mirror", &[("Cookie", &cookie), ("Content-Type", "application/json")], Some(on));
-    assert_eq!(r.status, 200);
-    let r = call("GET", &login, &[], None);
-    assert_eq!(r.status, 403, "the code was used: {}", r.body);
-    assert!(r.header("set-cookie").is_none());
-    let r = call("GET", &format!("/login?t={}", "0".repeat(32)), &[], None);
-    assert_eq!(r.status, 403, "an unknown code");
+    assert_eq!(r.status, 401, "a cookie: {}", r.body);
+    for (method, path) in [("GET", "/"), ("GET", "/login?t=00"), ("GET", "/ui/app.js"), ("POST", "/api/ui/login")] {
+        let r = call(method, path, &[], None);
+        assert_eq!(r.status, 401, "{method} {path} without the token: {}", r.body);
+        let r = call(method, path, &json_ct, (method == "POST").then_some("{}"));
+        assert_eq!(r.status, 404, "{method} {path}: {}", r.body);
+        assert!(r.header("set-cookie").is_none());
+    }
+    // Every answer: nothing in it may load or run, and it may not be framed.
+    let r = call("GET", "/api/status", &[("Authorization", &bearer)], None);
+    let csp = r.header("content-security-policy").unwrap_or_default().to_owned();
+    assert!(csp.starts_with("default-src 'none'") && csp.contains("frame-ancestors 'none'"), "{csp}");
+    assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
 
     // No CORS headers, whatever the request.
     let origin = ("Origin", "http://evil.example");
@@ -201,14 +179,14 @@ fn access_checks() {
 #[test]
 fn download_folder_setting() {
     let d = Daemon::start("");
-    let first = std::fs::canonicalize(d.tmp.path().join("downloads")).unwrap();
+    let first = szn_sys::path::canonical(d.tmp.path().join("downloads")).unwrap();
     assert_eq!(d.get("/api/status")["download_dir"], json!(first));
     assert_eq!(folder(&d, &first)["shared"], true);
 
     let second = d.tmp.path().join("music").join("Sazanami");
     let v = d.post("/api/settings", json!({ "download_dir": second }));
-    let second = std::fs::canonicalize(&second).unwrap();
-    assert_eq!(v, json!({ "download_dir": second, "download_dir_shared": true }));
+    let second = szn_sys::path::canonical(&second).unwrap();
+    assert_eq!((v["download_dir"].clone(), v["download_dir_shared"].clone()), (json!(second), json!(true)));
     assert_eq!(d.get("/api/status")["download_dir"], json!(second));
     assert_eq!(folder(&d, &second)["shared"], true);
     assert!(folder(&d, &first).is_null(), "the empty previous download folder is no library folder any more");
@@ -224,19 +202,19 @@ fn download_folder_setting() {
     let third = d.dir("third");
     d.post("/api/settings", json!({ "download_dir": third }));
     assert!(!folder(&d, &second).is_null());
-    assert!(!folder(&d, &std::fs::canonicalize(&third).unwrap()).is_null());
+    assert!(!folder(&d, &szn_sys::path::canonical(&third).unwrap()).is_null());
 
     for bad in [
         json!({ "download_dir": "relative/folder" }),
         json!({ "download_dir": d.data }),
         json!({ "download_dir": d.data.join("cache") }),
         json!({ "download_dir": d.tmp.path() }),
-        json!({ "download_dir": third, "download_name": "%title%" }),
+        json!({ "download_dir": third, "no_such_setting": "%title%" }),
         json!({}),
     ] {
         assert!(d.client.post("/api/settings", &bad).is_err(), "{bad}");
     }
-    assert_eq!(d.get("/api/status")["download_dir"], json!(std::fs::canonicalize(&third).unwrap()));
+    assert_eq!(d.get("/api/status")["download_dir"], json!(szn_sys::path::canonical(&third).unwrap()));
 }
 
 #[test]
@@ -247,7 +225,7 @@ fn library_import_and_record() {
     let d = Daemon::start("");
     let lib = d.dir("lib");
     let rip = write_rip(&lib.join(ALBUM), &tidewater(Layout::Tracks, Codec::Flac { level: 8 })).unwrap();
-    let lib = std::fs::canonicalize(&lib).unwrap();
+    let lib = szn_sys::path::canonical(&lib).unwrap();
     let rip_dir = lib.join(ALBUM);
     assert_eq!(rip.files.len(), 6, "{:?}", rip.files);
 
@@ -321,27 +299,16 @@ fn library_import_and_record() {
     assert_eq!((release["kind"].as_str(), release["folder"].as_str()), (Some("cd"), Some(ALBUM)));
     assert_eq!(release["discs"][0]["cd"]["layout"], "tracks");
     assert_eq!(release["discs"][0]["cd"]["toc"].as_array().unwrap().len(), 3);
-    // Findings: the log's paths highlighted, the log bound to the audio, its score.
+    // Findings: the log bound to the audio, its score; its paths (C:\Rips\…) name no user, so nothing personal.
     let findings = v["findings"].as_array().unwrap();
     let kinds: Vec<(&str, &str)> =
         findings.iter().map(|f| (f["severity"].as_str().unwrap(), f["kind"].as_str().unwrap())).collect();
-    let mut want = vec![("highlight", "PersonalPath"); 4];
-    want.extend([("info", "LogMismatch"), ("info", "LogDeduction"), ("info", "Other")]);
-    assert_eq!(kinds, want, "{}", v["findings"]);
+    assert_eq!(kinds, [("info", "LogMismatch"), ("info", "LogDeduction"), ("info", "Other")], "{}", v["findings"]);
     assert!(findings.iter().all(|f| f["file"] == log.as_str()));
     let messages: Vec<&str> = findings.iter().map(|f| f["message"].as_str().unwrap()).collect();
-    assert_eq!(
-        messages[4..],
-        ["The log matches the audio (6 values checked)", "Log score 100", "The log has no checksum"]
-    );
+    assert_eq!(messages, ["The log matches the audio (6 values checked)", "Log score 100", "The log has no checksum"]);
     let lines = v["texts"][&log].as_array().unwrap();
-    for (f, track) in findings[1..4].iter().zip(&rip.tracks[1..]) {
-        let path = format!("C:\\Rips\\{ARTIST} - {ALBUM}\\{}.wav", track.file.strip_suffix(".flac").unwrap());
-        assert_eq!(f["message"], format!("file path: {path}"));
-        let (line, start, end) = (&f["span"]["line"], &f["span"]["start"], &f["span"]["end"]);
-        let text = lines[line.as_u64().unwrap() as usize - 1].as_str().unwrap();
-        assert_eq!(&text[start.as_u64().unwrap() as usize..end.as_u64().unwrap() as usize], path, "{f}");
-    }
+    assert!(lines.iter().any(|l| l.as_str().unwrap().contains("Filename C:\\Rips\\")), "the log holds paths");
     assert!(v["texts"][&log].as_array().unwrap().len() > 20 && v["texts"][&cue].as_array().unwrap().len() > 10);
     assert_eq!(v["tags"].as_array().unwrap().len(), 4, "one tags element per audio file");
 
@@ -491,6 +458,43 @@ fn library_import_and_record() {
     d.stop();
 }
 
+/// A library folder no one signed is a local release (`local-…`); once signed, its local id names the signed
+/// release, so a release page opened on the folder shows the record (class `own`) and no longer offers to sign it.
+#[test]
+fn signed_folder_keeps_its_local_id() {
+    let d = Daemon::start("");
+    let lib = d.dir("lib");
+    let spec = tidewater(Layout::Tracks, Codec::FlacInternal);
+    write_rip(&lib.join(ALBUM), &spec).unwrap();
+    let lib = szn_sys::path::canonical(&lib).unwrap();
+    let rip_dir = lib.join(ALBUM);
+    d.post("/api/library/add", json!({ "path": lib, "shared": true }));
+    let releases = |d: &Daemon| d.get("/api/browse?kind=releases")["items"].as_array().cloned().unwrap_or_default();
+    let mut rows = Vec::new();
+    let found = wait_for(common::daemon::SLOW, || {
+        rows = releases(&d);
+        rows.len() == 1 && rows[0]["tracks"] == 4
+    });
+    assert!(found.is_some(), "{rows:?}");
+    let local = rows[0]["id"].as_str().unwrap().to_owned();
+    assert!(local.starts_with("local-") && rows[0]["class"] == "local", "{}", rows[0]);
+    let page = d.get(&format!("/api/release/{local}"));
+    assert_eq!((page["id"].as_str(), page["class"].as_str()), (Some(local.as_str()), Some("local")));
+
+    let (id, v) = d.import(&rip_dir);
+    assert_eq!(v["state"], "ready", "{v}");
+    let s = d.post(&format!("/api/import/{id}/sign"), json!({}));
+    let version = s["version"].as_str().unwrap();
+    let rows = releases(&d);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0]["id"].as_str(), rows[0]["class"].as_str()), (Some(version), Some("own")));
+    let page = d.get(&format!("/api/release/{local}"));
+    assert_eq!((page["id"].as_str(), page["class"].as_str()), (Some(version), Some("own")), "{page}");
+    assert_eq!(page["record"], s["entry"]);
+    assert_eq!(page["path"], json!(rip_dir));
+    d.stop();
+}
+
 /// The `sharing` of an import's view, from the library folders as they are when it is read: outside every library
 /// folder, the release folder, or the folder holding the ZIP with the count of the other files and folders in it; in a
 /// library folder that is not shared, that folder; in a shared one (the deepest library folder decides), none.
@@ -501,7 +505,7 @@ fn import_sharing() {
     let spec = RipSpec { log: None, cue: false, ..tidewater(Layout::Tracks, Codec::FlacInternal) };
     let incoming = d.dir("incoming");
     write_rip(&incoming.join(ALBUM), &spec).unwrap();
-    let incoming = std::fs::canonicalize(&incoming).unwrap();
+    let incoming = szn_sys::path::canonical(&incoming).unwrap();
     let rip_dir = incoming.join(ALBUM);
     let zip = incoming.join(format!("{ALBUM}.zip"));
     szn_fixtures::zip_dir(&rip_dir, &zip, Some(ALBUM)).unwrap();
@@ -958,7 +962,7 @@ fn limits() {
             "level": "ok", "measure": "blob_bytes", "used": 0, "of": 2_000_000_000u64,
             "entries": 0, "blob_bytes": 0, "busiest_day": 0,
             "limit": 2_000_000_000u64, "limit_entries": 400_000, "limit_per_day": 40_000,
-            "default_limit": 1_000_000_000u64, "custom": true,
+            "default_limit": 1_000_000_000u64, "custom": true, "shared": false, "pool": null,
         }),
         "{f}"
     );

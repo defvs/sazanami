@@ -55,7 +55,7 @@ pub fn status(node: &Node) -> Result<Value> {
 
 /// A folder as given, made absolute and cleaned (symlinks resolved).
 fn folder(path: &Path) -> Result<PathBuf> {
-    let p = std::fs::canonicalize(path).with_context(|| format!("{}", path.display()))?;
+    let p = szn_sys::path::canonical(path).with_context(|| format!("{}", path.display()))?;
     if !p.is_dir() {
         bail!("{} is not a folder", p.display());
     }
@@ -64,7 +64,7 @@ fn folder(path: &Path) -> Result<PathBuf> {
 
 /// The root holding `path` exactly, or the root a path was given for.
 fn root_of(node: &Node, path: &Path) -> Result<i64> {
-    let want = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let want = szn_sys::path::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     node.store
         .roots()?
         .into_iter()
@@ -82,11 +82,16 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
         let changed = r.shared != shared;
         if changed {
             node.store.add_root(&p, shared)?;
+            if !shared {
+                sweep(node);
+            }
         }
         return Ok(json!({ "id": r.id, "path": p, "shared": shared, "scanning": false, "added": false,
                           "changed": changed }));
     }
-    if p.starts_with(&node.paths.data) || node.paths.data.starts_with(&p) {
+    // `p` is canonical: so is the data folder it is compared with.
+    let data = szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
+    if p.starts_with(&data) || data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
     let id = node.library.add_with(&p, shared, scan)?;
@@ -97,7 +102,16 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
 pub fn remove(node: &Node, path: &Path) -> Result<Value> {
     let id = root_of(node, path)?;
     node.library.remove(id)?;
+    sweep(node);
     Ok(json!({ "removed": id }))
+}
+
+/// Drops the cached copies of what a folder un-shared or removed held ([`Node::sweep_caches`]); a failure is only
+/// logged (serving checks the shared folders anyway).
+pub fn sweep(node: &Node) {
+    if let Err(e) = node.sweep_caches() {
+        tracing::warn!("clearing the caches: {e:#}");
+    }
 }
 
 /// `szn library scan [dir]`: scans one folder or all, and waits.

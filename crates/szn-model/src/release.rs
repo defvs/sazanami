@@ -256,6 +256,13 @@ impl FileRole {
     }
 }
 
+/// The largest tags snapshot blob read (SPEC §5): a larger one is not fetched, and is refused before it is decoded.
+pub const TAGS_SNAPSHOT_MAX: u64 = 16 << 20;
+
+/// The most CBOR items a tags snapshot holds (each map, array, key and value counts): one of more is refused while it
+/// is decoded, before their memory is taken.
+pub const TAGS_SNAPSHOT_ITEMS: usize = 1 << 18;
+
 /// The tags snapshot blob: `{v, files}` (SPEC §5), deterministic CBOR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TagsSnapshot {

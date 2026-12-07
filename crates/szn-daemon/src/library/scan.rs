@@ -72,6 +72,8 @@ enum Task {
 struct Job {
     unit: usize,
     file: FileRef,
+    /// The file's size, as walked.
+    size: u64,
     name: String,
     folder: Arc<Folder>,
     task: Task,
@@ -84,16 +86,24 @@ enum Outcome {
     Analyzed { fa: FileAnalysis, slices: Vec<Slice>, note: Option<String> },
 }
 
+/// The file's size and hash when a download wrote it besides the release's tracks ([`Store::add_download_extras`]):
+/// it is then indexed as a non-audio file, never read as audio. Only files of an extra's size are hashed.
+///
+/// [`Store::add_download_extras`]: szn_store::Store::add_download_extras
+fn download_extra(lib: &Library, file: &FileRef, size: u64) -> Result<Option<OrigFile>> {
+    if !lib.store.download_extra_size(size)? {
+        return Ok(None);
+    }
+    let orig = hash_file(file)?;
+    Ok(lib.store.is_download_extra(&orig.blake3, orig.size)?.then_some(orig))
+}
+
 /// Runs one job on a worker thread.
 fn run(lib: &Library, job: &Job) -> Result<Outcome> {
     match &job.task {
-        Task::Prep => match detect(&job.file)? {
-            None => Ok(Outcome::NonAudio(hash_file(&job.file)?)),
-            Some(kind) => {
-                let (slices, notes) = cue::slices_for(&lib.analyzer, &job.file, kind, &job.name, &job.folder)?;
-                let key = raw_audio_key(&job.file)?;
-                Ok(Outcome::Prepared { slices, key, notes })
-            }
+        Task::Prep => match download_extra(lib, &job.file, job.size)? {
+            Some(orig) => Ok(Outcome::NonAudio(orig)),
+            None => prep(lib, job),
         },
         Task::Hash => Ok(Outcome::Hashed(hash_file(&job.file)?)),
         Task::Analyze(slices) => {
@@ -107,6 +117,19 @@ fn run(lib: &Library, job: &Job) -> Result<Outcome> {
                 }
                 r => Ok(Outcome::Analyzed { fa: r?, slices: slices.clone(), note: None }),
             }
+        }
+    }
+}
+
+/// Reads what a file is: non-audio (hashed), or audio with its tracks' slices and raw-audio key.
+fn prep(lib: &Library, job: &Job) -> Result<Outcome> {
+    match detect(&job.file)? {
+        None => Ok(Outcome::NonAudio(hash_file(&job.file)?)),
+        Some(kind) => {
+            let extra = |hash: &[u8; 32], size: u64| lib.store.is_download_extra(hash, size);
+            let (slices, notes) = cue::slices_for(&lib.analyzer, &job.file, kind, &job.name, &job.folder, &extra)?;
+            let key = raw_audio_key(&job.file)?;
+            Ok(Outcome::Prepared { slices, key, notes })
         }
     }
 }
@@ -171,7 +194,8 @@ struct Jobs<'a> {
 impl Jobs<'_> {
     fn send(&self, i: usize, u: &Unit, task: Task) {
         let folder = self.folders.get(&u.folder).cloned().unwrap_or_default();
-        let _ = self.tx.send(Job { unit: i, file: u.file.clone(), name: u.name.clone(), folder, task });
+        let job = Job { unit: i, file: u.file.clone(), size: u.row.size, name: u.name.clone(), folder, task };
+        let _ = self.tx.send(job);
     }
 }
 

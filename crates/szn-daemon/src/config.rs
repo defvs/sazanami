@@ -1,4 +1,4 @@
-//! The node's settings (SPEC §10, Local API): `config.toml` in `$XDG_CONFIG_HOME/sazanami/`, or in the data dir when
+//! The node's settings (SPEC §10, Local API): `config.toml` in the system's config folder ([`config_path`]), or in the data dir when
 //! `--data-dir` is given, so that several local nodes keep apart.
 
 use std::net::SocketAddr;
@@ -23,7 +23,8 @@ pub struct Config {
     /// Addresses peers can reach this node at that it cannot find out by itself (multiaddrs): a port forwarded by
     /// hand, or mapped by a host to another port. Announced at once, and tested by AutoNAT.
     pub p2p_external: Vec<String>,
-    /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start.
+    /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start. Default: the
+    /// built-in list ([`szn_net::node::BOOTSTRAP`]); `[]` for none.
     pub bootstrap: Vec<String>,
     /// Find peers on the LAN by mDNS.
     pub mdns: bool,
@@ -31,8 +32,6 @@ pub struct Config {
     pub upnp: bool,
     /// Serve as a relay when publicly reachable.
     pub relay_server: bool,
-    /// Relay data with higher circuit limits (off by default).
-    pub data_relay: bool,
     /// Turn relayed connections into direct ones by hole punching (DCUtR).
     pub hole_punching: bool,
     /// Act as a Kademlia server even before AutoNAT confirms reachability (tests on one machine, LAN).
@@ -62,6 +61,8 @@ pub struct Config {
     pub download_extras: String,
     /// Embed the release's cover in downloaded tracks that have none.
     pub download_embed_cover: bool,
+    /// Apply followed keys' metadata corrections to downloads: the default of the app's download window.
+    pub download_apply_corrections: bool,
     /// Feed sync with connected peers, every this many seconds.
     pub sync_interval_secs: u64,
     /// Library rescan, every this many minutes (0: never; the watcher still runs).
@@ -76,6 +77,8 @@ pub struct Config {
     pub entry_cache_bytes: u64,
     /// Ask the AccurateRip database about CD records when checking logs.
     pub accuraterip: bool,
+    /// Write tag fixes made in the import review into the files too (SPEC §12).
+    pub write_tag_fixes: bool,
     /// The ffmpeg and ffprobe programs (TAK, APE, WavPack, TTA).
     pub ffmpeg: PathBuf,
     /// See `ffmpeg`.
@@ -89,11 +92,10 @@ impl Default for Config {
             api_host_names: Vec::new(),
             p2p_listen: Vec::new(),
             p2p_external: Vec::new(),
-            bootstrap: Vec::new(),
+            bootstrap: szn_net::node::BOOTSTRAP.iter().map(|a| a.to_string()).collect(),
             mdns: true,
             upnp: true,
             relay_server: true,
-            data_relay: false,
             hole_punching: true,
             assume_reachable: false,
             announce_per_hour: 300,
@@ -107,6 +109,7 @@ impl Default for Config {
             download_name: String::new(),
             download_extras: "auto".into(),
             download_embed_cover: false,
+            download_apply_corrections: false,
             sync_interval_secs: 300,
             rescan_minutes: 60,
             watch: true,
@@ -114,6 +117,7 @@ impl Default for Config {
             outboard_cache_bytes: 1 << 30,
             entry_cache_bytes: 256 << 20,
             accuraterip: true,
+            write_tag_fixes: true,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
         }
@@ -151,7 +155,7 @@ impl Config {
             return d.clone();
         }
         match dirs::audio_dir() {
-            Some(m) if !is_custom_data_dir(data) => m.join("Sazanami"),
+            Some(m) if !is_custom_data_dir(data) && portable_dir().is_none() => m.join("Sazanami"),
             _ => data.join("downloads"),
         }
     }
@@ -162,18 +166,41 @@ fn is_custom_data_dir(data: &Path) -> bool {
     default_data_dir().is_none_or(|d| d != data)
 }
 
-/// `$XDG_DATA_HOME/sazanami`.
-pub fn default_data_dir() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("sazanami"))
+/// The name of the file that makes a portable install (SPEC §10): beside the running program (`szn` or the app), it
+/// makes that folder hold the node's data (in `data`), its settings and new root key files, and nothing go to the
+/// user's profile. The Windows zip has one.
+pub const PORTABLE_MARKER: &str = "portable";
+
+/// The folder of the running program when it is a portable install.
+pub fn portable_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join(PORTABLE_MARKER).is_file().then(|| dir.to_path_buf())
 }
 
-/// Where the config of a node is: `<data dir>/config.toml` when a data dir is given, else
-/// `$XDG_CONFIG_HOME/sazanami/config.toml`.
+/// `$XDG_DATA_HOME/sazanami` (macOS: `~/Library/Application Support/sazanami`; Windows: `%LOCALAPPDATA%\sazanami`,
+/// not the roaming profile, which a domain copies at every logon); in a portable install, `data` beside the program.
+pub fn default_data_dir() -> Option<PathBuf> {
+    match portable_dir() {
+        Some(p) => Some(p.join("data")),
+        None => dirs::data_local_dir().map(|d| d.join("sazanami")),
+    }
+}
+
+/// Where the config of a node is: `<data dir>/config.toml` when a data dir is given or the install is portable, else
+/// `$XDG_CONFIG_HOME/sazanami/config.toml` (macOS: `~/Library/Application Support/sazanami/config.toml`; Windows:
+/// `%APPDATA%\sazanami\config.toml`).
 pub fn config_path(data_dir_given: Option<&Path>) -> Option<PathBuf> {
     match data_dir_given {
         Some(d) => Some(d.join("config.toml")),
+        None if portable_dir().is_some() => default_data_dir().map(|d| d.join("config.toml")),
         None => dirs::config_dir().map(|c| c.join("sazanami").join("config.toml")),
     }
+}
+
+/// The folder new root key files go to by default: the home folder, or the portable install's folder.
+pub fn default_root_key_dir() -> Option<PathBuf> {
+    portable_dir().or_else(dirs::home_dir)
 }
 
 #[cfg(test)]
@@ -190,6 +217,18 @@ mod tests {
         let round = toml::to_string(&Config::default()).unwrap();
         assert!(toml::from_str::<Config>(&round).is_ok());
         assert_eq!((c.download_name.as_str(), c.download_extras.as_str(), c.download_embed_cover), ("", "auto", false));
+    }
+
+    #[test]
+    fn bootstrap_is_the_built_in_list_unless_given() {
+        let c = Config::default();
+        assert!(!c.bootstrap.is_empty());
+        for a in &c.bootstrap {
+            let m: libp2p::Multiaddr = a.parse().unwrap_or_else(|e| panic!("{a}: {e}"));
+            assert!(m.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::P2p(_))), "{a} has no /p2p/");
+        }
+        let none: Config = toml::from_str("bootstrap = []").unwrap();
+        assert!(none.bootstrap.is_empty());
     }
 
     #[test]

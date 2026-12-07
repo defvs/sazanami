@@ -116,6 +116,17 @@ pub fn tag(t: &TagsFile, key: &str) -> Option<String> {
     })
 }
 
+/// The values of every comment `KEY=value` whose key matches (ignoring ASCII case), decoded, in order.
+pub fn tag_values(t: &TagsFile, key: &str) -> Vec<String> {
+    t.comments
+        .iter()
+        .filter_map(|c| {
+            let eq = c.iter().position(|&b| b == b'=')?;
+            c[..eq].eq_ignore_ascii_case(key.as_bytes()).then(|| text::decode_prefer_sjis(&c[eq + 1..]).text)
+        })
+        .collect()
+}
+
 /// The number in a `TRACKNUMBER` or `DISCNUMBER` value (`3`, `03`, `3/12`).
 fn tag_number(v: &str) -> Option<u32> {
     v.split('/').next()?.trim().parse().ok()
@@ -131,7 +142,7 @@ fn bandcamp_url(t: &TagsFile) -> Option<String> {
 }
 
 /// A date tag in one of the forms the record takes (`YYYY`, `YYYY-MM`, `YYYY-MM-DD`).
-fn iso_date(v: &str) -> Option<String> {
+pub(crate) fn iso_date(v: &str) -> Option<String> {
     let v = v.trim();
     let ok = match v.len() {
         4 => v.bytes().all(|b| b.is_ascii_digit()),
@@ -341,6 +352,15 @@ impl<'a> Importer<'a> {
             snapshot.files.push(t);
         }
         let tags_bytes = snapshot.to_cbor();
+        if let Err(e) = TagsSnapshot::from_cbor(&tags_bytes) {
+            // Over the snapshot's limits (SPEC §5): nodes will not read it.
+            self.findings.push(finding(
+                Severity::Warning,
+                FindingKind::Other,
+                None,
+                format!("The tags are too large to share ({e}); downloads will tag the files from the record's fields"),
+            ));
+        }
         let tags_hash = BlobHash(*blake3::hash(&tags_bytes).as_bytes());
         files.push(ReleaseFile {
             path: None,

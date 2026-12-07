@@ -5,7 +5,7 @@ members = ["crates/*", "tools/fixtures"]
 exclude = ["crates/*/fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -28,6 +28,7 @@ szn-model = { path = "crates/szn-model" }
 szn-store = { path = "crates/szn-store" }
 szn-net = { path = "crates/szn-net" }
 szn-daemon = { path = "crates/szn-daemon" }
+szn-sys = { path = "crates/szn-sys" }
 
 # Hashes, signatures, encodings
 blake3 = "=1.8.9"
@@ -56,8 +57,16 @@ symphonia = { version = "=0.6.1", default-features = false, features = ["flac", 
 flacenc = { version = "=0.5.1", default-features = false }
 lofty = "=0.25.5"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# Deflating a rewritten ZIP member (SPEC §12). Already in the lock through zip.
+flate2 = { version = "=1.1.11", default-features = false, features = ["zlib-rs"] }
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+# The JPEG decoder under image, used directly for thumbnails (its portable code, the same pixels on every processor),
+# and a portable sine for their resampling.
+zune-jpeg = "=0.5.15"
+libm = "=0.2.16"
 notify = "=8.2.0"
+# The desktop app's audio output: ALSA (which PipeWire serves), WASAPI, CoreAudio.
+cpal = "=0.18.2"
 
 # Storage
 rusqlite = { version = "=0.43.0", features = ["bundled"] }
@@ -76,9 +85,14 @@ bytes = "=1.12.2"
 ureq = "=3.5.2"
 axum = "=0.8.9"
 
-# System
-# Free disk space before a download (statvfs), without unsafe code. Already in the lock through tempfile.
+# System (szn-sys)
+# Free disk space (statvfs) and the file system of a folder (statfs), without unsafe code. Already in the lock
+# through tempfile.
 rustix = { version = "=1.1.6", features = ["fs"] }
+# Windows: key file ACLs, free disk space, drive types, console modes. Already in the lock through mio (tokio).
+windows-sys = "=0.61.2"
+# Canonical paths without Windows' `\\?\` prefix when it is not needed. Already in the lock through aws-lc-sys.
+dunce = "=1.0.5"
 
 # Plumbing
 thiserror = "=2.0.21"
@@ -96,6 +110,9 @@ cxx = "=1.0.205"
 cxx-qt = "=0.10.0"
 cxx-qt-lib = { version = "=0.10.0", default-features = false }
 cxx-qt-build = "=0.10.0"
+
+# The static Linux szn (musl), whose own allocator is slow with many threads
+mimalloc = "=0.1.52"
 
 # Tests
 tempfile = "=3.27.0"

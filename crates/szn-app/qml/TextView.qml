@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import net.sazanami.app
 
 // A text file from the node (log, cue, playlist) shown as plain text, in a fixed-width font, selectable. `showLine(n)`
 // scrolls to line n (from 1) and marks it.
@@ -54,7 +55,7 @@ ScrollView {
             readonly property rect r: v.marked > 0 ? edit.positionToRectangle(v.starts[v.marked - 1]) : Qt.rect(0, 0, 0, 0)
             y: r.y
             height: r.height
-            color: Theme.mark
+            color: Theme.warnBg
         }
     }
 }

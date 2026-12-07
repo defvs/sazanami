@@ -3,8 +3,19 @@
 //! rarest first from every peer at once (at most 4 requests in flight per peer), verifies each piece against its
 //! outboard and keeps it in the download store, where other peers can fetch it at once.
 //!
-//! A peer that sends data failing verification is dropped for the rest of the download. Timeouts, `busy`, `not_found`
-//! and lost connections are not failures: the piece goes back to the pool and the peer is tried again later.
+//! A preview ([`DownloadSpec::preview`]) fetches its pieces in order instead, so that a track can be played while it
+//! arrives.
+//!
+//! A peer that sends data failing verification is dropped for the rest of the download. A request that times out
+//! goes to another peer that holds the same data when there is one, and backs its peer off: a quarter of the audio
+//! timeout, doubled after each further timeout, with fewer requests in flight to it; a peer whose requests time out
+//! three rounds in a row, with no data in between, is dropped for the download (requests in flight together count as
+//! one round). `busy`, `not_found` and lost connections are not failures: the piece goes back to the pool and the peer
+//! is tried again later.
+//!
+//! Peers listed in `Have` answers are taken within limits (SPEC §9): at most 30 per answer and 200 per download, only
+//! addresses [`keep_from_have`] keeps, first contacts at a rate shared by all downloads, and a peer that cannot be
+//! reached at the addresses given is dropped after three tries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -19,10 +30,16 @@ use tokio::sync::{mpsc, watch};
 
 use crate::dstore::{ContentKind, DownloadId, DownloadSpec, DownloadState, DownloadStore};
 use crate::keys::DhtKey;
-use crate::limits::{AUDIO_DATA_MAX, OUTBOUND_PER_PEER_PER_PROTOCOL, SMALL_BLOB_MAX};
+use crate::limits::{
+    AUDIO_DATA_MAX, HAVE_DIAL_BURST, HAVE_DIAL_FAILS_DROP, HAVE_DIALS_PER_SEC, HAVE_PEER_ADDRS, HAVE_PEERS,
+    HAVE_PEERS_KEPT, OUTBOUND_PER_PEER_PER_PROTOCOL, SMALL_BLOB_MAX, TIMEOUT_ROUNDS_DROP,
+};
+use crate::meter::Meter;
 use crate::node::{RequestError, Requester};
+use crate::origin::Origins;
 use crate::outboard;
 use crate::pieces::{TrackPiece, piece_count};
+use crate::reach::keep_from_have;
 use crate::serve::{AddressBook, Pex, Request, Response, Stores};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Fixed, HaveRequest, HaveResponse, WireHolding,
@@ -38,6 +55,36 @@ pub(crate) struct Ctx {
     pub book: Arc<Mutex<AddressBook>>,
     pub local: PeerId,
     pub have_interval: Duration,
+    pub audio_timeout: Duration,
+    pub origins: Arc<Origins>,
+    pub dials: Arc<DialBudget>,
+}
+
+/// First contacts with peers learned from `Have` answers, all downloads of a node together (SPEC §9): a token
+/// bucket of [`HAVE_DIAL_BURST`], refilled at [`HAVE_DIALS_PER_SEC`].
+pub(crate) struct DialBudget {
+    state: Mutex<(f64, Instant)>,
+}
+
+impl Default for DialBudget {
+    fn default() -> Self {
+        Self { state: Mutex::new((HAVE_DIAL_BURST, Instant::now())) }
+    }
+}
+
+impl DialBudget {
+    /// Takes one contact; `false` when none is left for now.
+    fn take(&self) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let now = Instant::now();
+        s.0 = (s.0 + now.duration_since(s.1).as_secs_f64() * HAVE_DIALS_PER_SEC).min(HAVE_DIAL_BURST);
+        s.1 = now;
+        if s.0 < 1.0 {
+            return false;
+        }
+        s.0 -= 1.0;
+        true
+    }
 }
 
 /// Per-peer counters of a download.
@@ -47,6 +94,8 @@ pub struct PeerStats {
     pub pieces: u64,
     /// Bytes of `S` and blobs verified.
     pub bytes: u64,
+    /// Bytes received for them (FLAC streams of track pieces, blob bytes).
+    pub received: u64,
     /// Outboard bytes received.
     pub outboard_bytes: u64,
     /// Requests that timed out.
@@ -57,12 +106,15 @@ pub struct PeerStats {
     pub not_found: u32,
     /// Lost connections and failed dials.
     pub unreachable: u32,
-    /// Why the peer was dropped (data failing verification), if it was.
+    /// Why the peer was dropped for the download (data failing verification, timeouts, or a peer from a `Have` answer
+    /// never reached), if it was.
     pub dropped: Option<String>,
     /// When its first verified piece arrived.
     pub first_piece: Option<Instant>,
     /// When its last verified piece arrived.
     pub last_piece: Option<Instant>,
+    /// Bytes received over time (as `received`), for its rate.
+    pub meter: Meter,
 }
 
 /// Counters of a download.
@@ -80,7 +132,39 @@ pub struct DownloadStats {
     pub started: Option<Instant>,
     /// When the last piece was verified.
     pub finished: Option<Instant>,
+    /// What is held, arriving and missing of each track and blob still to fetch, in the spec's order (tracks, then
+    /// blobs; those the node already held when the scheduler started are not listed). Refreshed a few times a second.
+    pub contents: Vec<ContentProgress>,
 }
+
+/// Where the pieces of one track or blob of a download are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentProgress {
+    /// `pcm_id` or blob hash.
+    pub id: [u8; 32],
+    /// A track (else a blob).
+    pub track: bool,
+    /// Bytes of `S` or of the blob.
+    pub size: u64,
+    /// Per piece: verified.
+    pub done: Vec<bool>,
+    /// Pieces requested and not yet verified.
+    pub in_flight: Vec<u32>,
+}
+
+/// Why a scheduler stops before its download ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// Not stopped.
+    Go,
+    /// Cancelled, or the node is stopping.
+    Cancel,
+    /// Paused: the pieces stay.
+    Pause,
+}
+
+/// How often [`DownloadStats::contents`] is refreshed.
+const PUBLISH_EVERY: Duration = Duration::from_millis(200);
 
 struct Content {
     id: [u8; 32],
@@ -117,7 +201,19 @@ struct Peer {
     blob_in_flight: usize,
     dropped: bool,
     backoff_until: Option<Instant>,
+    /// Timeout rounds in a row with no data in between, and when the last one began.
+    strikes: u32,
+    last_strike: Option<Instant>,
+    /// Learned from a `Have` answer, not given with the download nor found in the DHT.
+    hinted: bool,
+    /// Has answered a request.
+    reached: bool,
+    /// Failed tries to reach it while it has never answered.
+    fails: u32,
 }
+
+/// [`Sched::avoid`]'s piece number for an outboard.
+const OUTBOARD: u32 = u32::MAX;
 
 #[derive(Default)]
 struct Holdings {
@@ -168,13 +264,14 @@ impl Holdings {
     }
 }
 
+/// Events; the `Instant` of an answer is when its request was sent.
 enum Ev {
-    Have(PeerId, Result<Response, RequestError>),
-    Outboard(PeerId, usize, u64, u64, Result<Response, RequestError>),
+    Have(PeerId, Instant, Result<Response, RequestError>),
+    Outboard(PeerId, usize, u64, u64, Instant, Result<Response, RequestError>),
     ObChecked(PeerId, usize, Result<(u64, Vec<u8>), String>),
-    Piece(PeerId, usize, u32, Result<Response, RequestError>),
-    Verified(PeerId, usize, u32, Result<u64, Verdict>),
-    Whole(PeerId, usize, Result<Response, RequestError>),
+    Piece(PeerId, usize, u32, Instant, Result<Response, RequestError>),
+    Verified(PeerId, usize, u32, Result<(u64, u64), Verdict>),
+    Whole(PeerId, usize, Instant, Result<Response, RequestError>),
     WholeStored(PeerId, usize, Result<u64, Verdict>),
 }
 
@@ -183,22 +280,30 @@ enum Verdict {
     Store(String),
 }
 
-/// Runs a download until it completes, fails or is cancelled (`cancel` set to true). Returns `None` when cancelled.
+/// Runs a download until it completes, fails or is stopped (`stop` set to something else than [`Stop::Go`]).
+/// Returns `None` when stopped.
 pub(crate) async fn run(
     ctx: Ctx,
     id: DownloadId,
     spec: DownloadSpec,
     stats: Arc<Mutex<DownloadStats>>,
-    mut cancel: watch::Receiver<bool>,
+    mut stop: watch::Receiver<Stop>,
 ) -> Option<DownloadState> {
     let mut s = match Sched::new(ctx, id, spec, stats).await {
         Ok(s) => s,
         Err(e) => return Some(DownloadState::Failed(e)),
     };
     let state = tokio::select! {
-        st = s.drive() => st,
-        _ = cancel.wait_for(|c| *c) => return None,
+        st = s.drive() => Some(st),
+        _ = stop.wait_for(|c| *c != Stop::Go) => None,
     };
+    let Some(state) = state else {
+        // Requests in flight are dropped with the scheduler.
+        s.contents.iter_mut().for_each(|c| c.in_flight.clear());
+        s.publish();
+        return None;
+    };
+    s.publish();
     let _ = s.ctx.dstore.set_state(id, &state);
     Some(state)
 }
@@ -215,6 +320,10 @@ struct Sched {
     providers: Option<mpsc::UnboundedReceiver<PeerId>>,
     last_lookup: Option<Instant>,
     failed: Option<String>,
+    published: Option<Instant>,
+    /// (peer, content, piece or [`OUTBOARD`]) whose request timed out: not asked of that peer again while another
+    /// peer holds it.
+    avoid: HashSet<(PeerId, usize, u32)>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -272,7 +381,10 @@ impl Sched {
             providers: None,
             last_lookup: None,
             failed: None,
+            published: None,
+            avoid: HashSet::new(),
         };
+        s.publish();
         let given = s.spec.peers.clone();
         for (p, addrs) in given {
             s.add_peer(p, &addrs);
@@ -280,6 +392,7 @@ impl Sched {
         Ok(s)
     }
 
+    /// A peer given with the download or found in the DHT.
     fn add_peer(&mut self, p: PeerId, addrs: &[Multiaddr]) {
         if p == self.ctx.local {
             return;
@@ -290,7 +403,7 @@ impl Sched {
                 book.add(p, a.clone());
             }
         }
-        self.peers.entry(p).or_default();
+        self.peers.entry(p).or_default().hinted = false;
     }
 
     fn version(&self) -> Option<VersionId> {
@@ -308,6 +421,9 @@ impl Sched {
             }
             self.lookup();
             self.schedule();
+            if self.published.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
+                self.publish();
+            }
             tokio::select! {
                 Some(ev) = self.futs.next(), if !self.futs.is_empty() => self.on_event(ev),
                 p = recv_opt(&mut self.providers) => match p {
@@ -317,6 +433,30 @@ impl Sched {
                 _ = tick.tick() => {}
             }
         }
+    }
+
+    /// Copies where the pieces are into the stats.
+    fn publish(&mut self) {
+        self.published = Some(Instant::now());
+        let contents = self
+            .contents
+            .iter()
+            .map(|c| {
+                let mut in_flight: Vec<u32> = c.in_flight.iter().copied().collect();
+                if c.whole_in_flight {
+                    in_flight.push(0);
+                }
+                in_flight.sort_unstable();
+                ContentProgress {
+                    id: c.id,
+                    track: matches!(c.kind, ContentKind::Track(_)),
+                    size: c.kind.size(),
+                    done: c.done.clone(),
+                    in_flight,
+                }
+            })
+            .collect();
+        self.stats.lock().unwrap().contents = contents;
     }
 
     /// Looks the version's providers up in the DHT, again every minute.
@@ -330,7 +470,7 @@ impl Sched {
     }
 
     async fn finish(&mut self) -> DownloadState {
-        // Large blobs go to the blob store whole once verified.
+        // Large blobs go to the blob store once verified, a piece at a time.
         let large: Vec<BlobHash> = self
             .contents
             .iter()
@@ -340,10 +480,8 @@ impl Sched {
         let ctx = self.ctx.clone();
         let r = blocking(move || -> szn_model::Result<()> {
             for h in large {
-                if ctx.stores.blobs.size(&h)?.is_none()
-                    && let Some(data) = ctx.dstore.blob(&h)?
-                {
-                    ctx.stores.blobs.put(&data)?;
+                if ctx.stores.blobs.size(&h)?.is_none() {
+                    ctx.dstore.store_blob(&h, &*ctx.stores.blobs)?;
                 }
             }
             Ok(())
@@ -368,11 +506,12 @@ impl Sched {
             blobs: Some(self.blob_ids.iter().map(|i| Fixed(*i)).collect()),
         });
         let peer = self.peers.get_mut(&p).unwrap();
+        let sent = Instant::now();
         peer.have_in_flight = true;
-        peer.last_have = Some(Instant::now());
+        peer.last_have = Some(sent);
         self.stats.lock().unwrap().haves += 1;
         let r = self.ctx.req.clone();
-        self.push(async move { Ev::Have(p, r.request(p, req).await) });
+        self.push(async move { Ev::Have(p, sent, r.request(p, req).await) });
     }
 
     fn schedule(&mut self) {
@@ -416,8 +555,14 @@ impl Sched {
                 (Some(_), None) => true,
             };
             if needs_have && !peer.have_in_flight {
+                // A peer from a `Have` answer that has not answered yet is dialled within the node's dial budget.
+                if peer.hinted && !peer.reached && !self.ctx.dials.take() {
+                    continue;
+                }
                 self.send_have(p);
             }
+            // Fewer requests in flight to a peer whose requests timed out: 4, then 2, then 1.
+            let window = (OUTBOUND_PER_PEER_PER_PROTOCOL >> self.peers[&p].strikes.min(2)).max(1);
             if self.peers[&p].holdings.is_none() {
                 continue;
             }
@@ -428,8 +573,10 @@ impl Sched {
                 if c.complete() || c.whole || c.outboard.is_some() || c.ob_fetch.is_some() {
                     continue;
                 }
-                if peer.audio_in_flight >= OUTBOUND_PER_PEER_PER_PROTOCOL || !peer.holdings.as_ref().unwrap().has_any(c)
-                {
+                if peer.audio_in_flight >= window || !peer.holdings.as_ref().unwrap().has_any(c) {
+                    continue;
+                }
+                if self.avoid.contains(&(p, ci, OUTBOARD)) && self.other_holder(p, ci) {
                     continue;
                 }
                 self.contents[ci].ob_fetch = Some(ObFetch { peer: p, size: None, data: Vec::new() });
@@ -439,28 +586,35 @@ impl Sched {
             for ci in 0..self.contents.len() {
                 let c = &self.contents[ci];
                 let peer = &self.peers[&p];
-                if !c.whole
-                    || c.complete()
-                    || c.whole_in_flight
-                    || peer.blob_in_flight >= OUTBOUND_PER_PEER_PER_PROTOCOL
-                {
+                if !c.whole || c.complete() || c.whole_in_flight || peer.blob_in_flight >= window {
                     continue;
                 }
                 if !peer.holdings.as_ref().unwrap().blobs.contains(&c.id) {
                     continue;
                 }
+                if self.avoid.contains(&(p, ci, 0)) && self.other_holder(p, ci) {
+                    continue;
+                }
                 let req = Request::Blob(BlobRequest::Get { hash: Fixed(c.id) });
                 self.contents[ci].whole_in_flight = true;
                 self.peers.get_mut(&p).unwrap().blob_in_flight += 1;
-                let r = self.ctx.req.clone();
-                self.push(async move { Ev::Whole(p, ci, r.request(p, req).await) });
+                let (r, sent) = (self.ctx.req.clone(), Instant::now());
+                self.push(async move { Ev::Whole(p, ci, sent, r.request(p, req).await) });
             }
-            // Pieces, rarest first.
-            while self.peers[&p].audio_in_flight < OUTBOUND_PER_PEER_PER_PROTOCOL {
+            // Pieces, rarest first; a preview's in order.
+            let in_order = self.spec.preview;
+            while self.peers[&p].audio_in_flight < window {
                 let h = self.peers[&p].holdings.as_ref().unwrap();
                 let mut best: Option<(u32, usize, u32)> = None;
-                for (ci, c) in self.contents.iter().enumerate() {
-                    if c.complete() || c.whole || c.outboard.is_none() || !h.has_any(c) {
+                'contents: for (ci, c) in self.contents.iter().enumerate() {
+                    if c.complete() || c.whole || !h.has_any(c) {
+                        continue;
+                    }
+                    if c.outboard.is_none() {
+                        // A preview waits for the outboard of the next track rather than fetch a later one.
+                        if in_order {
+                            break 'contents;
+                        }
                         continue;
                     }
                     for k in 0..c.pieces {
@@ -468,8 +622,15 @@ impl Sched {
                             continue;
                         }
                         let a = avail.get(&(ci, k)).copied().unwrap_or(0);
+                        // A piece that timed out from this peer goes to another that holds it, if any.
+                        if a >= 2 && self.avoid.contains(&(p, ci, k)) {
+                            continue;
+                        }
                         if best.is_none_or(|(b, _, _)| a < b) {
                             best = Some((a, ci, k));
+                        }
+                        if in_order {
+                            break 'contents;
                         }
                     }
                 }
@@ -489,8 +650,8 @@ impl Sched {
         let len = total.saturating_sub(offset).min(AUDIO_DATA_MAX) as u32;
         let req = Request::Audio(AudioRequest::Outboard { id: Fixed(c.id), offset, len });
         self.peers.get_mut(&p).unwrap().audio_in_flight += 1;
-        let r = self.ctx.req.clone();
-        self.push(async move { Ev::Outboard(p, ci, offset, len as u64, r.request(p, req).await) });
+        let (r, sent) = (self.ctx.req.clone(), Instant::now());
+        self.push(async move { Ev::Outboard(p, ci, offset, len as u64, sent, r.request(p, req).await) });
     }
 
     fn request_piece(&mut self, p: PeerId, ci: usize, k: u32) {
@@ -501,8 +662,8 @@ impl Sched {
             ContentKind::Blob(_) => Request::Audio(AudioRequest::PieceBlob { hash: Fixed(c.id), k }),
         };
         self.peers.get_mut(&p).unwrap().audio_in_flight += 1;
-        let r = self.ctx.req.clone();
-        self.push(async move { Ev::Piece(p, ci, k, r.request(p, req).await) });
+        let (r, sent) = (self.ctx.req.clone(), Instant::now());
+        self.push(async move { Ev::Piece(p, ci, k, sent, r.request(p, req).await) });
     }
 
     fn drop_peer(&mut self, p: PeerId, why: String) {
@@ -518,23 +679,64 @@ impl Sched {
         }
     }
 
-    /// A request failed without bad data: back off and count it.
-    fn soft_failure(&mut self, p: PeerId, e: &RequestError) {
+    /// Whether a peer other than `p`, not dropped, holds some of content `ci`.
+    fn other_holder(&self, p: PeerId, ci: usize) -> bool {
+        let c = &self.contents[ci];
+        self.peers.iter().any(|(q, x)| *q != p && !x.dropped && x.holdings.as_ref().is_some_and(|h| h.has_any(c)))
+    }
+
+    /// A request sent at `sent` failed without bad data: count it and back off.
+    ///
+    /// A timeout starts a round unless the request was already in flight when the last round began (requests in
+    /// flight together time out together: one stall). Each round backs the peer off a quarter of the audio timeout,
+    /// doubled after each further round; the third round in a row with no data in between drops it. Other failures
+    /// back off 5 s; a peer from a `Have` answer that has never answered is dropped after three.
+    fn soft_failure(&mut self, p: PeerId, sent: Instant, e: &RequestError) {
         let mut st = self.stats.lock().unwrap();
         let ps = st.peers.entry(p).or_default();
-        let backoff = match e {
-            RequestError::Timeout => {
-                ps.timeouts += 1;
-                None
-            }
-            _ => {
-                ps.unreachable += 1;
-                Some(Duration::from_secs(5))
-            }
-        };
+        if e.is_timeout() {
+            ps.timeouts += 1;
+        } else {
+            ps.unreachable += 1;
+        }
         drop(st);
-        if let (Some(b), Some(peer)) = (backoff, self.peers.get_mut(&p)) {
-            peer.backoff_until = Some(Instant::now() + b);
+        let now = Instant::now();
+        let base = self.ctx.audio_timeout / 4;
+        let Some(peer) = self.peers.get_mut(&p) else { return };
+        if peer.dropped {
+            return;
+        }
+        let why = if e.is_timeout() {
+            if peer.last_strike.is_some_and(|t| sent < t) {
+                return;
+            }
+            peer.strikes += 1;
+            peer.last_strike = Some(now);
+            if peer.strikes >= TIMEOUT_ROUNDS_DROP {
+                format!("{} timeouts in a row", peer.strikes)
+            } else {
+                peer.backoff_until = Some(now + base * (1 << (peer.strikes - 1)));
+                return;
+            }
+        } else if peer.hinted && !peer.reached {
+            peer.fails += 1;
+            if peer.fails >= HAVE_DIAL_FAILS_DROP {
+                format!("not reached at the addresses a `Have` answer gave ({e})")
+            } else {
+                peer.backoff_until = Some(now + Duration::from_secs(5) * (1 << (peer.fails - 1)));
+                return;
+            }
+        } else {
+            peer.backoff_until = Some(now + Duration::from_secs(5));
+            return;
+        };
+        self.drop_peer(p, why);
+    }
+
+    /// Data from `p` passed its checks: its timeouts start over.
+    fn got_data(&mut self, p: PeerId) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.strikes = 0;
         }
     }
 
@@ -547,19 +749,23 @@ impl Sched {
 
     fn on_event(&mut self, ev: Ev) {
         match ev {
-            Ev::Have(p, r) => self.on_have(p, r),
-            Ev::Outboard(p, ci, offset, len, r) => self.on_outboard(p, ci, offset, len, r),
+            Ev::Have(p, sent, r) => self.on_have(p, sent, r),
+            Ev::Outboard(p, ci, offset, len, sent, r) => self.on_outboard(p, ci, offset, len, sent, r),
             Ev::ObChecked(p, ci, r) => self.on_ob_checked(p, ci, r),
-            Ev::Piece(p, ci, k, r) => self.on_piece(p, ci, k, r),
+            Ev::Piece(p, ci, k, sent, r) => self.on_piece(p, ci, k, sent, r),
             Ev::Verified(p, ci, k, r) => self.on_verified(p, ci, k, r),
-            Ev::Whole(p, ci, r) => self.on_whole(p, ci, r),
+            Ev::Whole(p, ci, sent, r) => self.on_whole(p, ci, sent, r),
             Ev::WholeStored(p, ci, r) => self.on_whole_stored(p, ci, r),
         }
     }
 
-    fn on_have(&mut self, p: PeerId, r: Result<Response, RequestError>) {
+    fn on_have(&mut self, p: PeerId, sent: Instant, r: Result<Response, RequestError>) {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.have_in_flight = false;
+            if r.is_ok() {
+                peer.reached = true;
+                peer.fails = 0;
+            }
         }
         let (tracks, blobs, others) = match r {
             Ok(Response::Have(HaveResponse::Have { tracks, blobs, peers })) => (tracks, blobs, peers),
@@ -571,7 +777,7 @@ impl Sched {
                 }
                 return;
             }
-            Err(e) => return self.soft_failure(p, &e),
+            Err(e) => return self.soft_failure(p, sent, &e),
         };
         if tracks.len() != self.track_ids.len() || blobs.len() != self.blob_ids.len() {
             if let Some(peer) = self.peers.get_mut(&p) {
@@ -611,16 +817,54 @@ impl Sched {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.holdings = Some(h);
         }
-        for o in others {
-            let Ok(id) = PeerId::from_bytes(&o.id.0) else { continue };
-            let addrs: Vec<Multiaddr> = o.addrs.into_iter().filter_map(|a| Multiaddr::try_from(a.0).ok()).collect();
-            if !self.peers.contains_key(&id) {
-                self.add_peer(id, &addrs);
+        self.take_hinted(p, others);
+    }
+
+    /// Takes the peers a `Have` answer of `p` lists (SPEC §9): at most 30, while the download keeps fewer than 200
+    /// from `Have` answers (dropped ones not counted), each with at most 16 addresses, those [`keep_from_have`] keeps.
+    /// The addresses go to the address book only for a peer it has none of, so that an answer cannot replace a known
+    /// peer's addresses.
+    fn take_hinted(&mut self, p: PeerId, others: Vec<crate::wire::WirePeer>) {
+        let via = self.ctx.origins.get(&p).map(|o| o.via);
+        let mut kept = self.peers.values().filter(|x| x.hinted && !x.dropped).count();
+        for o in others.into_iter().take(HAVE_PEERS) {
+            if kept >= HAVE_PEERS_KEPT {
+                break;
             }
+            let Ok(id) = PeerId::from_bytes(&o.id.0) else { continue };
+            if id == self.ctx.local || self.peers.contains_key(&id) {
+                continue;
+            }
+            let addrs: Vec<Multiaddr> = o
+                .addrs
+                .into_iter()
+                .take(HAVE_PEER_ADDRS)
+                .filter_map(|a| Multiaddr::try_from(a.0).ok())
+                .filter(|a| keep_from_have(a, via.as_ref()))
+                .collect();
+            {
+                let mut book = self.ctx.book.lock().unwrap();
+                if book.get(&id).is_empty() {
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    addrs.into_iter().for_each(|a| book.add(id, a));
+                }
+            }
+            self.peers.insert(id, Peer { hinted: true, ..Peer::default() });
+            kept += 1;
         }
     }
 
-    fn on_outboard(&mut self, p: PeerId, ci: usize, offset: u64, len: u64, r: Result<Response, RequestError>) {
+    fn on_outboard(
+        &mut self,
+        p: PeerId,
+        ci: usize,
+        offset: u64,
+        len: u64,
+        sent: Instant,
+        r: Result<Response, RequestError>,
+    ) {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.audio_in_flight -= 1;
         }
@@ -649,7 +893,10 @@ impl Sched {
             }
             Err(e) => {
                 self.contents[ci].ob_fetch = None;
-                return self.soft_failure(p, &e);
+                if e.is_timeout() {
+                    self.avoid.insert((p, ci, OUTBOARD));
+                }
+                return self.soft_failure(p, sent, &e);
             }
         };
         let record_size = self.contents[ci].kind.size();
@@ -676,13 +923,14 @@ impl Sched {
             return self.drop_peer(p, format!("outboard slice of {} bytes, expected {want}", data.len()));
         }
         f.data.extend_from_slice(&data);
-        self.stats.lock().unwrap().peers.entry(p).or_default().outboard_bytes += data.len() as u64;
         let have = f.data.len() as u64;
+        self.stats.lock().unwrap().peers.entry(p).or_default().outboard_bytes += data.len() as u64;
+        self.got_data(p);
         if have < total {
             return self.request_outboard(p, ci, have);
         }
         // Whole: check it off the event loop.
-        let ob = std::mem::take(&mut f.data);
+        let ob = self.contents[ci].ob_fetch.as_mut().map(|f| std::mem::take(&mut f.data)).unwrap_or_default();
         let root = self.contents[ci].id;
         self.push(async move {
             let r = blocking(move || outboard::verify(&root, size, &ob).map(|_| (size, ob)).map_err(|e| e.to_string()))
@@ -721,7 +969,7 @@ impl Sched {
         });
     }
 
-    fn on_piece(&mut self, p: PeerId, ci: usize, k: u32, r: Result<Response, RequestError>) {
+    fn on_piece(&mut self, p: PeerId, ci: usize, k: u32, sent: Instant, r: Result<Response, RequestError>) {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.audio_in_flight -= 1;
         }
@@ -737,7 +985,10 @@ impl Sched {
             }
             Err(e) => {
                 release(self);
-                return self.soft_failure(p, &e);
+                if e.is_timeout() {
+                    self.avoid.insert((p, ci, k));
+                }
+                return self.soft_failure(p, sent, &e);
             }
         };
         let ob = c.outboard.clone().expect("pieces are requested once the outboard is verified");
@@ -752,6 +1003,7 @@ impl Sched {
                 let ctx = self.ctx.clone();
                 self.push(async move {
                     let r = blocking(move || {
+                        let received = flac.0.len() as u64;
                         let audio = PieceAudio { first_frame, flac: flac.0 };
                         let bytes = ctx
                             .stores
@@ -764,7 +1016,7 @@ impl Sched {
                         ctx.dstore
                             .put_track_piece(&PcmId(id), k, &audio, len)
                             .map_err(|e| Verdict::Store(e.to_string()))?;
-                        Ok(len)
+                        Ok((len, received))
                     })
                     .await
                     .unwrap_or_else(|e| Err(Verdict::Store(e)));
@@ -779,7 +1031,7 @@ impl Sched {
                         ctx.dstore
                             .put_blob_piece(&BlobHash(id), k, &data.0)
                             .map_err(|e| Verdict::Store(e.to_string()))?;
-                        Ok(data.0.len() as u64)
+                        Ok((data.0.len() as u64, data.0.len() as u64))
                     })
                     .await
                     .unwrap_or_else(|e| Err(Verdict::Store(e)));
@@ -812,11 +1064,11 @@ impl Sched {
         }
     }
 
-    fn on_verified(&mut self, p: PeerId, ci: usize, k: u32, r: Result<u64, Verdict>) {
+    fn on_verified(&mut self, p: PeerId, ci: usize, k: u32, r: Result<(u64, u64), Verdict>) {
         let c = &mut self.contents[ci];
         c.in_flight.remove(&k);
         match r {
-            Ok(len) => {
+            Ok((len, received)) => {
                 if !c.done[k as usize] {
                     c.done[k as usize] = true;
                     c.n_done += 1;
@@ -826,9 +1078,12 @@ impl Sched {
                 let ps = st.peers.entry(p).or_default();
                 ps.pieces += 1;
                 ps.bytes += len;
+                ps.received += received;
                 ps.first_piece.get_or_insert(now);
                 ps.last_piece = Some(now);
+                ps.meter.add(now, received);
                 drop(st);
+                self.got_data(p);
                 if let Some(v) = self.version() {
                     // Peers that fetch from us learn of this peer through Have.
                     self.ctx.pex.note_serving(v, p);
@@ -844,7 +1099,7 @@ impl Sched {
         }
     }
 
-    fn on_whole(&mut self, p: PeerId, ci: usize, r: Result<Response, RequestError>) {
+    fn on_whole(&mut self, p: PeerId, ci: usize, sent: Instant, r: Result<Response, RequestError>) {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.blob_in_flight -= 1;
         }
@@ -889,7 +1144,10 @@ impl Sched {
             }
             Err(e) => {
                 self.contents[ci].whole_in_flight = false;
-                self.soft_failure(p, &e);
+                if e.is_timeout() {
+                    self.avoid.insert((p, ci, 0));
+                }
+                self.soft_failure(p, sent, &e);
             }
         }
     }
@@ -901,10 +1159,17 @@ impl Sched {
             Ok(len) => {
                 c.done.iter_mut().for_each(|d| *d = true);
                 c.n_done = c.pieces;
+                let now = Instant::now();
                 let mut st = self.stats.lock().unwrap();
                 let ps = st.peers.entry(p).or_default();
                 ps.pieces += 1;
                 ps.bytes += len;
+                ps.received += len;
+                ps.first_piece.get_or_insert(now);
+                ps.last_piece = Some(now);
+                ps.meter.add(now, len);
+                drop(st);
+                self.got_data(p);
             }
             Err(Verdict::Bad(e)) => self.drop_peer(p, e),
             Err(Verdict::Store(e)) => self.failed = Some(format!("blob store: {e}")),
@@ -980,4 +1245,7 @@ pub enum DownloadError {
     /// The spec is refused: a track shape outside SPEC §5, or more pieces than the wire can number.
     #[error("invalid download: {0}")]
     Invalid(String),
+    /// The download is not running or paused (it ended: complete or failed).
+    #[error("download {0} is not running ({1})")]
+    NotRunning(DownloadId, String),
 }

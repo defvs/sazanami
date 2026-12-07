@@ -1,7 +1,9 @@
-//! What the import review highlights (SPEC §12): anything in a text file or tag that looks like a file path, a user
-//! name, an e-mail address or a URL. Logs hold the ripper's paths (`Filename Z:\Music\...`) and cannot be edited
-//! without breaking their checksum; store files carry the buyer's or the store's URLs. Findings are hints for the
-//! user, so the patterns lean towards finding too much.
+//! What the import review highlights (SPEC §12): what is likely personal in a text file or tag, a user name or an
+//! e-mail address. A user name is the folder after `Users`, `Documents and Settings` or `home` in a path
+//! (`C:\Users\taro\Music\...`), unless it is a generic one (`Public`, `Default`, ...). Plain paths
+//! (`Z:\Music\...`) and URLs are not findings: CD logs nearly always hold the ripper's paths, store files carry the
+//! store's URLs, and listing them buried what matters. Findings are hints for the user, so the patterns lean towards
+//! finding too much.
 
 use szn_model::draft::{FindingKind, ReviewFinding, Severity, TextSpan};
 
@@ -16,12 +18,13 @@ pub struct Match {
     pub end: usize,
 }
 
-/// Every match in one line, in order of start (a user name inside a path comes after the path).
+/// Every match in one line, in order of start.
 pub fn scan_line(line: &str) -> Vec<Match> {
     let mut out = Vec::new();
-    urls(line, &mut out);
     emails(line, &mut out);
-    paths(line, &mut out);
+    for (start, end) in paths(line) {
+        user_name(line, start, end, &mut out);
+    }
     out.sort_by_key(|m| (m.start, std::cmp::Reverse(m.end)));
     out
 }
@@ -53,10 +56,8 @@ pub fn scan_comments(file: &str, comments: &[Vec<u8>]) -> Vec<ReviewFinding> {
 
 fn finding(file: &str, line_no: u32, line: &str, m: &Match, what: &str) -> ReviewFinding {
     let label = match m.kind {
-        FindingKind::PersonalPath => "file path",
         FindingKind::PersonalUserName => "user name",
-        FindingKind::PersonalEmail => "e-mail address",
-        _ => "URL",
+        _ => "e-mail address",
     };
     ReviewFinding {
         severity: Severity::Highlight,
@@ -71,26 +72,6 @@ fn word_start(line: &str, i: usize) -> bool {
     line[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
 }
 
-fn urls(line: &str, out: &mut Vec<Match>) {
-    let lower = line.to_ascii_lowercase();
-    let mut i = 0;
-    while i < line.len() {
-        let rest = &lower[i..];
-        let scheme = ["https://", "http://", "ftp://", "www."].iter().find(|s| rest.starts_with(**s));
-        if let Some(s) = scheme.filter(|_| word_start(line, i)) {
-            let body = &line[i + s.len()..];
-            let len = body.find(|c: char| c.is_whitespace() || "\"'<>()[]{}`".contains(c)).unwrap_or(body.len());
-            let end = i + s.len() + body[..len].trim_end_matches(['.', ',', ';', ':', '!', '?']).len();
-            if end > i + s.len() {
-                out.push(Match { kind: FindingKind::PersonalUrl, start: i, end });
-                i = end;
-                continue;
-            }
-        }
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
-    }
-}
-
 fn emails(line: &str, out: &mut Vec<Match>) {
     let b = line.as_bytes();
     let local = |c: u8| c.is_ascii_alphanumeric() || b"._%+-".contains(&c);
@@ -101,10 +82,7 @@ fn emails(line: &str, out: &mut Vec<Match>) {
         let host = line[at + 1..end].trim_end_matches(['.', '-']);
         let tld = host.rsplit_once('.').map(|(_, t)| t);
         if start < at && tld.is_some_and(|t| t.len() >= 2 && t.bytes().all(|c| c.is_ascii_alphabetic())) {
-            let end = at + 1 + host.len();
-            if !out.iter().any(|m| m.start <= start && end <= m.end) {
-                out.push(Match { kind: FindingKind::PersonalEmail, start, end });
-            }
+            out.push(Match { kind: FindingKind::PersonalEmail, start, end: at + 1 + host.len() });
         }
     }
 }
@@ -112,7 +90,14 @@ fn emails(line: &str, out: &mut Vec<Match>) {
 /// Folders whose next component is a user name.
 const USER_DIRS: &[&str] = &["users", "documents and settings", "home"];
 
-fn paths(line: &str, out: &mut Vec<Match>) {
+/// User folders that name no one (Windows' and macOS's own).
+const GENERIC_USERS: &[&str] =
+    &["public", "default", "default user", "all users", "administrator", "admin", "user", "owner", "guest", "shared"];
+
+/// The byte ranges of what looks like a file path in a line: from a drive letter, a UNC name or a Unix folder that
+/// holds users' or mounted folders.
+fn paths(line: &str) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
     let b = line.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -122,24 +107,21 @@ fn paths(line: &str, out: &mut Vec<Match>) {
         let unix = ["/home/", "/Users/", "/mnt/", "/media/", "/Volumes/", "/run/media/", "~/"]
             .iter()
             .any(|p| b[i..].starts_with(p.as_bytes()));
-        if (drive || unc || unix) && word_start(line, i) && !inside(out, i) {
+        if (drive || unc || unix) && word_start(line, i) {
             // Paths hold spaces: a path runs to a quote, a `|`, or the end of the line.
             let len = line[i..].find(['"', '|', '<', '>', '\t']).unwrap_or(line.len() - i);
             let end = i + line[i..i + len].trim_end().len();
-            out.push(Match { kind: FindingKind::PersonalPath, start: i, end });
-            user_name(line, i, end, out);
+            out.push((i, end));
             i = end.max(i + 1);
             continue;
         }
         i += line[i..].chars().next().map_or(1, char::len_utf8);
     }
+    out
 }
 
-fn inside(out: &[Match], i: usize) -> bool {
-    out.iter().any(|m| m.start <= i && i < m.end)
-}
-
-/// The component after `Users`, `Documents and Settings` or `home` in the path `line[start..end]`.
+/// The component after `Users`, `Documents and Settings` or `home` in the path `line[start..end]`, unless it is a
+/// generic user folder or part of an e-mail address found already.
 fn user_name(line: &str, start: usize, end: usize, out: &mut Vec<Match>) {
     let path = &line[start..end];
     let mut pos = 0;
@@ -152,9 +134,17 @@ fn user_name(line: &str, start: usize, end: usize, out: &mut Vec<Match>) {
         })
         .collect();
     for w in comps.windows(2) {
-        if USER_DIRS.iter().any(|d| w[0].1.eq_ignore_ascii_case(d)) && !w[1].1.is_empty() {
-            let s = start + w[1].0;
-            out.push(Match { kind: FindingKind::PersonalUserName, start: s, end: s + w[1].1.len() });
+        let name = w[1].1.trim();
+        if !USER_DIRS.iter().any(|d| w[0].1.eq_ignore_ascii_case(d))
+            || name.is_empty()
+            || GENERIC_USERS.iter().any(|g| name.eq_ignore_ascii_case(g))
+        {
+            continue;
+        }
+        let s = start + w[1].0;
+        let e = s + w[1].1.len();
+        if !out.iter().any(|m| m.start < e && s < m.end) {
+            out.push(Match { kind: FindingKind::PersonalUserName, start: s, end: e });
         }
     }
 }
@@ -170,36 +160,59 @@ mod tests {
     #[test]
     fn patterns() {
         use FindingKind::*;
+        assert_eq!(kinds("Filename C:\\Users\\taro\\Music\\x.wav"), [(PersonalUserName, "taro")]);
+        assert_eq!(kinds("/home/alice/rips/a.flac"), [(PersonalUserName, "alice")]);
+        assert_eq!(kinds("/Users/Bob Smith/Music/a.flac"), [(PersonalUserName, "Bob Smith")]);
         assert_eq!(
-            kinds("     Filename Z:\\Music\\Burning Red\\01 Burning Red.wav"),
-            [(PersonalPath, "Z:\\Music\\Burning Red\\01 Burning Red.wav")]
+            kinds("     Filename D:\\Documents and Settings\\yuki\\My Documents\\a.wav"),
+            [(PersonalUserName, "yuki")]
         );
-        assert_eq!(
-            kinds("Filename C:\\Users\\taro\\Music\\x.wav"),
-            [(PersonalPath, "C:\\Users\\taro\\Music\\x.wav"), (PersonalUserName, "taro")]
-        );
-        assert_eq!(
-            kinds("/home/alice/rips/a.flac"),
-            [(PersonalPath, "/home/alice/rips/a.flac"), (PersonalUserName, "alice")]
-        );
-        assert_eq!(kinds("\\\\nas\\music\\a.wav"), [(PersonalPath, "\\\\nas\\music\\a.wav")]);
-        assert_eq!(kinds("COMMENT=Visit https://artist.bandcamp.com."), [(PersonalUrl, "https://artist.bandcamp.com")]);
-        assert_eq!(kinds("see www.example.org/x)"), [(PersonalUrl, "www.example.org/x")]);
         assert_eq!(kinds("mail me: a.b+c@mail.example.jp."), [(PersonalEmail, "a.b+c@mail.example.jp")]);
-        assert_eq!(kinds("https://u@host.example.com/"), [(PersonalUrl, "https://u@host.example.com/")]);
-        // Not matches: a ratio, an @ without a domain, AC/DC, a drive letter inside a word, a time.
-        for s in ["AC/DC", "x@y", "a@b.c1", "ABC:\\x", "12:30", "0:02:20.00", "Read offset correction : 6"] {
+        assert_eq!(
+            kinds("C:\\Users\\kim\\x.wav | kim@example.com"),
+            [(PersonalUserName, "kim"), (PersonalEmail, "kim@example.com")]
+        );
+        // An e-mail address in a URL is still one.
+        assert_eq!(
+            kinds("https://shop.example/download?email=fan@example.org&id=1"),
+            [(PersonalEmail, "fan@example.org")]
+        );
+        // Not personal: plain paths, generic user folders, URLs, a ratio, an @ without a domain, AC/DC, a drive letter
+        // inside a word, a time.
+        for s in [
+            "     Filename Z:\\Music\\Burning Red\\01 Burning Red.wav",
+            "\\\\nas\\music\\a.wav",
+            "C:\\Users\\Public\\Music\\a.wav",
+            "C:\\Users\\ADMINISTRATOR\\a.wav",
+            "C:\\Documents and Settings\\All Users\\a.wav",
+            "/Users/Shared/a.flac",
+            "C:\\Users\\",
+            "COMMENT=Visit https://artist.bandcamp.com.",
+            "see www.example.org/x)",
+            "AC/DC",
+            "x@y",
+            "a@b.c1",
+            "ABC:\\x",
+            "12:30",
+            "0:02:20.00",
+            "Read offset correction : 6",
+        ] {
             assert!(kinds(s).is_empty(), "{s}: {:?}", kinds(s));
         }
     }
 
     #[test]
     fn findings() {
-        let f = scan_text("a.log", "x\r\n  Filename D:\\rip\\a.wav\r\n");
+        let f = scan_text("a.log", "x\r\n  Filename D:\\rip\\a.wav\r\n  Filename C:\\Users\\taro\\a.wav\r\n");
         assert_eq!(f.len(), 1);
-        assert_eq!(f[0].span, Some(TextSpan { line: 2, start: 11, end: 23 }));
-        assert_eq!(f[0].severity, Severity::Highlight);
-        let f = scan_comments("01.flac", &[b"TITLE=a".to_vec(), b"COMMENT=Visit https://x.bandcamp.com".to_vec()]);
-        assert_eq!((f.len(), f[0].kind, f[0].span.unwrap().line), (1, FindingKind::PersonalUrl, 2));
+        assert_eq!(f[0].span, Some(TextSpan { line: 3, start: 20, end: 24 }));
+        assert_eq!((f[0].severity, f[0].message.as_str()), (Severity::Highlight, "user name: taro"));
+        let f = scan_comments(
+            "01.flac",
+            &[b"TITLE=a".to_vec(), b"COMMENT=Visit https://x.bandcamp.com".to_vec(), b"BUYER=fan@example.org".to_vec()],
+        );
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].kind, f[0].span.unwrap().line), (FindingKind::PersonalEmail, 3));
+        assert_eq!(f[0].message, "tag e-mail address: fan@example.org");
     }
 }

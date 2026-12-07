@@ -49,6 +49,13 @@ const REFUSED: i64 = 7;
 
 /// SQL condition: in the reconciliation set (SPEC §9).
 pub(crate) const IN_SYNC_SET: &str = "status IN (0, 1)";
+/// SQL condition: held with its bytes (valid, pending, or signed by a revoked device), as quotas count it (SPEC §6).
+pub(crate) const HELD: &str = "status BETWEEN 0 AND 5";
+/// SQL condition: waiting for a keep list, signed by an unknown or revoked device, or invalid: what the pending
+/// budget of an author counts (SPEC §6).
+pub(crate) const PENDING: &str = "status BETWEEN 3 AND 6";
+/// Statuses that expire when unused (SPEC §6): signed by a device key with no known `device` entry, or invalid.
+pub(crate) const EXPIRES: &str = "status IN (4, 6)";
 
 impl Status {
     fn code(self) -> i64 {
@@ -215,13 +222,18 @@ fn outcome(status: Status, reason: Option<String>) -> InsertOutcome {
     }
 }
 
-/// The checks before an entry is decoded (SPEC §5 rule 1, in order: size, encoding, signature).
+/// The checks before an entry is decoded (SPEC §5 rule 1, in order: size, encoding, signature). A `device` or
+/// `revoke` entry counts only with its author's own signature (rule 3): one signed by another key is rejected as a bad
+/// signature and leaves no trace, so nobody can fill an author's key entries or quota with forged ones.
 fn check_envelope(e: &SignedEntry) -> std::result::Result<szn_model::Envelope, RejectReason> {
     let env = decode_envelope(&e.entry_bytes).map_err(|err| match err {
         DecodeError::TooLarge => RejectReason::TooLarge,
         _ => RejectReason::Encoding,
     })?;
     if !verify(&env.signer, &signing_input(&e.entry_bytes), &e.sig) {
+        return Err(RejectReason::Signature);
+    }
+    if szn_model::validity::root_signed(&env.type_name) && env.signer != env.author {
         return Err(RejectReason::Signature);
     }
     Ok(env)
@@ -261,6 +273,27 @@ fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
     Ok(conn.last_insert_rowid())
 }
 
+/// An entry about to be stored, as [`Store::insert_if`] shows it to its caller.
+#[derive(Clone, Copy, Debug)]
+pub struct Arrival<'a> {
+    /// Its `author`.
+    pub author: &'a PublicKey,
+    /// Its `type`.
+    pub type_name: &'a str,
+    /// Its `ts`.
+    pub ts: u64,
+    /// The length of its `entry_bytes`.
+    pub size: u64,
+    /// The status it would be stored with.
+    pub status: Status,
+    /// A valid `revoke` of a device key the author has authorised and not revoked yet: it changes what the node
+    /// accepts from the author.
+    pub revokes_device: bool,
+}
+
+/// Whether an arriving entry is taken (see [`Store::insert_if`]).
+pub type Fits<'a> = &'a mut dyn FnMut(&Arrival<'_>) -> bool;
+
 fn insert_in(
     conn: &Connection,
     keys: &mut Keys,
@@ -268,16 +301,39 @@ fn insert_in(
     id: &EntryId,
     env: &szn_model::Envelope,
     now: u64,
+    fits: Fits<'_>,
 ) -> Result<InsertOutcome> {
+    let arrival = |status, revokes_device| Arrival {
+        author: &env.author,
+        type_name: &env.type_name,
+        ts: env.ts,
+        size: e.entry_bytes.len() as u64,
+        status,
+        revokes_device,
+    };
     let entry = match env.to_entry() {
         Ok(entry) => entry,
         Err(err) => {
+            if !fits(&arrival(Status::Invalid, false)) {
+                return Ok(InsertOutcome::Known);
+            }
             let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now };
             insert_row(conn, row)?;
             return Ok(InsertOutcome::Invalid(err.0));
         }
     };
     let (status, reason) = verdict(conn, keys, &entry, id, now)?;
+    let revokes_device = status == Status::Valid
+        && match &entry.body {
+            EntryBody::Revoke(r) => {
+                let ks = key_state(conn, keys, &entry.author)?;
+                ks.is_authorised(&r.key) && !ks.is_revoked(&r.key)
+            }
+            _ => false,
+        };
+    if !fits(&arrival(status, revokes_device)) {
+        return Ok(InsertOutcome::Known);
+    }
     let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now })?;
     changed(conn, keys, rowid, id, &entry, None, status, now)?;
     // Retracts that arrived before their target are checked again now (rule 7).
@@ -407,7 +463,7 @@ pub(crate) fn promote_due(conn: &Connection, keys: &mut Keys, now: u64) -> Resul
     let due: Vec<i64> = conn
         .prepare_cached("SELECT rowid FROM entries WHERE status = 2 AND ts >= 0 AND ts <= ?1")
         .db()?
-        .query_map([i(now.saturating_add(CLOCK_SLACK_MS).min(i64::MAX as u64))], |r| r.get(0))
+        .query_map([due_by(now)], |r| r.get(0))
         .db()?
         .collect::<rusqlite::Result<_>>()
         .db()?;
@@ -419,6 +475,19 @@ pub(crate) fn promote_due(conn: &Connection, keys: &mut Keys, now: u64) -> Resul
         reevaluate(&tx, keys, rowid, now)?;
     }
     tx.commit().db()
+}
+
+/// Whether a pending entry has come due (what [`promote_due`] would make valid).
+pub(crate) fn any_due(conn: &Connection, now: u64) -> Result<bool> {
+    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM entries WHERE status = 2 AND ts >= 0 AND ts <= ?1)")
+        .db()?
+        .query_row([due_by(now)], |r| r.get(0))
+        .db()
+}
+
+/// The latest `ts` of a pending entry that is due at `now`.
+fn due_by(now: u64) -> i64 {
+    i(now.saturating_add(CLOCK_SLACK_MS).min(i64::MAX as u64))
 }
 
 fn target_parts(t: &NoteTarget) -> (i64, [u8; 32]) {
@@ -632,7 +701,7 @@ fn encode_cursor((rank, id): (u8, [u8; 32])) -> Vec<u8> {
 }
 
 impl Store {
-    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>) -> Result<InsertOutcome> {
+    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>, fits: Fits<'_>) -> Result<InsertOutcome> {
         let id = entry_id(&e.entry_bytes);
         let now = self.now();
         let mut g = self.lock();
@@ -656,7 +725,7 @@ impl Store {
                 let row = NewRow { id: &id, env: &env, signed: e, status: Status::Refused, reason: Some(reason), now };
                 insert_row(&tx, row).map(|_| InsertOutcome::Invalid(reason.to_string()))
             }
-            None => insert_in(&tx, keys, e, &id, &env, now),
+            None => insert_in(&tx, keys, e, &id, &env, now, fits),
         };
         match res {
             Ok(out) => {
@@ -674,7 +743,15 @@ impl Store {
     /// reads as [`EntryState::Invalid`], so it is not fetched again until [`Store::forget_refused`] clears the
     /// author's refusals. The size, encoding and signature checks run first, as for [`EntryStore::insert`].
     pub fn refuse(&self, e: &SignedEntry, reason: &str) -> Result<InsertOutcome> {
-        self.insert_checked(e, Some(reason))
+        self.insert_checked(e, Some(reason), &mut |_| true)
+    }
+
+    /// Inserts an entry as [`EntryStore::insert`] does, if `fits` takes it. After the size, encoding and signature
+    /// checks, `fits` sees the entry's author, type and the status it would be stored with (the store's lock is held:
+    /// it must not call the store). When it says no, nothing is recorded and the outcome is
+    /// [`InsertOutcome::Known`]: the ID stays unknown, so a later sync may fetch it again.
+    pub fn insert_if(&self, e: &SignedEntry, fits: Fits<'_>) -> Result<InsertOutcome> {
+        self.insert_checked(e, None, fits)
     }
 
     /// Forgets the refused entry IDs of an author (after an unblock, or a raised quota), so they can be fetched again.
@@ -693,16 +770,15 @@ impl Store {
         order.sort_by_key(|&n| !root(&entries[n]));
         let mut out = vec![InsertOutcome::Known; entries.len()];
         for n in order {
-            out[n] = self.insert_checked(&entries[n], None)?;
+            out[n] = self.insert_checked(&entries[n], None, &mut |_| true)?;
         }
         Ok(out)
     }
 
     /// What the store knows of an entry ID.
     pub fn entry_info(&self, id: &EntryId) -> Result<Option<EntryInfo>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row = g
-            .conn
             .query_row(
                 "SELECT author, signer, ts, type, v, status, wait_blob, reason, received, kept FROM entries WHERE id = ?1",
                 [id.0],
@@ -742,9 +818,9 @@ impl Store {
 
     /// The decoded entry, when held (in any status that keeps the bytes).
     pub fn entry(&self, id: &EntryId) -> Result<Option<Entry>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let bytes: Option<Option<Vec<u8>>> =
-            g.conn.query_row("SELECT bytes FROM entries WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
+            g.query_row("SELECT bytes FROM entries WHERE id = ?1", [id.0], |r| r.get(0)).optional().db()?;
         bytes.flatten().map(|b| szn_model::decode_entry(&b).map_err(|e| Error::Encoding(e.to_string()))).transpose()
     }
 
@@ -756,8 +832,8 @@ impl Store {
         promote_due(conn, keys, now)
     }
 
-    /// The lock, after the clock rule ran.
-    pub(crate) fn fresh(&self) -> Result<std::sync::MutexGuard<'_, Inner>> {
+    /// The writer, after the clock rule ran.
+    pub(crate) fn fresh(&self) -> Result<crate::Writer<'_>> {
         let now = self.now();
         let mut g = self.lock();
         let Inner { conn, keys } = &mut *g;
@@ -770,10 +846,14 @@ impl Store {
 }
 
 impl EntryStore for Store {
+    /// The rows the writer had changed when it was last released: every write moves it.
+    fn generation(&self) -> Option<u64> {
+        Some(self.changes.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     fn state(&self, id: &EntryId) -> Result<EntryState> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row: Option<(i64, Option<Vec<u8>>)> = g
-            .conn
             .prepare_cached("SELECT status, wait_blob FROM entries WHERE id = ?1")
             .db()?
             .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -794,9 +874,8 @@ impl EntryStore for Store {
     /// Held entries in any status that is not invalid: valid, uninterpreted or pending. What to send peers comes from
     /// [`EntryStore::bundle`], which leaves pending entries out.
     fn get(&self, id: &EntryId) -> Result<Option<SignedEntry>> {
-        let g = self.lock();
+        let g = self.reader()?;
         let row: Option<(Vec<u8>, Vec<u8>)> = g
-            .conn
             .prepare_cached("SELECT bytes, sig FROM entries WHERE id = ?1 AND status IN (0, 1, 2, 3, 4)")
             .db()?
             .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -806,13 +885,13 @@ impl EntryStore for Store {
     }
 
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.insert_checked(entry, None)
+        self.insert_checked(entry, None, &mut |_| true)
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let mut st =
-            g.conn.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
+            g.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
         let mut items = Vec::new();
         for a in authors.iter().collect::<HashSet<_>>() {
             let rows = st.query_map([a.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
@@ -826,10 +905,9 @@ impl EntryStore for Store {
     }
 
     fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
-        let g = self.fresh()?;
+        let g = self.reader_fresh()?;
         let marks = (0..types.len()).map(|n| format!("?{}", n + 2)).collect::<Vec<_>>().join(", ");
         let mut st = g
-            .conn
             .prepare(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND type IN ({marks})"))
             .db()?;
         let mut items = Vec::new();
@@ -849,15 +927,15 @@ impl EntryStore for Store {
     }
 
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
-        let g = self.fresh()?;
-        bundle_of(&g.conn, ids.iter().copied())
+        let g = self.reader_fresh()?;
+        bundle_of(&g, ids.iter().copied())
     }
 
     /// Matches in the order `authors_first`, then the user's trusted authors (SPEC §6), then others, each by entry
     /// ID. The cursor is the rank and ID of the last entry returned (33 bytes). At most [`FIND_LIMIT`] per page.
     fn find(&self, query: &FindQuery) -> Result<FindPage> {
-        let g = self.fresh()?;
-        let conn = &g.conn;
+        let g = self.reader_fresh()?;
+        let conn: &rusqlite::Connection = &g;
         let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
         let trust = trust::sets(conn)?;
         let keys: Vec<[u8; 32]> = match &query.keys {

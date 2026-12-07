@@ -1,7 +1,7 @@
 //! Identity and curation (SPEC §5, §6): follows and their priority order, profile, follow link, trust and block,
 //! notes, retracts, devices, mirror mode; search.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -20,15 +20,16 @@ use crate::state::Node;
 use crate::views::{self, class_name, device_text, root_text};
 
 /// The keys followed, in priority order, with their quota use (SPEC §6), and the active trusts and blocks of the
-/// identity acted as (`own`).
-pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
+/// identity acted as (`own`). A followed key in `relay_only` gets `reach: "relay_only"`: its feed holders answer only
+/// through a relay (SPEC §8).
+pub fn following(node: &Node, as_: Option<&str>, relay_only: &HashSet<PublicKey>) -> Result<Value> {
     let me = node.resolve_as(as_)?;
     let t = node.store.trust_sets()?;
     let quotas = node.store.replicated()?;
     let mut out = Vec::new();
     for k in node.store.follows()? {
         let q = quotas.iter().find(|q| q.author == k);
-        let mut v = author(node, &k, &t);
+        let mut v = listed(node, &k, &t)?;
         if let Some(q) = q {
             v["entries"] = json!(q.entries);
             v["blob_bytes"] = json!(q.blob_bytes);
@@ -36,29 +37,32 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
         }
         v["trusts"] = json!(node.store.active_registers(&k, false)?.iter().map(root_text).collect::<Vec<_>>());
         v["blocks"] = json!(node.store.active_registers(&k, true)?.iter().map(root_text).collect::<Vec<_>>());
+        if relay_only.contains(&k) {
+            v["reach"] = json!("relay_only");
+        }
         out.push(v);
     }
     let trusted: Vec<Value> = quotas
         .iter()
         .filter(|q| q.class == szn_store::AuthorClass::Trusted)
         .map(|q| {
-            let mut v = author(node, &q.author, &t);
+            let mut v = listed(node, &q.author, &t)?;
             v["by"] = json!(t.trusted_by.get(&q.author).map(|b| b.iter().map(root_text).collect::<Vec<_>>()));
             v["entries"] = json!(q.entries);
             v["blob_bytes"] = json!(q.blob_bytes);
             v["quota"] = quota_json(q);
-            v
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let blocked: Vec<Value> = t
         .blocked
         .iter()
         .map(|k| {
-            let mut v = author(node, k, &t);
+            let mut v = listed(node, k, &t)?;
             v["by"] = json!(t.blocked_by.get(k).map(|b| b.iter().map(root_text).collect::<Vec<_>>()));
-            v
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let own = json!({
         "key": root_text(&me),
         "trusts": node.store.active_registers(&me, false)?.iter().map(|k| author(node, k, &t)).collect::<Vec<_>>(),
@@ -67,9 +71,17 @@ pub fn following(node: &Node, as_: Option<&str>) -> Result<Value> {
     Ok(json!({ "following": out, "trusted": trusted, "blocked": blocked, "own": own }))
 }
 
+/// An author of the follows lists, with its picture and how many visible records it has (the app's tables show both).
+fn listed(node: &Node, k: &PublicKey, t: &szn_store::TrustSets) -> Result<Value> {
+    let mut v = author(node, k, t);
+    v["avatar"] = json!(node.store.profile(k)?.and_then(|(_, p)| p.avatar).map(|a| a.to_hex()));
+    v["records"] = json!(node.store.records_by(k)?.len());
+    Ok(v)
+}
+
 /// What the node knows of an identity (`GET /api/key/{key}`): its class, profile and follow link; whether the user
 /// follows it and whether the identity acted as trusts or blocks it; its own active trusts and blocks; the followed
-/// keys that trust or block it; how many visible records it has.
+/// keys that trust or block it (these four lists as user rows); how many visible records it has.
 pub fn key_info(node: &Node, key: &str, as_: Option<&str>) -> Result<Value> {
     let k = resolve::identity_key(key)?;
     let me = node.resolve_as(as_)?;
@@ -80,16 +92,19 @@ pub fn key_info(node: &Node, key: &str, as_: Option<&str>) -> Result<Value> {
         v["about"] = json!(p.about);
         v["avatar"] = json!(p.avatar.map(|a| a.to_hex()));
     }
-    let list = |keys: &[PublicKey]| keys.iter().map(|x| author(node, x, &t)).collect::<Vec<_>>();
+    // User rows (SPEC §10, Library browsing).
+    let list = |keys: &[PublicKey]| -> Result<Vec<Value>> {
+        keys.iter().map(|x| crate::catalog::query::key_row(node, x, &t)).collect()
+    };
     v["link"] = json!(follow_link(&k));
     v["local"] = json!(node.locals().iter().any(|l| l.identity == k));
     v["followed"] = json!(node.store.follows()?.contains(&k));
     v["you_trust"] = json!(node.store.active_registers(&me, false)?.contains(&k));
     v["you_block"] = json!(node.store.active_registers(&me, true)?.contains(&k));
-    v["trusts"] = json!(list(&node.store.active_registers(&k, false)?));
-    v["blocks"] = json!(list(&node.store.active_registers(&k, true)?));
-    v["trusted_by"] = json!(list(t.trusted_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
-    v["blocked_by"] = json!(list(t.blocked_by.get(&k).map(Vec::as_slice).unwrap_or_default()));
+    v["trusts"] = json!(list(&node.store.active_registers(&k, false)?)?);
+    v["blocks"] = json!(list(&node.store.active_registers(&k, true)?)?);
+    v["trusted_by"] = json!(list(t.trusted_by.get(&k).map(Vec::as_slice).unwrap_or_default())?);
+    v["blocked_by"] = json!(list(t.blocked_by.get(&k).map(Vec::as_slice).unwrap_or_default())?);
     v["records"] = json!(node.store.records_by(&k)?.len());
     v["quota"] = node.store.quota_use(&k)?.as_ref().map(quota_json).unwrap_or(Value::Null);
     Ok(v)
@@ -121,6 +136,15 @@ pub fn quota_json(q: &QuotaUse) -> Value {
         "limit_per_day": quota.per_day,
         "default_limit": default.blob_bytes,
         "custom": q.limit.is_some(),
+        "shared": q.shared(),
+        "pool": q.pool.as_ref().map(|p| json!({
+            "by": root_text(&p.by),
+            "keys": p.keys,
+            "entries": p.entries,
+            "blob_bytes": p.blob_bytes,
+            "limit": p.quota.blob_bytes,
+            "limit_entries": p.quota.entries,
+        })),
     })
 }
 

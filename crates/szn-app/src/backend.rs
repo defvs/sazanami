@@ -12,9 +12,27 @@ pub mod qobject {
         include!("szn-app/cpp/helpers.h");
         #[namespace = "szn"]
         #[cxx_name = "grabWindow"]
-        fn grab_window(path: &QString) -> bool;
+        fn grab_window(path: &QString, name: &QString) -> bool;
         #[namespace = "szn"]
-        fn setup();
+        fn setup(settings_dir: &QString);
+        #[namespace = "szn"]
+        #[cxx_name = "quitOnLastWindow"]
+        fn quit_on_last_window(on: bool);
+        #[namespace = "szn"]
+        #[cxx_name = "localPath"]
+        fn local_path(url: &QString) -> QString;
+        #[namespace = "szn"]
+        #[cxx_name = "fileUrl"]
+        fn file_url(path: &QString) -> QString;
+        #[namespace = "szn"]
+        #[cxx_name = "openFolder"]
+        fn open_folder(path: &QString) -> bool;
+        #[namespace = "szn"]
+        #[cxx_name = "copyText"]
+        fn copy_text(text: &QString);
+        #[namespace = "szn"]
+        #[cxx_name = "clipboardText"]
+        fn clipboard_text() -> QString;
     }
 
     extern "RustQt" {
@@ -24,7 +42,6 @@ pub mod qobject {
         #[qproperty(QString, state)]
         #[qproperty(QString, problem)]
         #[qproperty(QString, data_dir, cxx_name = "dataDir")]
-        #[qproperty(QString, remote)]
         #[qproperty(bool, started_here, cxx_name = "startedHere")]
         #[qproperty(bool, control)]
         type Backend = super::BackendRust;
@@ -33,7 +50,7 @@ pub mod qobject {
         #[qinvokable]
         fn request(self: Pin<&mut Backend>, id: i32, path: &QString, body: &QString);
 
-        /// Connects to the local node's daemon (if one runs).
+        /// Connects to the local node's daemon, starting it when it does not run.
         #[qinvokable]
         #[cxx_name = "connectLocal"]
         fn connect_local(self: Pin<&mut Backend>);
@@ -42,15 +59,6 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "startDaemon"]
         fn start_daemon(self: Pin<&mut Backend>);
-
-        /// Connects through a `szn ui` login link.
-        #[qinvokable]
-        #[cxx_name = "connectLink"]
-        fn connect_link(self: Pin<&mut Backend>, link: &QString);
-
-        /// Leaves the node reached through a login link, and looks at the local one again.
-        #[qinvokable]
-        fn disconnect(self: Pin<&mut Backend>);
 
         /// Makes the node (`identity` false: `szn init`) or another identity of the running node (`szn identity`):
         /// `source` is `new`, `words` or `file`. The answer comes as `made`.
@@ -65,24 +73,81 @@ pub mod qobject {
             words: &QString,
         );
 
+        /// Revokes a device of an identity with its root key file (`szn device revoke`); the passphrase goes to
+        /// `szn` in its environment. The answer comes as `revoked`.
+        #[qinvokable]
+        #[cxx_name = "revokeDevice"]
+        fn revoke_device(self: Pin<&mut Backend>, device: &QString, file: &QString, passphrase: &QString);
+
         /// Where a new root key file goes by default.
         #[qinvokable]
         #[cxx_name = "defaultRootFile"]
         fn default_root_file(self: &Backend) -> QString;
+
+        /// The root key file offered first for a revoke: the first default name that is a file ("" when none is).
+        #[qinvokable]
+        #[cxx_name = "foundRootFile"]
+        fn found_root_file(self: &Backend) -> QString;
 
         /// Whether a root key file has a passphrase.
         #[qinvokable]
         #[cxx_name = "rootFileLocked"]
         fn root_file_locked(self: &Backend, file: &QString) -> bool;
 
+        /// What happens to the local node when the app ends: `stop-started` (the daemon this app started stops),
+        /// `leave` (it keeps running) or `stop` (the local daemon stops, whoever started it).
+        #[qinvokable]
+        #[cxx_name = "onExit"]
+        fn on_exit(self: &Backend, what: &QString);
+
+        /// Whether closing the last window ends the app (false while it lives on in the tray).
+        #[qinvokable]
+        #[cxx_name = "quitOnClose"]
+        fn quit_on_close(self: &Backend, on: bool);
+
+        /// The local path of a file URL (a dropped folder), "" for another URL.
+        #[qinvokable]
+        #[cxx_name = "localPath"]
+        fn path_of_url(self: &Backend, url: &QString) -> QString;
+
+        /// The file URL of a local path.
+        #[qinvokable]
+        #[cxx_name = "fileUrl"]
+        fn url_of_path(self: &Backend, path: &QString) -> QString;
+
+        /// Shows a local folder (a release's) in the file manager.
+        #[qinvokable]
+        #[cxx_name = "openFolder"]
+        fn show_folder(self: &Backend, path: &QString) -> bool;
+
+        /// Puts text on the clipboard (a record ID, a follow link).
+        #[qinvokable]
+        fn copy(self: &Backend, text: &QString);
+
+        /// The clipboard's text (tests).
+        #[qinvokable]
+        fn clipboard(self: &Backend) -> QString;
+
+        /// The file URL of the folder holding a local path, for a file dialog ("" when it has none).
+        #[qinvokable]
+        #[cxx_name = "folderUrl"]
+        fn folder_url(self: &Backend, path: &QString) -> QString;
+
+        /// macOS: links the app's `szn` onto the `PATH` (`/usr/local/bin`), asking for an administrator's password.
+        /// The answer comes as `toolInstalled`.
+        #[qinvokable]
+        #[cxx_name = "installCommandLineTool"]
+        fn install_command_line_tool(self: Pin<&mut Backend>);
+
         /// Answers a control command (test mode).
         #[qinvokable]
         #[cxx_name = "controlReply"]
         fn control_reply(self: Pin<&mut Backend>, text: &QString);
 
-        /// Saves a PNG of the window, popups included (test mode).
+        /// Saves a PNG of a window, popups included (test mode): the one named `name` (its objectName), else the
+        /// main one.
         #[qinvokable]
-        fn grab(self: &Backend, path: &QString) -> bool;
+        fn grab(self: &Backend, path: &QString, name: &QString) -> bool;
 
         /// The answer to `request`: the HTTP status (0: the node did not answer) and the JSON body.
         #[qsignal]
@@ -92,6 +157,15 @@ pub mod qobject {
         /// for a new identity, its recovery words.
         #[qsignal]
         fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
+
+        /// The answer to `revokeDevice`: the error, "" when the device is revoked.
+        #[qsignal]
+        fn revoked(self: Pin<&mut Backend>, error: QString);
+
+        /// The answer to `installCommandLineTool`: an error or what was done (both empty: the user cancelled).
+        #[qsignal]
+        #[cxx_name = "toolInstalled"]
+        fn tool_installed(self: Pin<&mut Backend>, error: QString, message: QString);
 
         /// A control command (test mode): JSON text.
         #[qsignal]
@@ -109,7 +183,7 @@ use std::pin::Pin;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::QString;
 
-use crate::conn::State;
+use crate::conn::{OnExit, State};
 use crate::setup::{self, Secret};
 
 /// The Rust side of `Backend`.
@@ -118,7 +192,6 @@ pub struct BackendRust {
     state: QString,
     problem: QString,
     data_dir: QString,
-    remote: QString,
     started_here: bool,
     control: bool,
 }
@@ -141,7 +214,7 @@ impl qobject::Backend {
         let thread = self.qt_thread();
         crate::pool::run(move || {
             let s = crate::conn().connect_local();
-            let _ = thread.queue(move |b| apply(b, s));
+            let _ = thread.queue(move |b| if s == State::NotRunning { b.start_daemon() } else { apply(b, s) });
         });
     }
 
@@ -155,24 +228,6 @@ impl qobject::Backend {
             };
             let _ = thread.queue(move |b| apply(b, s));
         });
-    }
-
-    fn connect_link(mut self: Pin<&mut Self>, link: &QString) {
-        self.as_mut().set_state(QString::from("unknown"));
-        let thread = self.qt_thread();
-        let link = link.to_string();
-        crate::pool::run(move || {
-            let s = match crate::conn().connect_link(&link) {
-                Ok(()) => State::Connected,
-                Err(e) => State::Failed(format!("{e:#}")),
-            };
-            let _ = thread.queue(move |b| apply(b, s));
-        });
-    }
-
-    fn disconnect(self: Pin<&mut Self>) {
-        crate::conn().disconnect();
-        self.connect_local();
     }
 
     fn make_identity(
@@ -205,16 +260,87 @@ impl qobject::Backend {
         });
     }
 
+    fn revoke_device(self: Pin<&mut Self>, device: &QString, file: &QString, passphrase: &QString) {
+        let thread = self.qt_thread();
+        let device = device.to_string();
+        let file = std::path::PathBuf::from(file.to_string());
+        let passphrase = Secret::new(passphrase.to_string());
+        std::thread::spawn(move || {
+            let r = setup::revoke(&crate::conn().local, &device, &file, passphrase);
+            let error = match r {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = thread.queue(move |b| b.revoked(QString::from(&error)));
+        });
+    }
+
     fn default_root_file(&self) -> QString {
         QString::from(&setup::default_root_file().display().to_string())
+    }
+
+    fn found_root_file(&self) -> QString {
+        QString::from(&setup::found_root_file().map(|p| p.display().to_string()).unwrap_or_default())
     }
 
     fn root_file_locked(&self, file: &QString) -> bool {
         setup::locked(std::path::Path::new(&file.to_string()))
     }
 
-    fn grab(&self, path: &QString) -> bool {
-        qobject::grab_window(path)
+    fn on_exit(&self, what: &QString) {
+        let e = match what.to_string().as_str() {
+            "leave" => OnExit::Leave,
+            "stop" => OnExit::StopAny,
+            _ => OnExit::StopStarted,
+        };
+        crate::conn().set_on_exit(e);
+    }
+
+    fn quit_on_close(&self, on: bool) {
+        qobject::quit_on_last_window(on);
+    }
+
+    fn grab(&self, path: &QString, name: &QString) -> bool {
+        qobject::grab_window(path, name)
+    }
+
+    fn path_of_url(&self, url: &QString) -> QString {
+        qobject::local_path(url)
+    }
+
+    fn url_of_path(&self, path: &QString) -> QString {
+        qobject::file_url(path)
+    }
+
+    fn folder_url(&self, path: &QString) -> QString {
+        let p = path.to_string();
+        match std::path::Path::new(&p).parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(d) => qobject::file_url(&QString::from(&d.display().to_string())),
+            None => QString::default(),
+        }
+    }
+
+    fn show_folder(&self, path: &QString) -> bool {
+        qobject::open_folder(path)
+    }
+
+    fn copy(&self, text: &QString) {
+        qobject::copy_text(text);
+    }
+
+    fn clipboard(&self) -> QString {
+        qobject::clipboard_text()
+    }
+
+    fn install_command_line_tool(self: Pin<&mut Self>) {
+        let thread = self.qt_thread();
+        std::thread::spawn(move || {
+            let (error, message) = match crate::cli_tool::install() {
+                Ok(m) => (String::new(), m.unwrap_or_default()),
+                Err(e) => (format!("{e:#}"), String::new()),
+            };
+            let _ = thread.queue(move |b| b.tool_installed(QString::from(&error), QString::from(&message)));
+        });
     }
 
     fn control_reply(self: Pin<&mut Self>, text: &QString) {
@@ -229,7 +355,6 @@ fn apply(mut b: Pin<&mut qobject::Backend>, s: State) {
     let conn = crate::conn();
     let problem = if let State::Failed(m) = &s { m.clone() } else { String::new() };
     b.as_mut().set_problem(QString::from(&problem));
-    b.as_mut().set_remote(QString::from(&conn.remote().unwrap_or_default()));
     b.as_mut().set_started_here(conn.started_here());
     b.as_mut().set_state(QString::from(s.name()));
 }

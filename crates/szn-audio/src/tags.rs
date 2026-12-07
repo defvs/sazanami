@@ -155,41 +155,73 @@ fn lofty_err(e: lofty::error::FileParseError) -> szn_model::Error {
     enc(msg)
 }
 
+/// The Vorbis comment name of the ID3v2 frames of an ID (SPEC §12) that carry text, but for `TXXX`.
+pub(crate) fn id3_mapped(id: &str) -> String {
+    match id {
+        "TIT2" => "TITLE",
+        "TPE1" => "ARTIST",
+        "TALB" => "ALBUM",
+        "TPE2" => "ALBUMARTIST",
+        "TRCK" => "TRACKNUMBER",
+        "TPOS" => "DISCNUMBER",
+        "TDRC" | "TYER" => "DATE",
+        "TCON" => "GENRE",
+        "TCOM" => "COMPOSER",
+        "COMM" => "COMMENT",
+        other => other,
+    }
+    .to_ascii_uppercase()
+}
+
+/// The Vorbis comment name of an ID3v2 frame (SPEC §12), or `None` for a frame that carries no text.
+pub(crate) fn id3_name(frame: &Frame<'_>) -> Option<String> {
+    let mapped = id3_mapped(frame.id().as_str());
+    match frame {
+        Frame::Text(_) | Frame::Comment(_) | Frame::UnsynchronizedText(_) | Frame::Timestamp(_) | Frame::Url(_) => {
+            Some(mapped)
+        }
+        Frame::UserText(f) => Some(f.description.to_uppercase()),
+        _ => None,
+    }
+}
+
 /// ID3v2 frames mapped as SPEC §12 says.
 fn add_id3(t: &mut Tags, tag: &Id3v2Tag) {
     for frame in tag {
-        let id = frame.id().as_str().to_string();
-        let mapped = match id.as_str() {
-            "TIT2" => "TITLE",
-            "TPE1" => "ARTIST",
-            "TALB" => "ALBUM",
-            "TPE2" => "ALBUMARTIST",
-            "TRCK" => "TRACKNUMBER",
-            "TPOS" => "DISCNUMBER",
-            "TDRC" | "TYER" => "DATE",
-            "TCON" => "GENRE",
-            "TCOM" => "COMPOSER",
-            "COMM" => "COMMENT",
-            other => other,
+        if let Frame::Picture(f) = frame {
+            let p = &f.picture;
+            let data = p.data().to_vec();
+            let mime = p.mime_type().map(|m| m.as_str().to_string()).unwrap_or_else(|| sniff_mime(&data).into());
+            let desc = p.description().unwrap_or("").as_bytes().to_vec();
+            t.picture(u32::from(p.pic_type().as_u8()), mime, desc, [0; 4], data);
+            continue;
         }
-        .to_ascii_uppercase();
+        let Some(name) = id3_name(frame) else { continue };
         match frame {
-            Frame::Text(f) => t.values(&mapped, &f.value),
-            Frame::UserText(f) => t.values(&f.description.to_uppercase(), &f.content),
-            Frame::Comment(f) => t.values(&mapped, &f.content),
-            Frame::UnsynchronizedText(f) => t.values(&mapped, &f.content),
-            Frame::Timestamp(f) => t.comment(&mapped, &f.timestamp.to_string()),
-            Frame::Url(f) => t.comment(&mapped, f.url()),
-            Frame::Picture(f) => {
-                let p = &f.picture;
-                let data = p.data().to_vec();
-                let mime = p.mime_type().map(|m| m.as_str().to_string()).unwrap_or_else(|| sniff_mime(&data).into());
-                let desc = p.description().unwrap_or("").as_bytes().to_vec();
-                t.picture(u32::from(p.pic_type().as_u8()), mime, desc, [0; 4], data);
-            }
+            Frame::Text(f) => t.values(&name, &f.value),
+            Frame::UserText(f) => t.values(&name, &f.content),
+            Frame::Comment(f) => t.values(&name, &f.content),
+            Frame::UnsynchronizedText(f) => t.values(&name, &f.content),
+            Frame::Timestamp(f) => t.comment(&name, &f.timestamp.to_string()),
+            Frame::Url(f) => t.comment(&name, f.url()),
             _ => {}
         }
     }
+}
+
+/// The Vorbis comment name of a RIFF INFO item (SPEC §12).
+pub(crate) fn riff_info_name(key: &str) -> String {
+    match key {
+        "INAM" => "TITLE",
+        "IART" => "ARTIST",
+        "IPRD" => "ALBUM",
+        "ICRD" => "DATE",
+        "IGNR" => "GENRE",
+        "ICMT" => "COMMENT",
+        "ITRK" => "TRACKNUMBER",
+        other => other,
+    }
+    .to_ascii_uppercase()
 }
 
 /// The tags of a WAV file: RIFF INFO, then ID3v2.
@@ -199,18 +231,7 @@ pub fn from_wav(r: &mut dyn ReadSeek) -> Result<Tags> {
     let mut t = Tags::empty();
     if let Some(info) = wav.riff_info() {
         for (k, v) in info {
-            let key = match k.as_str() {
-                "INAM" => "TITLE",
-                "IART" => "ARTIST",
-                "IPRD" => "ALBUM",
-                "ICRD" => "DATE",
-                "IGNR" => "GENRE",
-                "ICMT" => "COMMENT",
-                "ITRK" => "TRACKNUMBER",
-                other => other,
-            }
-            .to_ascii_uppercase();
-            t.values(&key, v);
+            t.values(&riff_info_name(k), v);
         }
     }
     if let Some(id3) = wav.id3v2() {
@@ -255,38 +276,24 @@ pub fn from_mp4(r: &mut dyn ReadSeek) -> Result<Tags> {
     let mut t = Tags::empty();
     let Some(ilst) = mp4.ilst() else { return Ok(t) };
     for atom in ilst {
-        let key: String = match atom.ident() {
-            AtomIdent::Fourcc(f) => match f {
-                b"\xa9nam" => "TITLE".into(),
-                b"\xa9ART" => "ARTIST".into(),
-                b"\xa9alb" => "ALBUM".into(),
-                b"aART" => "ALBUMARTIST".into(),
-                b"\xa9day" => "DATE".into(),
-                b"\xa9gen" => "GENRE".into(),
-                b"\xa9wrt" => "COMPOSER".into(),
-                b"\xa9cmt" => "COMMENT".into(),
-                b"trkn" | b"disk" => {
-                    let (n, total) =
-                        if f == b"trkn" { ("TRACKNUMBER", "TRACKTOTAL") } else { ("DISCNUMBER", "DISCTOTAL") };
-                    for d in atom.data() {
-                        if let AtomData::Unknown { data, .. } = d
-                            && data.len() >= 6
-                        {
-                            let a = u16::from_be_bytes([data[2], data[3]]);
-                            let b = u16::from_be_bytes([data[4], data[5]]);
-                            if a != 0 {
-                                t.comment(n, &a.to_string());
-                            }
-                            if b != 0 {
-                                t.comment(total, &b.to_string());
-                            }
-                        }
+        let Some(key) = mp4_name(atom.ident()) else {
+            let AtomIdent::Fourcc(f) = atom.ident() else { continue };
+            let (n, total) = if f == b"trkn" { ("TRACKNUMBER", "TRACKTOTAL") } else { ("DISCNUMBER", "DISCTOTAL") };
+            for d in atom.data() {
+                if let AtomData::Unknown { data, .. } = d
+                    && data.len() >= 6
+                {
+                    let a = u16::from_be_bytes([data[2], data[3]]);
+                    let b = u16::from_be_bytes([data[4], data[5]]);
+                    if a != 0 {
+                        t.comment(n, &a.to_string());
                     }
-                    continue;
+                    if b != 0 {
+                        t.comment(total, &b.to_string());
+                    }
                 }
-                other => String::from_utf8_lossy(other).to_uppercase(),
-            },
-            AtomIdent::Freeform { name, .. } => name.to_uppercase(),
+            }
+            continue;
         };
         for d in atom.data() {
             match d {
@@ -305,6 +312,27 @@ pub fn from_mp4(r: &mut dyn ReadSeek) -> Result<Tags> {
         }
     }
     Ok(t)
+}
+
+/// The Vorbis comment name of an MP4 `ilst` atom (SPEC §12); `None` for `trkn` and `disk`, which hold two numbers
+/// each (TRACKNUMBER and TRACKTOTAL, DISCNUMBER and DISCTOTAL).
+pub(crate) fn mp4_name(ident: &lofty::mp4::AtomIdent<'_>) -> Option<String> {
+    use lofty::mp4::AtomIdent;
+    Some(match ident {
+        AtomIdent::Fourcc(f) => match f {
+            b"\xa9nam" => "TITLE".into(),
+            b"\xa9ART" => "ARTIST".into(),
+            b"\xa9alb" => "ALBUM".into(),
+            b"aART" => "ALBUMARTIST".into(),
+            b"\xa9day" => "DATE".into(),
+            b"\xa9gen" => "GENRE".into(),
+            b"\xa9wrt" => "COMPOSER".into(),
+            b"\xa9cmt" => "COMMENT".into(),
+            b"trkn" | b"disk" => return None,
+            other => String::from_utf8_lossy(other).to_uppercase(),
+        },
+        AtomIdent::Freeform { name, .. } => name.to_uppercase(),
+    })
 }
 
 /// Reads an ID3v2 tag held in memory, by handing it to lofty inside a minimal WAV file.
@@ -357,6 +385,18 @@ fn ape_picture_type(key: &str) -> Option<u32> {
     Some(KEYS.iter().position(|k| *k == inner).unwrap_or(0) as u32)
 }
 
+/// The Vorbis comment name of an APEv2 item key, given in upper case (SPEC §12).
+pub(crate) fn ape_name(key: &str) -> String {
+    match key {
+        "YEAR" => "DATE",
+        "TRACK" => "TRACKNUMBER",
+        "DISC" => "DISCNUMBER",
+        "ALBUM ARTIST" => "ALBUMARTIST",
+        other => other,
+    }
+    .to_owned()
+}
+
 /// Reads the APEv2 tag at the end of a file (before an ID3v1 tag, if any) and maps it (SPEC §12).
 fn add_apev2(t: &mut Tags, r: &mut dyn ReadSeek, len: u64) -> Result<()> {
     let mut end = len;
@@ -402,16 +442,7 @@ fn add_apev2(t: &mut Tags, r: &mut dyn ReadSeek, len: u64) -> Result<()> {
         let value = &items[p..p + vlen];
         p += vlen;
         match (flags >> 1) & 3 {
-            0 => {
-                let k = match key.as_str() {
-                    "YEAR" => "DATE",
-                    "TRACK" => "TRACKNUMBER",
-                    "DISC" => "DISCNUMBER",
-                    "ALBUM ARTIST" => "ALBUMARTIST",
-                    other => other,
-                };
-                t.values(k, &String::from_utf8_lossy(value));
-            }
+            0 => t.values(&ape_name(&key), &String::from_utf8_lossy(value)),
             1 => {
                 if let Some(pt) = ape_picture_type(&key) {
                     let split = value.iter().position(|&b| b == 0).unwrap_or(0);
@@ -497,5 +528,39 @@ mod tests {
         assert_eq!(t.file.pictures[0].mime, "image/jpeg");
         assert_eq!(t.file.pictures[0].desc, b"c.jpg");
         assert_eq!(t.pictures[0], b"\xff\xd8\xff\xe0");
+    }
+
+    /// MusicBrainz Picard's multi-valued artist tags keep their names, one comment per value: ID3v2 `TXXX:ARTISTS`
+    /// and `TXXX:ALBUMARTISTS`, APEv2 `Artists`, MP4 `----:com.apple.iTunes:ARTISTS`.
+    #[test]
+    fn picard_artist_lists() {
+        let syncsafe =
+            |n: usize| [(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f];
+        let mut frames = Vec::new();
+        for (desc, value) in [("Artists", "A\0B"), ("ALBUMARTISTS", "C\0D")] {
+            let mut data = vec![3u8];
+            data.extend_from_slice(desc.as_bytes());
+            data.push(0);
+            data.extend_from_slice(value.as_bytes());
+            frames.extend_from_slice(b"TXXX");
+            frames.extend_from_slice(&syncsafe(data.len()));
+            frames.extend_from_slice(&[0, 0]);
+            frames.extend_from_slice(&data);
+        }
+        let mut tag = b"ID3\x04\x00\x00".to_vec();
+        tag.extend_from_slice(&syncsafe(frames.len()));
+        tag.extend_from_slice(&frames);
+        let mut t = Tags::empty();
+        add_id3(&mut t, &parse_id3_bytes(&tag).unwrap().unwrap());
+        let want: Vec<Vec<u8>> = ["ARTISTS=A", "ARTISTS=B", "ALBUMARTISTS=C", "ALBUMARTISTS=D"]
+            .iter()
+            .map(|c| c.as_bytes().to_vec())
+            .collect();
+        assert_eq!(t.file.comments, want);
+
+        assert_eq!(ape_name(&"Artists".to_uppercase()), "ARTISTS");
+        assert_eq!(ape_name("ALBUMARTISTS"), "ALBUMARTISTS");
+        let ident = lofty::mp4::AtomIdent::Freeform { mean: "com.apple.iTunes".into(), name: "ARTISTS".into() };
+        assert_eq!(mp4_name(&ident).as_deref(), Some("ARTISTS"));
     }
 }

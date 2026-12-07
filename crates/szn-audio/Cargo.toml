@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 szn-model = { workspace = true }
+szn-sys = { workspace = true }
 blake3 = { workspace = true }
 bao-tree = { workspace = true }
 crc32fast = { workspace = true }
@@ -19,7 +20,10 @@ symphonia = { workspace = true }
 flacenc = { workspace = true }
 lofty = { workspace = true }
 zip = { workspace = true }
+flate2 = { workspace = true }
 image = { workspace = true }
+zune-jpeg = { workspace = true }
+libm = { workspace = true }
 encoding_rs = { workspace = true }
 chardetng = { workspace = true }
 thiserror = { workspace = true }

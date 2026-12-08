@@ -399,8 +399,9 @@ Default order, with the reasons shown to the user:
   box, and going public from groups only asks first; the review window signs "for" Everyone or a group, by default
   the group the release's folder is shared with when it is one group, offers to share that folder with the group
   signed for, and asks before signing for everyone from a group-only folder; the release page says "Signed by X for
-  <group>", "Shared with …" and, in Versions, who each record is for; the download window of a group's release shows
-  the group's folder, where the node saves it, shared with that group only.
+  <group>", "Shared with …" and, in Versions, who each record is for; a note on a group's record is signed for that
+  group ("Note for <group>" in its field); the download window of a group's release shows the group's folder, where
+  the node saves it, shared with that group only.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security

@@ -4,13 +4,16 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // Notes on a release (comments, metadata, bad rip, preferred) and the corrections suggested to it; add one, retract
-// one of yours. Notes go on the release's record.
+// one of yours. Notes go on the release's record; on a private group's record, they are signed for that group (as the
+// node's identity in it), so that only its members see them.
 ColumnLayout {
     id: n
     objectName: "notes"
     property var release: null
     readonly property var notes: release ? release.notes || [] : []
     readonly property var corrections: release ? release.corrections || [] : []
+    // The private group of the release's record ({id, name}), or null.
+    readonly property var group: release && release.group ? release.group : null
     readonly property var kinds: ({ comment: "Comment", metadata: "Metadata", bad_rip: "Bad rip", preferred: "Preferred",
         same_release: "Same release" })
     // The fields a metadata note sets (Vorbis comment names).
@@ -103,7 +106,7 @@ ColumnLayout {
             id: noteField
             objectName: "note-text"
             Layout.fillWidth: true
-            hint: kind.value === "metadata" ? "Value" : "Note"
+            hint: kind.value === "metadata" ? "Value" : n.group ? "Note for " + n.group.name : "Note"
             Accessible.name: hint
             onAccepted: add.clicked()
         }
@@ -119,7 +122,8 @@ ColumnLayout {
                 else if (t !== "") b.text = t;
                 n.busy = true;
                 n.error = "";
-                App.send("/api/note", App.withAs(b), () => { n.busy = false; noteField.text = ""; n.edited(); },
+                if (n.group) b.group = n.group.id;
+                App.send("/api/note", n.group ? b : App.withAs(b), () => { n.busy = false; noteField.text = ""; n.edited(); },
                     (m) => { n.busy = false; n.error = m; });
             }
         }
@@ -133,7 +137,9 @@ ColumnLayout {
                 Nav.ask("Retract this note?", "Retract", () => {
                     n.busy = true;
                     n.error = "";
-                    App.send("/api/retract", App.withAs({ entry: x.id }), () => { n.busy = false; table.current = -1; n.edited(); },
+                    // A group's note is retracted as its author (the node's identity in the group).
+                    const body = x.group && x.author && x.author.key ? { entry: x.id, as: x.author.key } : App.withAs({ entry: x.id });
+                    App.send("/api/retract", body, () => { n.busy = false; table.current = -1; n.edited(); },
                         (m) => { n.busy = false; n.error = m; });
                 }, "");
             }

@@ -7,6 +7,7 @@ What the apps show is compared with what the nodes answer. Runs last: it changes
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import seed
@@ -420,7 +421,27 @@ def check_groups_sign(t):
     path = app.js("return d.find('release-path').text;")
     need(path.endswith(f" · Shared with {GROUP}"), f"release-path {path!r}")
     t.shoot("release-for-group", prepare=lambda a: (a.js(f"Nav.open('release', {js_str(rid)}); return true;"), release_loaded(a)))
-    return f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, {path.split(' · ')[-1]!r}"
+    # A note on it: signed for the group; retracted.
+    app.click("release-tab-notes")
+    app.wait("notes", "return !!d.find('note-add');")
+    hint = app.js("return d.find('note-text').hint;")
+    need(hint == f"Note for {GROUP}", f"the note's hint {hint!r}")
+    text = "Pressed for the club"
+    app.fill("note-text", text)
+    app.click("note-add")
+    app.wait("the note", f"return !!d.find('notes-table') && d.texts().some((x) => x.indexOf({js_str(text)}) >= 0);", 30)
+    note = next((x for x in t.api(f"/api/release/{urllib.parse.quote(rid, safe='')}")["notes"] if x.get("text") == text), None)
+    need(note and (note.get("group") or {}).get("id") == gid and note.get("retractable"), f"the note on the node: {note}")
+    nent = t.api(f"/api/entries/{note['id']}")
+    need((nent.get("group") or {}).get("id") == gid, f"the note entry's group {nent.get('group')}")
+    i = app.js(f"const t = d.find('notes-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).text === {js_str(text)}) return i; return -1;")
+    app.js(f"d.find('notes-table').current = {i}; return true;")
+    app.click("note-retract")
+    app.wait("the question", "return d.shell().msgBox.visible;")
+    app.click("msgbox-ok")
+    app.wait("retracted", f"return !d.texts().some((x) => x.indexOf({js_str(text)}) >= 0);", 30)
+    app.js("Nav.home(); return true;")
+    return f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, {path.split(' · ')[-1]!r}; a note for the group, retracted"
 
 
 def check_groups_download(t):

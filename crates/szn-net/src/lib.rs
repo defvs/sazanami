@@ -12,6 +12,7 @@ mod direct;
 pub mod download;
 pub mod dstore;
 pub mod feed;
+pub mod group;
 pub mod keys;
 pub mod limits;
 pub mod meter;
@@ -29,10 +30,11 @@ pub mod wire;
 
 pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats};
 pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
+pub use group::{Gate, GroupHandler, GroupMode};
 pub use keys::DhtKey;
 pub use node::{
     AnnounceStatus, AutonatTest, FindError, Found, NetStatus, Node, NodeConfig, NodeError, PeerInfo, RelayListen,
-    RequestError, Requester, Traffic,
+    RequestError, Requester, Traffic, load_keypair,
 };
 pub use reach::{PathKind, Reachability};
 pub use serve::{Request, Response, Stores};

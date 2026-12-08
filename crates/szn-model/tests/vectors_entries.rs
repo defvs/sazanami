@@ -167,3 +167,70 @@ fn normalisation() {
         assert!(cases.iter().any(|c| text(&c["input"]) == input && text(&c["output"]) == output), "{input}");
     }
 }
+
+#[test]
+fn groups() {
+    use szn_model::invite::{Invite, invite_id};
+    use szn_model::validity::{check_scope, check_stateless};
+    let v = load("groups.json");
+    let keys = seeds();
+    let group = GroupId(hash(&v["group"]));
+    let cases = array(&v["entries"]);
+    let peer_entry = |i: usize| match decode_entry(&bytes(&cases[i]["entry_bytes"])).unwrap().body {
+        EntryBody::Peer(p) => p,
+        b => panic!("{b:?}"),
+    };
+    let node = peer_entry(4).peer;
+    let addrs = peer_entry(4).addrs;
+    assert_eq!(addrs.len(), 3);
+    // The group-only bodies, built by hand.
+    let other = keys[2].public();
+    let bodies = [
+        EntryBody::Group(Charter { name: "テストバンド".into(), nonce: std::array::from_fn(|i| i as u8) }),
+        EntryBody::Member(Member { key: other, name: s("Alice") }),
+        EntryBody::Member(Member { key: other, name: None }),
+        EntryBody::Unmember(KeyTarget { key: other }),
+        EntryBody::Peer(PeerNode { peer: node.clone(), addrs: addrs.clone(), name: s("テスト") }),
+        EntryBody::Peer(PeerNode { peer: node.clone(), addrs: vec![], name: None }),
+    ];
+    for (i, case) in cases.iter().enumerate() {
+        let name = text(&case["name"]);
+        let eb = bytes(&case["entry_bytes"]);
+        let id = EntryId(hash(&case["entry_id"]));
+        assert_eq!(entry_id(&eb), id, "{name}");
+        let entry = decode_entry(&eb).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if let Some(body) = bodies.get(i) {
+            assert_eq!(&entry.body, body, "{name}");
+        }
+        let field = (!case["group"].is_null()).then(|| GroupId(hash(&case["group"])));
+        assert_eq!(hex::encode(entry.encode_in(field.as_ref()).unwrap()), text(&case["entry_bytes"]), "{name}");
+        let signed = keys[1].sign_entry_in(&entry, field.as_ref()).unwrap();
+        assert_eq!(hex::encode(signed.to_wire()), text(&case["wire"]), "{name}");
+        let env = decode_envelope(&eb).unwrap();
+        assert_eq!(env.group, field, "{name}");
+        assert_eq!(env.scope(&id), Some(group), "{name}");
+        assert!(env.is_group_entry(), "{name}");
+        assert_eq!(check_scope(&env), Ok(()), "{name}");
+        assert_eq!(check_stateless(&entry), Ok(()), "{name}");
+        // The same entry without its group field is another entry, and for the group-only types invalid.
+        let public = decode_envelope(&entry.encode().unwrap()).unwrap();
+        assert_eq!(public.group, None);
+        assert_eq!(check_scope(&public).is_err(), matches!(text(&case["type"]), "member" | "unmember" | "peer"));
+    }
+    assert_eq!(cases[0]["type"], "group");
+    assert_eq!(GroupId(hash(&cases[0]["entry_id"])), group);
+
+    let inv = &v["invite"];
+    let ib = bytes(&inv["cbor"]);
+    let invite = Invite::from_cbor(&ib).unwrap();
+    assert_eq!(invite.group, group);
+    assert_eq!(invite.name, "テストバンド");
+    assert_eq!(invite.founder, keys[0].public());
+    assert_eq!((&invite.peer, &invite.addrs), (&node, &addrs));
+    assert_eq!(invite.to_cbor(), ib);
+    assert_eq!(invite.to_link(), text(&inv["link"]));
+    assert_eq!(Invite::parse(text(&inv["link"])).unwrap(), invite);
+    assert_eq!(Invite::parse(text(&inv["data"])).unwrap(), invite);
+    assert_eq!(invite.id(), text(&inv["id"]));
+    assert_eq!(invite_id(&invite.token), text(&inv["id"]));
+}

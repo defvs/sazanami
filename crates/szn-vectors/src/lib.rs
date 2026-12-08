@@ -22,12 +22,13 @@ pub fn dir() -> PathBuf {
 }
 
 /// Every vector file name of SPEC Appendix A.
-pub const FILES: [&str; 13] = [
+pub const FILES: [&str; 14] = [
     "pcm.json",
     "cd.json",
     "toc.json",
     "version.json",
     "entries.json",
+    "groups.json",
     "cbor_reject.json",
     "keys.json",
     "phrase.json",

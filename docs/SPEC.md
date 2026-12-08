@@ -15,6 +15,7 @@ record the result here. Byte-level examples for every format are in the golden v
 - Fingerprint shown to users: the first 16 data characters after `szn1` (80 bits), or after `szd1` for a device key.
   The profile page shows the full key.
 - Follow link: `sazanami://follow/<key>`; the CLI also accepts a bare key.
+- Invite link of a private group: `sazanami://join/<data>` (§13).
 
 ## 2. Canonical PCM and `pcm_id`
 
@@ -173,6 +174,7 @@ entry = {
 }
 ```
 
+- An entry of a private group also has `"group": bstr(32)`, the group's ID (§13).
 - Signature: ed25519 (RFC 8032, strict verification: ed25519-dalek `verify_strict`) by `signer` over
   `"SZE1" || entry_bytes`.
 - On the wire and on disk: CBOR array `[entry_bytes: bstr, sig: bstr(64)]`.
@@ -327,6 +329,8 @@ releases supersede one record and are themselves not superseded, all of them are
 
 **`retract`** `{ "entry": bstr(32) }` (validity rule 7)
 
+**`group`**, **`member`**, **`unmember`**, **`peer`**: the entries of private groups (§13).
+
 ## 6. Trust computation (local)
 
 - `followed` = every identity the node holds (§10), then the keys the user follows, in priority order: the main
@@ -458,6 +462,9 @@ libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record
 implementation later uses a new protocol name (`/szn/kad/2`). Kademlia streams time out after 30 s, like the
 request protocols other than audio (§9).
 
+Only the public node takes part. The nodes of private groups (§13) neither announce nor look up, and no node
+announces a group record's version, TOC or feed.
+
 Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes with no terminator:
 
 | Namespace | id | Announced by |
@@ -557,9 +564,9 @@ close of a relayed connection to it, counts as hole punched.
 
 ## 9. Peer protocols
 
-libp2p request-response, CBOR messages, one protocol per concern. Field names are fixed in `szn-net`. A message
-over its size, or with a list longer than its cap (Limits, below), is undecodable: the receiver resets the stream.
-Semantics:
+libp2p request-response, CBOR messages, one protocol per concern (and `/szn/group/1` on the nodes of private groups,
+§13). Field names are fixed in `szn-net`. A message over its size, or with a list longer than its cap (Limits, below),
+is undecodable: the receiver resets the stream. Semantics:
 
 - **`/szn/feed/1`**: Negentropy set reconciliation.
   - Items are `(ts, entry_id)`.
@@ -670,7 +677,7 @@ Semantics:
 | What | Limit |
 |---|---|
 | request size | 1 MiB |
-| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
+| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it; `/szn/group/1`: 1 MiB) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
@@ -688,7 +695,7 @@ Semantics:
 | feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
 | feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
 | one peer's feed syncs of a round | 30 minutes |
-| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
+| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64; a `/szn/group/1` message's `entries`: 256 |
 | whole decodes per asking peer (an `Outboard` not computed yet, a `PieceAudio` of a track that cannot be read in place and is not in the track cache, a `PieceBlob` of a deflated ZIP member not inflated yet) | 1 at a time; the others wait for it, at most the `/szn/audio/1` timeout, then are answered busy |
 
 **Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
@@ -753,6 +760,7 @@ Semantics:
 | `downloads.json` | the unfinished download jobs (below) |
 | `facts.pending` | the record whose logs the background check is on, and how many times it started on it (§7, Log checks) |
 | `net/` | the peer key, peer cache, DHT record store and the download store (`downloads.sqlite`, `downloads/<id>/`) |
+| `groups/<id>/net/` | each private group's node: its peer key, peer cache, listen ports and download store (§13) |
 | `cache/tracks/`, `cache/outboards/`, `cache/members/` | the materialised track cache, the outboard cache, and deflated ZIP members inflated once for range reads |
 | `tmp/` | work files |
 
@@ -1149,6 +1157,7 @@ The desktop app (`sazanami`):
 | `GET /api/image/{hash}`, `GET /api/text/{hash}` | | (app) |
 | `POST /api/files/fetch` | `{record, paths}` | (app) |
 | `POST /api/lookup` | `{pcm_ids}` | (app) |
+| `GET /api/groups`, `POST /api/groups`, `GET /api/groups/{id}`, `POST /api/groups/join`, `POST /api/groups/{id}/invite`, `/invites/{invite}/cancel`, `/remove`, `/leave`, `/folder`, `/sync` | §13 | `group …` |
 
 Feed quotas (§6):
 - `quota` is what a followed or trusted author uses of its quota: `{level, measure, used, of, entries, blob_bytes,
@@ -1595,6 +1604,274 @@ ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: Music
 APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
 `ALBUMARTISTS`).
 
+## 13. Private groups
+
+A private group is a set of identities that share records and audio among themselves only. One identity founds it and
+is its only inviter. The founder's identity signs a certificate (a `member` entry) for each member's identity key;
+group nodes talk only to peers whose identity holds a valid, unrevoked certificate. There is no shared group secret.
+Why, and how groups sit beside the public network: [DESIGN.md](DESIGN.md), Privacy and private groups.
+
+### Group entries
+
+A group is named by its **charter**, an entry of type `group` by the founder. The group's ID is the charter's
+`entry_id`. Every other entry that belongs to a group carries the group's ID in a top-level field of the entry map:
+
+```
+entry = { "v": 1, "author": …, "signer": …, "ts": …, "type": tstr, "body": map,
+          "group"?: bstr(32) }           ; the group's ID; absent: a public entry
+```
+
+The field is inside the signed bytes, so an entry signed for a group cannot be shown as a public one, nor as one of
+another group. In key order it sorts between `type` and `author` (§5, Encoding).
+
+New types (signed by a device key, like every type but `device` and `revoke`):
+
+**`group`** (the charter) `{ "name": tstr, "nonce": bstr(16) }`
+No `group` field: its own ID is the group's. `name` is 1 to 100 bytes of text without control characters. `nonce` is
+random, so that two groups with one name by one founder differ. The author is the group's **founder**.
+
+**`member`** (a certificate) `{ "key": bstr(32), "name"?: tstr }`, with `group`
+The founder admits the identity `key`. `name` is the name the founder gave the invite (at most 100 bytes).
+
+**`unmember`** (a revocation) `{ "key": bstr(32) }`, with `group`
+The founder removes the identity `key`.
+
+**`peer`** (a member's group node) `{ "peer": bstr, "addrs"?: [bstr], "name"?: tstr }`, with `group`
+`peer` is the libp2p peer ID (its bytes) of the group node that the signer runs for this group; `addrs` up to 16
+multiaddrs (their bytes) it listens on; `name` the name the member shows in the group (at most 100 bytes; the node
+puts the identity's profile name there when it has one).
+
+`release`, `note` and `retract` may carry `group`. `device`, `revoke`, `profile`, `trust`, `untrust`, `block` and
+`unblock` never do.
+
+Validity, on top of §5:
+1. An entry of type `group`, `member`, `unmember` or `peer`, or with a `group` field, is a **group entry**. A store
+   takes a group entry only through the node of that group (Group nodes, below), and only for a group the node is in.
+   A public node refuses one as it refuses an entry that fails the encoding check (not stored, not recorded as
+   invalid, the peer dropped for the session); a group's node refuses public entries (but `device` and `revoke`,
+   which it needs to check signatures) and entries of other groups the same way.
+2. `group` carries no `group` field; `member`, `unmember` and `peer` carry one. A `device`, `revoke`, `profile`,
+   `trust`, `untrust`, `block` or `unblock` entry with a `group` field is invalid.
+3. A `member` or `unmember` entry whose `key` is its own author is invalid. The others count only when their author
+   is the founder (the charter's author).
+4. Membership is a register per (group, `key`): the active entry (§5, Clocks) among the founder's `member` and
+   `unmember` entries for that key. The identity is a **member** while the active one is a `member` entry. The founder
+   is always a member and needs no certificate. A removed identity can be invited again (a new `member` entry with a
+   higher `ts`).
+5. `peer` is a register per (group, signer): the active entry wins. It counts while its author is a member.
+6. Other group entries count (are shown, synced and served) while their author is a member. Entries of a removed
+   member stay stored, and count again if the identity is admitted again.
+7. A `retract` acts only on an entry of its own group (or on a public entry when it is public itself); a `supersedes`
+   likewise names a release of the same group. Otherwise the retract is invalid and the `supersedes` ignored. A
+   retract of a `group`, `member`, `unmember` or `peer` entry is invalid, as one of a `device`, `revoke` or `retract`
+   (§5): a founder removes a member with `unmember`, and a `peer` entry is replaced by a newer one.
+8. A signing node sets `ts` as for registers (§5, Clocks) for `member`, `unmember` and `peer`.
+
+A certificate is valid while the founder's device that signed it is valid (§5, rule 6). A founder who revokes a
+device keeps the group entries it signed in the keep list, or its members lose their certificates.
+
+### Invite links
+
+`sazanami://join/<data>`, with `<data>` the unpadded base64url (RFC 4648 §5) of a deterministic CBOR map (§5):
+
+```
+invite = {
+  "v":       1,
+  "group":   bstr(32),     ; the group's ID
+  "name":    tstr,         ; the group's name (shown before joining)
+  "founder": bstr(32),     ; the founder's identity key
+  "peer":    bstr,         ; the peer ID of the founder's group node
+  "addrs":   [bstr],       ; at most 8 multiaddrs of that node
+  "token":   bstr(16),     ; random, used once
+  "expires": uint          ; Unix ms: 7 days after the invite was made
+}
+```
+
+- One invite per person: an invite admits one identity, once. The founder's node keeps its open invites (the token,
+  the name given, when it was made and expires) and refuses a token used before, cancelled, unknown or past
+  `expires`.
+- The link is at most 2,048 characters; the CLI and the API also take `<data>` alone. Unknown keys are ignored. A link
+  that does not decode, or whose `v` is not 1, is refused.
+- Only the founder makes invites. Members cannot.
+
+### Joining
+
+1. The invitee's node checks the link, records the group as `joining` and starts the group's node (below) with a new
+   peer key. It signs its `peer` entry for the group.
+2. It dials the founder's group node (`peer` and `addrs` of the invite) and, over a direct connection, sends
+   `Join {group, token, entries}`: its `peer` entry and its identity's `device` and `revoke` entries.
+3. The founder's node, if the token is open and the identity is not a member, signs a `member` entry for the
+   invitee's identity (with the invite's name), marks the invite used, and answers `Joined {entries}`: the charter,
+   the new certificate, the founder's own `peer` entries, and the founder's `device` and `revoke` entries. It stores
+   the invitee's `peer` entry.
+4. The invitee checks that the charter's ID is the group's, its author the founder of the link, the certificate is
+   by the founder for its own identity; stores them; the group is `joined`. Both ends then sync the group's entries
+   (below), which tells the invitee every member, and the other members the newcomer.
+
+While the founder's node cannot be reached, the invitee's node tries again: after 30 s, doubling to 5 minutes, until
+the invite expires. A refusal (`used`, `expired`, `unknown`, `cancelled`), or the invite expiring, ends the attempt:
+the group stays listed as `refused`, with the reason in `error`, until the user leaves it.
+
+### Group nodes
+
+The daemon runs the public node as before and, for each group it is in, one more libp2p node: the group's node.
+
+- Its own peer key (`groups/<group>/net/node.key`), made when the node joins or founds the group: the peers of a
+  group cannot link a member's group node to their public node, or to the member's other groups, by key.
+- It listens on every interface, TCP and QUIC, on ports chosen at its first start and kept
+  (`groups/<group>/net/listen`); when one is taken at a later start, it takes any free one. UPnP maps them when the
+  `upnp` setting is on.
+- No bootstrap list, no DHT (it neither announces, looks up, nor answers Kademlia), no mDNS. It knows its peers only
+  from the group's `peer` entries, the invite, and what they report when connected.
+- It dials every member's group node it holds a `peer` entry for: at start, when a new `peer` entry arrives, and
+  every `sync_interval_secs` for those not connected.
+- **Admission.** On a connection, a group node runs the group's protocols with the peer only when it holds a `peer`
+  entry for that peer ID that counts (validity 5: the author is a member, the signer a valid device of the author).
+  Every other peer gets only identify, ping, hole punching and `/szn/group/1`, over which it may present its
+  credentials: `Admit {group, entries}` with its certificate and `peer` entry (and the charter, the founder's `peer`
+  entries and the `device` and `revoke` entries they need). The node stores them if they check out and answers
+  `Admitted {fresh}`; `fresh: true` means the connection was opened before the peer was admitted, and the dialer
+  opens a new one. A peer whose identity was removed is answered `Refused {reason: "removed", entries}` with the
+  `unmember` entry; any other failure `Refused {reason}`, and the connection is closed. A node dialling a group peer
+  sends `Admit` once connected.
+- `/szn/group/1` is a request-response protocol (CBOR, as §9) that runs only on direct connections, like the others;
+  requests of at most 1 MiB, answers of at most 1 MiB, 30 s timeout. Its messages:
+  `Join {group, token, entries}`, `Admit {group, entries}`; answers `Joined {entries}`, `Admitted {fresh}`,
+  `Refused {reason, entries}`, `Busy`. `reason`: `unknown` (token), `used`, `expired`, `cancelled`, `not_founder`
+  (a `Join` sent to a node that is not the founder's), `not_member`, `removed`, `wrong_group`, `bad_entries`.
+- **Hole punching.** A group node offers its relay only to members (reservations from members' group nodes; a circuit
+  only to a peer holding one), only for hole punching (DCUtR), and only while it is publicly reachable; AutoNAT asks and
+  answers members only. A group node never carries records or audio over a relayed connection (§8). Two members that
+  are both unreachable and have no reachable member in common cannot connect.
+- **Sync.** The group's feed syncs over `/szn/feed/1` with each connected member every `sync_interval_secs`, after a
+  join, and when the node signs a group entry. The session's authors are the founder and the group's members; the
+  set is the group's entries by them (the charter with the founder's), as §9 says otherwise. No quotas apply.
+- **Removal.** When a node holds an `unmember` entry for an identity, it closes its connections to that identity's
+  group nodes and admits them no more. The `unmember` entry spreads to the other members by sync. The removed
+  member's node learns it when it next tries to connect (`Refused {reason: "removed"}`); the group stays listed as
+  `removed` with what the node held.
+- **Downloads.** A download rebuilt from a group's record runs on that group's node: it asks the connected members
+  (`Have`, §9), never the DHT, and nothing about it is announced. Its pieces are served from the group node's
+  download store to members only, and the release is written into the group's folder (below).
+- The `peer` entry's `addrs` are the node's listen addresses (every interface, loopback included), its confirmed
+  external addresses and its relay circuit addresses; the node signs a new `peer` entry when that list changes, at
+  most every 10 minutes.
+
+What the public node never does with a group: send or take a group entry, announce or look up a group record's
+version, TOC or feed, serve a blob that only group entries reference, serve a track from a folder not shared publicly
+(§9, as before). A node in no group runs no group node and behaves as before.
+
+### Sharing folders with groups
+
+- A library folder is shared publicly (`shared`, as before), with a set of the node's groups, with both, or with
+  nobody. A group's node serves (pieces, outboards, blobs, `Have` answers) only the tracks and files of folders shared
+  with its group, its own download store, and the blobs its group's entries reference.
+- Each group has a **group folder**, a library folder shared with that group only: by default
+  `<download_dir>/Groups/<group name>` (path rules §10; a number is added when the name is taken), made when the node
+  joins or founds the group. Downloads rebuilt from the group's records go there (`to` is refused for them). It may be
+  moved (`POST /api/groups/{id}/folder`); the old folder stays a library folder, shared with nobody.
+- Library folders nest: the deepest folder holding a file decides its sharing (§10), so the group folder inside a
+  publicly shared download folder is not public.
+- Signing a record for a group changes no sharing: the import view's `shared_with` says whether the release's
+  folder is shared with the group, so the app can offer to share it (`szn import --sign --group` says how).
+
+### Stored where
+
+| What | Where |
+|---|---|
+| group entries (charters, certificates, revocations, `peer` entries, releases, notes, retracts of groups) | `store.sqlite`, the entries table, with their group; derived views as for public entries |
+| the groups the node is in: ID, name, founder, the node's identity in it, state, group folder, the invite while joining | `store.sqlite` |
+| the founder's invites (token, name, made, expires, used by, cancelled) | `store.sqlite` |
+| which groups each library folder is shared with | `store.sqlite` |
+| a group node's peer key, peer cache, listen ports and download store | `groups/<group ID in hex>/net/` (private folder) |
+| a group's downloads | the group folder |
+
+Leaving a group (`POST /api/groups/{id}/leave`) stops its node, removes its `groups/<group>/` folder, its rows and its
+entries; the group folder stays a library folder shared with nobody, its files untouched.
+
+### Local API
+
+Group IDs are given as 64 hex characters, a prefix of at least 8, or the group's name (any case) when one group has
+it. A group summary:
+
+```
+{ "id", "name", "role": "founder" / "member",
+  "state": "joining" / "joined" / "refused" / "removed",
+  "founder": {key, fp, name}, "as": {key, fp, name},        ; the founder; the node's identity in the group
+  "members": <current members, the founder included>, "online": <those connected now, the node's own identity
+                                                      counted while the group's node runs>,
+  "folder": <path> / null, "created_ms": <the charter's ts> / null, "joined_ms",
+  "error": <why joining failed or waits> / null, "expires_ms": <the invite's expiry while joining> / null }
+```
+
+| Endpoint | Body or query | Answer | `szn` |
+|---|---|---|---|
+| `GET /api/groups` | | `{groups: [summary]}` | `group list` |
+| `POST /api/groups` | `{name, as}` | summary | `group create <name> [--as]` |
+| `GET /api/groups/{id}` | | summary with `members` (the list in place of the count), `invites`, `net`, `records` | `group show <id>` |
+| `POST /api/groups/{id}/invite` | `{name}` | invite | `group invite <id> [--name <who>]` |
+| `POST /api/groups/{id}/invites/{invite}/cancel` | `{}` | invite | `group cancel <id> <invite>` |
+| `POST /api/groups/join` | `{link, as}` | summary | `group join <link> [--as]` |
+| `POST /api/groups/{id}/remove` | `{key}` | member | `group remove <id> <key>` |
+| `POST /api/groups/{id}/leave` | `{}` | `{left: id}` | `group leave <id>` |
+| `POST /api/groups/{id}/folder` | `{path}` | summary | `group folder <id> <folder>` |
+| `POST /api/groups/{id}/sync` | `{}` | `{peers, stored}` as `/api/sync` gives each peer | `group sync <id>` |
+
+- `members`: `[{key, fp, name, role: "founder"/"member", state: "member"/"removed", since_ms, online, peers, you}]`,
+  the founder first, then by name. `name`: the member's `peer` entry name, else the certificate's, else null.
+  `since_ms`: the `ts` of the active `member` entry (the charter's for the founder). `online`: a group node of theirs
+  is connected now. `peers`: their group nodes' peer IDs. `you`: the node's own identity.
+- `invites` (the founder's node only; else `[]`): `[{id, name, link, created_ms, expires_ms,
+  state: "open"/"used"/"expired"/"cancelled", used_by: {key, fp, name} / null, used_ms}]`, newest first. `id` is 16
+  hex characters (the start of BLAKE3 of the token); a prefix of 8 or more is accepted. `link` is null once the
+  invite is not open.
+- `net`: `{peer, listen: [addr], external: [addr], connected: [{peer, key, addr, relayed}]}`, or null when the
+  network is not running.
+- `records`: how many visible records the group has.
+- `POST /api/groups` makes the charter, the group folder and the founder's `peer` entry, and starts the group's node
+  (when the network runs). `name` is required (1 to 100 bytes).
+- `POST /api/groups/{id}/invite` (founder only): `name` (optional, at most 100 bytes) is who it is for; it goes into
+  the certificate. The answer is the invite with its `link`.
+- `POST /api/groups/join`: answers at once with the group `joining`; the node joins in the background (Joining,
+  above). Refused (400): a link that does not decode or has expired, a group the node is in already.
+- `POST /api/groups/{id}/remove` (founder only): `key` a member's identity key; signs the `unmember` entry. The answer
+  is the member row (`state: "removed"`).
+- `POST /api/groups/{id}/leave`: refused for the founder.
+- Errors: 400 with `{"error"}` for an unknown group or invite, a founder-only action by a member, a bad name or key;
+  503 for `sync` while the network is not running.
+
+Elsewhere in the API:
+- `GET /api/status` adds `groups`: `[{id, name, role, state, online}]`. `POST /api/sync` also syncs every group's
+  node, and adds `groups: [{id, peers, stored}]` to its answer.
+- `GET /api/library` gives each folder `groups` (the IDs of the groups it is shared with). `POST /api/library/add`
+  takes `groups` (IDs as above): when given, the folder is shared with exactly those groups (`[]`: with none). Its
+  `shared` is now optional: without it, a library folder keeps its public sharing, and a new folder is shared publicly
+  unless `groups` is given. Its answer has `groups` (IDs), and `changed` is true when they changed.
+- `POST /api/import/{id}/sign` takes `group`: the record is signed for that group, as the node's identity in it (an
+  `as` naming another identity is refused). Without `group`, a record that supersedes a group record is signed for
+  that record's group; a record superseding one of another scope (public for a group, or another group) is refused.
+  Its answer adds `group` (`{id, name}`, or null). The import view adds `shared_with`: `{folder, public, groups}`
+  (`groups`: IDs) for the library folder holding the release (as `sharing` picks it), or null when none does.
+- `POST /api/note` takes `group`, and `as` must then be the node's identity in it. A note naming a group entry must be
+  of that group: a public note on a group entry, or one of another group, is refused (it would show the entry's ID
+  outside the group). `POST /api/retract` retracts in the entry's own group; a retract of a `group`, `member`,
+  `unmember` or `peer` entry is refused. Both answers add `group` (`{id, name}`, or null).
+- CLI: `szn import --sign --group <id>`, `szn note --group <id>`, `szn library add <folder> --group <id>` (repeated
+  for several; `--no-groups` for none).
+- `GET /api/show/{id}`, `GET /api/entries/{id}`: each entry has `group` (`{id, name}`, or null).
+- `POST /api/get`: a download rebuilt from a group record (the `record` given, or the top-ranked one) is a group
+  download (Group nodes, Downloads); `to` is refused for it. `GET /api/downloads` and the job answers add `group`
+  (`{id, name}`, or null). `GET /api/uploads` lists what every node uploads: rows of a group's node add `group`
+  (`{id, name}`; null for the public node's) and their `id` starts with the group's ID in hex and `-`. The transfer
+  rates sum every node's, and the speed limits apply to each node.
+- `GET /api/browse`: release rows add `groups`, `[{id, name}]`, the groups of the release's visible records (empty
+  when they are all public, and for a local release). `show` also takes `public` and `group:<id>` (full hex): when it
+  lists one or more of them, only releases with a visible record of a listed kind pass (`public`: a public record; a
+  local release counts as public); when it lists none, every release passes as before. User rows add `groups`, the
+  node's groups the user is a member of; a member with no profile the node holds is named as in `members`.
+- `GET /api/release/{id}`: adds `groups` (as the row) and `group` (the shown record's, or null); each `versions` row
+  adds `group`; `folder` adds `groups`.
+
 ## Appendix A. Golden test vectors
 
 Byte-exact examples live in `tests/vectors/`, one JSON file per set, with byte strings in lowercase hex. They are
@@ -1617,4 +1894,5 @@ spec in the same commit. Each file has a `description` of its fields.
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
 | `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide (equal, or one a folder of another) and sets that do not; records' track and file paths, per disc with its layout, valid together or not (§5) |
+| `groups.json` | a group's entries (§13): the charter, `member` with and without a name, `unmember`, `peer` with and without addresses and name, a `release`, a `note` and a `retract` with `group`, as in `entries.json`; an invite's CBOR, its base64url text and link |
 | `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash, long vowel and dash forms (U+2014 and U+2212 folded, `-` kept), case folding and whitespace |

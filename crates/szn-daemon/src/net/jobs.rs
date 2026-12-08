@@ -125,6 +125,26 @@ pub struct Job {
     /// `rebuilding` at start fails instead of starting again.
     #[serde(default)]
     pub rebuild_starts: u32,
+    /// The private group whose record it is rebuilt from (SPEC §13): it runs on the group's node, into the group's
+    /// folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<JobGroup>,
+}
+
+/// The group of a group download.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobGroup {
+    /// The group's ID, hex.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+}
+
+impl Job {
+    /// The group's ID of a group download.
+    pub fn group_id(&self) -> Option<szn_model::GroupId> {
+        self.group.as_ref().and_then(|g| g.id.parse().ok())
+    }
 }
 
 /// Rebuild runs of a job that may be cut short by the daemon dying before it fails for good (SPEC §10).
@@ -344,9 +364,29 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         Some("image") => true,
         Some(other) => bail!("layout {other}: tracks or image"),
     };
-    let out_dir = match &req.to {
-        Some(p) => std::path::absolute(p).unwrap_or_else(|_| p.clone()),
-        None => node.download_dir(),
+    // A record of a private group is rebuilt into the group's folder (SPEC §13).
+    let group = match crate::private_groups::entry_group(node, &record)? {
+        Some(g) => {
+            let pg = node
+                .store
+                .private_group(&g)?
+                .ok_or_else(|| anyhow!("record {} is of a group the node left", record.to_hex()))?;
+            if req.to.is_some() {
+                bail!(
+                    "record {} is of the group {}: it is written into the group's folder, not elsewhere",
+                    record.to_hex(),
+                    pg.name
+                );
+            }
+            let folder = pg.folder.clone().ok_or_else(|| anyhow!("the group {} has no folder", pg.name))?;
+            Some((JobGroup { id: g.to_hex(), name: pg.name }, folder))
+        }
+        None => None,
+    };
+    let out_dir = match (&req.to, &group) {
+        (_, Some((_, folder))) => folder.clone(),
+        (Some(p), None) => std::path::absolute(p).unwrap_or_else(|_| p.clone()),
+        (None, None) => node.download_dir(),
     };
     // The settings give the defaults of a folder download; a ZIP is written whole, as published.
     let zip = req.zip.unwrap_or(false);
@@ -400,6 +440,7 @@ pub fn prepare(node: &Node, req: &GetRequest) -> Result<(Job, Release)> {
         release_tracks: r.discs.iter().map(|d| d.tracks.len()).sum(),
         staging: None,
         rebuild_starts: 0,
+        group: group.map(|(g, _)| g),
     };
     Ok((job, r))
 }
@@ -722,7 +763,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "peers": j.sources.values().filter(|(p, _)| *p > 0).count(),
         "size": j.size, "added_ms": j.started_ms,
         "what": if j.chosen.is_empty() || j.chosen.len() == j.release_tracks { "release" } else { "tracks" },
-        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null,
+        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null, "group": j.group,
     });
     if let Some(l) = live
         && let Some(o) = l.as_object()

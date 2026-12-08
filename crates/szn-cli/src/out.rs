@@ -163,6 +163,9 @@ pub fn status(v: &Value) {
     );
     println!("Blobs     {} stored, {}", v["stored_blobs"], bytes(v["stored_blob_bytes"].as_u64().unwrap_or(0)));
     println!("Mirror    {}", if v["mirror"] == true { "on" } else { "off" });
+    for g in v["groups"].as_array().into_iter().flatten() {
+        println!("Group     {}  {}, {}, {} online", s(&g["name"]), s(&g["role"]), s(&g["state"]), g["online"]);
+    }
     for w in v["quota_warnings"].as_array().into_iter().flatten().filter_map(quota_warning) {
         println!("{w}");
     }
@@ -272,13 +275,13 @@ pub fn sync(v: &Value) {
 }
 
 /// `szn library list|status|scan`.
-pub fn library(v: &Value) {
+pub fn library(v: &Value, groups: &Value) {
     let list = v["folders"].as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         println!("No library folders; add one with szn library add <folder> --share");
     }
     for f in list {
-        println!("{:>3}  {}  ({})", f["id"], s(&f["path"]), if f["shared"] == true { "shared" } else { "not shared" });
+        println!("{:>3}  {}  ({})", f["id"], s(&f["path"]), sharing(&f, groups));
         println!(
             "     {} files, {} audio, {} tracks ({} distinct), {}{}",
             f["files"],
@@ -298,18 +301,38 @@ pub fn library(v: &Value) {
     }
 }
 
+/// Who a library folder is shared with: publicly, with groups (named from `groups`, the answer of `GET
+/// /api/groups`), both or nobody.
+fn sharing(f: &Value, groups: &Value) -> String {
+    let names: Vec<String> = f["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|id| {
+            let g = groups["groups"].as_array().into_iter().flatten().find(|g| g["id"] == id);
+            g.and_then(|g| g["name"].as_str()).map(str::to_string).unwrap_or_else(|| id[..8.min(id.len())].to_string())
+        })
+        .collect();
+    match (f["shared"] == true, names.is_empty()) {
+        (true, true) => "shared".into(),
+        (false, true) => "not shared".into(),
+        (true, false) => format!("shared, and with the group(s) {}", names.join(", ")),
+        (false, false) => format!("shared with the group(s) {} only", names.join(", ")),
+    }
+}
+
 /// `szn library add`: a folder added, or the sharing of a library folder changed.
-pub fn library_added(v: &Value) {
+pub fn library_added(v: &Value, groups: &Value) {
     let path = s(&v["path"]);
-    let shared = if v["shared"] == true { "shared" } else { "not shared" };
-    match (v["added"] == true, v["changed"] == true, v["shared"] == true) {
-        (true, ..) => println!(
+    let shared = sharing(v, groups);
+    match (v["added"] == true, v["changed"] == true) {
+        (true, _) => println!(
             "Added {path} ({shared}){}",
             if v["scanning"] == true { "; scanning in the background (szn library status)" } else { "" }
         ),
-        (false, true, true) => println!("{path} is now shared"),
-        (false, true, false) => println!("{path} is no longer shared"),
-        (false, false, _) => println!("{path} is a library folder already ({shared})"),
+        (false, true) => println!("{path} is now {shared}"),
+        (false, false) => println!("{path} is a library folder already ({shared})"),
     }
 }
 
@@ -805,7 +828,8 @@ pub fn download_started(v: &Value) {
     } else {
         format!("fetching {} of {} tracks and {} files", v["tracks_fetched"], v["tracks"], v["files_fetched"])
     };
-    println!("Download {}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
+    let group = v["group"]["name"].as_str().map(|n| format!(" (group {n})")).unwrap_or_default();
+    println!("Download {}{group}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
 }
 
 /// One download's progress line.
@@ -814,14 +838,15 @@ pub fn download_line(d: &Value) -> String {
     let done = d["bytes_done"].as_u64().unwrap_or(0);
     let pct = (done * 100).checked_div(total).unwrap_or(if d["state"] == "done" { 100 } else { 0 });
     format!(
-        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}",
+        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}{}",
         d["id"].to_string(),
         s(&d["state"]),
         pct,
         bytes(done),
         bytes(total),
         d["peers"].as_u64().unwrap_or(0),
-        s(&d["title"])
+        s(&d["title"]),
+        d["group"]["name"].as_str().map(|n| format!("  [group {n}]")).unwrap_or_default()
     )
 }
 
@@ -845,6 +870,128 @@ pub fn downloads(v: &Value) {
         for n in d["notes"].as_array().into_iter().flatten() {
             println!("     note: {}", s(n));
         }
+    }
+}
+
+/// A person of a group: name and fingerprint.
+fn person(p: &Value) -> String {
+    match p["name"].as_str() {
+        Some(n) => format!("{n} ({})", s(&p["fp"])),
+        None => s(&p["fp"]).to_owned(),
+    }
+}
+
+/// One group in a line.
+fn group_line(g: &Value) -> String {
+    let state = match s(&g["state"]) {
+        "joined" => format!("{} members, {} online", g["members"], g["online"]),
+        "joining" => match g["error"].as_str() {
+            Some(e) => format!("joining: {e}"),
+            None => "joining".to_owned(),
+        },
+        "refused" => format!("refused: {}", s(&g["error"])),
+        other => other.to_owned(),
+    };
+    format!("{}  {}  ({}, {state})", short(&g["id"]), s(&g["name"]), s(&g["role"]))
+}
+
+/// `szn group list`.
+pub fn groups(v: &Value) {
+    let list = v["groups"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        println!("No groups. Create one (szn group create <name>) or join one (szn group join <link>).");
+    }
+    for g in list {
+        println!("{}", group_line(&g));
+    }
+}
+
+/// `szn group create|join|folder`.
+pub fn group_summary(v: &Value) {
+    println!("{}", group_line(v));
+    println!("Founder   {}", person(&v["founder"]));
+    println!("As        {}", person(&v["as"]));
+    if let Some(f) = v["folder"].as_str() {
+        println!("Folder    {f}");
+    }
+    if let Some(e) = v["expires_ms"].as_u64() {
+        println!("Invite    expires {}", time(&serde_json::json!(e)));
+    }
+}
+
+/// A member row.
+fn member_line(m: &Value) -> String {
+    let mut tags = vec![s(&m["role"]).to_owned()];
+    if m["state"] == "removed" {
+        tags.push("removed".into());
+    } else if m["online"] == true {
+        tags.push("online".into());
+    }
+    if m["you"] == true {
+        tags.push("you".into());
+    }
+    let name = m["name"].as_str().map(|n| format!("{n}  ")).unwrap_or_default();
+    format!("{name}{}  ({})", s(&m["fp"]), tags.join(", "))
+}
+
+/// `szn group remove`.
+pub fn group_member(v: &Value) {
+    println!("{}", member_line(v));
+}
+
+/// `szn group invite|cancel`.
+pub fn group_invite(v: &Value) {
+    let who = v["name"].as_str().map(|n| format!(" for {n}")).unwrap_or_default();
+    println!("Invite {}{who}: {}, expires {}", s(&v["id"]), s(&v["state"]), time(&v["expires_ms"]));
+    if let Some(l) = v["link"].as_str() {
+        println!("{l}");
+    }
+}
+
+/// `szn group show`.
+pub fn group_show(v: &Value) {
+    group_summary(&{
+        let mut x = v.clone();
+        x["members"] =
+            v["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["state"] == "member").count()).into();
+        x
+    });
+    println!("Records   {}", v["records"]);
+    for m in v["members"].as_array().into_iter().flatten() {
+        println!("  {}", member_line(m));
+    }
+    let invites = v["invites"].as_array().cloned().unwrap_or_default();
+    if !invites.is_empty() {
+        println!("Invites");
+        for i in invites {
+            let who = i["name"].as_str().map(|n| format!(" for {n}")).unwrap_or_default();
+            let by = if i["used_by"].is_object() { format!(" by {}", person(&i["used_by"])) } else { String::new() };
+            println!("  {}{who}: {}{by}, expires {}", s(&i["id"]), s(&i["state"]), time(&i["expires_ms"]));
+        }
+    }
+    let n = &v["net"];
+    if n.is_object() {
+        println!("Node      {}", s(&n["peer"]));
+        for a in n["listen"].as_array().into_iter().flatten() {
+            println!("Listening {}", s(a));
+        }
+        for c in n["connected"].as_array().into_iter().flatten() {
+            let relayed = if c["relayed"] == true { " (relayed)" } else { "" };
+            println!("Connected {}  {}{relayed}", s(&c["peer"]), s(&c["addr"]));
+        }
+    } else {
+        println!("Node      not running");
+    }
+}
+
+/// `szn group sync`.
+pub fn group_sync(v: &Value) {
+    for p in v["peers"].as_array().into_iter().flatten() {
+        let err = p["error"].as_str().map(|e| format!("  ! {e}")).unwrap_or_default();
+        println!("{}  {} new entries{err}", s(&p["peer"]), p["stored"]);
+    }
+    if v["peers"].as_array().is_none_or(|p| p.is_empty()) {
+        println!("No members connected.");
     }
 }
 

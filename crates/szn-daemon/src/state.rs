@@ -12,6 +12,7 @@
 //! | `config.toml` | settings, when the data dir was given with `--data-dir` |
 //! | `downloads.json` | download jobs: what was asked, where it goes, how it ended |
 //! | `net/` | the network layer's data: node key, peer cache, DHT records, download store |
+//! | `groups/<group ID>/net/` | a private group's node: its own node key, peer cache, listen ports, download store (SPEC §13) |
 //! | `cache/tracks`, `cache/outboards`, `cache/members` | materialised tracks, outboards, inflated ZIP members |
 //! | `tmp/` | temporary audio (ffmpeg output) |
 
@@ -22,10 +23,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use szn_audio::{Analyzer, AudioConfig};
 use szn_model::validity::{Register, signing_ts};
 use szn_model::{
-    Device, Entry, EntryBody, EntryId, EntryStore, InsertOutcome, KeyRole, PcmId, PublicKey, SecretKey, SignedEntry,
-    entry_id, fingerprint, key_to_text,
+    Device, Entry, EntryBody, EntryId, EntryStore, GroupId, InsertOutcome, KeyRole, PcmId, PublicKey, SecretKey,
+    SignedEntry, entry_id, fingerprint, key_to_text,
 };
-use szn_store::Store;
+use szn_store::{GroupScope, Store};
 
 use crate::config::Config;
 use crate::keys;
@@ -77,6 +78,18 @@ impl Paths {
     /// `net/`.
     pub fn net(&self) -> PathBuf {
         self.data.join("net")
+    }
+    /// `groups/`: the private groups' nodes.
+    pub fn groups(&self) -> PathBuf {
+        self.data.join("groups")
+    }
+    /// `groups/<group ID>/`.
+    pub fn group(&self, id: &GroupId) -> PathBuf {
+        self.groups().join(id.to_hex())
+    }
+    /// `groups/<group ID>/net/`: the group node's data (SPEC §13).
+    pub fn group_net(&self, id: &GroupId) -> PathBuf {
+        self.group(id).join("net")
     }
     /// `cache/`.
     pub fn cache(&self) -> PathBuf {
@@ -352,7 +365,8 @@ impl Node {
             let dir = self.paths.cache().join("outboards");
             let shared: Arc<dyn szn_audio::track::TrackLocator> =
                 Arc::new(crate::library::StoreLocator::new(self.store.clone(), true));
-            let blobs: Arc<dyn szn_model::BlobStore> = self.blobs.clone();
+            // A blob only groups' entries name is not vouched for publicly; groups' nodes use scoped views.
+            let blobs: Arc<dyn szn_model::BlobStore> = Arc::new(self.blobs.scoped(szn_store::Shares::Public));
             let cache =
                 szn_audio::obcache::OutboardCache::open(&dir, self.config.outboard_cache_bytes, self.analyzer.clone())?
                     .with_tracks(shared, Some(tracks))
@@ -362,19 +376,22 @@ impl Node {
         Ok(c.clone().expect("opened"))
     }
 
-    /// Drops from the caches what no shared library folder holds any more, after a folder was un-shared or removed
-    /// (SPEC §10, Library): materialised tracks, and outboards (but those of tracks a download holds). Serving checks
-    /// the shared folders anyway; this keeps no copy of them either.
+    /// Drops from the caches what no library folder shared publicly or with a group holds any more, after a folder
+    /// was un-shared or removed (SPEC §10, Library; §13): materialised tracks, and outboards (but those of tracks a
+    /// download holds). Serving checks the shared folders anyway; this keeps no copy of them either.
     pub fn sweep_caches(&self) -> Result<()> {
+        use szn_store::Shares;
         let tracks = self.track_cache()?;
         let mut dropped = (0, 0);
         for pcm in tracks.keys() {
-            if !self.store.holds_track(&pcm, true)? {
+            if !self.store.holds_track_in(&pcm, Shares::Any)? {
                 tracks.remove(&pcm);
                 dropped.0 += 1;
             }
         }
-        let outboards = self.outboard_cache()?;
+        let shared: Arc<dyn szn_audio::track::TrackLocator> =
+            Arc::new(crate::library::StoreLocator::in_folders(self.store.clone(), Shares::Any));
+        let outboards = self.outboard_cache()?.scoped(shared, Arc::new(self.blobs.scoped(Shares::Any)));
         for id in outboards.keys() {
             if !outboards.vouches(&id)? && !self.store.download_track_held(&PcmId(id.0))? {
                 outboards.remove(&id);
@@ -534,18 +551,40 @@ impl Node {
     /// of SPEC §5 Clocks), stores it and keeps it. Refused while the device key has no `device` entry (a joined
     /// identity waiting for its root key holder) and once it is revoked.
     pub fn publish_as(&self, identity: &PublicKey, body: EntryBody) -> Result<EntryId> {
+        self.publish_in(identity, body, None)
+    }
+
+    /// [`Node::publish_as`] for a private group (SPEC §13): the entry carries the group's ID and is stored through
+    /// the group's scope. A charter (`group`) carries no group field and is the group: pass `None`. `member`,
+    /// `unmember` and `peer` get their `ts` by the register rule.
+    pub fn publish_in(&self, identity: &PublicKey, body: EntryBody, group: Option<&GroupId>) -> Result<EntryId> {
         let local = self.can_sign(identity)?;
         let device = local.device.public();
         let _g = self.sign.lock().unwrap_or_else(|e| e.into_inner());
         let now = now_ms();
-        let ts = match Register::of(&body) {
-            Some(r) => signing_ts(now, self.store.register_ts(identity, &r)?),
-            None => now,
+        let ts = match (&body, group) {
+            (EntryBody::Member(m), Some(g)) => signing_ts(now, self.store.group_cert_ts(g, &m.key)?),
+            (EntryBody::Unmember(m), Some(g)) => signing_ts(now, self.store.group_cert_ts(g, &m.key)?),
+            (EntryBody::Peer(_), Some(g)) => signing_ts(now, self.store.group_peer_ts(g, &device)?),
+            _ => match Register::of(&body) {
+                Some(r) => signing_ts(now, self.store.register_ts(identity, &r)?),
+                None => now,
+            },
         };
+        let charter = matches!(body, EntryBody::Group(_));
         let e = Entry { v: 1, author: *identity, signer: device, ts, body };
-        let signed = local.device.sign_entry(&e).ok_or_else(|| anyhow!("the entry cannot be encoded"))?;
+        let field = if charter { None } else { group };
+        let signed = local.device.sign_entry_in(&e, field).ok_or_else(|| anyhow!("the entry cannot be encoded"))?;
         let id = entry_id(&signed.entry_bytes);
-        match self.store.insert(&signed)? {
+        let scope = match (charter, group) {
+            (true, _) => Some(GroupId(id.0)),
+            (false, g) => g.copied(),
+        };
+        let outcome = match scope {
+            Some(g) => GroupScope::new(self.store.clone(), g).insert(&signed)?,
+            None => self.store.insert(&signed)?,
+        };
+        match outcome {
             InsertOutcome::Stored | InsertOutcome::Known => {}
             InsertOutcome::Invalid(why) => bail!("the new entry is invalid: {why}"),
             other => bail!("the new entry was not stored: {other:?}"),

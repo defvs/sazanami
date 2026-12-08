@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Result;
-use szn_model::{BlobHash, EntryId, FileRef, FileRole, PcmFormat, PcmId, Profile, PublicKey, VersionId};
+use szn_model::{BlobHash, EntryId, FileRef, FileRole, GroupId, PcmFormat, PcmId, Profile, PublicKey, VersionId};
 use szn_store::catalog::{LibraryIndex, VisibleRelease};
 use szn_store::{AuthorClass, TrackLocation, TrustSets};
 
@@ -70,6 +70,10 @@ pub(crate) struct Rel {
     /// Authors of the version's visible records, not blocked.
     pub authors: Vec<PublicKey>,
     pub records: usize,
+    /// The private groups of those records (SPEC §13), sorted; empty when they are all public.
+    pub groups: Vec<GroupId>,
+    /// One of those records is public (a local release counts as public).
+    pub public: bool,
     pub title: String,
     pub artist: String,
     pub kind: &'static str,
@@ -93,8 +97,8 @@ pub(crate) struct Rel {
     pub trusted_only: bool,
     /// The thumbnail blob (a stored blob), or the cover file of a local folder (`true`).
     pub thumb: Option<(BlobHash, bool)>,
-    /// The library folder (or ZIP) holding it here, and whether that folder is shared.
-    pub folder: Option<(PathBuf, bool)>,
+    /// The library folder (or ZIP) holding it here, whether that folder is shared, and its library folder's ID.
+    pub folder: Option<(PathBuf, bool, i64)>,
     pub added_ms: u64,
     /// For a local release: its folder in [`Catalog::locals`].
     pub local: Option<usize>,
@@ -146,14 +150,14 @@ pub(crate) struct User {
     pub name: Option<String>,
     pub avatar: Option<BlobHash>,
     pub records: usize,
+    /// The node's groups the user is a member of.
+    pub groups: Vec<GroupId>,
     pub hay: String,
     pub name_n: String,
 }
 
 /// A library folder no one signed.
 pub(crate) struct LocalFolder {
-    pub path: PathBuf,
-    pub shared: bool,
     /// Its files: path inside the folder (the member name in a ZIP), size, BLAKE3 when known, and whether it holds
     /// tracks.
     pub files: Vec<(String, u64, Option<[u8; 32]>, bool)>,
@@ -178,6 +182,10 @@ pub struct Catalog {
     /// Tracks in a library folder.
     pub(crate) here: HashSet<PcmId>,
     pub(crate) profiles: HashMap<PublicKey, Profile>,
+    /// The node's private groups and their names.
+    pub(crate) group_names: HashMap<GroupId, String>,
+    /// The groups each library folder is shared with.
+    pub(crate) root_groups: HashMap<i64, Vec<GroupId>>,
     /// Releases, tracks, artists and users in their default order (artist, artist, name, name).
     pub(crate) rel_order: Vec<usize>,
     pub(crate) track_order: Vec<usize>,
@@ -383,6 +391,10 @@ impl<'a> Lib<'a> {
         self.index.roots[f.root].shared
     }
 
+    fn root_id(&self, f: &Folder) -> i64 {
+        self.index.roots[f.root].id
+    }
+
     /// A file as the analyzer reads it.
     fn file_ref(&self, i: usize) -> FileRef {
         let (_, f) = &self.index.files[i];
@@ -476,6 +488,11 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
     for v in &visible {
         *record_counts.entry(v.author).or_default() += 1;
     }
+    let groups = node_groups(node)?;
+    let mut root_groups: HashMap<i64, Vec<GroupId>> = HashMap::new();
+    for (root, g) in node.store.root_groups()? {
+        root_groups.entry(root).or_default().push(g);
+    }
     signed(&mut parts, visible, &t, &lib);
     let reading = !unsigned(&mut parts, &lib, node, tags);
     let here: HashSet<PcmId> = lib.here.keys().copied().collect();
@@ -493,7 +510,7 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
         by_version: parts.rels.iter().enumerate().filter_map(|(i, r)| r.version.map(|v| (v, i))).collect(),
         artist_ids: HashMap::new(),
         user_ids: HashMap::new(),
-        users: users(&t, &profiles, &record_counts),
+        users: users(&t, &profiles, &record_counts, &groups.members),
         trust: t,
         rels: parts.rels,
         tracks: parts.tracks,
@@ -502,6 +519,8 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
         pcm_rels: parts.pcm_rels,
         here,
         profiles,
+        group_names: groups.names,
+        root_groups,
         splitter: Mutex::new(Splitter::default()),
         reading,
     };
@@ -545,6 +564,10 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
         }
         let added_ms = recs.iter().map(|r| r.ts).max().unwrap_or(0);
         let records = recs.len();
+        let mut groups: Vec<GroupId> = recs.iter().filter_map(|r| r.group).collect();
+        groups.sort();
+        groups.dedup();
+        let public = recs.iter().any(|r| r.group.is_none());
         let best = recs.swap_remove(0);
         let r = &best.release;
         parts.snapshots.extend(crate::net::jobs::tags_to_read(r).map(|f| f.blob));
@@ -629,7 +652,7 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
         let folder = folders
             .into_iter()
             .max_by_key(|&(f, n)| (n, std::cmp::Reverse(f)))
-            .map(|(f, _)| (lib.path(&lib.folders[f]), lib.shared(&lib.folders[f])));
+            .map(|(f, _)| (lib.path(&lib.folders[f]), lib.shared(&lib.folders[f]), lib.root_id(&lib.folders[f])));
         let all: Vec<&szn_model::Track> = r.discs.iter().flat_map(|d| &d.tracks).collect();
         let rel = Rel {
             id: version.to_hex(),
@@ -638,6 +661,8 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
             signer: Some(best.author),
             authors,
             records,
+            groups,
+            public,
             title: r.title.clone(),
             artist: r.artist.clone(),
             kind: r.kind.name(),
@@ -862,6 +887,8 @@ fn local(
         signer: None,
         authors: Vec::new(),
         records: 0,
+        groups: Vec::new(),
+        public: true,
         title,
         artist,
         kind,
@@ -880,7 +907,7 @@ fn local(
         class: Class::Local,
         trusted_only: false,
         thumb,
-        folder: Some((path.clone(), lib.shared(folder))),
+        folder: Some((path, lib.shared(folder), lib.root_id(folder))),
         added_ms: folder.files.iter().map(|&i| lib.index.files[i].1.mtime_ms).max().unwrap_or(0),
         local: Some(parts.locals.len()),
         credits: Vec::new(),
@@ -888,7 +915,7 @@ fn local(
         title_n: String::new(),
         artist_n: String::new(),
     };
-    parts.locals.push(LocalFolder { path, shared: lib.shared(folder), files: rel_files, store });
+    parts.locals.push(LocalFolder { files: rel_files, store });
     parts.push(rel, tracks);
 }
 
@@ -980,8 +1007,39 @@ fn artists(c: &mut Catalog, lists: &[(String, Vec<String>)]) {
     c.splitter = Mutex::new(sp);
 }
 
-/// The node's identities, followed, trusted and blocked keys, and the authors of visible records.
-fn users(t: &TrustSets, profiles: &HashMap<PublicKey, Profile>, records: &HashMap<PublicKey, usize>) -> Vec<User> {
+/// The node's private groups: their names, and the members of each with the name the group knows them by.
+#[derive(Default)]
+struct NodeGroups {
+    names: HashMap<GroupId, String>,
+    /// Each member (the founder included, removed ones not) with their groups and, first found, their name in one.
+    members: HashMap<PublicKey, (Vec<GroupId>, Option<String>)>,
+}
+
+fn node_groups(node: &Node) -> Result<NodeGroups> {
+    let mut out = NodeGroups::default();
+    let mut list = node.store.private_groups()?;
+    list.sort_by_key(|g| g.id);
+    for g in list {
+        for m in node.store.group_members(&g.id)?.into_iter().filter(|m| m.member) {
+            let e = out.members.entry(m.key).or_default();
+            e.0.push(g.id);
+            if e.1.is_none() {
+                e.1 = m.name().map(str::to_owned);
+            }
+        }
+        out.names.insert(g.id, g.name);
+    }
+    Ok(out)
+}
+
+/// The node's identities, followed, trusted and blocked keys, the authors of visible records, and the members of the
+/// node's groups. A member with no profile is named as the group knows them.
+fn users(
+    t: &TrustSets,
+    profiles: &HashMap<PublicKey, Profile>,
+    records: &HashMap<PublicKey, usize>,
+    members: &HashMap<PublicKey, (Vec<GroupId>, Option<String>)>,
+) -> Vec<User> {
     let mut keys: Vec<PublicKey> = Vec::new();
     let mut seen = HashSet::new();
     let blocked: Vec<PublicKey> = {
@@ -996,7 +1054,9 @@ fn users(t: &TrustSets, profiles: &HashMap<PublicKey, Profile>, records: &HashMa
     };
     let mut authors: Vec<PublicKey> = records.keys().copied().collect();
     authors.sort();
-    for k in t.local.iter().chain(&t.followed).chain(&trusted).chain(&blocked).chain(&authors) {
+    let mut in_groups: Vec<PublicKey> = members.keys().copied().collect();
+    in_groups.sort();
+    for k in t.local.iter().chain(&t.followed).chain(&trusted).chain(&blocked).chain(&authors).chain(&in_groups) {
         if seen.insert(*k) {
             keys.push(*k);
         }
@@ -1004,7 +1064,8 @@ fn users(t: &TrustSets, profiles: &HashMap<PublicKey, Profile>, records: &HashMa
     keys.into_iter()
         .map(|k| {
             let p = profiles.get(&k);
-            let name = p.map(|p| p.name.clone()).filter(|n| !n.is_empty());
+            let m = members.get(&k);
+            let name = p.map(|p| p.name.clone()).filter(|n| !n.is_empty()).or_else(|| m.and_then(|m| m.1.clone()));
             let fp = szn_model::fingerprint(&k, szn_model::KeyRole::Identity);
             let key = crate::views::root_text(&k);
             let name_n = norm(name.as_deref().unwrap_or(&fp));
@@ -1014,6 +1075,7 @@ fn users(t: &TrustSets, profiles: &HashMap<PublicKey, Profile>, records: &HashMa
                 priority: t.priority(&k),
                 avatar: p.and_then(|p| p.avatar),
                 records: records.get(&k).copied().unwrap_or(0),
+                groups: m.map(|m| m.0.clone()).unwrap_or_default(),
                 hay: hay(&[&name.as_deref().map(norm).unwrap_or_default(), &norm(&fp), &norm(&key)]),
                 name,
                 name_n,

@@ -53,6 +53,9 @@ pub enum RejectReason {
     Encoding,
     /// Over 256 KiB.
     TooLarge,
+    /// A group entry offered to the public node, or to the node of another group; or a public entry (other than a
+    /// `device` or `revoke` entry) offered to a group's node (SPEC §13, validity 1).
+    Scope,
 }
 
 /// The result of [`EntryStore::insert`].

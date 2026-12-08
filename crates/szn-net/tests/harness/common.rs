@@ -555,6 +555,11 @@ impl Builder {
         self.cfg.assume_reachable = false;
         self
     }
+    /// A group node with this gate and handler.
+    pub fn group(mut self, mode: szn_net::GroupMode) -> Self {
+        self.cfg.group = Some(mode);
+        self
+    }
     /// Use (and keep) this data dir.
     pub fn dir(mut self, d: &Path) -> Self {
         self.dir = Some(d.to_path_buf());

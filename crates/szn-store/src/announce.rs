@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use szn_model::store::{Announce, AnnounceSource, FeedClass};
 use szn_model::{PublicKey, Result, TocId, VersionId};
 
-use crate::entries::{IN_SYNC_SET, u};
+use crate::entries::{IN_SYNC_SET, PUBLIC, u};
 use crate::trust::sets;
 use crate::{Db, Store, b32, get_meta};
 
@@ -24,8 +24,9 @@ impl AnnounceSource for Store {
         if get_meta(conn, "mirror")?.is_some_and(|v| v == [1]) {
             out.push(Announce::Mirror);
         }
-        let mut holds =
-            conn.prepare_cached(&format!("SELECT 1 FROM entries WHERE author = ?1 AND {IN_SYNC_SET} LIMIT 1")).db()?;
+        let mut holds = conn
+            .prepare_cached(&format!("SELECT 1 FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND {PUBLIC} LIMIT 1"))
+            .db()?;
         let mut replicated: Vec<&PublicKey> = trust.trusted.iter().chain(&trust.local).collect();
         replicated.sort();
         replicated.dedup();
@@ -47,7 +48,7 @@ impl AnnounceSource for Store {
             let mut st = conn
                 .prepare_cached(
                     "SELECT DISTINCT t.toc FROM record_tocs t JOIN visible_records v ON v.entry = t.entry
-                     WHERE v.author = ?1 ORDER BY t.toc",
+                     WHERE v.author = ?1 AND v.grp IS NULL ORDER BY t.toc",
                 )
                 .db()?;
             let rows = st.query_map([own.0], |r| r.get::<_, Vec<u8>>(0)).db()?;
@@ -61,9 +62,9 @@ impl AnnounceSource for Store {
                 "SELECT DISTINCT v.version, v.author, coalesce(u.last_used, 0) FROM visible_records v
                  JOIN record_tracks rt ON rt.entry = v.entry
                  LEFT JOIN version_use u ON u.version = v.version
-                 WHERE EXISTS (SELECT 1 FROM held_tracks h WHERE h.pcm_id = rt.pcm_id)
+                 WHERE v.grp IS NULL AND (EXISTS (SELECT 1 FROM held_tracks h WHERE h.pcm_id = rt.pcm_id)
                     OR EXISTS (SELECT 1 FROM track_locations l JOIN library_files f ON f.id = l.file
-                               JOIN library_roots r ON r.id = f.root WHERE l.pcm_id = rt.pcm_id AND r.shared)",
+                               JOIN library_roots r ON r.id = f.root WHERE l.pcm_id = rt.pcm_id AND r.shared))",
             )
             .db()?;
         let rows =

@@ -191,6 +191,9 @@ enum Cmd {
         /// Sign as another identity of this node (szn identity list).
         #[arg(long = "as", value_name = "IDENTITY")]
         as_: Option<String>,
+        /// Sign the note for this private group (its ID or name); members only see it.
+        #[arg(long, value_name = "GROUP")]
+        group: Option<String>,
     },
     /// Retract one of your entries.
     Retract {
@@ -219,6 +222,75 @@ enum Cmd {
     },
     /// Sync feeds with connected peers now.
     Sync,
+    /// Private groups: create, invite, join, members, leave.
+    #[command(subcommand)]
+    Group(GroupCmd),
+}
+
+#[derive(Subcommand)]
+enum GroupCmd {
+    /// The groups of this node.
+    List,
+    /// Found a group: you invite its members, who share records and audio with the group only.
+    Create {
+        /// Its name.
+        name: String,
+        /// Found it as another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
+    },
+    /// A group: members, invites, its node.
+    Show {
+        /// The group: its ID (8+ hex characters) or name.
+        group: String,
+    },
+    /// Make an invite link for one person (works once, for 7 days).
+    Invite {
+        /// The group.
+        group: String,
+        /// Who it is for (shown to the group).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Cancel an open invite.
+    Cancel {
+        /// The group.
+        group: String,
+        /// The invite's ID (8+ hex characters).
+        invite: String,
+    },
+    /// Join a group with an invite link.
+    Join {
+        /// The link (sazanami://join/…).
+        link: String,
+        /// Join as another identity of this node (szn identity list).
+        #[arg(long = "as", value_name = "IDENTITY")]
+        as_: Option<String>,
+    },
+    /// Remove a member (they keep what they have).
+    Remove {
+        /// The group.
+        group: String,
+        /// The member: key, fingerprint or name.
+        member: String,
+    },
+    /// Leave a group (its folder and files stay).
+    Leave {
+        /// The group.
+        group: String,
+    },
+    /// Move the group's folder, where its downloads go.
+    Folder {
+        /// The group.
+        group: String,
+        /// The new folder.
+        dir: PathBuf,
+    },
+    /// Sync with the group's members now.
+    Sync {
+        /// The group.
+        group: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -325,6 +397,12 @@ enum LibraryCmd {
         /// Keep it to yourself (used for identification only).
         #[arg(long)]
         no_share: bool,
+        /// Share it with this group (ID, prefix or name; repeat for several): exactly these groups.
+        #[arg(long = "group", value_name = "GROUP", conflicts_with = "no_groups")]
+        groups: Vec<String>,
+        /// Share it with no group.
+        #[arg(long)]
+        no_groups: bool,
         /// Do not scan it now.
         #[arg(long)]
         no_scan: bool,
@@ -616,7 +694,7 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Cmd::Untrust(a) => register(ctx, "untrust", a),
         Cmd::Block(a) => register(ctx, "block", a),
         Cmd::Unblock(a) => register(ctx, "unblock", a),
-        Cmd::Note { target, kind, text, fields, other, as_ } => {
+        Cmd::Note { target, kind, text, fields, other, as_, group } => {
             let kind = match kind {
                 NoteKindArg::Preferred => "preferred",
                 NoteKindArg::BadRip => "bad_rip",
@@ -627,7 +705,8 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             let fields = pairs(&fields)?;
             let v = ctx.client()?.post(
                 "/api/note",
-                &json!({ "target": target, "kind": kind, "text": text, "fields": fields, "other": other, "as": as_ }),
+                &json!({ "target": target, "kind": kind, "text": text, "fields": fields, "other": other, "as": as_,
+                         "group": group }),
             )?;
             ctx.print(&v, |v| println!("Note {}", v["entry"].as_str().unwrap_or_default()));
             Ok(())
@@ -670,7 +749,42 @@ fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             ctx.print(&v, out::sync);
             Ok(())
         }
+        Cmd::Group(c) => group(ctx, c),
     }
+}
+
+/// `szn group …`.
+fn group(ctx: &Ctx, cmd: GroupCmd) -> Result<()> {
+    let c = ctx.client()?;
+    let at = |g: &str, rest: &str| format!("/api/groups/{}{rest}", query(g));
+    match cmd {
+        GroupCmd::List => ctx.print(&c.get("/api/groups")?, out::groups),
+        GroupCmd::Create { name, as_ } => {
+            ctx.print(&c.post("/api/groups", &json!({ "name": name, "as": as_ }))?, out::group_summary)
+        }
+        GroupCmd::Show { group } => ctx.print(&c.get(&at(&group, ""))?, out::group_show),
+        GroupCmd::Invite { group, name } => {
+            ctx.print(&c.post(&at(&group, "/invite"), &json!({ "name": name }))?, out::group_invite)
+        }
+        GroupCmd::Cancel { group, invite } => {
+            let path = at(&group, &format!("/invites/{}/cancel", query(&invite)));
+            ctx.print(&c.post(&path, &json!({}))?, out::group_invite)
+        }
+        GroupCmd::Join { link, as_ } => {
+            ctx.print(&c.post("/api/groups/join", &json!({ "link": link, "as": as_ }))?, out::group_summary)
+        }
+        GroupCmd::Remove { group, member } => {
+            ctx.print(&c.post(&at(&group, "/remove"), &json!({ "key": member }))?, out::group_member)
+        }
+        GroupCmd::Leave { group } => ctx
+            .print(&c.post(&at(&group, "/leave"), &json!({}))?, |v| println!("Left the group {}.", out::s(&v["left"]))),
+        GroupCmd::Folder { group, dir } => {
+            let v = c.post(&at(&group, "/folder"), &json!({ "path": absolute(&dir) }))?;
+            ctx.print(&v, out::group_summary)
+        }
+        GroupCmd::Sync { group } => ctx.print(&c.post(&at(&group, "/sync"), &json!({}))?, out::group_sync),
+    }
+    Ok(())
 }
 
 /// `?as=…` for a GET of the API, or nothing.
@@ -727,20 +841,36 @@ fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
     szn_daemon::run::run(opts, szn_daemon::net::starter())
 }
 
+/// The node's groups (`GET /api/groups`), to name those library folders are shared with; null when no folder is.
+fn group_names(c: &Client, v: &Value) -> Result<Value> {
+    let any = |f: &Value| f["groups"].as_array().is_some_and(|g| !g.is_empty());
+    let shared = any(v) || v["folders"].as_array().into_iter().flatten().any(any);
+    if shared { c.get("/api/groups") } else { Ok(Value::Null) }
+}
+
 fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
     let c = ctx.client()?;
     match cmd {
-        LibraryCmd::Add { dir, share, no_share, no_scan } => {
-            if !share && !no_share {
-                bail!("say whether peers may download from this folder: --share or --no-share");
+        LibraryCmd::Add { dir, share, no_share, groups, no_groups, no_scan } => {
+            let groups = (no_groups || !groups.is_empty()).then_some(groups);
+            if !share && !no_share && groups.is_none() {
+                bail!("say who may download from this folder: --share or --no-share, and --group or --no-groups");
             }
-            let v =
-                c.post("/api/library/add", &json!({ "path": absolute(&dir), "shared": share, "scan": !no_scan }))?;
-            ctx.print(&v, out::library_added);
+            let mut body = json!({ "path": absolute(&dir), "scan": !no_scan });
+            if share || no_share {
+                body["shared"] = json!(share);
+            }
+            if let Some(g) = groups {
+                body["groups"] = json!(g);
+            }
+            let v = c.post("/api/library/add", &body)?;
+            let groups = group_names(&c, &v)?;
+            ctx.print(&v, |v| out::library_added(v, &groups));
         }
         LibraryCmd::List | LibraryCmd::Status => {
             let v = c.get("/api/library")?;
-            ctx.print(&v, out::library);
+            let groups = group_names(&c, &v)?;
+            ctx.print(&v, |v| out::library(v, &groups));
         }
         LibraryCmd::Remove { dir } => {
             let v = c.post("/api/library/remove", &json!({ "path": absolute(&dir) }))?;
@@ -748,6 +878,7 @@ fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
         }
         LibraryCmd::Scan { dir } => {
             let v = c.post("/api/library/scan", &json!({ "path": dir.as_deref().map(absolute) }))?;
+            let groups = group_names(&c, &v)?;
             ctx.print(&v, |v| {
                 for e in v["reports"]
                     .as_array()
@@ -757,7 +888,7 @@ fn library(ctx: &Ctx, cmd: LibraryCmd) -> Result<()> {
                 {
                     println!("  ! {}", e.as_str().unwrap_or_default());
                 }
-                out::library(v);
+                out::library(v, &groups);
             });
         }
     }

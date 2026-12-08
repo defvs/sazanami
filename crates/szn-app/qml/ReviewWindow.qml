@@ -148,7 +148,7 @@ Win {
     // Whom the library folder holding the release is shared with (`shared_with`), or null when none holds it.
     readonly property var sharedWith: w.v ? w.v.shared_with || null : null
     // The groups that folder is shared with when it is not shared with everyone.
-    readonly property var folderGroups: w.sharedWith && !w.sharedWith.public ? w.sharedWith.groups || [] : []
+    readonly property var folderGroups: w.sharedWith && !w.sharedWith["public"] ? w.sharedWith.groups || [] : []
     // The library folders (`GET /api/library`): the deepest one holding the release is the one shared with a group.
     property var libFolders: []
     readonly property var holder: {
@@ -272,7 +272,7 @@ Win {
         shareBox.checked = !(x.sharing && x.sharing.others > 0);
         // A release in a folder shared with one group only is signed for that group unless changed.
         const sw = x.shared_with;
-        if (!x.edit) w.signFor = sw && !sw.public && (sw.groups || []).length === 1
+        if (!x.edit) w.signFor = sw && !sw["public"] && (sw.groups || []).length === 1
             && App.joinedGroups().some((j) => j.id === sw.groups[0]) ? sw.groups[0] : "";
         if (App.hasGroups) App.fetch("/api/library", (v) => { if (g === w.gen) w.libFolders = v.folders || []; }, () => {});
     }

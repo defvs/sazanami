@@ -19,7 +19,7 @@ ScrollView {
         implicitWidth: 18
         implicitHeight: 18
         readonly property bool cover: cls === "local" || cls === "shared"
-        readonly property string icon: ({ trusted: "trusted", group: "group", public: "globe" })[cls] || ""
+        readonly property string icon: ({ trusted: "trusted", group: "group", "public": "globe" })[cls] || ""
         Rectangle {
             visible: sw.cover
             anchors.fill: parent

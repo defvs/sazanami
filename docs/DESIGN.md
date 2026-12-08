@@ -380,13 +380,13 @@ Default order, with the reasons shown to the user:
   a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
   extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
   /api/files/fetch`) when the node does not hold it.
-- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app (and Groups, below). Node and app shows
-  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
-  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
-  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
-  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
-  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
-  once the node has its profile).
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app (and Groups, below). Node
+  and app shows every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says
+  "Takes effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE
+  --keep-all` (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name
+  template the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name once
+  the node has its profile).
 - Private groups sit beside the public network, and a node in none shows nothing of them but File → New Group… and
   Join Group…. Once the node is in a group (or joining one), Settings gets a Groups pane: the groups (with "Waiting
   for the founder" while a join waits), the selected one's members with who is online, its folder, and for the

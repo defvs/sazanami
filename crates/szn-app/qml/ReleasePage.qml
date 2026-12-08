@@ -99,7 +99,8 @@ Flickable {
         App.send("/api/library/add", { path: pg.folder.path, shared: !!pg.folder.shared, groups: gs, scan: false },
             () => { pg.load(true); Nav.changed(); }, (m) => App.fail(m));
     }
-    readonly property var folderGroups: folder ? folder.groups || [] : []
+    // The IDs of the groups the release's folder is shared with (the page gives them as {id, name}).
+    readonly property var folderGroups: folder ? (folder.groups || []).map((g) => g && g.id ? g.id : g) : []
 
     contentWidth: width
     contentHeight: col.implicitHeight + 2 * margin

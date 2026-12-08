@@ -144,6 +144,7 @@ ColumnLayout {
             TButton {
                 id: hb
                 objectName: "folder-share"
+                readonly property var folder: hc.row
                 anchors.verticalCenter: parent.verticalCenter
                 width: Math.min(implicitWidth, parent.width)
                 height: parent.height - 2

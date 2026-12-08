@@ -15,7 +15,7 @@ from checks_library import chip, grid, home, hover_tip, release_loaded
 from checks_review import open_review, review
 from checks_settings import confirm, pick, rows, section
 from driver import Fail, need
-from helpers import js_str, menu, szn
+from helpers import js_str, szn
 
 ORDER = 95
 STEPS = ["groups_none", "groups_create", "groups_join", "groups_from", "groups_folders", "groups_sign",
@@ -31,11 +31,24 @@ S = {}
 
 
 def file_menu(app):
-    """The File menu, open."""
-    app.js("d.closePopups(); return true;")
-    app.click("menu-file")
-    app.wait("the File menu", "return !!d.find('menu-new-group');")
+    """The File menu, open. (After other windows have come and gone, the menu bar can take a first click as closing
+    the menu it still thinks open: a second one opens it.)"""
+    for attempt in range(3):
+        app.js("d.closePopups(); return true;")
+        app.click("menu-file")
+        try:
+            app.wait("the File menu", "return !!d.find('menu-new-group');", 5)
+            break
+        except Fail:
+            if attempt == 2:
+                raise
     app.idle()
+
+
+def file_item(app, item):
+    """Picks an item of the File menu."""
+    file_menu(app)
+    app.click(item)
 
 
 def groups_pane(app):
@@ -144,7 +157,7 @@ def check_groups_create(t):
     app = t.app
     app.js("Nav.home(); return true;")
     app.idle()
-    menu(app, "file", "menu-new-group")
+    file_item(app, "menu-new-group")
     app.wait("the prompt", "return !!d.find('prompt-field');", 10)
     need(app.js("return d.find('prompt-heading').text;") == "New group", "the prompt's heading")
     app.fill("prompt-field", GROUP)
@@ -197,7 +210,7 @@ def check_groups_join(t):
     S["alice_app"] = app
     t.connected(app, 60)
     need(not app.js("return App.hasGroups;"), "alice is in a group already")
-    menu(app, "file", "menu-join-group")
+    file_item(app, "menu-join-group")
     app.wait("the prompt", "return !!d.find('prompt-field');", 10)
     need(app.js("return d.find('prompt-heading').text;") == "Join a group", "the prompt's heading")
     app.fill("prompt-field", S["link"])
@@ -303,7 +316,7 @@ def share_menu(app, path):
     ok = app.js(f"""const t = d.find('folders-table'); for (let i = 0; i < t.count; i++) if (t.rowAt(i).path === {js_str(str(path))}) {{ t.select(i); return true; }} return false;""")
     need(ok, f"{path} not in the folders")
     app.idle()
-    ok = app.js(f"""const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(path))});
+    ok = app.js(f"""const b = d.findAll('folder-share').find((x) => x.folder && x.folder.path === {js_str(str(path))});
         if (!b) return false; d.click(b); return true;""")
     need(ok, f"no Shared with button for {path}")
     app.wait("the menu", "return !!d.find('folder-share-menu') && !!d.find('share-nobody');", 10)
@@ -311,7 +324,7 @@ def share_menu(app, path):
 
 
 def share_text(app, path):
-    return app.js(f"""const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(path))});
+    return app.js(f"""const b = d.findAll('folder-share').find((x) => x.folder && x.folder.path === {js_str(str(path))});
         return b ? b.text : null;""")
 
 
@@ -331,14 +344,14 @@ def check_groups_folders(t):
     t.shoot("folders-share-menu", prepare=lambda a: share_menu(a, inbox), views=[("light", (1440, 900)), ("dark", (800, 600))])
     app.click(f"share-group-{gid}")
     wait_api("shared with the group", lambda: folder_row(t, inbox).get("groups") == [gid] and not folder_row(t, inbox)["shared"], 15)
-    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.row && x.row.path === {js_str(inbox)} && x.text === {js_str(GROUP)});", 15)
+    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.folder && x.folder.path === {js_str(inbox)} && x.text === {js_str(GROUP)});", 15)
     # With everyone too: a question first.
     share_menu(app, inbox)
     app.click("share-public")
     heading = confirm(app, "with everyone?")
     wait_api("shared with everyone too", lambda: folder_row(t, inbox)["shared"] and folder_row(t, inbox).get("groups") == [gid], 15)
     both = f"Everyone, {GROUP}"
-    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.row && x.row.path === {js_str(inbox)} && x.text === {js_str(both)});", 15)
+    app.wait("the text", f"return d.findAll('folder-share').some((x) => x.folder && x.folder.path === {js_str(inbox)} && x.text === {js_str(both)});", 15)
     # With nobody.
     share_menu(app, inbox)
     app.click("share-nobody")
@@ -355,7 +368,7 @@ def check_groups_folders(t):
     app.click("prompt-ok")
     app.wait("the prompt closed", "return !d.find('prompt-field');", 20)
     wait_api("the folder for the group", lambda: (folder_row(t, extra) or {}).get("groups") == [gid] and not folder_row(t, extra)["shared"], 20)
-    app.wait("the new folder", f"return {js_str(GROUP)} === (function () {{ const b = d.findAll('folder-share').find((x) => x.row && x.row.path === {js_str(str(extra))}); return b ? b.text : ''; }})();", 20)
+    app.wait("the new folder", f"return {js_str(GROUP)} === (function () {{ const b = d.findAll('folder-share').find((x) => x.folder && x.folder.path === {js_str(str(extra))}); return b ? b.text : ''; }})();", 20)
     app.click("folders-remove")
     confirm(app, str(extra))
     return f"group folder: {GROUP!r}; {inbox}: the group, then {both!r} after {heading!r}, then Nobody; a folder added for the group alone"

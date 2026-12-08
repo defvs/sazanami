@@ -5,9 +5,8 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // Tab 3: library folders, following and trusts, groups (only once the node has one), identity, node and app settings.
-// The node's settings
-// (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value, fail)` (sent at once), `pending(key)`
-// (changed, used from the next start).
+// The node's settings (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value, fail)` (sent
+// at once), `pending(key)` (changed, used from the next start).
 Item {
     id: st
     objectName: "settings-tab"

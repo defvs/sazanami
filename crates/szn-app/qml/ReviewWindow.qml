@@ -272,7 +272,8 @@ Win {
         shareBox.checked = !(x.sharing && x.sharing.others > 0);
         // A release in a folder shared with one group only is signed for that group unless changed.
         const sw = x.shared_with;
-        if (!x.edit) w.signFor = sw && !sw.public && (sw.groups || []).length === 1 && App.group(sw.groups[0]) ? sw.groups[0] : "";
+        if (!x.edit) w.signFor = sw && !sw.public && (sw.groups || []).length === 1
+            && App.joinedGroups().some((j) => j.id === sw.groups[0]) ? sw.groups[0] : "";
         if (App.hasGroups) App.fetch("/api/library", (v) => { if (g === w.gen) w.libFolders = v.folders || []; }, () => {});
     }
     function tookTags(t) {
@@ -514,7 +515,8 @@ Win {
         const editing = w.editing;
         // An edit is signed as the author of the record it replaces; a record for a group as the node's identity in it.
         const body = editing || !w.signAs || w.signFor ? {} : { as: w.signAs };
-        if (w.signFor && !editing) body.group = w.signFor;
+        // A replacement stays in its record's group (SPEC: `supersedes` names a release of the same group).
+        if (w.signFor) body.group = w.signFor;
         w.enqueue((done) => {
             const stop = (m) => {
                 done();

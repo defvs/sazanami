@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use szn_model::{EntryId, PcmId, PublicKey, Result, TocId, VersionId};
 
 use crate::entries::u;
-use crate::trust::{AuthorClass, TrustSets, not_retracted, sets};
+use crate::trust::{AuthorClass, TrustSets, counts_in_group, not_retracted, sets};
 use crate::{Db, Store, b32};
 
 /// Why two records are in one group.
@@ -246,8 +246,9 @@ fn same_release(conn: &Connection, trust: &TrustSets, r: &Rec) -> Result<Vec<(Ve
     let mut st = conn
         .prepare_cached(&format!(
             "SELECT n.id, n.author, n.target_kind, n.target, n.other_kind, n.other FROM notes n
-             WHERE n.kind = 'same_release' AND n.other IS NOT NULL AND (n.target = ?1 OR n.other = ?1) AND {}",
-            not_retracted("n")
+             WHERE n.kind = 'same_release' AND n.other IS NOT NULL AND (n.target = ?1 OR n.other = ?1) AND {} AND {}",
+            not_retracted("n"),
+            counts_in_group("n")
         ))
         .db()?;
     let mut keys: Vec<(i64, [u8; 32])> = vec![(0, r.id.0), (1, r.version.0)];
@@ -355,8 +356,9 @@ fn key_notes(conn: &Connection, key: &PublicKey) -> Result<KeyNotes> {
     let mut st = conn
         .prepare_cached(&format!(
             "SELECT n.id, n.ts, n.kind, n.target_kind, n.target FROM notes n
-             WHERE n.author = ?1 AND n.kind IN ('preferred', 'bad_rip') AND {}",
-            not_retracted("n")
+             WHERE n.author = ?1 AND n.kind IN ('preferred', 'bad_rip') AND {} AND {}",
+            not_retracted("n"),
+            counts_in_group("n")
         ))
         .db()?;
     let rows = st
@@ -536,15 +538,15 @@ impl Store {
         Ok(n.is_some())
     }
 
-    /// The valid, non-retracted releases by the same author that supersede a release (SPEC §5): while there is one,
-    /// the release is hidden.
+    /// The valid, non-retracted releases by the same author (and of the same group, SPEC §13) that supersede a
+    /// release (SPEC §5): while there is one, the release is hidden.
     pub fn superseded_by(&self, id: &EntryId) -> Result<Vec<EntryId>> {
         let g = self.reader_fresh()?;
         let mut st = g
             .prepare(&format!(
                 "SELECT e.id FROM records s JOIN entries e ON e.rowid = s.entry
                  JOIN entries t ON t.id = s.supersedes JOIN records tr ON tr.entry = t.rowid
-                 WHERE s.supersedes = ?1 AND e.author = t.author AND {} ORDER BY e.id",
+                 WHERE s.supersedes = ?1 AND e.author = t.author AND e.grp IS t.grp AND {} ORDER BY e.id",
                 not_retracted("e")
             ))
             .db()?;

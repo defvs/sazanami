@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use szn_model::{BlobHash, PublicKey};
+use szn_model::{BlobHash, GroupId, PublicKey};
 
 use super::{Catalog, Class, User, format_name, norm};
 use crate::state::Node;
@@ -21,7 +21,9 @@ pub struct BrowseQuery {
     /// `all` (default), `releases`, `tracks`, `users` or `artists`.
     pub kind: Option<String>,
     /// Release classes kept, comma-separated (default all five), with `trusted` (keeps what trusted keys alone bring,
-    /// and the trusted users) and `blocked` (also shows blocked users); without it, all five and `trusted`.
+    /// and the trusted users) and `blocked` (also shows blocked users); without it, all five and `trusted`. Also
+    /// `public` and `group:<id>` (SPEC §13): when one or more is given, only releases with a visible record of one
+    /// of them.
     pub show: Option<String>,
     /// Release kinds kept (`cd,digital,vinyl,cassette,other`).
     #[serde(rename = "type")]
@@ -103,6 +105,8 @@ fn list(v: Option<&str>, name: &str, allowed: &[&str]) -> Result<Option<HashSet<
 /// The filters on releases.
 pub(crate) struct Filter {
     classes: HashSet<Class>,
+    /// `public` and `group:<id>` of `show`: keep releases with a public record (`.0`) or one of these groups'.
+    scopes: Option<(bool, HashSet<GroupId>)>,
     /// Keep the releases trusted keys alone bring.
     trusted: bool,
     kinds: Option<HashSet<String>>,
@@ -118,8 +122,25 @@ pub(crate) struct Filter {
 
 impl Filter {
     fn new(c: &Catalog, q: &BrowseQuery) -> Result<(Filter, bool)> {
-        let show =
-            list(q.show.as_deref(), "show", &["net", "local", "shared", "unshared", "own", "trusted", "blocked"])?;
+        // `public` and `group:<id>` apart from the classes.
+        let mut scopes: Option<(bool, HashSet<GroupId>)> = None;
+        let mut rest: Vec<&str> = Vec::new();
+        for x in q.show.as_deref().unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            if x == "public" {
+                scopes.get_or_insert_default().0 = true;
+            } else if let Some(g) = x.strip_prefix("group:") {
+                let id: GroupId = g.parse().map_err(|_| anyhow!("show: {x} is not group:<the group's ID, 64 hex>"))?;
+                scopes.get_or_insert_default().1.insert(id);
+            } else {
+                rest.push(x);
+            }
+        }
+        let rest = rest.join(",");
+        let show = list(
+            Some(rest.as_str()),
+            "show",
+            &["net", "local", "shared", "unshared", "own", "trusted", "blocked", "public", "group:<id>"],
+        )?;
         let mut classes: HashSet<Class> =
             show.iter().flatten().filter_map(|s| Class::from_name(s)).collect::<HashSet<_>>();
         if classes.is_empty() {
@@ -143,6 +164,7 @@ impl Filter {
         Ok((
             Filter {
                 classes,
+                scopes,
                 trusted,
                 kinds: list(q.type_.as_deref(), "type", &["cd", "digital", "vinyl", "cassette", "other"])?,
                 formats,
@@ -163,6 +185,12 @@ impl Filter {
             return false;
         }
         if r.trusted_only && !self.trusted {
+            return false;
+        }
+        if let Some((public, groups)) = &self.scopes
+            && !(*public && r.public)
+            && !r.groups.iter().any(|g| groups.contains(g))
+        {
             return false;
         }
         if format
@@ -430,7 +458,7 @@ pub fn browse(node: &Node, c: &Catalog, q: &BrowseQuery) -> Result<Value> {
                 let mut v = match k {
                     "release" => release_row(node, c, i),
                     "artist" => artist_row(node, c, i),
-                    "user" => user_row(node, &c.users[i]),
+                    "user" => user_row(node, c, &c.users[i]),
                     _ => track_row(node, c, i),
                 };
                 v["kind"] = json!(k);
@@ -467,7 +495,7 @@ pub fn browse(node: &Node, c: &Catalog, q: &BrowseQuery) -> Result<Value> {
     let rel_row = |i| release_row(node, c, i);
     let trk_row = |i| track_row(node, c, i);
     let art_row = |i| artist_row(node, c, i);
-    let usr_row = |i: usize| user_row(node, &c.users[i]);
+    let usr_row = |i: usize| user_row(node, c, &c.users[i]);
     if kind == "all" {
         let part = |hits: &[usize], row: &dyn Fn(usize) -> Value| {
             let (items, total) = section(hits, row);
@@ -539,6 +567,7 @@ pub(crate) fn release_row(node: &Node, c: &Catalog, i: usize) -> Value {
         "thumb": thumb(node, c, i),
         "signer": r.signer.map(|k| signer_row(node, c, &k)),
         "records": r.records,
+        "groups": groups_json(c, &r.groups),
         "path": r.folder.as_ref().map(|f| f.0.display().to_string()),
         "added_ms": r.added_ms,
     })
@@ -547,7 +576,7 @@ pub(crate) fn release_row(node: &Node, c: &Catalog, i: usize) -> Value {
 /// A key as a user row, from the catalog when it knows the key.
 pub(crate) fn signer_row(node: &Node, c: &Catalog, k: &PublicKey) -> Value {
     match c.user_ids.get(k) {
-        Some(&u) => user_row(node, &c.users[u]),
+        Some(&u) => user_row(node, c, &c.users[u]),
         None => user_json(node, k, &c.trust, c.profiles.get(k), 0),
     }
 }
@@ -596,8 +625,13 @@ pub(crate) fn artist_row(node: &Node, c: &Catalog, i: usize) -> Value {
     })
 }
 
+/// `[{id, name}]` of some of the node's groups (SPEC §13).
+pub(crate) fn groups_json(c: &Catalog, ids: &[GroupId]) -> Value {
+    json!(ids.iter().map(|g| json!({ "id": g.to_hex(), "name": c.group_names.get(g) })).collect::<Vec<_>>())
+}
+
 /// A user row.
-pub(crate) fn user_row(node: &Node, u: &User) -> Value {
+pub(crate) fn user_row(node: &Node, c: &Catalog, u: &User) -> Value {
     json!({
         "key": crate::views::root_text(&u.key),
         "fp": szn_model::fingerprint(&u.key, szn_model::KeyRole::Identity),
@@ -606,6 +640,7 @@ pub(crate) fn user_row(node: &Node, u: &User) -> Value {
         "class": u.class,
         "priority": u.priority,
         "records": u.records,
+        "groups": groups_json(c, &u.groups),
     })
 }
 
@@ -625,11 +660,20 @@ pub(crate) fn user_json(
         "class": super::user_class(t, k),
         "priority": t.priority(k),
         "records": records,
+        "groups": [],
     })
 }
 
 /// A user row for a key, read from the store (`GET /api/key/{key}`).
 pub fn key_row(node: &Node, k: &PublicKey, t: &szn_store::TrustSets) -> Result<Value> {
     let profile = node.store.profile(k)?.map(|(_, p)| p);
-    Ok(user_json(node, k, t, profile.as_ref(), node.store.records_by(k)?.len()))
+    let mut v = user_json(node, k, t, profile.as_ref(), node.store.records_by(k)?.len());
+    let mut groups = Vec::new();
+    for g in node.store.private_groups()? {
+        if node.store.is_group_member(&g.id, k)? {
+            groups.push(json!({ "id": g.id.to_hex(), "name": g.name }));
+        }
+    }
+    v["groups"] = json!(groups);
+    Ok(v)
 }

@@ -169,6 +169,7 @@ pub fn record_json(
     }
     v["thumb"] = json!(crate::browse::thumb(node, r));
     v["entry"] = json!(id.to_hex());
+    v["group"] = crate::private_groups::entry_group_ref(node, id);
     v["ts"] = json!(ts);
     v["author"] = self::author(node, author, t);
     v["visible"] = json!(node.store.is_visible(id)?);
@@ -238,7 +239,9 @@ pub fn show(node: &Node, text: &str) -> Result<Value> {
     {
         let e = valid_entry(node, &id)?.ok_or_else(|| not_valid(node, text, &id))?;
         let trust = node.store.trust_sets()?;
-        return Ok(json!({ "entry": views::entry_json(&id, &e, Some(&trust)) }));
+        let mut v = views::entry_json(&id, &e, Some(&trust));
+        v["group"] = crate::private_groups::entry_group_ref(node, &id);
+        return Ok(json!({ "entry": v }));
     }
     let record = record_for(node, text)?;
     if release(node, &record)?.is_none() {
@@ -354,6 +357,7 @@ pub fn notes_json(node: &Node, releases: &HashMap<EntryId, Release>, t: &TrustSe
         let EntryBody::Note(note) = &e.body else { continue };
         let mut v = views::body_json(&e.body);
         v["id"] = json!(n.id.to_hex());
+        v["group"] = crate::private_groups::entry_group_ref(node, &n.id);
         v["ts"] = json!(e.ts);
         v["author"] = author(node, &e.author, t);
         v["applied"] = json!(match note.kind {

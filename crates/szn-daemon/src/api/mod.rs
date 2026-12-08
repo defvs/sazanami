@@ -2,6 +2,7 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod groups;
 mod headers;
 mod library;
 pub mod play;
@@ -63,6 +64,16 @@ pub trait NetApi: Send + Sync + transfers::NetTransfers {
     fn mirror_changed(&self, on: bool);
     /// An entry was published or followed keys changed: announce and sync soon.
     fn changed(&self);
+    /// Starts the node of a private group the node founded or joins (or wakes it).
+    fn group_start(&self, id: &szn_model::GroupId) -> anyhow::Result<()>;
+    /// Stops a group's node (the node left the group).
+    fn group_stop(&self, id: &szn_model::GroupId);
+    /// An entry was signed for a group: its node syncs soon.
+    fn group_changed(&self, id: &szn_model::GroupId);
+    /// A group node's addresses and connections, when it runs.
+    fn group_view(&self, id: &szn_model::GroupId) -> Option<crate::private_groups::GroupNetView>;
+    /// A round of a group's node now: admissions and feed sync.
+    fn group_sync(&self, id: &szn_model::GroupId) -> anyhow::Result<Value>;
     /// Stops the network (the daemon is stopping).
     fn shutdown(&self);
 }
@@ -188,6 +199,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/devices", get(devices))
         .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
+        .merge(groups::routes())
         .merge(prefs::routes())
         .merge(transfers::routes())
         .merge(play::routes())
@@ -239,7 +251,12 @@ async fn shutdown(State(app): State<Arc<App>>, Json(_): Json<Value>) -> R {
 
 async fn status(State(app): State<Arc<App>>) -> R {
     let node = app.node.clone();
+    let net = app.net.clone();
     let mut v = blocking(move || {
+        let groups: Vec<Value> = groups::summaries(&node, &net)?
+            .into_iter()
+            .map(|g| json!({ "id": g["id"], "name": g["name"], "role": g["role"], "state": g["state"], "online": g["online"] }))
+            .collect();
         let (blobs, blob_bytes) = node.store.stored_blobs()?;
         let (cache_entries, cache_bytes) = node.store.cache_usage()?;
         let roots = node.store.roots()?;
@@ -262,6 +279,7 @@ async fn status(State(app): State<Arc<App>>) -> R {
             "cache_entries": cache_entries, "cache_bytes": cache_bytes,
             "quota_warnings": warnings,
             "catalog": crate::catalog::version(&node)?,
+            "groups": groups,
         }))
     })
     .await?;
@@ -303,10 +321,12 @@ async fn library(State(app): State<Arc<App>>) -> R {
 #[serde(deny_unknown_fields)]
 struct LibraryAdd {
     path: std::path::PathBuf,
-    #[serde(default = "yes")]
-    shared: bool,
+    /// Shared publicly; absent: a library folder stays as it is, a new one is shared unless `groups` is given.
+    shared: Option<bool>,
     #[serde(default = "yes")]
     scan: bool,
+    /// The groups to share the folder with (IDs, prefixes or names; `[]`: none); left as they are when absent.
+    groups: Option<Vec<String>>,
 }
 
 fn yes() -> bool {
@@ -315,7 +335,19 @@ fn yes() -> bool {
 
 async fn library_add(State(app): State<Arc<App>>, Json(b): Json<LibraryAdd>) -> R {
     let node = app.node.clone();
-    let v = blocking(move || crate::librarian::add(&node, &b.path, b.shared, b.scan)).await?;
+    let v = blocking(move || {
+        let groups = match &b.groups {
+            Some(texts) => Some(
+                texts
+                    .iter()
+                    .map(|t| crate::private_groups::resolve(&node, t).map(|g| g.id))
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+            ),
+            None => None,
+        };
+        crate::librarian::add_to(&node, &b.path, b.shared, groups.as_deref(), b.scan)
+    })
+    .await?;
     // A folder whose sharing changed has its files indexed already: announce them (or stop) soon.
     if v["added"] == false
         && v["changed"] == true
@@ -375,13 +407,31 @@ struct AsBody {
     as_: Option<String>,
 }
 
-async fn import_sign(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(b): Json<AsBody>) -> R {
+/// `POST /api/import/{id}/sign`.
+#[derive(Debug, Default, Deserialize)]
+struct SignBody {
+    #[serde(default, rename = "as")]
+    as_: Option<String>,
+    /// The private group to sign the record for (SPEC §13).
+    #[serde(default)]
+    group: Option<String>,
+}
+
+async fn import_sign(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(b): Json<SignBody>) -> R {
     let node = app.node.clone();
-    let v = blocking(move || imports::Imports::sign(&node, id, b.as_.as_deref())).await?;
-    if let Some(n) = &app.net {
-        n.changed();
-    }
+    let v = blocking(move || imports::Imports::sign(&node, id, b.as_.as_deref(), b.group.as_deref())).await?;
+    changed_in(&app, v["group"]["id"].as_str());
     Ok(Json(v))
+}
+
+/// Tells the network a new entry was signed: the group's node for a group entry (its members sync it), else the
+/// public node.
+fn changed_in(app: &App, group: Option<&str>) {
+    let Some(n) = &app.net else { return };
+    match group.and_then(|g| g.parse::<szn_model::GroupId>().ok()) {
+        Some(g) => n.group_changed(&g),
+        None => n.changed(),
+    }
 }
 
 async fn import_discard(State(app): State<Arc<App>>, Path(id): Path<u64>, Json(_): Json<Value>) -> R {
@@ -749,10 +799,13 @@ async fn profile_set(State(app): State<Arc<App>>, Json(b): Json<actions::Profile
 }
 
 fn published(app: &App, id: szn_model::EntryId) -> R {
-    if let Some(n) = &app.net {
-        n.changed();
-    }
-    Ok(Json(json!({ "entry": id.to_hex() })))
+    published_in(app, id, None)
+}
+
+/// [`published`] for an entry that may be of a private group: `group` in the answer is `{id, name}`, or null.
+fn published_in(app: &App, id: szn_model::EntryId, group: Option<szn_model::GroupId>) -> R {
+    changed_in(app, group.map(|g| g.to_hex()).as_deref());
+    Ok(Json(json!({ "entry": id.to_hex(), "group": crate::private_groups::group_ref(&app.node, group.as_ref()) })))
 }
 
 async fn key_info(State(app): State<Arc<App>>, Path(key): Path<String>, Query(q): Query<AsBody>) -> R {
@@ -789,8 +842,8 @@ async fn unblock(State(app): State<Arc<App>>, Json(b): Json<KeyBody>) -> R {
 
 async fn note(State(app): State<Arc<App>>, Json(b): Json<actions::NoteRequest>) -> R {
     let node = app.node.clone();
-    let id = blocking(move || actions::note(&node, &b)).await?;
-    published(&app, id)
+    let (id, group) = blocking(move || actions::note(&node, &b)).await?;
+    published_in(&app, id, group)
 }
 
 #[derive(Deserialize)]
@@ -802,8 +855,8 @@ struct EntryBody {
 
 async fn retract(State(app): State<Arc<App>>, Json(b): Json<EntryBody>) -> R {
     let node = app.node.clone();
-    let id = blocking(move || actions::retract(&node, &b.entry, b.as_.as_deref())).await?;
-    published(&app, id)
+    let (id, group) = blocking(move || actions::retract(&node, &b.entry, b.as_.as_deref())).await?;
+    published_in(&app, id, group)
 }
 
 #[derive(Deserialize)]

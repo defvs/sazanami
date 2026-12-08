@@ -59,3 +59,18 @@ pub fn small_blobs(entry: &Entry) -> Vec<BlobHash> {
     out.retain(|b| seen.insert(*b));
     out
 }
+
+/// Every blob an entry names, whatever its size: a release's files, a revoke's keep list, a profile's avatar. A node
+/// serves a stored blob on a group's node, or on the public node, by the entries naming it (SPEC §13).
+pub fn blobs(entry: &Entry) -> Vec<BlobHash> {
+    let mut out = Vec::new();
+    match &entry.body {
+        EntryBody::Release(r) => out.extend(r.files.iter().map(|f| f.blob)),
+        EntryBody::Revoke(r) => out.extend(r.keep_blob),
+        EntryBody::Profile(p) => out.extend(p.avatar),
+        _ => {}
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|b| seen.insert(*b));
+    out
+}

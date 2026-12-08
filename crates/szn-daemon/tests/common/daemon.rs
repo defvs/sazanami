@@ -35,6 +35,23 @@ pub struct Daemon {
 impl Daemon {
     /// Creates a node in a new temp dir and starts a daemon on it; `extra` is added to its `config.toml`.
     pub fn start(extra: &str) -> Self {
+        Self::start_with(extra, false)
+    }
+
+    /// [`Daemon::start`] with the network: the public node listens on 127.0.0.1 (TCP, a free port), with no
+    /// bootstrap peers, and syncs every 5 seconds.
+    pub fn start_net(extra: &str) -> Self {
+        let net = "p2p_listen = [\"/ip4/127.0.0.1/tcp/0\"]\nbootstrap = []\nsync_interval_secs = 5\n\
+                   relay_server = false\n";
+        Self::start_with(&format!("{net}{extra}"), true)
+    }
+
+    fn start_with(extra: &str, net: bool) -> Self {
+        // `SZN_LOG` (an `EnvFilter`) logs every daemon of the test, with the test's output.
+        if let Ok(f) = std::env::var("SZN_LOG") {
+            let filter = tracing_subscriber::EnvFilter::new(f);
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let out = tmp.path().join("root.key");
@@ -46,8 +63,10 @@ impl Daemon {
         );
         std::fs::write(data.join("config.toml"), config).unwrap();
         let opts = Options { data_dir: data.clone(), config: None, listen: Some("127.0.0.1:0".parse().unwrap()) };
-        let thread =
-            std::thread::Builder::new().name("daemon".into()).spawn(move || szn_daemon::run::run(opts, None)).unwrap();
+        let thread = std::thread::Builder::new()
+            .name("daemon".into())
+            .spawn(move || szn_daemon::run::run(opts, if net { szn_daemon::net::starter() } else { None }))
+            .unwrap();
         let api = Paths::new(&data).api();
         let up = wait_for(SLOW, || api.exists() || thread.is_finished());
         if thread.is_finished() {

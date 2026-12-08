@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use szn_model::validity::check_release;
 use szn_model::{
-    AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, ReleaseDraft, ReleaseIds,
-    ReleaseKind, Severity, version_id,
+    AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, GroupId, ReleaseDraft,
+    ReleaseIds, ReleaseKind, Severity, version_id,
 };
 use szn_store::LibraryRoot;
 
@@ -326,21 +326,23 @@ impl Imports {
     /// A job with its draft for review.
     pub fn view(&self, node: &Node, id: u64) -> Result<Value> {
         let roots = node.store.roots()?;
+        let groups = node.store.root_groups()?;
         let jobs = self.lock();
         let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
-        Ok(view(id, j, &roots))
+        Ok(view(id, j, &roots, &groups))
     }
 
     /// Edits a draft and returns the new view.
     pub fn edit(&self, node: &Node, id: u64, e: &Edit) -> Result<Value> {
         let roots = node.store.roots()?;
+        let groups = node.store.root_groups()?;
         let mut jobs = self.lock();
         let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
         if j.fix.signing {
             bail!("the import is being signed");
         }
         edit_job(node, j, e)?;
-        Ok(view(id, j, &roots))
+        Ok(view(id, j, &roots, &groups))
     }
 
     /// The tags of every audio file of a ready draft (SPEC §12).
@@ -374,8 +376,9 @@ impl Imports {
 
     /// Signs a ready draft: writes its tag fixes into the files (with the setting `write_tag_fixes`), stores its
     /// blobs, signs the release with the device key, sets its ranking facts. An edit of a record is signed as its
-    /// author unless `as_` says otherwise.
-    pub fn sign(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
+    /// author unless `as_` says otherwise, and in the record's group unless `group` names one. With a group (SPEC
+    /// §13), the record is signed for it as the node's identity in it.
+    pub fn sign(node: &Arc<Node>, id: u64, as_: Option<&str>, group: Option<&str>) -> Result<Value> {
         {
             let mut jobs = node.imports.lock();
             let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
@@ -384,14 +387,14 @@ impl Imports {
             }
             j.fix.signing = true;
         }
-        let res = Self::sign_ready(node, id, as_);
+        let res = Self::sign_ready(node, id, as_, group);
         if let Some(j) = node.imports.lock().get_mut(&id) {
             j.fix.signing = false;
         }
         res
     }
 
-    fn sign_ready(node: &Arc<Node>, id: u64, as_: Option<&str>) -> Result<Value> {
+    fn sign_ready(node: &Arc<Node>, id: u64, as_: Option<&str>, group: Option<&str>) -> Result<Value> {
         let (path, draft, dropped, author, edited, plan) = {
             let jobs = node.imports.lock();
             let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
@@ -406,8 +409,20 @@ impl Imports {
             let author = j.fix.edit_of.as_ref().map(|e| e.author);
             (j.path.clone(), draft, j.dropped.clone(), author, !j.fix.edited().is_empty(), plan)
         };
-        let identity = match (as_, author) {
-            (None, Some(a)) => {
+        // An edit stays in its record's group unless another is named.
+        let group = match group.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(g) => Some(crate::private_groups::signing_in(node, g, as_)?),
+            None => match draft.release.supersedes.map(|old| crate::private_groups::entry_group(node, &old)) {
+                Some(g) => match g? {
+                    Some(g) => Some(crate::private_groups::signing_in(node, &g.to_hex(), as_)?),
+                    None => None,
+                },
+                None => None,
+            },
+        };
+        let identity = match (&group, as_, author) {
+            (Some(g), _, _) => g.identity,
+            (None, None, Some(a)) => {
                 node.can_sign(&a)?;
                 a
             }
@@ -427,9 +442,21 @@ impl Imports {
         check_release(&release).map_err(|e| anyhow!("the record is not valid: {e}"))?;
         if let Some(old) = release.supersedes
             && let Some(e) = crate::show::valid_entry(node, &old)?
-            && e.author != identity
         {
-            bail!("it supersedes {}, a release by {}: sign it with --as", old.to_hex(), node.label(&e.author));
+            if e.author != identity {
+                bail!("it supersedes {}, a release by {}: sign it with --as", old.to_hex(), node.label(&e.author));
+            }
+            // A record supersedes only one of its own group (SPEC §13, validity 7).
+            let old_group = crate::private_groups::entry_group(node, &old)?;
+            if old_group != group.as_ref().map(|g| g.id) {
+                let mine =
+                    group.as_ref().map_or_else(|| "a public record".to_owned(), |g| format!("a record of {}", g.name));
+                let theirs = match old_group {
+                    Some(o) => format!("one of the group {}", crate::private_groups::group_ref(node, Some(&o))["name"]),
+                    None => "a public one".to_owned(),
+                };
+                bail!("it supersedes {}, {theirs}: {mine} supersedes only records of its own kind", old.to_hex());
+            }
         }
         // Tag fixes (SPEC §12): in the record's snapshot already; a store download whose tags were edited is no
         // longer as downloaded; with the setting on, the fixes go into the files too.
@@ -469,7 +496,8 @@ impl Imports {
             }
         }
         let version = version_id(&release);
-        let entry = node.publish_as(&identity, EntryBody::Release(Box::new(release.clone())))?;
+        let gid = group.as_ref().map(|g| g.id);
+        let entry = node.publish_in(&identity, EntryBody::Release(Box::new(release.clone())), gid.as_ref())?;
         let facts = crate::checks::record_facts(&*node.blobs, &release, node.config.accuraterip.then_some(&node.ar));
         node.store.set_record_facts(&entry, facts)?;
         if in_library {
@@ -479,7 +507,8 @@ impl Imports {
             j.state = State::Signed(entry);
         }
         Ok(json!({ "entry": entry.to_hex(), "version": version.to_hex(), "log_score": facts.log_score,
-                   "accurate_rip": facts.accurate_rip, "rewritten": rewritten }))
+                   "accurate_rip": facts.accurate_rip, "rewritten": rewritten,
+                   "group": crate::private_groups::group_ref(node, gid.as_ref()) }))
     }
 }
 
@@ -543,9 +572,23 @@ pub fn sharing(roots: &[LibraryRoot], path: &Path) -> Value {
     }
 }
 
-fn view(id: u64, j: &Job, roots: &[LibraryRoot]) -> Value {
+/// Who the library folder holding `path` (as [`sharing`] picks it) is shared with: `{folder, public, groups}` (SPEC
+/// §13), or null when no library folder holds it.
+pub fn shared_with(roots: &[LibraryRoot], groups: &[(i64, GroupId)], path: &Path) -> Value {
+    match crate::library::owner(roots, path) {
+        Some((r, _)) => json!({
+            "folder": r.path,
+            "public": r.shared,
+            "groups": groups.iter().filter(|(root, _)| *root == r.id).map(|(_, g)| g.to_hex()).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
+}
+
+fn view(id: u64, j: &Job, roots: &[LibraryRoot], groups: &[(i64, GroupId)]) -> Value {
     let mut v = json!({ "id": id, "path": j.path, "state": state_name(&j.state), "started": j.started,
-                        "sharing": sharing(roots, &j.path), "edit": j.fix.edit_of.is_some(),
+                        "sharing": sharing(roots, &j.path), "shared_with": shared_with(roots, groups, &j.path),
+                        "edit": j.fix.edit_of.is_some(),
                         "supersedes": j.fix.edit_of.as_ref().map(|e| e.entry.to_hex()) });
     match &j.state {
         State::Failed(e) => v["error"] = json!(e),

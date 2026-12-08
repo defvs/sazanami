@@ -1,0 +1,907 @@
+//! The nodes of private groups (SPEC §13, Group nodes): one `szn-net` node per group the node founded or joins, with
+//! its own peer key, the group's entries only ([`GroupScope`]), no DHT, and a gate that runs the peer protocols only
+//! with the group nodes of the group's members.
+//!
+//! Each node has a loop: while joining, it sends `Join` to the founder's node (backing off from 30 s to 5 minutes until
+//! the invite expires); once joined, every `sync_interval_secs` and when woken, it updates the gate from the group's
+//! `peer` entries, signs a new `peer` entry when its addresses changed, presents its credentials (`Admit`) to each
+//! member's node it is not admitted by, and syncs the group's feed with the connected members.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
+use serde_json::{Value, json};
+use szn_audio::obcache::OutboardCache;
+use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
+use szn_audio::track::TrackLocator;
+use szn_model::{
+    Announce, AnnounceSource, BlobStore, EntryBody, EntryId, GroupId, InsertOutcome, PublicKey, SignedEntry,
+    decode_entry, entry_id,
+};
+use szn_net::wire::{Fixed, GroupRefusal, GroupRequest, GroupResponse, WireEntry};
+use szn_net::{Gate, GroupHandler, GroupMode, NodeConfig, Request, Response, Stores};
+use szn_store::{GroupScope, GroupState, InviteRefusal, PrivateGroup, Shares};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, watch};
+
+use crate::library::StoreLocator;
+use crate::private_groups::{self as pg, GroupNetView};
+use crate::state::{Node, now_ms};
+
+/// The first wait after a `Join` the founder's node did not answer; it doubles up to [`JOIN_WAIT_MAX`].
+const JOIN_WAIT: Duration = Duration::from_secs(30);
+const JOIN_WAIT_MAX: Duration = Duration::from_secs(300);
+/// The shortest time between two `peer` entries of a node.
+const PEER_RESIGN: Duration = Duration::from_secs(600);
+/// How long a `/szn/group/1` exchange or a peer's feed sync may take in a round.
+const ASK_WAIT: Duration = Duration::from_secs(30);
+const SYNC_WAIT: Duration = Duration::from_secs(120);
+/// The `listen` file: the listen addresses with the ports chosen at the first start.
+const LISTEN_FILE: &str = "listen";
+
+/// A group node announces nothing.
+struct NoAnnounces;
+
+impl AnnounceSource for NoAnnounces {
+    fn announces(&self) -> szn_model::Result<Vec<Announce>> {
+        Ok(Vec::new())
+    }
+}
+
+fn wire(entries: Vec<SignedEntry>) -> Vec<WireEntry> {
+    entries.into_iter().map(WireEntry).collect()
+}
+
+fn refused(reason: GroupRefusal) -> GroupResponse {
+    GroupResponse::Refused { reason, entries: Vec::new() }
+}
+
+/// Runs store work on a blocking thread.
+async fn db<T, E>(node: &Arc<Node>, f: impl FnOnce(&Node) -> std::result::Result<T, E> + Send + 'static) -> Result<T>
+where
+    T: Send + 'static,
+    E: Into<anyhow::Error> + Send + 'static,
+{
+    let n = node.clone();
+    tokio::task::spawn_blocking(move || f(&n)).await.map_err(|e| anyhow!("task failed: {e}"))?.map_err(Into::into)
+}
+
+/// The entries a node presents to another member's node: the charter, its certificate, its `peer` entry and the
+/// founder's `peer` entries, after the `device` and `revoke` entries they need.
+fn credentials(node: &Node, g: &PrivateGroup) -> Result<Vec<SignedEntry>> {
+    let mut ids = vec![EntryId(g.id.0)];
+    if let Some(m) = node.store.group_members(&g.id)?.into_iter().find(|m| m.key == g.identity)
+        && let Some(last) = m.last
+    {
+        ids.push(last);
+    }
+    if let Some(dev) = node.device_of(&g.identity)
+        && let Some(p) = node.store.group_peer_of(&g.id, &dev)?
+    {
+        ids.push(p);
+    }
+    ids.extend(node.store.group_nodes(&g.id)?.into_iter().filter(|n| n.author == g.founder).map(|n| n.id));
+    Ok(GroupScope::new(node.store.clone(), g.id).credentials(&ids)?)
+}
+
+/// Answers `/szn/group/1` for a group's node: `Join` (the founder's node) and `Admit`.
+struct Door {
+    node: Arc<Node>,
+    id: GroupId,
+    gate: Gate,
+    wake: Arc<Notify>,
+}
+
+impl Door {
+    fn scope(&self) -> GroupScope {
+        GroupScope::new(self.node.store.clone(), self.id)
+    }
+
+    /// Stores the entries a peer presents; refused when one fails the signature, encoding or scope checks.
+    fn take(&self, entries: Vec<WireEntry>) -> std::result::Result<(), GroupRefusal> {
+        let list: Vec<SignedEntry> = entries.into_iter().map(|w| w.0).collect();
+        let outs = self.scope().insert_all(&list).map_err(|_| GroupRefusal::BadEntries)?;
+        if outs.iter().any(|o| matches!(o, InsertOutcome::Rejected(_))) {
+            return Err(GroupRefusal::BadEntries);
+        }
+        Ok(())
+    }
+
+    fn join(&self, peer: PeerId, token: [u8; 16], entries: Vec<WireEntry>) -> Result<GroupResponse> {
+        let store = &self.node.store;
+        let Some(g) = store.private_group(&self.id)? else { return Ok(refused(GroupRefusal::WrongGroup)) };
+        if !g.is_founder() || g.state != GroupState::Joined {
+            return Ok(refused(GroupRefusal::NotFounder));
+        }
+        if let Err(r) = self.take(entries) {
+            return Ok(refused(r));
+        }
+        // The joiner's `peer` entry names the node that asks; its author is who joins.
+        let Some(owner) = store.group_peer_owner(&self.id, &peer.to_bytes())? else {
+            return Ok(refused(GroupRefusal::BadEntries));
+        };
+        let key = owner.author;
+        if key == g.founder {
+            return Ok(refused(GroupRefusal::BadEntries));
+        }
+        let name = match store.claim_group_invite(&self.id, &token, &key)? {
+            Ok(name) => name,
+            Err(r) => {
+                return Ok(refused(match r {
+                    InviteRefusal::Unknown => GroupRefusal::Unknown,
+                    InviteRefusal::Used => GroupRefusal::Used,
+                    InviteRefusal::Expired => GroupRefusal::Expired,
+                    InviteRefusal::Cancelled => GroupRefusal::Cancelled,
+                }));
+            }
+        };
+        if !store.is_group_member(&self.id, &key)? {
+            let body = EntryBody::Member(szn_model::Member { key, name });
+            if let Err(e) = self.node.publish_in(&g.identity, body, Some(&self.id)) {
+                tracing::warn!("group {}: signing a certificate: {e:#}", g.name);
+                store.release_group_invite(&token)?;
+                return Ok(GroupResponse::Busy);
+            }
+        }
+        self.gate.admit(peer);
+        self.wake.notify_one();
+        let mut ids = vec![EntryId(self.id.0)];
+        if let Some(m) = store.group_members(&self.id)?.into_iter().find(|m| m.key == key)
+            && let Some(last) = m.last
+        {
+            ids.push(last);
+        }
+        ids.extend(store.group_nodes(&self.id)?.into_iter().filter(|n| n.author == g.founder).map(|n| n.id));
+        tracing::info!("group {}: admitted {}", g.name, self.node.label(&key));
+        Ok(GroupResponse::Joined { entries: wire(self.scope().credentials(&ids)?) })
+    }
+
+    fn admit(&self, peer: PeerId, entries: Vec<WireEntry>) -> Result<GroupResponse> {
+        let store = &self.node.store;
+        let Some(g) = store.private_group(&self.id)? else { return Ok(refused(GroupRefusal::WrongGroup)) };
+        if g.state != GroupState::Joined {
+            return Ok(refused(GroupRefusal::NotMember));
+        }
+        // A removed member's entries no longer fit the group: they are refused, but the answer is still that it was
+        // removed (with the revocation), not that its entries are bad.
+        let taken = self.take(entries);
+        let pb = peer.to_bytes();
+        if store.group_nodes(&self.id)?.iter().any(|n| n.peer == pb) {
+            self.gate.admit(peer);
+            self.wake.notify_one();
+            return Ok(GroupResponse::Admitted { fresh: false });
+        }
+        if let Some(owner) = store.group_peer_owner(&self.id, &pb)?
+            && let Some(m) = store.group_members(&self.id)?.into_iter().find(|m| m.key == owner.author && !m.member)
+        {
+            let ids: Vec<EntryId> = [Some(EntryId(self.id.0)), m.last].into_iter().flatten().collect();
+            return Ok(GroupResponse::Refused {
+                reason: GroupRefusal::Removed,
+                entries: wire(self.scope().credentials(&ids)?),
+            });
+        }
+        Ok(refused(taken.err().unwrap_or(GroupRefusal::NotMember)))
+    }
+}
+
+impl GroupHandler for Door {
+    fn handle(&self, peer: PeerId, req: GroupRequest) -> GroupResponse {
+        let r = match req {
+            GroupRequest::Join { group, .. } | GroupRequest::Admit { group, .. } if group.0 != self.id.0 => {
+                Ok(refused(GroupRefusal::WrongGroup))
+            }
+            GroupRequest::Join { token, entries, .. } => self.join(peer, token.0, entries),
+            GroupRequest::Admit { entries, .. } => self.admit(peer, entries),
+        };
+        r.unwrap_or_else(|e| {
+            tracing::warn!("group request of {peer}: {e:#}");
+            GroupResponse::Busy
+        })
+    }
+}
+
+/// What a group node's loop keeps between rounds.
+struct Rounds {
+    /// When to send `Join` next, and the wait after that.
+    join_at: Instant,
+    join_wait: Duration,
+    /// When the node last signed its `peer` entry.
+    signed: Option<Instant>,
+    /// The peers that admitted this node over the connection open now.
+    admitted_by: HashSet<PeerId>,
+    /// The node is done (refused or removed): the loop stops it.
+    retire: bool,
+}
+
+/// One group's running node.
+pub struct GroupNet {
+    id: GroupId,
+    p2p: RwLock<Option<Arc<szn_net::Node>>>,
+    gate: Gate,
+    wake: Arc<Notify>,
+    stop: watch::Sender<bool>,
+    rounds: tokio::sync::Mutex<Rounds>,
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl GroupNet {
+    /// The group's `szn-net` node.
+    pub fn p2p(&self) -> Result<Arc<szn_net::Node>> {
+        self.p2p.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("the group node has stopped"))
+    }
+
+    /// Admits exactly the group nodes of the members (and, while joining, the founder's node of the invite); closes
+    /// the connections of peers no longer admitted, and those opened before their peer was admitted.
+    fn refresh_gate(&self, node: &Node, own: &PeerId) -> Result<()> {
+        let Some(g) = node.store.private_group(&self.id)? else { return Ok(()) };
+        let mut peers: HashSet<PeerId> = node
+            .store
+            .group_nodes(&self.id)?
+            .iter()
+            .filter_map(|n| PeerId::from_bytes(&n.peer).ok())
+            .filter(|p| p != own)
+            .collect();
+        if g.state == GroupState::Joining
+            && let Some(p) = g.invite.as_ref().and_then(|i| PeerId::from_bytes(&i.peer).ok())
+        {
+            peers.insert(p);
+        }
+        let p2p = self.p2p()?;
+        for gone in self.gate.set(peers) {
+            tracing::info!("group {}: closing the connections of {gone}, no longer a member's node", g.name);
+            p2p.disconnect(gone);
+        }
+        for p in self.gate.admitted() {
+            if self.gate.shut_out(&p) {
+                p2p.disconnect(p);
+            }
+        }
+        Ok(())
+    }
+
+    /// What the API shows of the node.
+    pub async fn view(&self) -> Option<GroupNetView> {
+        let p2p = self.p2p().ok()?;
+        let listen = p2p.listen_addrs().await.unwrap_or_default();
+        let external = p2p
+            .net_status()
+            .await
+            .map(|s| s.external_addrs.iter().filter_map(|a| a.parse().ok()).collect())
+            .unwrap_or_default();
+        let connected = p2p
+            .connected()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.peer, c.addrs.first().cloned(), c.relayed_only))
+            .collect();
+        Some(GroupNetView { peer: p2p.peer_id(), listen, external, connected })
+    }
+
+    async fn run(self: Arc<Self>, node: Arc<Node>, nets: Weak<GroupNets>, mut stop: watch::Receiver<bool>) {
+        let mut wait = Duration::from_millis(200);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.wake.notified() => tokio::time::sleep(Duration::from_millis(300)).await,
+                _ = stop.changed() => return,
+            }
+            if let Err(e) = self.round(&node).await {
+                tracing::warn!("group {}: {e:#}", self.id.to_hex());
+            }
+            let r = self.rounds.lock().await;
+            if r.retire {
+                break;
+            }
+            wait = Duration::from_secs(node.settings().sync_interval_secs.max(5));
+            let joining =
+                node.store.private_group(&self.id).ok().flatten().is_some_and(|g| g.state == GroupState::Joining);
+            if joining {
+                wait = wait.min(r.join_at.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)));
+            }
+        }
+        // Refused or removed: the node stops (the group stays listed).
+        if let Some(n) = nets.upgrade() {
+            let id = self.id;
+            tokio::task::spawn_blocking(move || n.stop(&id));
+        }
+    }
+
+    /// One round; the answer is what `POST /api/groups/{id}/sync` gives.
+    pub async fn round(&self, node: &Arc<Node>) -> Result<Value> {
+        let mut r = self.rounds.lock().await;
+        let p2p = self.p2p()?;
+        let own = p2p.peer_id();
+        let id = self.id;
+        let g = db(node, move |n| n.store.private_group(&id)).await?.ok_or_else(|| anyhow!("no such group"))?;
+        match g.state {
+            GroupState::Joining => {
+                self.refresh_gate(node, &own)?;
+                if !self.try_join(node, &p2p, &g, &mut r).await? {
+                    return Ok(json!({ "peers": [], "stored": 0, "state": "joining" }));
+                }
+            }
+            GroupState::Refused | GroupState::Removed => {
+                r.retire = true;
+                return Ok(json!({ "peers": [], "stored": 0, "state": g.state.name() }));
+            }
+            GroupState::Joined => {}
+        }
+        let g = db(node, move |n| n.store.private_group(&id)).await?.ok_or_else(|| anyhow!("no such group"))?;
+        self.refresh_gate(node, &own)?;
+        self.resign(node, &p2p, &g, &mut r).await?;
+        if self.admit_all(node, &p2p, &g, &mut r).await? {
+            tracing::warn!("group {}: the founder removed this node's identity", g.name);
+            db(node, move |n| n.store.set_private_group_state(&id, GroupState::Removed, None)).await?;
+            r.retire = true;
+            return Ok(json!({ "peers": [], "stored": 0, "state": "removed" }));
+        }
+        let results = self.sync(node, &p2p).await?;
+        let stored: u64 = results.iter().filter_map(|v| v["stored"].as_u64()).sum();
+        self.refresh_gate(node, &own)?;
+        // An `unmember` entry for this node's identity may have come with the sync.
+        let (identity, founder) = (g.identity, g.founder);
+        let member = db(node, move |n| n.store.is_group_member(&id, &identity)).await?;
+        if !member && identity != founder {
+            db(node, move |n| n.store.set_private_group_state(&id, GroupState::Removed, None)).await?;
+            r.retire = true;
+        }
+        if stored > 0 {
+            tracing::info!("group {}: {stored} new entries", g.name);
+        }
+        Ok(json!({ "peers": results, "stored": stored, "state": if r.retire { "removed" } else { "joined" } }))
+    }
+
+    /// Sends `Join` to the founder's node when it is time; true once joined.
+    async fn try_join(
+        &self,
+        node: &Arc<Node>,
+        p2p: &Arc<szn_net::Node>,
+        g: &PrivateGroup,
+        r: &mut Rounds,
+    ) -> Result<bool> {
+        let id = g.id;
+        let Some(inv) = g.invite.clone() else {
+            db(node, move |n| n.store.set_private_group_state(&id, GroupState::Refused, Some("no invite"))).await?;
+            r.retire = true;
+            return Ok(false);
+        };
+        if inv.expires <= now_ms() {
+            db(node, move |n| n.store.set_private_group_state(&id, GroupState::Refused, Some("expired"))).await?;
+            r.retire = true;
+            return Ok(false);
+        }
+        if Instant::now() < r.join_at {
+            return Ok(false);
+        }
+        let founder = PeerId::from_bytes(&inv.peer).map_err(|_| anyhow!("the invite names no valid peer"))?;
+        for a in &inv.addrs {
+            if let Ok(m) = Multiaddr::try_from(a.clone()) {
+                p2p.add_address(founder, m);
+            }
+        }
+        let gc = g.clone();
+        let entries = db(node, move |n| {
+            let dev = n.device_of(&gc.identity).ok_or_else(|| anyhow!("no device key for the group's identity"))?;
+            let ids: Vec<EntryId> = n.store.group_peer_of(&gc.id, &dev)?.into_iter().collect();
+            Ok::<_, anyhow::Error>(GroupScope::new(n.store.clone(), gc.id).credentials(&ids)?)
+        })
+        .await?;
+        let req =
+            Request::Group(GroupRequest::Join { group: Fixed(id.0), token: Fixed(inv.token), entries: wire(entries) });
+        let answer = tokio::time::timeout(ASK_WAIT, p2p.request(founder, req)).await;
+        let wait = |r: &mut Rounds| {
+            r.join_at = Instant::now() + r.join_wait;
+            r.join_wait = (r.join_wait * 2).min(JOIN_WAIT_MAX);
+        };
+        match answer {
+            Ok(Ok(Response::Group(GroupResponse::Joined { entries }))) => {
+                let gc = g.clone();
+                let checked = db(node, move |n| joined(n, &gc, entries)).await?;
+                match checked {
+                    Ok(()) => {
+                        tracing::info!("group {}: joined", g.name);
+                        r.admitted_by.clear();
+                        Ok(true)
+                    }
+                    Err(why) => {
+                        tracing::warn!("group {}: {why}", g.name);
+                        db(node, move |n| n.store.set_private_group_state(&id, GroupState::Refused, Some(&why)))
+                            .await?;
+                        r.retire = true;
+                        Ok(false)
+                    }
+                }
+            }
+            Ok(Ok(Response::Group(GroupResponse::Refused { reason, .. }))) => {
+                tracing::info!("group {}: the founder's node refused the invite: {}", g.name, reason.name());
+                let why = reason.name();
+                db(node, move |n| n.store.set_private_group_state(&id, GroupState::Refused, Some(why))).await?;
+                r.retire = true;
+                Ok(false)
+            }
+            other => {
+                let why = match other {
+                    Ok(Ok(Response::Group(GroupResponse::Busy))) => "the founder's node is busy".to_owned(),
+                    Ok(Ok(_)) => "the founder's node gave another answer".to_owned(),
+                    Ok(Err(e)) => format!("the founder's node cannot be reached ({e})"),
+                    Err(_) => "the founder's node did not answer".to_owned(),
+                };
+                tracing::debug!("group {}: {why}", g.name);
+                db(node, move |n| n.store.set_private_group_error(&id, Some(&why))).await?;
+                wait(r);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Signs a new `peer` entry when the node's addresses changed (at once the first time, then at most every 10
+    /// minutes).
+    async fn resign(&self, node: &Arc<Node>, p2p: &szn_net::Node, g: &PrivateGroup, r: &mut Rounds) -> Result<()> {
+        if r.signed.is_some_and(|t| t.elapsed() < PEER_RESIGN) {
+            return Ok(());
+        }
+        let mut addrs: Vec<Vec<u8>> = Vec::new();
+        let external: Vec<Multiaddr> = p2p
+            .net_status()
+            .await
+            .map(|s| s.external_addrs.iter().filter_map(|a| a.parse().ok()).collect())
+            .unwrap_or_default();
+        for a in external.into_iter().chain(p2p.listen_addrs().await.unwrap_or_default()) {
+            let b = a.to_vec();
+            if b.len() <= szn_model::validity::MAX_ADDR_BYTES && !addrs.contains(&b) {
+                addrs.push(b);
+            }
+        }
+        addrs.truncate(szn_model::validity::MAX_PEER_ADDRS);
+        let gc = g.clone();
+        let signed = db(node, move |n| {
+            let dev = n.device_of(&gc.identity).ok_or_else(|| anyhow!("no device key for the group's identity"))?;
+            let held = n.store.group_nodes(&gc.id)?.into_iter().find(|x| x.signer == dev).map(|x| x.addrs);
+            let same = held.is_some_and(|h| {
+                h.len() == addrs.len() && h.iter().collect::<HashSet<_>>() == addrs.iter().collect::<HashSet<_>>()
+            });
+            if same {
+                return Ok(false);
+            }
+            pg::sign_peer(n, &gc, addrs)?;
+            Ok::<_, anyhow::Error>(true)
+        })
+        .await?;
+        if signed {
+            r.signed = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Presents the node's credentials to each member's node it is not admitted by (dialling it); true when a node
+    /// answered that this node's identity was removed (and the store holds that `unmember` entry).
+    async fn admit_all(
+        &self,
+        node: &Arc<Node>,
+        p2p: &Arc<szn_net::Node>,
+        g: &PrivateGroup,
+        r: &mut Rounds,
+    ) -> Result<bool> {
+        let own = p2p.peer_id();
+        let gc = g.clone();
+        let (targets, creds) = db(node, move |n| {
+            let targets: Vec<(PeerId, Vec<Multiaddr>)> = n
+                .store
+                .group_nodes(&gc.id)?
+                .into_iter()
+                .filter_map(|x| {
+                    let p = PeerId::from_bytes(&x.peer).ok()?;
+                    let addrs = x.addrs.into_iter().filter_map(|a| Multiaddr::try_from(a).ok()).collect();
+                    Some((p, addrs))
+                })
+                .filter(|(p, _)| *p != own)
+                .collect();
+            Ok::<_, anyhow::Error>((targets, credentials(n, &gc)?))
+        })
+        .await?;
+        let connected: HashSet<PeerId> =
+            p2p.connected().await.unwrap_or_default().into_iter().filter(|c| !c.relayed_only).map(|c| c.peer).collect();
+        r.admitted_by.retain(|p| connected.contains(p));
+        let mut asks = tokio::task::JoinSet::new();
+        let mut seen = HashSet::new();
+        for (peer, addrs) in targets {
+            if r.admitted_by.contains(&peer) || !seen.insert(peer) {
+                continue;
+            }
+            for a in addrs {
+                p2p.add_address(peer, a);
+            }
+            let (p2p, creds, group) = (p2p.clone(), creds.clone(), g.id);
+            asks.spawn(async move { (peer, admit(&p2p, peer, group, creds).await) });
+        }
+        let mut removed = false;
+        while let Some(done) = asks.join_next().await {
+            let Ok((peer, answer)) = done else { continue };
+            match answer {
+                Some(GroupResponse::Admitted { .. }) => {
+                    r.admitted_by.insert(peer);
+                }
+                Some(GroupResponse::Refused { reason: GroupRefusal::Removed, entries }) => {
+                    let gc = g.clone();
+                    let out = db(node, move |n| {
+                        let list: Vec<SignedEntry> = entries.into_iter().map(|w| w.0).collect();
+                        GroupScope::new(n.store.clone(), gc.id).insert_all(&list)?;
+                        Ok::<_, anyhow::Error>(!n.store.is_group_member(&gc.id, &gc.identity)?)
+                    })
+                    .await?;
+                    removed |= out && g.identity != g.founder;
+                }
+                Some(GroupResponse::Refused { reason, .. }) => {
+                    tracing::debug!("group {}: {peer} refused this node: {}", g.name, reason.name());
+                }
+                _ => {}
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Syncs the group's feed with each connected peer the gate admits.
+    async fn sync(&self, node: &Arc<Node>, p2p: &Arc<szn_net::Node>) -> Result<Vec<Value>> {
+        let id = self.id;
+        let authors: Vec<PublicKey> = db(node, move |n| n.store.group_member_keys(&id)).await?;
+        let connected = p2p.connected().await.unwrap_or_default();
+        let mut syncs = tokio::task::JoinSet::new();
+        for c in connected {
+            if !self.gate.admits(&c.peer) || c.relayed_only {
+                continue;
+            }
+            let (p2p, authors, peer) = (p2p.clone(), authors.clone(), c.peer);
+            syncs.spawn(async move {
+                let mut out = json!({ "peer": peer.to_string(), "stored": 0 });
+                match tokio::time::timeout(SYNC_WAIT, p2p.sync_feed(peer, authors)).await {
+                    Ok(Ok(r)) => {
+                        out["stored"] = json!(r.stored);
+                        out["invalid"] = json!(r.invalid);
+                    }
+                    Ok(Err(e)) => out["error"] = json!(e.to_string()),
+                    Err(_) => out["error"] = json!("timed out"),
+                }
+                out
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(r) = syncs.join_next().await {
+            if let Ok(v) = r {
+                results.push(v);
+            }
+        }
+        results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
+        Ok(results)
+    }
+}
+
+/// `Admit` to one member's node; when the answer asks for a new connection, closes the one open and asks again.
+async fn admit(p2p: &szn_net::Node, peer: PeerId, group: GroupId, creds: Vec<SignedEntry>) -> Option<GroupResponse> {
+    let ask = || {
+        let req = Request::Group(GroupRequest::Admit { group: Fixed(group.0), entries: wire(creds.clone()) });
+        async move {
+            match tokio::time::timeout(ASK_WAIT, p2p.request(peer, req)).await {
+                Ok(Ok(Response::Group(r))) => Some(r),
+                Ok(Err(e)) => {
+                    tracing::debug!("group admit {peer}: {e}");
+                    None
+                }
+                _ => None,
+            }
+        }
+    };
+    match ask().await? {
+        GroupResponse::Admitted { fresh: true } => {
+            p2p.disconnect(peer);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(10)
+                && p2p.connected().await.unwrap_or_default().iter().any(|c| c.peer == peer)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            match ask().await? {
+                GroupResponse::Admitted { fresh: false } => Some(GroupResponse::Admitted { fresh: false }),
+                other => {
+                    tracing::debug!("group admit {peer}: {other:?} on a new connection");
+                    None
+                }
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// Checks and stores the founder's answer to `Join`: the charter (the group's ID, by the invite's founder) and a
+/// certificate for the node's identity. `Err` is why the answer was refused.
+fn joined(node: &Node, g: &PrivateGroup, entries: Vec<WireEntry>) -> Result<std::result::Result<(), String>> {
+    let list: Vec<SignedEntry> = entries.into_iter().map(|w| w.0).collect();
+    let Some(charter) = list.iter().find(|e| entry_id(&e.entry_bytes).0 == g.id.0) else {
+        return Ok(Err("the founder's node sent no charter".into()));
+    };
+    let name = match decode_entry(&charter.entry_bytes) {
+        Ok(e) if e.author == g.founder => match e.body {
+            EntryBody::Group(c) => c.name,
+            _ => return Ok(Err("the group's ID names no charter".into())),
+        },
+        _ => return Ok(Err("the charter is not by the invite's founder".into())),
+    };
+    GroupScope::new(node.store.clone(), g.id).insert_all(&list)?;
+    if !node.store.is_group_member(&g.id, &g.identity)? {
+        return Ok(Err("the founder's node sent no certificate for this identity".into()));
+    }
+    node.store.set_private_group_name(&g.id, &name)?;
+    node.store.set_private_group_state(&g.id, GroupState::Joined, None)?;
+    Ok(Ok(()))
+}
+
+// ---- Starting and stopping ----
+
+fn zero_port(a: &Multiaddr) -> Multiaddr {
+    a.iter()
+        .map(|p| match p {
+            Protocol::Tcp(_) => Protocol::Tcp(0),
+            Protocol::Udp(_) => Protocol::Udp(0),
+            p => p,
+        })
+        .collect()
+}
+
+/// The transport of an address, to match a configured listen address with the ones bound: IP version, TCP or UDP.
+fn kind(a: &Multiaddr) -> (bool, bool) {
+    let mut v6 = false;
+    let mut tcp = false;
+    for p in a.iter() {
+        match p {
+            Protocol::Ip6(_) => v6 = true,
+            Protocol::Tcp(_) => tcp = true,
+            _ => {}
+        }
+    }
+    (v6, tcp)
+}
+
+fn port(a: &Multiaddr) -> Option<u16> {
+    a.iter().find_map(|p| match p {
+        Protocol::Tcp(n) | Protocol::Udp(n) => Some(n),
+        _ => None,
+    })
+}
+
+fn with_port(a: &Multiaddr, n: u16) -> Multiaddr {
+    a.iter()
+        .map(|p| match p {
+            Protocol::Tcp(_) => Protocol::Tcp(n),
+            Protocol::Udp(_) => Protocol::Udp(n),
+            p => p,
+        })
+        .collect()
+}
+
+fn read_listen(dir: &Path) -> Option<Vec<Multiaddr>> {
+    let text = std::fs::read_to_string(dir.join(LISTEN_FILE)).ok()?;
+    let list: Vec<Multiaddr> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// Keeps the ports the node took, for its next start.
+fn save_listen(dir: &Path, asked: &[Multiaddr], bound: &[Multiaddr]) {
+    let bound: Vec<&Multiaddr> = bound.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2pCircuit)).collect();
+    let mut lines = Vec::new();
+    for a in asked {
+        let got = if port(a).is_some_and(|n| n != 0) {
+            Some(a.clone())
+        } else {
+            bound.iter().find(|b| kind(b) == kind(a)).and_then(|b| port(b)).map(|n| with_port(a, n))
+        };
+        if let Some(g) = got {
+            lines.push(g.to_string());
+        }
+    }
+    if let Err(e) = std::fs::write(dir.join(LISTEN_FILE), lines.join("\n") + "\n") {
+        tracing::warn!("saving {}: {e}", dir.join(LISTEN_FILE).display());
+    }
+}
+
+/// The group node's settings: the public node's listen addresses with ports of its own, no external addresses,
+/// bootstrap list, DHT or mDNS, a relay for hole punching.
+fn group_config(node: &Node, dir: &Path, mode: GroupMode, kept: Option<Vec<Multiaddr>>) -> Result<NodeConfig> {
+    let c = &node.config;
+    let live = node.settings();
+    let mut cfg = NodeConfig::new(dir);
+    if !c.p2p_listen.is_empty() {
+        cfg.listen = super::multiaddrs(&c.p2p_listen, "p2p_listen")?.iter().map(zero_port).collect();
+    }
+    if let Some(k) = kept {
+        cfg.listen = k;
+    }
+    cfg.external = Vec::new();
+    cfg.bootstrap = Vec::new();
+    cfg.mdns = false;
+    cfg.upnp = c.upnp;
+    cfg.relay_server = true;
+    cfg.hole_punching = c.hole_punching;
+    cfg.assume_reachable = c.assume_reachable;
+    cfg.upload_slots = live.upload_slots as usize;
+    cfg.upload_rate = (live.upload_rate > 0).then_some(live.upload_rate);
+    cfg.download_dir = None;
+    cfg.resume = true;
+    cfg.group = Some(mode);
+    Ok(cfg)
+}
+
+/// The nodes of the node's groups.
+pub struct GroupNets {
+    node: Arc<Node>,
+    rt: Handle,
+    /// The public node's outboard cache: each group's node uses its files, vouching for what it serves.
+    outboards: Arc<OutboardCache>,
+    nets: Mutex<HashMap<GroupId, Arc<GroupNet>>>,
+    me: std::sync::OnceLock<Weak<GroupNets>>,
+}
+
+impl GroupNets {
+    /// No group node yet.
+    pub fn new(node: Arc<Node>, rt: Handle, outboards: Arc<OutboardCache>) -> Arc<Self> {
+        let n =
+            Arc::new(Self { node, rt, outboards, nets: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new() });
+        let _ = n.me.set(Arc::downgrade(&n));
+        n
+    }
+
+    /// Starts the nodes of the groups the node founded, joined or is joining.
+    pub fn start_all(&self) {
+        let groups = match self.node.store.private_groups() {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!("reading the groups: {e:#}");
+                return;
+            }
+        };
+        for g in groups {
+            if matches!(g.state, GroupState::Joining | GroupState::Joined)
+                && let Err(e) = self.start(&g.id)
+            {
+                tracing::warn!("group {}: starting its node: {e:#}", g.name);
+            }
+        }
+    }
+
+    /// The running node of a group.
+    pub fn get(&self, id: &GroupId) -> Option<Arc<GroupNet>> {
+        self.nets.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+    }
+
+    /// The running groups.
+    pub fn running(&self) -> Vec<(GroupId, Arc<GroupNet>)> {
+        self.nets.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (*k, v.clone())).collect()
+    }
+
+    /// Starts a group's node (or wakes it when it runs). Runs on a blocking thread.
+    pub fn start(&self, id: &GroupId) -> Result<()> {
+        if let Some(n) = self.get(id) {
+            n.wake.notify_one();
+            return Ok(());
+        }
+        let g = self.node.store.private_group(id)?.ok_or_else(|| anyhow!("no such group"))?;
+        if !matches!(g.state, GroupState::Joining | GroupState::Joined) {
+            return Ok(());
+        }
+        let dir = pg::net_dir(&self.node, id)?;
+        let gate = Gate::new();
+        let wake = Arc::new(Notify::new());
+        let door = Arc::new(Door { node: self.node.clone(), id: *id, gate: gate.clone(), wake: wake.clone() });
+        let mode = GroupMode { gate: gate.clone(), handler: door };
+        // What the group's node serves (SPEC §13, Sharing folders with groups): the tracks and files of the folders
+        // shared with the group, and the stored blobs its entries name.
+        let shares = Shares::Group(*id);
+        let blobs: Arc<dyn BlobStore> = Arc::new(self.node.blobs.scoped(shares));
+        let locator: Arc<dyn TrackLocator> = Arc::new(StoreLocator::in_folders(self.node.store.clone(), shares));
+        let outboards = Arc::new(self.outboards.scoped(locator.clone(), blobs.clone()));
+        let library = LibraryPieces::new(self.node.analyzer.clone(), locator, self.node.track_cache()?)
+            .with_outboards(outboards.clone());
+        let stores = Stores {
+            entries: Arc::new(GroupScope::new(self.node.store.clone(), *id)),
+            blobs,
+            outboards,
+            library: Arc::new(library),
+            decoder: Arc::new(FlacPieceDecoder),
+            announces: Arc::new(NoAnnounces),
+        };
+        let kept = read_listen(&dir);
+        let cfg = group_config(&self.node, &dir, mode.clone(), kept.clone())?;
+        let asked = cfg.listen.clone();
+        let (p2p, asked) = match self.rt.block_on(szn_net::Node::start(cfg, stores.clone())) {
+            Ok(p) => (p, asked),
+            Err(e) if kept.is_some() => {
+                tracing::info!("group {}: the kept ports are taken ({e}); taking others", g.name);
+                let cfg = group_config(&self.node, &dir, mode, None)?;
+                let asked = cfg.listen.clone();
+                (self.rt.block_on(szn_net::Node::start(cfg, stores)).map_err(|e| anyhow!("{e}"))?, asked)
+            }
+            Err(e) => return Err(anyhow!("{e}")),
+        };
+        let bound = self.rt.block_on(p2p.listen_addrs()).unwrap_or_default();
+        save_listen(&dir, &asked, &bound);
+        tracing::info!("group {}: node {} started", g.name, p2p.peer_id());
+        let (stop, rx) = watch::channel(false);
+        let net = Arc::new(GroupNet {
+            id: *id,
+            p2p: RwLock::new(Some(Arc::new(p2p))),
+            gate,
+            wake,
+            stop,
+            rounds: tokio::sync::Mutex::new(Rounds {
+                join_at: Instant::now(),
+                join_wait: JOIN_WAIT,
+                signed: None,
+                admitted_by: HashSet::new(),
+                retire: false,
+            }),
+            tasks: Mutex::new(Vec::new()),
+        });
+        let own = net.p2p()?.peer_id();
+        net.refresh_gate(&self.node, &own).context("the group node's gate")?;
+        let weak = self.me.get().cloned().unwrap_or_default();
+        let h = self.rt.spawn(net.clone().run(self.node.clone(), weak, rx));
+        net.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(h.abort_handle());
+        self.nets.lock().unwrap_or_else(|e| e.into_inner()).insert(*id, net);
+        Ok(())
+    }
+
+    /// Wakes a group's node (an entry was signed for the group, or a member removed).
+    pub fn wake(&self, id: &GroupId) {
+        if let Some(n) = self.get(id) {
+            n.wake.notify_one();
+        }
+    }
+
+    /// Stops a group's node. Runs on a blocking thread.
+    pub fn stop(&self, id: &GroupId) {
+        let Some(net) = self.nets.lock().unwrap_or_else(|e| e.into_inner()).remove(id) else { return };
+        let _ = net.stop.send(true);
+        for t in net.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            t.abort();
+        }
+        let Some(mut p2p) = net.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        for _ in 0..50 {
+            match Arc::try_unwrap(p2p) {
+                Ok(n) => {
+                    self.rt.block_on(n.shutdown());
+                    tracing::info!("group {}: node stopped", id.to_hex());
+                    return;
+                }
+                Err(back) => {
+                    p2p = back;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        tracing::warn!("group {}: the node did not stop cleanly", id.to_hex());
+    }
+
+    /// Stops every group node.
+    pub fn stop_all(&self) {
+        let ids: Vec<GroupId> = self.running().into_iter().map(|(id, _)| id).collect();
+        for id in ids {
+            self.stop(&id);
+        }
+    }
+
+    /// A round of one group's node now. Runs on a blocking thread.
+    pub fn sync(&self, id: &GroupId) -> Result<Value> {
+        let net = self.get(id).ok_or_else(|| anyhow!("the group's node is not running"))?;
+        self.rt.block_on(net.round(&self.node))
+    }
+
+    /// What the API shows of a group's node. Runs on a blocking thread.
+    pub fn view(&self, id: &GroupId) -> Option<GroupNetView> {
+        let net = self.get(id)?;
+        self.rt.block_on(net.view())
+    }
+}

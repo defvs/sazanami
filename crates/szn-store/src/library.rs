@@ -9,19 +9,55 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use szn_model::{FileRef, PcmFormat, PcmId, Result};
+use szn_model::{FileRef, GroupId, PcmFormat, PcmId, Result};
 
 use crate::entries::{i, u};
 use crate::{Db, Store};
 
 /// A path as stored in the index: its bytes on Unix, WTF-8 on Windows (lossless both ways).
-fn path_bytes(p: &Path) -> Vec<u8> {
+pub(crate) fn path_bytes(p: &Path) -> Vec<u8> {
     szn_sys::path::to_bytes(p.as_os_str())
 }
 
 pub(crate) fn bytes_path(b: &[u8]) -> PathBuf {
     szn_sys::path::from_bytes(b)
 }
+
+/// Which library folders a lookup reads: every one (the user's own use), those shared publicly (the public node),
+/// those shared with a group (its node, SPEC §13), or those shared with anyone (what the caches may keep).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shares {
+    /// Every folder.
+    All,
+    /// Folders shared publicly.
+    Public,
+    /// Folders shared with the group.
+    Group(GroupId),
+    /// Folders shared publicly or with any group.
+    Any,
+}
+
+impl Shares {
+    /// [`Shares::Public`] or [`Shares::All`].
+    pub fn shared_only(shared: bool) -> Self {
+        if shared { Shares::Public } else { Shares::All }
+    }
+
+    /// The SQL parameters of [`ROOT_IN`]: the kind and the group's ID.
+    fn params(self) -> (i64, Vec<u8>) {
+        match self {
+            Shares::All => (0, Vec::new()),
+            Shares::Public => (1, Vec::new()),
+            Shares::Group(g) => (2, g.0.to_vec()),
+            Shares::Any => (3, Vec::new()),
+        }
+    }
+}
+
+/// Whether the library folder `r` is in the scope of [`Shares::params`] bound to `?2` and `?3`.
+const ROOT_IN: &str = "(?2 = 0 OR (?2 = 1 AND r.shared) OR (?2 = 2 AND EXISTS (SELECT 1 FROM root_groups rg
+                       WHERE rg.root = r.id AND rg.grp = ?3)) OR (?2 = 3 AND (r.shared OR EXISTS (SELECT 1
+                       FROM root_groups rg WHERE rg.root = r.id))))";
 
 /// A library folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,17 +345,23 @@ impl Store {
     /// Where a track is in the library: each file holding it, with the track's place in it. `shared_only` leaves out
     /// folders that are not shared (for serving peers).
     pub fn locations(&self, pcm_id: &PcmId, shared_only: bool) -> Result<Vec<(FileRef, TrackLocation)>> {
+        self.locations_in(pcm_id, Shares::shared_only(shared_only))
+    }
+
+    /// [`Store::locations`] in the folders of `shares`.
+    pub fn locations_in(&self, pcm_id: &PcmId, shares: Shares) -> Result<Vec<(FileRef, TrackLocation)>> {
         let g = self.reader()?;
         let mut st = g
             .prepare_cached(&format!(
                 "SELECT {}, r.path, f.path, f.member FROM track_locations t
                  JOIN library_files f ON f.id = t.file JOIN library_roots r ON r.id = f.root
-                 WHERE t.pcm_id = ?1 AND (r.shared OR NOT ?2) ORDER BY f.id, t.start",
+                 WHERE t.pcm_id = ?1 AND {ROOT_IN} ORDER BY f.id, t.start",
                 TRACK_COLUMNS.split(", ").map(|c| format!("t.{c}")).collect::<Vec<_>>().join(", ")
             ))
             .db()?;
+        let (kind, grp) = shares.params();
         let rows = st
-            .query_map(params![pcm_id.0, shared_only], |r| {
+            .query_map(params![pcm_id.0, kind, grp], |r| {
                 let t = track_from_row(r)?;
                 let root = bytes_path(&r.get::<_, Vec<u8>>(7)?);
                 let rel = bytes_path(&r.get::<_, Vec<u8>>(8)?);
@@ -342,16 +384,26 @@ impl Store {
         hash: &szn_model::BlobHash,
         shared_only: bool,
     ) -> Result<Vec<(LibraryRoot, i64, LibraryFile)>> {
+        self.files_by_blake3_in(hash, Shares::shared_only(shared_only))
+    }
+
+    /// [`Store::files_by_blake3`] in the folders of `shares`.
+    pub fn files_by_blake3_in(
+        &self,
+        hash: &szn_model::BlobHash,
+        shares: Shares,
+    ) -> Result<Vec<(LibraryRoot, i64, LibraryFile)>> {
         let g = self.reader()?;
         let mut st = g
             .prepare_cached(&format!(
                 "SELECT {}, r.path, r.shared FROM library_files f JOIN library_roots r ON r.id = f.root
-                 WHERE f.blake3 = ?1 AND (r.shared OR NOT ?2) ORDER BY f.id",
+                 WHERE f.blake3 = ?1 AND {ROOT_IN} ORDER BY f.id",
                 FILE_COLUMNS.split(", ").map(|c| format!("f.{c}")).collect::<Vec<_>>().join(", ")
             ))
             .db()?;
+        let (kind, grp) = shares.params();
         let rows = st
-            .query_map(params![hash.0, shared_only], |r| {
+            .query_map(params![hash.0, kind, grp], |r| {
                 let (id, file) = file_from_row(r)?;
                 let root =
                     LibraryRoot { id: file.root, path: bytes_path(&r.get::<_, Vec<u8>>(10)?), shared: r.get(11)? };
@@ -386,14 +438,45 @@ impl Store {
     /// Whether a library folder holds the track in its index (on disk or not); `shared_only` counts only shared
     /// folders: what the node may serve, from a cached copy too.
     pub fn holds_track(&self, pcm_id: &PcmId, shared_only: bool) -> Result<bool> {
-        let g = self.reader()?;
-        let n: Option<i64> = g
-            .prepare_cached(
-                "SELECT 1 FROM track_locations t JOIN library_files f ON f.id = t.file
-                 JOIN library_roots r ON r.id = f.root WHERE t.pcm_id = ?1 AND (r.shared OR NOT ?2) LIMIT 1",
+        self.holds_track_in(pcm_id, Shares::shared_only(shared_only))
+    }
+
+    /// Whether a blob of the store (not a library file) may be served in `shares` (SPEC §13): by a group's node when an
+    /// entry of the group names it; by the public node unless only entries of groups name it.
+    pub fn blob_in(&self, hash: &szn_model::BlobHash, shares: Shares) -> Result<bool> {
+        let named = |grp: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM entry_blobs b JOIN entries e ON e.rowid = b.entry WHERE b.blob = ?1 AND {grp})"
             )
+        };
+        let g = self.reader()?;
+        let ok: bool = match shares {
+            Shares::All | Shares::Any => true,
+            Shares::Public => g
+                .prepare_cached(&format!("SELECT NOT {} OR {}", named("e.grp IS NOT NULL"), named("e.grp IS NULL")))
+                .db()?
+                .query_row([hash.0], |r| r.get(0))
+                .db()?,
+            Shares::Group(id) => g
+                .prepare_cached(&format!("SELECT {}", named("e.grp = ?2")))
+                .db()?
+                .query_row(params![hash.0, id.0], |r| r.get(0))
+                .db()?,
+        };
+        Ok(ok)
+    }
+
+    /// [`Store::holds_track`] in the folders of `shares`.
+    pub fn holds_track_in(&self, pcm_id: &PcmId, shares: Shares) -> Result<bool> {
+        let g = self.reader()?;
+        let (kind, grp) = shares.params();
+        let n: Option<i64> = g
+            .prepare_cached(&format!(
+                "SELECT 1 FROM track_locations t JOIN library_files f ON f.id = t.file
+                 JOIN library_roots r ON r.id = f.root WHERE t.pcm_id = ?1 AND {ROOT_IN} LIMIT 1"
+            ))
             .db()?
-            .query_row(params![pcm_id.0, shared_only], |r| r.get(0))
+            .query_row(params![pcm_id.0, kind, grp], |r| r.get(0))
             .optional()
             .db()?;
         Ok(n.is_some())

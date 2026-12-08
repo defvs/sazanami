@@ -137,8 +137,8 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
         _ => Value::Null,
     };
     v["signed_ms"] = json!(ts);
-    v["folder"] =
-        rel.folder.as_ref().map_or(Value::Null, |f| json!({ "path": f.0.display().to_string(), "shared": f.1 }));
+    v["group"] = crate::private_groups::entry_group_ref(node, &record);
+    v["folder"] = folder_json(c, rel);
 
     // Discs, with sizes from the catalog's tracks of the version.
     let sizes: HashMap<(u32, u32, PcmId), u64> =
@@ -292,6 +292,15 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     Ok(v)
 }
 
+/// `folder` of a release page: the library folder holding it here, whether it is shared publicly, and the groups it
+/// is shared with.
+fn folder_json(c: &Catalog, rel: &super::Rel) -> Value {
+    rel.folder.as_ref().map_or(Value::Null, |f| {
+        let groups = c.root_groups.get(&f.2).map(Vec::as_slice).unwrap_or_default();
+        json!({ "path": f.0.display().to_string(), "shared": f.1, "groups": super::query::groups_json(c, groups) })
+    })
+}
+
 /// A version of the album group.
 fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Option<EntryId>) -> Result<Value> {
     let r = &c.rels[i];
@@ -310,6 +319,7 @@ fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Optio
     }
     Ok(json!({
         "record": record.map(|e| e.to_hex()),
+        "group": record.map_or(Value::Null, |e| crate::private_groups::entry_group_ref(node, &e)),
         "version": r.version.map(|v| v.to_hex()),
         "title": r.title,
         "artist": r.artist,
@@ -362,7 +372,8 @@ fn local_page(node: &Node, c: &Catalog, i: usize) -> Result<Value> {
     };
     v["log"] = Value::Null;
     v["signed_ms"] = Value::Null;
-    v["folder"] = json!({ "path": lf.path.display().to_string(), "shared": lf.shared });
+    v["folder"] = folder_json(c, rel);
+    v["group"] = Value::Null;
     let mut discs: Vec<(u32, Vec<Value>)> = Vec::new();
     for ti in rel.tracks.clone() {
         let d = c.tracks[ti].disc;

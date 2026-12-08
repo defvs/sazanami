@@ -14,7 +14,7 @@ use szn_model::store::{
     SyncItem,
 };
 use szn_model::validity::{CLOCK_SLACK_MS, KeyState, TargetInfo, Verdict, evaluate};
-use szn_model::{BlobHash, EntryId, Error, PublicKey, Result, Signature, version_id};
+use szn_model::{BlobHash, EntryId, Error, GroupId, PublicKey, Result, Signature, version_id};
 
 use crate::{Db, Inner, Store, b32, blobs, search, trust};
 
@@ -49,6 +49,8 @@ const REFUSED: i64 = 7;
 
 /// SQL condition: in the reconciliation set (SPEC §9).
 pub(crate) const IN_SYNC_SET: &str = "status IN (0, 1)";
+/// SQL condition: a public entry (not one of a private group, SPEC §13).
+pub(crate) const PUBLIC: &str = "grp IS NULL";
 /// SQL condition: held with its bytes (valid, pending, or signed by a revoked device), as quotas count it (SPEC §6).
 pub(crate) const HELD: &str = "status BETWEEN 0 AND 5";
 /// SQL condition: waiting for a keep list, signed by an unknown or revoked device, or invalid: what the pending
@@ -134,6 +136,8 @@ pub struct EntryInfo {
     pub received: u64,
     /// The user acted on it (follow, download, import): it stays in the unknown-author cache.
     pub kept: bool,
+    /// The private group it belongs to (a charter's own ID for a charter); `None` for a public entry.
+    pub group: Option<GroupId>,
 }
 
 /// u64 to the i64 with the same bits, for SQLite.
@@ -181,15 +185,26 @@ pub(crate) fn key_state<'a>(conn: &Connection, keys: &'a mut Keys, author: &Publ
     Ok(&keys[author])
 }
 
-/// The author and `type` of a held or recorded entry, for rule 7.
-fn target_info(conn: &Connection, id: &EntryId) -> Result<Option<(PublicKey, String)>> {
-    conn.prepare_cached("SELECT author, type FROM entries WHERE id = ?1")
+/// The author, `type` and group of a held or recorded entry, for rule 7.
+fn target_info(conn: &Connection, id: &EntryId) -> Result<Option<(PublicKey, String, Option<GroupId>)>> {
+    conn.prepare_cached("SELECT author, type, grp FROM entries WHERE id = ?1")
         .db()?
-        .query_row([id.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?)))
+        .query_row([id.0], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<Vec<u8>>>(2)?)))
         .optional()
         .db()?
-        .map(|(a, t)| Ok((PublicKey(b32(&a)?), t)))
+        .map(|(a, t, g)| Ok((PublicKey(b32(&a)?), t, g.map(|g| b32(&g).map(GroupId)).transpose()?)))
         .transpose()
+}
+
+/// The group stored with an entry row.
+pub(crate) fn row_group(conn: &Connection, rowid: i64) -> Result<Option<GroupId>> {
+    let g: Option<Option<Vec<u8>>> = conn
+        .prepare_cached("SELECT grp FROM entries WHERE rowid = ?1")
+        .db()?
+        .query_row([rowid], |r| r.get(0))
+        .optional()
+        .db()?;
+    g.flatten().map(|g| b32(&g).map(GroupId)).transpose()
 }
 
 fn verdict(
@@ -197,14 +212,21 @@ fn verdict(
     keys: &mut Keys,
     entry: &Entry,
     id: &EntryId,
+    grp: Option<&GroupId>,
     now: u64,
 ) -> Result<(Status, Option<String>)> {
     let target = match &entry.body {
         EntryBody::Retract(r) => target_info(conn, &r.entry)?,
         _ => None,
     };
+    // SPEC §13 validity 7: a retract acts only within its own group (or among public entries).
+    if let Some((_, _, tg)) = &target
+        && tg.as_ref() != grp
+    {
+        return Ok((Status::Invalid, Some("retract of an entry of another group, or of a public one".into())));
+    }
     let ks = key_state(conn, keys, &entry.author)?;
-    let t = target.as_ref().map(|(author, type_name)| TargetInfo { author: *author, type_name });
+    let t = target.as_ref().map(|(author, type_name, _)| TargetInfo { author: *author, type_name });
     Ok(match evaluate(entry, id, ks, t, now) {
         Verdict::Valid => (Status::Valid, None),
         Verdict::Uninterpreted => (Status::Uninterpreted, None),
@@ -239,6 +261,19 @@ fn check_envelope(e: &SignedEntry) -> std::result::Result<szn_model::Envelope, R
     Ok(env)
 }
 
+/// Whether an entry that passed [`check_envelope`] may go into the store through this scope (SPEC §13, validity 1):
+/// the public node takes public entries only; a group's node takes that group's entries and the public `device` and
+/// `revoke` entries it needs to check signatures.
+fn in_scope(scope: Option<&GroupId>, id: &EntryId, env: &szn_model::Envelope) -> bool {
+    match scope {
+        None => !env.is_group_entry(),
+        Some(g) => {
+            env.scope(id).as_ref() == Some(g)
+                || (!env.is_group_entry() && env.v == 1 && szn_model::validity::root_signed(&env.type_name))
+        }
+    }
+}
+
 struct NewRow<'a> {
     id: &'a EntryId,
     env: &'a szn_model::Envelope,
@@ -251,8 +286,9 @@ struct NewRow<'a> {
 fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
     let keep = row.status.keeps_bytes();
     conn.prepare_cached(
-        "INSERT INTO entries (id, author, signer, ts, type, v, bytes, sig, status, wait_blob, reason, received, last_used)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        "INSERT INTO entries
+             (id, author, signer, ts, type, v, bytes, sig, status, wait_blob, reason, received, last_used, grp)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
     )
     .db()?
     .execute(params![
@@ -268,6 +304,7 @@ fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
         row.status.wait_blob().map(|b| b.0),
         row.reason,
         i(row.now),
+        row.env.scope(row.id).map(|g| g.0),
     ])
     .db()?;
     Ok(conn.last_insert_rowid())
@@ -311,7 +348,11 @@ fn insert_in(
         status,
         revokes_device,
     };
-    let entry = match env.to_entry() {
+    let grp = env.scope(id);
+    let entry = match env.to_entry().and_then(|entry| {
+        szn_model::validity::check_scope(env).map_err(szn_model::codec::BodyError)?;
+        Ok(entry)
+    }) {
         Ok(entry) => entry,
         Err(err) => {
             if !fits(&arrival(Status::Invalid, false)) {
@@ -322,7 +363,7 @@ fn insert_in(
             return Ok(InsertOutcome::Invalid(err.0));
         }
     };
-    let (status, reason) = verdict(conn, keys, &entry, id, now)?;
+    let (status, reason) = verdict(conn, keys, &entry, id, grp.as_ref(), now)?;
     let revokes_device = status == Status::Valid
         && match &entry.body {
             EntryBody::Revoke(r) => {
@@ -415,18 +456,25 @@ fn recheck(
 /// Checks one stored entry again and records a changed status.
 fn reevaluate(conn: &Connection, keys: &mut Keys, rowid: i64, now: u64) -> Result<()> {
     let row = conn
-        .prepare_cached("SELECT id, bytes, status, wait_blob FROM entries WHERE rowid = ?1")
+        .prepare_cached("SELECT id, bytes, status, wait_blob, grp FROM entries WHERE rowid = ?1")
         .db()?
         .query_row([rowid], |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?, r.get::<_, i64>(2)?, r.get(3)?))
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, Option<Vec<u8>>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get(3)?,
+                r.get::<_, Option<Vec<u8>>>(4)?,
+            ))
         })
         .optional()
         .db()?;
-    let Some((id, Some(bytes), code, wait)) = row else { return Ok(()) };
+    let Some((id, Some(bytes), code, wait, grp)) = row else { return Ok(()) };
     let id = EntryId(b32(&id)?);
+    let grp = grp.map(|g| b32(&g).map(GroupId)).transpose()?;
     let old = Status::from_row(code, wait)?;
     let Ok(entry) = szn_model::decode_entry(&bytes) else { return Ok(()) };
-    let (new, reason) = verdict(conn, keys, &entry, &id, now)?;
+    let (new, reason) = verdict(conn, keys, &entry, &id, grp.as_ref(), now)?;
     if new == old {
         return Ok(());
     }
@@ -508,6 +556,10 @@ fn derive(conn: &Connection, rowid: i64, id: &EntryId, entry: &Entry) -> Result<
     let mut st = conn.prepare_cached("INSERT OR IGNORE INTO small_blobs (entry, blob) VALUES (?1, ?2)").db()?;
     for b in szn_model::refs::small_blobs(entry) {
         st.execute(params![rowid, b.0]).db()?;
+    }
+    let mut st = conn.prepare_cached("INSERT OR IGNORE INTO entry_blobs (blob, entry) VALUES (?1, ?2)").db()?;
+    for b in szn_model::refs::blobs(entry) {
+        st.execute(params![b.0, rowid]).db()?;
     }
     let author = entry.author.0;
     let register = |kind: i64, key: Option<&PublicKey>, on: bool| -> Result<()> {
@@ -592,6 +644,34 @@ fn derive(conn: &Connection, rowid: i64, id: &EntryId, entry: &Entry) -> Result<
                 .execute(params![rowid, b.0, author, key.0])
                 .db()?;
         }
+        EntryBody::Member(_) | EntryBody::Unmember(_) | EntryBody::Peer(_) => {
+            let Some(grp) = row_group(conn, rowid)? else { return Ok(()) };
+            match &entry.body {
+                EntryBody::Peer(p) => {
+                    conn.prepare_cached(
+                        "INSERT INTO group_peers (entry, grp, author, signer, peer, name, ts, id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .db()?
+                    .execute(params![rowid, grp.0, author, entry.signer.0, p.peer, p.name, i(entry.ts), id.0])
+                    .db()?;
+                }
+                body => {
+                    let (key, on, name) = match body {
+                        EntryBody::Member(m) => (m.key, true, m.name.as_deref()),
+                        EntryBody::Unmember(k) => (k.key, false, None),
+                        _ => unreachable!(),
+                    };
+                    conn.prepare_cached(
+                        "INSERT INTO group_certs (entry, grp, author, key, on_, name, ts, id)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .db()?
+                    .execute(params![rowid, grp.0, author, key.0, on, name, i(entry.ts), id.0])
+                    .db()?;
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -602,6 +682,7 @@ pub(crate) fn underive(conn: &Connection, rowid: i64) -> Result<()> {
     for table in [
         "mentions",
         "small_blobs",
+        "entry_blobs",
         "records",
         "record_tocs",
         "record_tracks",
@@ -609,6 +690,8 @@ pub(crate) fn underive(conn: &Connection, rowid: i64) -> Result<()> {
         "notes",
         "retracts",
         "keep_blobs",
+        "group_certs",
+        "group_peers",
     ] {
         conn.prepare_cached(&format!("DELETE FROM {table} WHERE entry = ?1")).db()?.execute([rowid]).db()?;
     }
@@ -621,24 +704,32 @@ fn signed(bytes: Vec<u8>, sig: Vec<u8>) -> Result<SignedEntry> {
     Ok(SignedEntry { entry_bytes: bytes, sig: Signature(sig) })
 }
 
-/// The held entries among `ids` that are in the reconciliation set, with the key entries and small blobs that travel
-/// with them (SPEC §5, §9).
-pub(crate) fn bundle_of(conn: &Connection, ids: impl IntoIterator<Item = EntryId>) -> Result<EntryBundle> {
+/// The held entries among `ids` that are in the reconciliation set of the scope (the public one, or a group's: its
+/// entries by its members), with the key entries and small blobs that travel with them (SPEC §5, §9, §13).
+pub(crate) fn bundle_of(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = EntryId>,
+    scope: Option<&GroupId>,
+) -> Result<EntryBundle> {
     let mut bundle = EntryBundle::default();
     let mut rowids = Vec::new();
     let mut authors: Vec<[u8; 32]> = Vec::new();
     let mut seen = HashSet::new();
     let mut st = conn
         .prepare_cached(&format!(
-            "SELECT rowid, bytes, sig, author, signer FROM entries WHERE id = ?1 AND {IN_SYNC_SET} AND bytes IS NOT NULL"
+            "SELECT rowid, bytes, sig, author, signer FROM entries
+             WHERE id = ?1 AND {IN_SYNC_SET} AND bytes IS NOT NULL
+               AND (CASE WHEN ?2 IS NULL THEN grp IS NULL
+                         ELSE grp = ?2 AND author IN (SELECT key FROM group_members WHERE grp = ?2) END)"
         ))
         .db()?;
+    let g = scope.map(|g| g.0);
     for id in ids {
         if !seen.insert(id) {
             continue;
         }
         let row = st
-            .query_row([id.0], |r| {
+            .query_row(params![id.0, g], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -662,6 +753,7 @@ pub(crate) fn bundle_of(conn: &Connection, ids: impl IntoIterator<Item = EntryId
         .prepare_cached(
             "SELECT rowid, bytes, sig FROM entries
              WHERE author = ?1 AND status = 0 AND v = 1 AND type IN ('device', 'revoke') AND bytes IS NOT NULL
+               AND grp IS NULL
              ORDER BY ts, id",
         )
         .db()?;
@@ -701,7 +793,13 @@ fn encode_cursor((rank, id): (u8, [u8; 32])) -> Vec<u8> {
 }
 
 impl Store {
-    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>, fits: Fits<'_>) -> Result<InsertOutcome> {
+    pub(crate) fn insert_checked(
+        &self,
+        e: &SignedEntry,
+        refuse: Option<&str>,
+        fits: Fits<'_>,
+        scope: Option<&GroupId>,
+    ) -> Result<InsertOutcome> {
         let id = entry_id(&e.entry_bytes);
         let now = self.now();
         let mut g = self.lock();
@@ -719,6 +817,9 @@ impl Store {
             Ok(env) => env,
             Err(reason) => return Ok(InsertOutcome::Rejected(reason)),
         };
+        if !in_scope(scope, &id, &env) {
+            return Ok(InsertOutcome::Rejected(RejectReason::Scope));
+        }
         let tx = conn.unchecked_transaction().db()?;
         let res = match refuse {
             Some(reason) => {
@@ -743,7 +844,7 @@ impl Store {
     /// reads as [`EntryState::Invalid`], so it is not fetched again until [`Store::forget_refused`] clears the
     /// author's refusals. The size, encoding and signature checks run first, as for [`EntryStore::insert`].
     pub fn refuse(&self, e: &SignedEntry, reason: &str) -> Result<InsertOutcome> {
-        self.insert_checked(e, Some(reason), &mut |_| true)
+        self.insert_checked(e, Some(reason), &mut |_| true, None)
     }
 
     /// Inserts an entry as [`EntryStore::insert`] does, if `fits` takes it. After the size, encoding and signature
@@ -751,7 +852,7 @@ impl Store {
     /// it must not call the store). When it says no, nothing is recorded and the outcome is
     /// [`InsertOutcome::Known`]: the ID stays unknown, so a later sync may fetch it again.
     pub fn insert_if(&self, e: &SignedEntry, fits: Fits<'_>) -> Result<InsertOutcome> {
-        self.insert_checked(e, None, fits)
+        self.insert_checked(e, None, fits, None)
     }
 
     /// Forgets the refused entry IDs of an author (after an unblock, or a raised quota), so they can be fetched again.
@@ -762,6 +863,11 @@ impl Store {
 
     /// Several entries in one transaction, `device` and `revoke` entries first (as a response's entries go in).
     pub fn insert_all(&self, entries: &[SignedEntry]) -> Result<Vec<InsertOutcome>> {
+        self.insert_all_in(entries, None)
+    }
+
+    /// [`Store::insert_all`] in a scope: public (`None`) or a private group's.
+    pub(crate) fn insert_all_in(&self, entries: &[SignedEntry], scope: Option<&GroupId>) -> Result<Vec<InsertOutcome>> {
         let mut order: Vec<usize> = (0..entries.len()).collect();
         let root = |e: &SignedEntry| {
             decode_envelope(&e.entry_bytes)
@@ -770,7 +876,7 @@ impl Store {
         order.sort_by_key(|&n| !root(&entries[n]));
         let mut out = vec![InsertOutcome::Known; entries.len()];
         for n in order {
-            out[n] = self.insert_checked(&entries[n], None, &mut |_| true)?;
+            out[n] = self.insert_checked(&entries[n], None, &mut |_| true, scope)?;
         }
         Ok(out)
     }
@@ -780,7 +886,8 @@ impl Store {
         let g = self.reader()?;
         let row = g
             .query_row(
-                "SELECT author, signer, ts, type, v, status, wait_blob, reason, received, kept FROM entries WHERE id = ?1",
+                "SELECT author, signer, ts, type, v, status, wait_blob, reason, received, kept, grp FROM entries
+                 WHERE id = ?1",
                 [id.0],
                 |r| {
                     Ok((
@@ -794,12 +901,13 @@ impl Store {
                         r.get::<_, Option<String>>(7)?,
                         r.get::<_, i64>(8)?,
                         r.get::<_, bool>(9)?,
+                        r.get::<_, Option<Vec<u8>>>(10)?,
                     ))
                 },
             )
             .optional()
             .db()?;
-        row.map(|(author, signer, ts, type_name, v, status, wait, reason, received, kept)| {
+        row.map(|(author, signer, ts, type_name, v, status, wait, reason, received, kept, grp)| {
             Ok(EntryInfo {
                 id: *id,
                 author: PublicKey(b32(&author)?),
@@ -811,6 +919,7 @@ impl Store {
                 reason,
                 received: u(received),
                 kept,
+                group: grp.map(|g| b32(&g).map(GroupId)).transpose()?,
             })
         })
         .transpose()
@@ -876,7 +985,9 @@ impl EntryStore for Store {
     fn get(&self, id: &EntryId) -> Result<Option<SignedEntry>> {
         let g = self.reader()?;
         let row: Option<(Vec<u8>, Vec<u8>)> = g
-            .prepare_cached("SELECT bytes, sig FROM entries WHERE id = ?1 AND status IN (0, 1, 2, 3, 4)")
+            .prepare_cached(&format!(
+                "SELECT bytes, sig FROM entries WHERE id = ?1 AND status IN (0, 1, 2, 3, 4) AND {PUBLIC}"
+            ))
             .db()?
             .query_row([id.0], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
@@ -884,14 +995,17 @@ impl EntryStore for Store {
         row.map(|(b, s)| signed(b, s)).transpose()
     }
 
+    /// Public entries only: a group entry is rejected ([`RejectReason::Scope`]); group entries go in through
+    /// [`crate::GroupScope`].
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.insert_checked(entry, None, &mut |_| true)
+        self.insert_checked(entry, None, &mut |_| true, None)
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
         let g = self.reader_fresh()?;
-        let mut st =
-            g.prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET}")).db()?;
+        let mut st = g
+            .prepare_cached(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND {PUBLIC}"))
+            .db()?;
         let mut items = Vec::new();
         for a in authors.iter().collect::<HashSet<_>>() {
             let rows = st.query_map([a.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
@@ -908,7 +1022,9 @@ impl EntryStore for Store {
         let g = self.reader_fresh()?;
         let marks = (0..types.len()).map(|n| format!("?{}", n + 2)).collect::<Vec<_>>().join(", ");
         let mut st = g
-            .prepare(&format!("SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND type IN ({marks})"))
+            .prepare(&format!(
+                "SELECT ts, id FROM entries WHERE author = ?1 AND {IN_SYNC_SET} AND {PUBLIC} AND type IN ({marks})"
+            ))
             .db()?;
         let mut items = Vec::new();
         for a in authors.iter().collect::<HashSet<_>>() {
@@ -928,48 +1044,56 @@ impl EntryStore for Store {
 
     fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
         let g = self.reader_fresh()?;
-        bundle_of(&g, ids.iter().copied())
+        bundle_of(&g, ids.iter().copied(), None)
     }
 
     /// Matches in the order `authors_first`, then the user's trusted authors (SPEC §6), then others, each by entry
     /// ID. The cursor is the rank and ID of the last entry returned (33 bytes). At most [`FIND_LIMIT`] per page.
     fn find(&self, query: &FindQuery) -> Result<FindPage> {
         let g = self.reader_fresh()?;
-        let conn: &rusqlite::Connection = &g;
-        let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
-        let trust = trust::sets(conn)?;
-        let keys: Vec<[u8; 32]> = match &query.keys {
-            FindKeys::Tracks(ids) => ids.iter().map(|i| i.0).collect(),
-            FindKeys::Tocs(ids) => ids.iter().map(|i| i.0).collect(),
-        };
-        let mut st = conn
-            .prepare_cached(
-                "SELECT e.id, e.author FROM mentions m JOIN entries e ON e.rowid = m.entry
-                 WHERE m.key = ?1 AND e.status = 0",
-            )
-            .db()?;
-        let mut matches: HashMap<[u8; 32], u8> = HashMap::new();
-        for k in keys.iter().collect::<HashSet<_>>() {
-            let rows = st.query_map([k], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))).db()?;
-            for row in rows {
-                let (id, author) = row.db()?;
-                let author = PublicKey(b32(&author)?);
-                let rank = if query.authors_first.contains(&author) {
-                    0
-                } else if trust.is_trusted(&author) {
-                    1
-                } else {
-                    2
-                };
-                matches.insert(b32(&id)?, rank);
-            }
-        }
-        let mut list: Vec<(u8, [u8; 32])> = matches.into_iter().map(|(id, rank)| (rank, id)).collect();
-        list.sort();
-        list.retain(|x| after.is_none_or(|c| *x > c));
-        let limit = query.limit.min(FIND_LIMIT) as usize;
-        let page = &list[..limit.min(list.len())];
-        let cursor = (list.len() > page.len() && !page.is_empty()).then(|| encode_cursor(page[page.len() - 1]));
-        Ok(FindPage { bundle: bundle_of(conn, page.iter().map(|(_, id)| EntryId(*id)))?, cursor })
+        find_in(&g, query, None)
     }
+}
+
+/// [`EntryStore::find`] in a scope: public entries (`None`), or a group's entries by its members.
+pub(crate) fn find_in(conn: &Connection, query: &FindQuery, scope: Option<&GroupId>) -> Result<FindPage> {
+    let after = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let trust = trust::sets(conn)?;
+    let keys: Vec<[u8; 32]> = match &query.keys {
+        FindKeys::Tracks(ids) => ids.iter().map(|i| i.0).collect(),
+        FindKeys::Tocs(ids) => ids.iter().map(|i| i.0).collect(),
+    };
+    let mut st = conn
+        .prepare_cached(
+            "SELECT e.id, e.author FROM mentions m JOIN entries e ON e.rowid = m.entry
+             WHERE m.key = ?1 AND e.status = 0
+               AND (CASE WHEN ?2 IS NULL THEN e.grp IS NULL
+                         ELSE e.grp = ?2 AND e.author IN (SELECT key FROM group_members WHERE grp = ?2) END)",
+        )
+        .db()?;
+    let mut matches: HashMap<[u8; 32], u8> = HashMap::new();
+    for k in keys.iter().collect::<HashSet<_>>() {
+        let rows = st
+            .query_map(params![k, scope.map(|g| g.0)], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)))
+            .db()?;
+        for row in rows {
+            let (id, author) = row.db()?;
+            let author = PublicKey(b32(&author)?);
+            let rank = if query.authors_first.contains(&author) {
+                0
+            } else if trust.is_trusted(&author) {
+                1
+            } else {
+                2
+            };
+            matches.insert(b32(&id)?, rank);
+        }
+    }
+    let mut list: Vec<(u8, [u8; 32])> = matches.into_iter().map(|(id, rank)| (rank, id)).collect();
+    list.sort();
+    list.retain(|x| after.is_none_or(|c| *x > c));
+    let limit = query.limit.min(FIND_LIMIT) as usize;
+    let page = &list[..limit.min(list.len())];
+    let cursor = (list.len() > page.len() && !page.is_empty()).then(|| encode_cursor(page[page.len() - 1]));
+    Ok(FindPage { bundle: bundle_of(conn, page.iter().map(|(_, id)| EntryId(*id)), scope)?, cursor })
 }

@@ -85,7 +85,7 @@ impl Net {
     fn job_row(&self, j: &Job) -> Value {
         let live = j.download.filter(|_| matches!(j.state.as_str(), "running" | "paused")).and_then(|d| {
             let mut l = self.live_progress();
-            l.remove(&d)
+            l.remove(&(j.group_id(), d))
         });
         let mut v = jobs::job_json(j, live.as_ref());
         self.add_uploaded(j, &mut v, &self.upload_rates());
@@ -95,7 +95,7 @@ impl Net {
     /// Upload rates per version (hex).
     pub(super) fn upload_rates(&self) -> HashMap<String, u64> {
         let mut out = HashMap::new();
-        if let Ok(p2p) = self.p2p() {
+        for (_, p2p) in self.all_p2p() {
             for u in p2p.uploads(UPLOAD_KEPT) {
                 if let Some(v) = u.version {
                     *out.entry(v.to_hex()).or_insert(0) += u.rate;
@@ -108,16 +108,100 @@ impl Net {
     /// `up_rate` and `uploaded` of a job: what peers fetch of its version, and the bytes of its tracks and blobs
     /// served since the node started.
     pub(super) fn add_uploaded(&self, j: &Job, v: &mut Value, rates: &HashMap<String, u64>) {
-        let Ok(p2p) = self.p2p() else { return };
+        let Ok(p2p) = self.job_p2p(j) else { return };
         let ids: Vec<[u8; 32]> = j.contents.iter().filter_map(|h| content_id(h)).collect();
         v["uploaded"] = json!(p2p.sent_of(&ids));
         v["up_rate"] = json!(rates.get(&j.version).copied().unwrap_or(0));
     }
 
+    /// The upload rows of one node (`group`: the group it runs for), into `rows`.
+    fn uploads_of(
+        &self,
+        p2p: &szn_net::Node,
+        group: Option<szn_model::GroupId>,
+        now: Instant,
+        rows: &mut Vec<(Instant, Value)>,
+    ) {
+        let connected: HashMap<PeerId, String> = self
+            .rt
+            .block_on(p2p.connected())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| p.addrs.first().map(|a| (p.peer, a.to_string())))
+            .collect();
+        let mut groups: BTreeMap<String, Vec<szn_net::Upload>> = BTreeMap::new();
+        for u in p2p.uploads(UPLOAD_KEPT) {
+            groups.entry(upload_key(&u)).or_default().push(u);
+        }
+        for (key, list) in groups {
+            let version = list[0].version;
+            let release = version.and_then(|v| self.upload_release(&v));
+            let mut tracks: HashSet<[u8; 32]> = list.iter().flat_map(|u| u.tracks.iter().copied()).collect();
+            let blobs: HashSet<[u8; 32]> = list.iter().flat_map(|u| u.blobs.iter().copied()).collect();
+            if tracks.is_empty() && blobs.is_empty() {
+                // The peer named nothing: what it fetched.
+                let release_tracks: HashSet<[u8; 32]> = release
+                    .iter()
+                    .flat_map(|(_, r)| r.discs.iter().flat_map(|d| &d.tracks).map(|t| t.pcm_id.0))
+                    .collect();
+                tracks =
+                    list.iter().flat_map(|u| &u.fetched).filter(|id| release_tracks.contains(*id)).copied().collect();
+            }
+            let (what, size, rel) = match &release {
+                Some((record, r)) => {
+                    let all: Vec<&szn_model::Track> = r.discs.iter().flat_map(|d| &d.tracks).collect();
+                    let size: u64 = all
+                        .iter()
+                        .filter(|t| tracks.contains(&t.pcm_id.0))
+                        .map(|t| {
+                            t.orig.map_or_else(
+                                || t.frames * u64::from(t.channels) * u64::from(t.bits.div_ceil(8)) * 6 / 10,
+                                |o| o.size,
+                            )
+                        })
+                        .sum::<u64>()
+                        + r.files.iter().filter(|f| blobs.contains(&f.blob.0)).map(|f| f.size).sum::<u64>();
+                    let what = if all.iter().all(|t| tracks.contains(&t.pcm_id.0)) { "release" } else { "tracks" };
+                    (what, Some(size), json!({ "id": record.to_hex(), "title": r.title, "artist": r.artist }))
+                }
+                None => ("tracks", None, Value::Null),
+            };
+            let last = list.iter().map(|u| u.last).max().unwrap_or(now);
+            let peers: Vec<Value> = list
+                .iter()
+                .map(|u| {
+                    let address = connected
+                        .get(&u.peer)
+                        .cloned()
+                        .or_else(|| p2p.addresses_of(&u.peer).first().map(|a| a.to_string()));
+                    json!({
+                        "peer": peer_text(&u.peer), "address": address, "key": null, "name": null,
+                        "pieces": u.pieces, "sent": u.bytes, "up_rate": u.rate,
+                        "last_ms": instant_ms(now, u.last),
+                    })
+                })
+                .collect();
+            rows.push((
+                last,
+                json!({
+                    "id": match group { Some(g) => format!("{}-{key}", g.to_hex()), None => key },
+                    "group": crate::private_groups::group_ref(&self.node, group.as_ref()), "version": version.map(|v| v.to_hex()), "release": rel, "what": what,
+                    "tracks": tracks.len(), "files": blobs.len(), "size": size,
+                    "sent": list.iter().map(|u| u.bytes).sum::<u64>(),
+                    "up_rate": list.iter().map(|u| u.rate).sum::<u64>(),
+                    "state": if now.saturating_duration_since(last) < UPLOADING { "uploading" } else { "idle" },
+                    "peers": peers,
+                    "started_ms": instant_ms(now, list.iter().map(|u| u.first).min().unwrap_or(now)),
+                    "last_ms": instant_ms(now, last),
+                }),
+            ));
+        }
+    }
+
     /// Where each piece of a job's download is, per track and blob, in the order they are fetched.
     fn marks(&self, j: &Job) -> Result<Vec<([u8; 32], bool, Marks)>> {
         let Some(did) = j.download else { return Ok(Vec::new()) };
-        let p2p = self.p2p()?;
+        let p2p = self.job_p2p(j)?;
         let ds = p2p.download_store();
         let fetched = matches!(j.state.as_str(), "rebuilding" | "done");
         let contents: Vec<([u8; 32], bool, u64)> = match ds.spec(did)? {
@@ -219,7 +303,7 @@ impl Net {
 
     /// The peers of a job: those it receives from, and those that fetch its version from this node.
     fn job_peers(&self, j: &Job) -> Result<Vec<Value>> {
-        let p2p = self.p2p()?;
+        let p2p = self.job_p2p(j)?;
         let now = Instant::now();
         let connected: HashMap<PeerId, String> = self
             .rt
@@ -301,7 +385,7 @@ impl NetTransfers for Net {
             s => bail!("download {id} is {s}"),
         }
         let did = j.download.ok_or_else(|| anyhow!("download {id} has nothing to fetch"))?;
-        let p2p = self.p2p()?;
+        let p2p = self.job_p2p(&j)?;
         self.rt.block_on(p2p.pause(did)).map_err(|e| anyhow!("{e}"))?;
         self.keep_stats(&p2p, id, did);
         let j = self.jobs.update(id, |j| {
@@ -321,7 +405,7 @@ impl NetTransfers for Net {
             s => bail!("download {id} is {s}"),
         }
         let did = j.download.ok_or_else(|| anyhow!("download {id} has nothing to fetch"))?;
-        let p2p = self.p2p()?;
+        let p2p = self.job_p2p(&j)?;
         self.rt.block_on(p2p.resume(did)).map_err(|e| anyhow!("{e}"))?;
         let j = self.jobs.update(id, |j| j.state = "running".into())?;
         self.self_arc()?.spawn_waiter(id);
@@ -333,81 +417,10 @@ impl NetTransfers for Net {
     }
 
     fn uploads(&self) -> Value {
-        let Ok(p2p) = self.p2p() else { return json!({ "uploads": [] }) };
         let now = Instant::now();
-        let connected: HashMap<PeerId, String> = self
-            .rt
-            .block_on(p2p.connected())
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| p.addrs.first().map(|a| (p.peer, a.to_string())))
-            .collect();
-        let mut groups: BTreeMap<String, Vec<szn_net::Upload>> = BTreeMap::new();
-        for u in p2p.uploads(UPLOAD_KEPT) {
-            groups.entry(upload_key(&u)).or_default().push(u);
-        }
         let mut rows: Vec<(Instant, Value)> = Vec::new();
-        for (key, list) in groups {
-            let version = list[0].version;
-            let release = version.and_then(|v| self.upload_release(&v));
-            let mut tracks: HashSet<[u8; 32]> = list.iter().flat_map(|u| u.tracks.iter().copied()).collect();
-            let blobs: HashSet<[u8; 32]> = list.iter().flat_map(|u| u.blobs.iter().copied()).collect();
-            if tracks.is_empty() && blobs.is_empty() {
-                // The peer named nothing: what it fetched.
-                let release_tracks: HashSet<[u8; 32]> = release
-                    .iter()
-                    .flat_map(|(_, r)| r.discs.iter().flat_map(|d| &d.tracks).map(|t| t.pcm_id.0))
-                    .collect();
-                tracks =
-                    list.iter().flat_map(|u| &u.fetched).filter(|id| release_tracks.contains(*id)).copied().collect();
-            }
-            let (what, size, rel) = match &release {
-                Some((record, r)) => {
-                    let all: Vec<&szn_model::Track> = r.discs.iter().flat_map(|d| &d.tracks).collect();
-                    let size: u64 = all
-                        .iter()
-                        .filter(|t| tracks.contains(&t.pcm_id.0))
-                        .map(|t| {
-                            t.orig.map_or_else(
-                                || t.frames * u64::from(t.channels) * u64::from(t.bits.div_ceil(8)) * 6 / 10,
-                                |o| o.size,
-                            )
-                        })
-                        .sum::<u64>()
-                        + r.files.iter().filter(|f| blobs.contains(&f.blob.0)).map(|f| f.size).sum::<u64>();
-                    let what = if all.iter().all(|t| tracks.contains(&t.pcm_id.0)) { "release" } else { "tracks" };
-                    (what, Some(size), json!({ "id": record.to_hex(), "title": r.title, "artist": r.artist }))
-                }
-                None => ("tracks", None, Value::Null),
-            };
-            let last = list.iter().map(|u| u.last).max().unwrap_or(now);
-            let peers: Vec<Value> = list
-                .iter()
-                .map(|u| {
-                    let address = connected
-                        .get(&u.peer)
-                        .cloned()
-                        .or_else(|| p2p.addresses_of(&u.peer).first().map(|a| a.to_string()));
-                    json!({
-                        "peer": peer_text(&u.peer), "address": address, "key": null, "name": null,
-                        "pieces": u.pieces, "sent": u.bytes, "up_rate": u.rate,
-                        "last_ms": instant_ms(now, u.last),
-                    })
-                })
-                .collect();
-            rows.push((
-                last,
-                json!({
-                    "id": key, "version": version.map(|v| v.to_hex()), "release": rel, "what": what,
-                    "tracks": tracks.len(), "files": blobs.len(), "size": size,
-                    "sent": list.iter().map(|u| u.bytes).sum::<u64>(),
-                    "up_rate": list.iter().map(|u| u.rate).sum::<u64>(),
-                    "state": if now.saturating_duration_since(last) < UPLOADING { "uploading" } else { "idle" },
-                    "peers": peers,
-                    "started_ms": instant_ms(now, list.iter().map(|u| u.first).min().unwrap_or(now)),
-                    "last_ms": instant_ms(now, last),
-                }),
-            ));
+        for (group, p2p) in self.all_p2p() {
+            self.uploads_of(&p2p, group, now, &mut rows);
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.0));
         json!({ "uploads": rows.into_iter().map(|r| r.1).collect::<Vec<_>>() })
@@ -416,16 +429,15 @@ impl NetTransfers for Net {
     fn rates(&self) -> Value {
         let all = self.jobs.all();
         let count = |states: &[&str]| all.iter().filter(|j| states.contains(&j.state.as_str())).count();
-        let (down, up, uploading) = match self.p2p() {
-            Ok(p2p) => {
-                let now = Instant::now();
-                let infos = self.rt.block_on(p2p.downloads()).unwrap_or_default();
-                let down: u64 = infos.iter().filter_map(|i| p2p.download_stats(i.id)).map(|s| down_rate(&s, now)).sum();
-                let uploading: HashSet<String> = p2p.uploads(UPLOADING).iter().map(upload_key).collect();
-                (down, p2p.upload_rate(), uploading.len())
-            }
-            Err(_) => (0, 0, 0),
-        };
+        // Every node: the public one and the groups'.
+        let (mut down, mut up, mut uploading) = (0u64, 0u64, 0usize);
+        let now = Instant::now();
+        for (_, p2p) in self.all_p2p() {
+            let infos = self.rt.block_on(p2p.downloads()).unwrap_or_default();
+            down += infos.iter().filter_map(|i| p2p.download_stats(i.id)).map(|s| down_rate(&s, now)).sum::<u64>();
+            uploading += p2p.uploads(UPLOADING).iter().map(upload_key).collect::<HashSet<String>>().len();
+            up += p2p.upload_rate();
+        }
         json!({
             "down_rate": down, "up_rate": up,
             "jobs": {
@@ -436,10 +448,10 @@ impl NetTransfers for Net {
     }
 
     fn settings_changed(&self, old: &Config, new: &Config) {
-        if (old.upload_slots, old.upload_rate) != (new.upload_slots, new.upload_rate)
-            && let Ok(p2p) = self.p2p()
-        {
-            p2p.set_upload_limits(new.upload_slots as usize, (new.upload_rate > 0).then_some(new.upload_rate));
+        if (old.upload_slots, old.upload_rate) != (new.upload_slots, new.upload_rate) {
+            for (_, p2p) in self.all_p2p() {
+                p2p.set_upload_limits(new.upload_slots as usize, (new.upload_rate > 0).then_some(new.upload_rate));
+            }
         }
         if old.sync_interval_secs != new.sync_interval_secs {
             self.wake.notify_one();

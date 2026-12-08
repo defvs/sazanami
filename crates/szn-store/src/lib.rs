@@ -2,7 +2,7 @@
 //!
 //! One [`Store`] holds a node's database: entries with their validity state and what they mean (records, notes,
 //! registers, retracts), blobs compressed with zstd, the library index (files, ZIP members with their raw names, track
-//! locations), follows, the unknown-author cache, full-text search (SPEC §11), trust and quotas (§6), album groups and
+//! locations), follows, the unknown-author cache, private groups (SPEC §13), full-text search (SPEC §11), trust and quotas (§6), album groups and
 //! ranking (§7), and announces (§8). It implements the `EntryStore`, `BlobStore` and `AnnounceSource` traits of
 //! `szn-model`.
 //!
@@ -20,6 +20,7 @@ mod conns;
 mod entries;
 pub mod groups;
 pub mod library;
+pub mod private_groups;
 mod schema;
 pub mod search;
 pub mod trust;
@@ -38,7 +39,11 @@ pub use cache::Pruned;
 pub(crate) use conns::{Reader, Readers, Writer};
 pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
-pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
+pub use library::{LibraryFile, LibraryRoot, Shares, TrackLocation, TrackStats};
+pub use private_groups::{
+    GroupInvite, GroupMemberInfo, GroupNode, GroupScope, GroupState, InviteRefusal, InviteState, PeerOwner,
+    PrivateGroup,
+};
 pub use search::SearchHit;
 pub use trust::{AuthorClass, PoolUse, Quota, QuotaLevel, QuotaMeasure, QuotaUse, SyncScope, TrustSets};
 pub use views::{NoteRef, RecordRow, Resolved};

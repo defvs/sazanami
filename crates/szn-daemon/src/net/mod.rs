@@ -7,6 +7,7 @@
 //! - Orphan lookups for `szn whois` (SPEC §8).
 //! - Downloads and rebuilds ([`jobs`]); pausing, details, uploads and rates ([`transfers`]); previews ([`preview`]).
 
+pub mod group_nodes;
 pub mod jobs;
 pub mod preview;
 pub mod quota;
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
-use szn_model::{BlobStore, FindKeys, PcmId, PublicKey, Release, TocId, version_id};
+use szn_model::{BlobStore, FindKeys, GroupId, PcmId, PublicKey, Release, TocId, version_id};
 use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
@@ -82,6 +83,8 @@ pub struct Net {
     previews: preview::Previews,
     /// The rebuilds running, by job: set to cancel one.
     rebuilds: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// The nodes of the private groups (SPEC §13).
+    groups: Arc<group_nodes::GroupNets>,
 }
 
 /// One peer's sessions of a round; announces what they stored.
@@ -173,8 +176,9 @@ impl Net {
         std::fs::create_dir_all(node.paths.net())?;
         let tracks = node.track_cache()?;
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
-        let blobs: Arc<dyn BlobStore> = node.blobs.clone();
+        let blobs: Arc<dyn BlobStore> = Arc::new(node.blobs.scoped(szn_store::Shares::Public));
         let (serve, outboards) = serving(&node)?;
+        let groups = group_nodes::GroupNets::new(node.clone(), rt.clone(), outboards.clone());
         let rebuild_pieces = Arc::new(LibraryPieces::new(node.analyzer.clone(), every, tracks));
         let quota = Arc::new(quota::QuotaEntries::new(node.store.clone()));
         quota.refresh()?;
@@ -207,6 +211,7 @@ impl Net {
             me: std::sync::OnceLock::new(),
             previews: Default::default(),
             rebuilds: Mutex::new(HashMap::new()),
+            groups,
         });
         let _ = net.me.set(Arc::downgrade(&net));
         let n = net.clone();
@@ -215,6 +220,7 @@ impl Net {
         let n = net.clone();
         let rx = net.stop.subscribe();
         net.spawn(async move { n.reap_previews(rx).await });
+        net.groups.start_all();
         for j in net.jobs.fail_interrupted()? {
             tracing::warn!("download {}: {}", j.id, j.error.as_deref().unwrap_or_default());
             jobs::remove_staging(&j);
@@ -244,6 +250,34 @@ impl Net {
 
     fn p2p(&self) -> Result<Arc<szn_net::Node>> {
         self.p2p.read().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| anyhow!("the network has stopped"))
+    }
+
+    /// The node a download job runs on: its group's node for a group download (SPEC §13), else the public one.
+    fn job_p2p(&self, j: &jobs::Job) -> Result<Arc<szn_net::Node>> {
+        match (&j.group, j.group_id()) {
+            (None, _) => self.p2p(),
+            (Some(_), Some(id)) => self.node_of(Some(&id)),
+            (Some(g), None) => bail!("the group {} of download {} is not a group ID", g.id, j.id),
+        }
+    }
+
+    /// A group's node, or the public one for `None`.
+    fn node_of(&self, group: Option<&GroupId>) -> Result<Arc<szn_net::Node>> {
+        let Some(id) = group else { return self.p2p() };
+        let name = || crate::private_groups::group_ref(&self.node, Some(id))["name"].as_str().unwrap_or("?").to_owned();
+        self.groups.get(id).ok_or_else(|| anyhow!("the node of the group {} is not running", name()))?.p2p()
+    }
+
+    /// Every running `szn-net` node with the group it runs for: the public one first.
+    fn all_p2p(&self) -> Vec<(Option<GroupId>, Arc<szn_net::Node>)> {
+        let mut out: Vec<(Option<GroupId>, Arc<szn_net::Node>)> =
+            self.p2p().ok().map(|p| (None, p)).into_iter().collect();
+        for (id, g) in self.groups.running() {
+            if let Ok(p) = g.p2p() {
+                out.push((Some(id), p));
+            }
+        }
+        out
     }
 
     // ---- Feed sync ----
@@ -490,7 +524,20 @@ impl Net {
         self.spawn(async move {
             let Some(job) = me.jobs.get(id) else { return };
             let Some(did) = job.download else { return };
-            let Ok(p2p) = me.p2p() else { return };
+            let p2p = match me.job_p2p(&job) {
+                Ok(p) => p,
+                Err(e) if job.group.is_some() => {
+                    let _ = me.jobs.update(id, |j| {
+                        if j.state == "running" {
+                            j.state = "failed".into();
+                            j.error = Some(format!("{e:#}"));
+                            j.finished_ms = Some(now_ms());
+                        }
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
             if let Some(s) = p2p.download_stats(did) {
                 let resumed = s.resumed_pieces;
                 let _ = me.jobs.update(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
@@ -581,7 +628,7 @@ impl Net {
                 };
                 if job.state == "cancelled" {
                     // Cancelled while rebuilding: its pieces go, as for a download cancelled while fetching.
-                    if let (Some(did), Ok(p2p)) = (job.download, me.p2p()) {
+                    if let (Some(did), Ok(p2p)) = (job.download, me.job_p2p(&job)) {
                         me.keep_stats(&p2p, id, did);
                         if let Err(e) = p2p.cancel(did).await {
                             tracing::warn!("freeing download {did}: {e}");
@@ -607,7 +654,7 @@ impl Net {
             j.staging = Some(staging);
             j.rebuild_starts += 1;
         })?;
-        let p2p = self.p2p()?;
+        let p2p = self.job_p2p(&job)?;
         let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel)?;
         // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
         let scan: Vec<PathBuf> = if job.zip {
@@ -640,7 +687,9 @@ impl Net {
             j.notes = rebuilt.notes.clone();
             j.finished_ms = Some(now_ms());
         })?;
-        p2p.announce_now();
+        if job.group.is_none() {
+            p2p.announce_now();
+        }
         tracing::info!("download {id} written to {}", rebuilt.path.display());
         Ok(())
     }
@@ -649,6 +698,11 @@ impl Net {
     /// blobs stay in the node's store).
     fn prefetch(&self, release: &Release, blobs: Vec<BlobSpec>, wait: Duration) {
         let Ok(p2p) = self.p2p() else { return };
+        self.prefetch_on(&p2p, release, blobs, wait);
+    }
+
+    /// [`Net::prefetch`] on a given node (a group's for a group download).
+    fn prefetch_on(&self, p2p: &szn_net::Node, release: &Release, blobs: Vec<BlobSpec>, wait: Duration) {
         let r = self.rt.block_on(async {
             let peers = p2p.connected().await.unwrap_or_default();
             let spec = DownloadSpec {
@@ -676,9 +730,19 @@ impl Net {
         }
     }
 
-    fn live_progress(&self) -> std::collections::HashMap<i64, Value> {
-        let mut out = std::collections::HashMap::new();
-        let Ok(p2p) = self.p2p() else { return out };
+    /// The progress of the downloads of every node, by node (`None`: the public one) and download.
+    fn live_progress(&self) -> HashMap<(Option<GroupId>, i64), Value> {
+        let mut out = HashMap::new();
+        for (group, p2p) in self.all_p2p() {
+            for (id, v) in self.live_progress_of(&p2p) {
+                out.insert((group, id), v);
+            }
+        }
+        out
+    }
+
+    fn live_progress_of(&self, p2p: &szn_net::Node) -> HashMap<i64, Value> {
+        let mut out = HashMap::new();
         let infos = self.rt.block_on(p2p.downloads()).unwrap_or_default();
         let now = std::time::Instant::now();
         for i in infos.into_iter().filter(|i| !i.preview) {
@@ -782,7 +846,18 @@ impl NetApi for Net {
     }
 
     fn sync(&self) -> Result<Value> {
-        self.rt.block_on(self.sync_round())
+        let mut v = self.rt.block_on(self.sync_round())?;
+        let mut groups = Vec::new();
+        for (id, _) in self.groups.running() {
+            let mut g = match self.groups.sync(&id) {
+                Ok(r) => json!({ "peers": r["peers"], "stored": r["stored"] }),
+                Err(e) => json!({ "peers": [], "stored": 0, "error": format!("{e:#}") }),
+            };
+            g["id"] = json!(id.to_hex());
+            groups.push(g);
+        }
+        v["groups"] = json!(groups);
+        Ok(v)
     }
 
     fn lookup(&self, pcm_ids: &[PcmId]) -> Value {
@@ -798,13 +873,15 @@ impl NetApi for Net {
 
     fn get(&self, req: GetRequest) -> Result<Value> {
         let (job, release) = jobs::prepare(&self.node, &req)?;
+        // A group download runs on the group's node, from its members only (SPEC §13).
+        let p2p = self.job_p2p(&job)?;
         // The tags snapshot usually comes with the record (feed sync); without it the names come from the record's
         // fields, and the download fetches it.
         let mut tags = jobs::load_tags(&*self.node.store, &release)?;
         if tags.is_none()
             && let Some(f) = jobs::tags_to_read(&release)
         {
-            self.prefetch(&release, vec![BlobSpec { hash: f.blob, size: f.size }], PREFETCH_TAGS);
+            self.prefetch_on(&p2p, &release, vec![BlobSpec { hash: f.blob, size: f.size }], PREFETCH_TAGS);
             tags = jobs::load_tags(&*self.node.store, &release)?;
         }
         let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
@@ -818,7 +895,7 @@ impl NetApi for Net {
             // found in time are listed as missing by the rebuild.
             let size = szn_net::limits::SMALL_BLOB_MAX;
             let specs = plan.sizeless.iter().map(|&hash| BlobSpec { hash, size }).collect();
-            self.prefetch(&release, specs, PREFETCH_PICTURES);
+            self.prefetch_on(&p2p, &release, specs, PREFETCH_PICTURES);
             plan = jobs::plan(&self.node, job, &release, tags.as_ref())?;
         }
         let mut job = plan.job;
@@ -833,7 +910,6 @@ impl NetApi for Net {
             Some(mut spec) => {
                 std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
                 jobs::check_space(&self.node, &job.out_dir, &spec)?;
-                let p2p = self.p2p()?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
                 job.bytes_total = spec.estimate();
@@ -855,20 +931,24 @@ impl NetApi for Net {
             .iter()
             .rev()
             .map(|j| {
-                let l =
-                    j.download.filter(|_| matches!(j.state.as_str(), "running" | "paused")).and_then(|d| live.get(&d));
+                let l = j
+                    .download
+                    .filter(|_| matches!(j.state.as_str(), "running" | "paused"))
+                    .and_then(|d| live.get(&(j.group_id(), d)));
                 let mut v = jobs::job_json(j, l);
                 self.add_uploaded(j, &mut v, &rates);
                 v
             })
             .collect();
         // Downloads `szn-net` has that no job knows (a lost downloads.json).
-        let known: HashSet<i64> = self.jobs.all().iter().filter_map(|j| j.download).collect();
-        for (id, v) in live {
-            if !known.contains(&id) {
+        let known: HashSet<(Option<GroupId>, i64)> =
+            self.jobs.all().iter().filter_map(|j| Some((j.group_id(), j.download?))).collect();
+        for (key, v) in live {
+            if !known.contains(&key) {
                 let mut v = v.clone();
-                v["download"] = json!(id);
+                v["download"] = json!(key.1);
                 v["state"] = json!("orphaned");
+                v["group"] = crate::private_groups::group_ref(&self.node, key.0.as_ref());
                 list.push(v);
             }
         }
@@ -897,7 +977,7 @@ impl NetApi for Net {
             return Ok(json!({ "cancelled": id }));
         }
         if let Some(did) = job.download {
-            let p2p = self.p2p()?;
+            let p2p = self.job_p2p(&job)?;
             self.keep_stats(&p2p, id, did);
             self.rt.block_on(p2p.cancel(did)).map_err(|e| anyhow!("{e}"))?;
         }
@@ -917,7 +997,28 @@ impl NetApi for Net {
         self.wake.notify_one();
     }
 
+    fn group_start(&self, id: &GroupId) -> Result<()> {
+        self.groups.start(id)
+    }
+
+    fn group_stop(&self, id: &GroupId) {
+        self.groups.stop(id);
+    }
+
+    fn group_changed(&self, id: &GroupId) {
+        self.groups.wake(id);
+    }
+
+    fn group_view(&self, id: &GroupId) -> Option<crate::private_groups::GroupNetView> {
+        self.groups.view(id)
+    }
+
+    fn group_sync(&self, id: &GroupId) -> Result<Value> {
+        self.groups.sync(id)
+    }
+
     fn shutdown(&self) {
+        self.groups.stop_all();
         let _ = self.stop.send(true);
         for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();

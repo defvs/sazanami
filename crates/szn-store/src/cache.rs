@@ -208,7 +208,7 @@ fn cached(conn: &Connection) -> Result<Vec<Cached>> {
                     (SELECT coalesce(sum(b.size), 0) FROM small_blobs s JOIN blobs b ON b.hash = s.blob
                      WHERE s.entry = e.rowid),
                     CASE WHEN bytes IS NULL THEN received ELSE last_used END
-             FROM entries e WHERE author = ?1 AND kept = 0",
+             FROM entries e WHERE author = ?1 AND kept = 0 AND grp IS NULL",
         )
         .db()?;
     let mut out = Vec::new();

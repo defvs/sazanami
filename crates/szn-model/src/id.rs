@@ -95,6 +95,10 @@ hash_id!(
     /// A `pcm_id` or a blob hash, where the wire does not say which: the `id` of an `Outboard` request (SPEC §9).
     ContentId
 );
+hash_id!(
+    /// A private group's ID: the `entry_id` of its charter (SPEC §13).
+    GroupId
+);
 
 impl From<PcmId> for ContentId {
     fn from(id: PcmId) -> Self {

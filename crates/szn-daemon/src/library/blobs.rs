@@ -8,7 +8,7 @@ use std::sync::Arc;
 use szn_audio::dircache::DirCache;
 use szn_audio::source::{find_member, open_seekable, read_with};
 use szn_model::{BlobHash, BlobStore, FileRef, Result};
-use szn_store::{LibraryFile, Store};
+use szn_store::{LibraryFile, Shares, Store};
 
 use super::walk;
 
@@ -19,9 +19,14 @@ use super::walk;
 ///
 /// With a member cache ([`LibraryBlobs::with_members`]), a deflated ZIP member read by ranges is inflated once into
 /// the cache (its BLAKE3 checked) and read from there, instead of from its start at every read.
+///
+/// The node's own instance serves every stored blob and the files of publicly shared folders; a node serving peers
+/// uses one scoped to what it may serve ([`LibraryBlobs::scoped`], SPEC §13).
 pub struct LibraryBlobs {
     store: Arc<Store>,
-    members: Option<DirCache>,
+    members: Option<Arc<DirCache>>,
+    /// What a serving node may serve: stored blobs by [`Store::blob_in`], files of the folders of these shares.
+    scope: Option<Shares>,
 }
 
 /// Bytes `[offset, offset + len)` of a file (fewer at its end).
@@ -58,23 +63,44 @@ fn fresh(file: &FileRef, row: &LibraryFile) -> bool {
 impl LibraryBlobs {
     /// Blobs of the store and of its shared library folders.
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store, members: None }
+        Self { store, members: None, scope: None }
     }
 
     /// Keeps deflated ZIP members inflated in `cache` (keyed by BLAKE3) once read by ranges.
     pub fn with_members(mut self, cache: DirCache) -> Self {
-        self.members = Some(cache);
+        self.members = Some(Arc::new(cache));
         self
     }
 
-    fn files(&self, hash: &BlobHash) -> Result<Vec<(FileRef, LibraryFile)>> {
-        self.files_in(hash, true)
+    /// The blobs a node serving peers in `shares` may serve (the member cache shared): the public node's
+    /// ([`Shares::Public`]) or a group's.
+    pub fn scoped(&self, shares: Shares) -> Self {
+        Self { store: self.store.clone(), members: self.members.clone(), scope: Some(shares) }
     }
 
-    fn files_in(&self, hash: &BlobHash, shared_only: bool) -> Result<Vec<(FileRef, LibraryFile)>> {
+    /// The size of a blob of the store that this instance serves.
+    fn stored_size(&self, hash: &BlobHash) -> Result<Option<u64>> {
+        match self.store.stored_blob_size(hash)? {
+            Some(s) if self.stored_in_scope(hash)? => Ok(Some(s)),
+            _ => Ok(None),
+        }
+    }
+
+    fn stored_in_scope(&self, hash: &BlobHash) -> Result<bool> {
+        match self.scope {
+            None => Ok(true),
+            Some(s) => self.store.blob_in(hash, s),
+        }
+    }
+
+    fn files(&self, hash: &BlobHash) -> Result<Vec<(FileRef, LibraryFile)>> {
+        self.files_in(hash, self.scope.unwrap_or(Shares::Public))
+    }
+
+    fn files_in(&self, hash: &BlobHash, shares: Shares) -> Result<Vec<(FileRef, LibraryFile)>> {
         Ok(self
             .store
-            .files_by_blake3(hash, shared_only)?
+            .files_by_blake3_in(hash, shares)?
             .into_iter()
             .map(|(root, _, f)| {
                 let path: PathBuf = root.path.join(&f.path);
@@ -95,7 +121,7 @@ impl LibraryBlobs {
         if let Some(s) = self.store.stored_blob_size(hash)? {
             return Ok(Some(s));
         }
-        Ok(self.files_in(hash, false)?.into_iter().find(|(f, row)| fresh(f, row)).map(|(_, row)| row.size))
+        Ok(self.files_in(hash, Shares::All)?.into_iter().find(|(f, row)| fresh(f, row)).map(|(_, row)| row.size))
     }
 
     /// A whole blob from the store or any library folder, shared or not, its BLAKE3 checked (for the local API only).
@@ -103,7 +129,7 @@ impl LibraryBlobs {
         if let Some(b) = self.store.read_stored_blob(hash, 0, u64::MAX)? {
             return Ok(Some(b));
         }
-        for (file, row) in self.files_in(hash, false)? {
+        for (file, row) in self.files_in(hash, Shares::All)? {
             let Ok(data) = read_range(&file, 0, row.size.saturating_add(1)) else { continue };
             if data.len() as u64 == row.size && blake3::hash(&data).as_bytes() == hash.as_bytes() {
                 return Ok(Some(data));
@@ -157,7 +183,7 @@ impl LibraryBlobs {
 
     /// Whether a blob is served only from a deflated ZIP member not inflated yet.
     fn deflated_only(&self, hash: &BlobHash) -> Result<bool> {
-        if self.store.stored_blob_size(hash)?.is_some() || self.members.as_ref().is_some_and(|c| c.contains(&hash.0)) {
+        if self.stored_size(hash)?.is_some() || self.members.as_ref().is_some_and(|c| c.contains(&hash.0)) {
             return Ok(false);
         }
         let files = self.files(hash)?;
@@ -221,14 +247,16 @@ impl BlobStore for LibraryBlobs {
     }
 
     fn size(&self, hash: &BlobHash) -> Result<Option<u64>> {
-        if let Some(s) = self.store.stored_blob_size(hash)? {
+        if let Some(s) = self.stored_size(hash)? {
             return Ok(Some(s));
         }
         Ok(self.files(hash)?.into_iter().find(|(f, row)| fresh(f, row)).map(|(_, row)| row.size))
     }
 
     fn get(&self, hash: &BlobHash) -> Result<Option<Vec<u8>>> {
-        if let Some(b) = self.store.read_stored_blob(hash, 0, u64::MAX)? {
+        if self.stored_in_scope(hash)?
+            && let Some(b) = self.store.read_stored_blob(hash, 0, u64::MAX)?
+        {
             return Ok(Some(b));
         }
         for (file, row) in self.files(hash)? {
@@ -241,7 +269,9 @@ impl BlobStore for LibraryBlobs {
     }
 
     fn read(&self, hash: &BlobHash, offset: u64, len: u32) -> Result<Option<Vec<u8>>> {
-        if let Some(b) = self.store.read_stored_blob(hash, offset, u64::from(len))? {
+        if self.stored_in_scope(hash)?
+            && let Some(b) = self.store.read_stored_blob(hash, offset, u64::from(len))?
+        {
             return Ok(Some(b));
         }
         for (file, row) in self.files(hash)? {

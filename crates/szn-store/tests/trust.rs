@@ -583,7 +583,7 @@ fn typed_sync_items() {
     assert_eq!(s.sync_items_typed(&authors, &[]).unwrap(), []);
 }
 
-/// A version 2 database (before per-author limits) is brought up to date when opened.
+/// A version 2 database (before per-author limits and private groups) is brought up to date when opened.
 #[test]
 fn schema_2_migrates() {
     let dir = tempfile::tempdir().unwrap();
@@ -592,18 +592,29 @@ fn schema_2_migrates() {
     drop(Store::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch("DROP TABLE author_limits; DROP TABLE download_extras; PRAGMA user_version = 2;").unwrap();
+        // What versions 3 to 5 add (5: private groups).
+        c.execute_batch(
+            "DROP TABLE author_limits; DROP TABLE download_extras;
+             DROP VIEW visible_records; DROP VIEW group_nodes; DROP VIEW group_members; DROP VIEW group_founders;
+             DROP TABLE group_certs; DROP TABLE group_peers; DROP TABLE my_groups; DROP TABLE group_invites;
+             DROP TABLE root_groups; DROP TABLE entry_blobs; DROP INDEX entries_grp;
+             ALTER TABLE entries DROP COLUMN grp;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
     }
     let s = Store::open(&path).unwrap();
     s.set_limit(&k, Some(5)).unwrap();
     assert_eq!(s.limit(&k).unwrap(), Some(5));
     drop(s);
     let c = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    assert_eq!(c.query_row("SELECT count(*) FROM my_groups", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(c.query_row("SELECT count(*) FROM entry_blobs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     let extras = "SELECT count(*) FROM download_extras";
     assert_eq!(c.query_row(extras, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // Newer than this build: refused.
-    c.execute_batch("PRAGMA user_version = 5;").unwrap();
+    c.execute_batch("PRAGMA user_version = 6;").unwrap();
     drop(c);
     assert!(Store::open(&path).is_err());
 }

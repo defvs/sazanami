@@ -20,7 +20,7 @@ use crate::{invalid, pcm};
 
 /// See the module documentation.
 pub struct OutboardCache {
-    files: DirCache,
+    files: Arc<DirCache>,
     analyzer: Analyzer,
     locator: Option<Arc<dyn TrackLocator>>,
     tracks: Option<Arc<TrackCache>>,
@@ -122,7 +122,25 @@ impl OutboardCache {
     /// Opens the cache in `dir` (on a local disk), holding at most `cap` bytes. Without sources it only serves
     /// outboards given to [`OutboardStore::put_outboard`].
     pub fn open(dir: &Path, cap: u64, analyzer: Analyzer) -> Result<Self> {
-        Ok(Self { files: DirCache::open(dir, "obao", cap)?, analyzer, locator: None, tracks: None, blobs: None })
+        Ok(Self {
+            files: Arc::new(DirCache::open(dir, "obao", cap)?),
+            analyzer,
+            locator: None,
+            tracks: None,
+            blobs: None,
+        })
+    }
+
+    /// The same cache (its files shared) with other sources: what a node serving other folders and blobs vouches
+    /// for and computes from (a private group's node).
+    pub fn scoped(&self, locator: Arc<dyn TrackLocator>, blobs: Arc<dyn BlobStore>) -> Self {
+        Self {
+            files: self.files.clone(),
+            analyzer: self.analyzer.clone(),
+            locator: Some(locator),
+            tracks: self.tracks.clone(),
+            blobs: Some(blobs),
+        }
     }
 
     /// Computes outboards of the tracks `locator` finds (from `tracks`' materialised copy when it has one).

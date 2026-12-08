@@ -677,7 +677,7 @@ is undecodable: the receiver resets the stream. Semantics:
 | What | Limit |
 |---|---|
 | request size | 1 MiB |
-| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it) |
+| response size | 10 MiB (`PieceAudio`, `PieceBlob` and `Outboard` responses: at most 4 MiB of `flac` or `data`, plus at most 256 bytes of CBOR around it; `/szn/group/1`: 1 MiB) |
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
@@ -695,7 +695,7 @@ is undecodable: the receiver resets the stream. Semantics:
 | feed sessions a responder keeps | 8 per peer; 1,024 in all; their sets 256 MiB in all |
 | feed session (initiator) | 10,000 reconcile rounds; 400,000 IDs to fetch learned; 10 minutes |
 | one peer's feed syncs of a round | 30 minutes |
-| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64 |
+| items in a list of a message | 10,000; a session's `types`, a `Have` response's `peers` and each peer's addresses: 64; a `/szn/group/1` message's `entries`: 256 |
 | whole decodes per asking peer (an `Outboard` not computed yet, a `PieceAudio` of a track that cannot be read in place and is not in the track cache, a `PieceBlob` of a deflated ZIP member not inflated yet) | 1 at a time; the others wait for it, at most the `/szn/audio/1` timeout, then are answered busy |
 
 **Upload slots** (setting, default 8 peers) and the upload rate (setting) apply to `/szn/audio/1`:
@@ -1652,8 +1652,8 @@ Validity, on top of §5:
    which it needs to check signatures) and entries of other groups the same way.
 2. `group` carries no `group` field; `member`, `unmember` and `peer` carry one. A `device`, `revoke`, `profile`,
    `trust`, `untrust`, `block` or `unblock` entry with a `group` field is invalid.
-3. `member` and `unmember` count only when their author is the founder (the charter's author), and their `key` is not
-   the founder's.
+3. A `member` or `unmember` entry whose `key` is its own author is invalid. The others count only when their author
+   is the founder (the charter's author).
 4. Membership is a register per (group, `key`): the active entry (§5, Clocks) among the founder's `member` and
    `unmember` entries for that key. The identity is a **member** while the active one is a `member` entry. The founder
    is always a member and needs no certificate. A removed identity can be invited again (a new `member` entry with a
@@ -1662,7 +1662,9 @@ Validity, on top of §5:
 6. Other group entries count (are shown, synced and served) while their author is a member. Entries of a removed
    member stay stored, and count again if the identity is admitted again.
 7. A `retract` acts only on an entry of its own group (or on a public entry when it is public itself); a `supersedes`
-   likewise names a release of the same group. Otherwise the retract is invalid and the `supersedes` ignored.
+   likewise names a release of the same group. Otherwise the retract is invalid and the `supersedes` ignored. A
+   retract of a `group`, `member`, `unmember` or `peer` entry is invalid, as one of a `device`, `revoke` or `retract`
+   (§5): a founder removes a member with `unmember`, and a `peer` entry is replaced by a newer one.
 8. A signing node sets `ts` as for registers (§5, Clocks) for `member`, `unmember` and `peer`.
 
 A certificate is valid while the founder's device that signed it is valid (§5, rule 6). A founder who revokes a
@@ -1771,7 +1773,7 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
 - Library folders nest: the deepest folder holding a file decides its sharing (§10), so the group folder inside a
   publicly shared download folder is not public.
 - Signing a record for a group changes no sharing: the import view's `shared_with` says whether the release's
-  folder is shared with the group, so the app can offer to share it.
+  folder is shared with the group, so the app can offer to share it (`szn import --sign --group` says how).
 
 ### Stored where
 
@@ -1796,7 +1798,8 @@ it. A group summary:
 { "id", "name", "role": "founder" / "member",
   "state": "joining" / "joined" / "refused" / "removed",
   "founder": {key, fp, name}, "as": {key, fp, name},        ; the founder; the node's identity in the group
-  "members": <current members, the founder included>, "online": <those connected now>,
+  "members": <current members, the founder included>, "online": <those connected now, the node's own identity
+                                                      counted while the group's node runs>,
   "folder": <path> / null, "created_ms": <the charter's ts> / null, "joined_ms",
   "error": <why joining failed or waits> / null, "expires_ms": <the invite's expiry while joining> / null }
 ```
@@ -1805,7 +1808,7 @@ it. A group summary:
 |---|---|---|---|
 | `GET /api/groups` | | `{groups: [summary]}` | `group list` |
 | `POST /api/groups` | `{name, as}` | summary | `group create <name> [--as]` |
-| `GET /api/groups/{id}` | | summary with `members`, `invites`, `net`, `records` | `group show <id>` |
+| `GET /api/groups/{id}` | | summary with `members` (the list in place of the count), `invites`, `net`, `records` | `group show <id>` |
 | `POST /api/groups/{id}/invite` | `{name}` | invite | `group invite <id> [--name <who>]` |
 | `POST /api/groups/{id}/invites/{invite}/cancel` | `{}` | invite | `group cancel <id> <invite>` |
 | `POST /api/groups/join` | `{link, as}` | summary | `group join <link> [--as]` |
@@ -1842,17 +1845,25 @@ Elsewhere in the API:
   node, and adds `groups: [{id, peers, stored}]` to its answer.
 - `GET /api/library` gives each folder `groups` (the IDs of the groups it is shared with). `POST /api/library/add`
   takes `groups` (IDs as above): when given, the folder is shared with exactly those groups (`[]`: with none). Its
-  answer has `groups`, and `changed` is true when they changed.
+  `shared` is now optional: without it, a library folder keeps its public sharing, and a new folder is shared publicly
+  unless `groups` is given. Its answer has `groups` (IDs), and `changed` is true when they changed.
 - `POST /api/import/{id}/sign` takes `group`: the record is signed for that group, as the node's identity in it (an
-  `as` naming another identity is refused). The import view adds `shared_with`: `{public, groups}` for the library
-  folder holding the release (as `sharing` picks it), or null when none does.
-- `POST /api/note` takes `group`. `POST /api/retract` retracts in the entry's own group.
+  `as` naming another identity is refused). Without `group`, a record that supersedes a group record is signed for
+  that record's group; a record superseding one of another scope (public for a group, or another group) is refused.
+  Its answer adds `group` (`{id, name}`, or null). The import view adds `shared_with`: `{folder, public, groups}`
+  (`groups`: IDs) for the library folder holding the release (as `sharing` picks it), or null when none does.
+- `POST /api/note` takes `group`, and `as` must then be the node's identity in it. A note naming a group entry must be
+  of that group: a public note on a group entry, or one of another group, is refused (it would show the entry's ID
+  outside the group). `POST /api/retract` retracts in the entry's own group; a retract of a `group`, `member`,
+  `unmember` or `peer` entry is refused. Both answers add `group` (`{id, name}`, or null).
 - CLI: `szn import --sign --group <id>`, `szn note --group <id>`, `szn library add <folder> --group <id>` (repeated
   for several; `--no-groups` for none).
 - `GET /api/show/{id}`, `GET /api/entries/{id}`: each entry has `group` (`{id, name}`, or null).
 - `POST /api/get`: a download rebuilt from a group record (the `record` given, or the top-ranked one) is a group
   download (Group nodes, Downloads); `to` is refused for it. `GET /api/downloads` and the job answers add `group`
-  (`{id, name}`, or null).
+  (`{id, name}`, or null). `GET /api/uploads` lists what every node uploads: rows of a group's node add `group`
+  (`{id, name}`; null for the public node's) and their `id` starts with the group's ID in hex and `-`. The transfer
+  rates sum every node's, and the speed limits apply to each node.
 - `GET /api/browse`: release rows add `groups`, `[{id, name}]`, the groups of the release's visible records (empty
   when they are all public, and for a local release). `show` also takes `public` and `group:<id>` (full hex): when it
   lists one or more of them, only releases with a visible record of a listed kind pass (`public`: a public record; a
@@ -1883,4 +1894,5 @@ spec in the same commit. Each file has a `description` of its fields.
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
 | `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide (equal, or one a folder of another) and sets that do not; records' track and file paths, per disc with its layout, valid together or not (§5) |
+| `groups.json` | a group's entries (§13): the charter, `member` with and without a name, `unmember`, `peer` with and without addresses and name, a `release`, a `note` and a `retract` with `group`, as in `entries.json`; an invite's CBOR, its base64url text and link |
 | `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash, long vowel and dash forms (U+2014 and U+2212 folded, `-` kept), case folding and whitespace |

@@ -280,7 +280,7 @@ def check_groups_from(t):
     tip = app.js("return d.findAll('tip').map((x) => x.text);")
     need(tip == [f"{GROUP} · On the network"], f"the mark's hover text {tip}")
     t.shoot("library-group-mark", views=[("light", (1440, 900)), ("dark", (1440, 900))],
-            prepare=lambda a: (chip(a, "releases"), hover_tip(a, "mark", i)))
+            prepare=lambda a: (home(a), chip(a, "releases"), hover_tip(a, "mark", i)))
     app.cmd({"cmd": "hover", "name": "chip-releases"})
     app.wait("gone", "return d.findAll('tip').length === 0;", 30)
     # From: the public network left out: only the group's releases.
@@ -320,7 +320,7 @@ def share_menu(app, path):
     ok = app.js(f"""const b = d.findAll('folder-share').find((x) => x.folder && x.folder.path === {js_str(str(path))});
         if (!b) return false; d.click(b); return true;""")
     need(ok, f"no Shared with button for {path}")
-    app.wait("the menu", "return !!d.find('folder-share-menu') && !!d.find('share-nobody');", 10)
+    app.wait("the menu", "return !!d.find('share-nobody');", 10)
     app.idle()
 
 
@@ -479,7 +479,7 @@ def check_groups_download(t):
     need(fact == f"{GROUP} only", f"Shared with {fact!r}")
     t.shoot("downloads-group-job", views=[("light", (1440, 900))])
     app.js("Nav.home(); return true;")
-    return f"Save to {gfolder} (locked), the group note shown; the job ({done['id'][:8]}) done under it"
+    return f"Save to {gfolder} (locked), the group note shown; the job ({str(done['id'])[:8]}) done under it"
 
 
 def check_groups_remove(t):

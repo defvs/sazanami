@@ -233,7 +233,7 @@ ColumnLayout {
                     { key: "name", title: "Member", kind: "link", w: 220, stretch: true, min: 140, sortable: true },
                     { key: "fp", title: "Fingerprint", w: 190 },
                     { key: "online", title: "", kind: "state", w: 90 },
-                    { key: "role", title: "", w: 80 }
+                    { key: "role", title: "", w: 100 }
                 ]
                 cell: function (m, key) {
                     if (!m) return "";
@@ -241,7 +241,7 @@ ColumnLayout {
                     if (key === "name") return { text: Fmt.userName(m), target: m.key };
                     if (key === "fp") return Fmt.groups(m.fp);
                     if (key === "online") return m.you ? "" : m.online ? { icon: "dot", color: Theme.ok, text: "Online" } : "";
-                    if (key === "role") return m.role === "founder" ? "Founder" : m.you ? "You" : "";
+                    if (key === "role") return [m.role === "founder" ? "Founder" : "", m.you ? "You" : ""].filter((x) => x).join(", ");
                     return "";
                 }
             }

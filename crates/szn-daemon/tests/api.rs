@@ -545,8 +545,8 @@ fn import_sharing() {
     let on = d.post("/api/library/add", json!({ "path": incoming, "shared": true }));
     assert_eq!(
         on,
-        json!({ "id": added["id"], "path": incoming, "shared": true, "scanning": false, "added": false,
-                "changed": true })
+        json!({ "id": added["id"], "path": incoming, "shared": true, "groups": [], "scanning": false,
+                "added": false, "changed": true })
     );
     assert_eq!(folder(&d, &incoming)["shared"], true);
     assert_eq!(sharing(zip_id), Value::Null);

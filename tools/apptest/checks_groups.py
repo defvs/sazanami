@@ -341,8 +341,8 @@ def check_groups_folders(t):
     inbox = next(f["path"] for f in t.api("/api/library")["folders"] if not f["shared"] and not f.get("groups"))
     need(share_text(app, inbox) == "Nobody", f"{inbox}: {share_text(app, inbox)!r}")
     # With the group.
-    share_menu(app, inbox)
     t.shoot("folders-share-menu", prepare=lambda a: share_menu(a, inbox), views=[("light", (1440, 900)), ("dark", (800, 600))])
+    share_menu(app, inbox)
     app.click(f"share-group-{gid}")
     wait_api("shared with the group", lambda: folder_row(t, inbox).get("groups") == [gid] and not folder_row(t, inbox)["shared"], 15)
     app.wait("the text", f"return d.findAll('folder-share').some((x) => x.folder && x.folder.path === {js_str(inbox)} && x.text === {js_str(GROUP)});", 15)

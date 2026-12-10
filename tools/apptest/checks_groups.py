@@ -17,7 +17,7 @@ import urllib.request
 import seed
 from checks_downloads import wait_api, window
 from checks_library import chip, grid, home, hover_tip, release_loaded
-from checks_review import open_review, review
+from checks_review import open_review, reopen, review, unticked, warning
 from checks_settings import confirm, pick, rows, section
 from driver import Fail, need
 from helpers import js_str, szn
@@ -31,6 +31,8 @@ GROUP = "Listening Club"
 ALICE_ALBUM = ("Velvet Static", "Private Pressing", ["Low Light", "Backroom", "Closing Time"])
 BOB_ALBUM = ("Quiet Hours", "Night Tapes", ["Porch", "Streetlamp"])
 ERIN_ALBUM = ("Paper Lanterns", "Small Hours Club", ["Lantern", "Ferry"])
+# bob's release outside his library folders, reviewed and discarded.
+LOOSE_ALBUM = ("Quiet Hours", "Loose Ends", ["Draft", "Demo"])
 
 # What the steps hand on: the group's id, the invite link, alice's app, …
 S = {}
@@ -382,7 +384,10 @@ def check_groups_folders(t):
 
 def check_groups_sign(t):
     """bob's release in a folder shared with the group only: the review signs it for the group by default (no share
-    offer: the folder is shared with it); for everyone asks first; the release page says "for" the group."""
+    offer or warning: the folder is shared with it); for everyone asks first; the release page says "for" the group,
+    and once the folder is no longer shared with it, that its members cannot download it. A release outside the
+    library folders: unticking the share box shows a warning of who cannot download it, for the group and for
+    everyone."""
     gid = S["gid"]
     app = t.app
     d = album(t, "bob", BOB_ALBUM, 7202)
@@ -394,11 +399,13 @@ def check_groups_sign(t):
     app.wait("for the group", f"return d.shell().review.signFor === {js_str(gid)};", 15)
     need(app.js("const c = d.find('review-sign-for'); return !!c && d.shown(c);"), "no for")
     need(not app.js("const c = d.find('review-share'); return !!c && d.shown(c);"), "a share offer for a folder shared with the group")
+    need(warning(app) == "", f"a warning for a folder shared with the group: {warning(app)!r}")
     t.shoot("review-for-group", window="review-window", views=[("light", (1440, 900)), ("dark", (800, 600))])
     # For everyone: a question.
     review(app, "r.signFor = ''; return true;")
     app.idle()
     offer = app.js("const c = d.find('review-share'); return c && d.shown(c) ? c.text : '';")
+    need(warning(app) == "", f"a warning while the box shares the folder: {warning(app)!r}")
     app.click("review-sign")
     app.wait("the question", "return !!d.find('msgbox-ok');", 10)
     heading = app.js("return d.find('msgbox-heading').text;")
@@ -445,8 +452,63 @@ def check_groups_sign(t):
     app.wait("the question", "return d.shell().msgBox.visible;")
     app.click("msgbox-ok")
     app.wait("retracted", f"return !d.texts().some((x) => x.indexOf({js_str(text)}) >= 0);", 30)
+
+    # Its folder no longer shared with the group: the page says its members cannot download it. Shared again.
+    t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [], "scan": False})
+    not_with = f" · Not shared with {GROUP}: its members cannot download it"
+
+    def page_not_shared(a):
+        a.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
+        release_loaded(a, rid)
+        a.js("d.find('release-page').load(true); return true;")
+        a.wait("the page read again", f"return d.find('release-path').text.endsWith({js_str(not_with)});", 30)
+        a.idle()
+    page_not_shared(app)
+    t.shoot("release-not-shared-group", views=[("light", (1440, 900)), ("dark", (800, 600))], prepare=page_not_shared)
+    t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [gid], "scan": False})
+    app.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
+    release_loaded(app, rid)
+    app.js("d.find('release-page').load(true); return true;")
+    app.wait("shared again", f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)});", 30)
     app.js("Nav.home(); return true;")
-    return f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, {path.split(' · ')[-1]!r}; a note for the group, retracted"
+
+    # A release outside the library folders, for the group: the box adds its folder shared with the group; unticked,
+    # a warning says the group's members cannot download it, gone once ticked; for everyone, that others cannot.
+    # Discarded.
+    loose = album(t, "bob-loose", LOOSE_ALBUM, 7206)
+    lid = open_review(t, f"Nav.importPath({js_str(str(loose))})")
+
+    def loose_for(a, who):
+        reopen(a, lid, 0)
+        a.wait("the review read again", "return !d.shell().review.fresh;", 30)
+        review(a, f"r.signFor = {js_str(who)}; return true;")
+        a.idle()
+    loose_for(app, gid)
+    box = app.js("const c = d.find('review-share'); return c && d.shown(c) ? [c.text, c.checked] : null;")
+    need(box == [f"Add {loose} to the library and share it with {GROUP}", True], f"the share box {box}")
+    need(warning(app) == "", f"a warning while the box shares the folder: {warning(app)!r}")
+    unticked(app)
+    members = f"Members of {GROUP} cannot download this release: its folder is not shared with the group."
+    need(warning(app) == members, f"the warning {warning(app)!r}")
+    t.shoot("review-unshared-group", window="review-window",
+            views=[(th, sz) for sz in [(1440, 900), (800, 600)] for th in ["light", "dark"]],
+            prepare=lambda a: (loose_for(a, gid), unticked(a)))
+    loose_for(app, gid)
+    unticked(app)
+    app.click("review-share")
+    app.wait("the warning gone", "const m = d.find('review-unshared'); return !m || !d.shown(m);", 10)
+    loose_for(app, "")
+    unticked(app)
+    others = f"{loose} is not in a library folder: others cannot download this release."
+    need(warning(app) == others, f"the warning for everyone {warning(app)!r}")
+    app.click("review-discard")
+    app.wait("the question", "return !!d.find('msgbox-ok');", 10)
+    app.click("msgbox-ok")
+    app.wait("discarded and closed", "return !d.shell().review.visible;", 30)
+    app.js("Nav.home(); return true;")
+    return (f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, "
+            f"{path.split(' · ')[-1]!r}; a note for the group, retracted; unshared: page {not_with.strip(' ·')!r}, "
+            f"review warned for the group and for everyone")
 
 
 def szn_text(t, *args, data_dir, timeout=120):

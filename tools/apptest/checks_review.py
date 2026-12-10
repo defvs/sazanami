@@ -182,6 +182,19 @@ def value_of(f, name):
     return [x["value"] for x in f["tags"] if x["name"].upper() == name]
 
 
+def warning(app):
+    """The review window's warning that the release cannot be downloaded, as shown ("" when hidden)."""
+    return app.js("const m = d.find('review-unshared'); return m && d.shown(m) ? m.text : '';")
+
+
+def unticked(app):
+    """The share box unticked, once the review is read again (which ticks it as it opens), and the warning shown."""
+    app.wait("the review read again", "return !d.shell().review.fresh;", 30)
+    if app.js("return d.find('review-share').checked;"):
+        app.click("review-share")
+    app.wait("the warning", "const m = d.find('review-unshared'); return !!m && d.shown(m);", 10)
+
+
 def shoot(t, name, iid, tab, then=None, views=None):
     def prepare(a):
         reopen(a, iid, tab)
@@ -499,8 +512,18 @@ def check_review_zip(t):
     shown = app.js("return d.find('review-sign-as').displayText;")
     need(shown == other[1], f"Sign as shows {shown!r}")
     need(review(app, "return r.signAs;") == other[0], "Sign as picked")
+    # Not sharing: a warning above the box says others cannot download it, until the box is ticked again.
+    need(warning(app) == "", f"a warning while the box shares the folder: {warning(app)!r}")
     app.click("review-share")
     need(not app.js("return d.find('review-share').checked;"), "share box off")
+    words = f"{z.parent} is not in a library folder: others cannot download this release."
+    need(warning(app) == words, f"the warning {warning(app)!r}")
+    shoot(t, "review-unshared", iid, 0, then=unticked,
+          views=[(th, sz) for sz in [(1440, 900), (800, 600)] for th in ["light", "dark"]])
+    app.click("review-share")
+    app.wait("the warning gone", "const m = d.find('review-unshared'); return !m || !d.shown(m);", 10)
+    app.click("review-share")
+    need(warning(app) == words, f"the warning again {warning(app)!r}")
     app.click("review-sign")
     app.wait("signed and closed", "return !d.shell().review.visible;", 120)
     v = t.api(f"/api/import/{iid}")
@@ -520,7 +543,7 @@ def check_review_zip(t):
     msg = app.js("return App.message;")
     need(msg == "Signed Glass Season.", f"status {msg!r}")
     t.guard(app)
-    return f"review {iid}: digital, store set, TITLE fixed in the ZIP, signed {entry[:12]} as {other[1]}, not shared"
+    return f"review {iid}: digital, store set, TITLE fixed in the ZIP, signed {entry[:12]} as {other[1]}, not shared (the warning shown)"
 
 
 def check_review_sign(t):
@@ -594,6 +617,7 @@ def check_review_edit(t):
     need(label == LABEL, f"label field {label!r}, node {v['release'].get('label')!r}")
     need(not app.has(name="review-discard"), "no Discard in Edit")
     need(not app.js("const c = d.find('review-share'); return !!c && c.visible;"), "no share box in Edit")
+    need(warning(app) == "", f"a warning in Edit of a release in a shared folder: {warning(app)!r}")
     # The record carries the DATE the file could not take.
     f = node_tags(t, iid, rip["bad"])
     need(value_of(f, "DATE") == [DATE_ALL] and f["edited"], f"{rip['bad']}: DATE {value_of(f, 'DATE')}, edited {f['edited']}")

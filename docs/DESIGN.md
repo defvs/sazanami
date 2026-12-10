@@ -338,7 +338,9 @@ Default order, with the reasons shown to the user:
   that problems stay in view. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
   restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
   Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds other
-  files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it), signs as
+  files and folders (the box then says how many). While signing would leave the release's folder unshared with whom
+  it is signed for (the box unticked, or in Edit), a warning above the box says who cannot download it, in the words
+  of `szn import`. Edit has no share box (sharing stays as the owner left it), signs as
   the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with the draft
   as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes into my files"
   is on, and its row in the tracks list shows the warning mark even after an edit; the record takes the fix all the
@@ -399,7 +401,8 @@ Default order, with the reasons shown to the user:
   box, and going public from groups only asks first; the review window signs "for" Everyone or a group, by default
   the group the release's folder is shared with when it is one group, offers to share that folder with the group
   signed for, and asks before signing for everyone from a group-only folder; the release page says "Signed by X for
-  <group>", "Shared with …" and, in Versions, who each record is for; a note on a group's record is signed for that
+  <group>", "Shared with …" (for your own record not shared with whom it is for: "Not shared: others cannot download
+  it", "Not shared with <group>: its members cannot download it") and, in Versions, who each record is for; a note on a group's record is signed for that
   group ("Note for <group>" in its field); the download window of a group's release shows the group's folder, where
   the node saves it, shared with that group only.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.

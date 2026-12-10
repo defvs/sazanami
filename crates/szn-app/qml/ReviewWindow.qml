@@ -182,6 +182,19 @@ Win {
             text: "Add " + s.folder + " to the library and share it with " + name
                 + (n > 0 ? ", with the " + Fmt.plural(n, "other file or folder", "other files and folders") + " in it" : "") };
     }
+    // Who cannot download the release once signed, its folder not shared with them: the sentence (the words of
+    // `szn import`), or "". In Edit, once the record replaced says whom it was for.
+    readonly property string unshared: {
+        if (!w.ready || !w.v || (w.editing && !w.old)) return "";
+        if (w.signFor) {
+            if (w.sharedWith && (w.sharedWith.groups || []).includes(w.signFor)) return "";
+            return "Members of " + App.groupName(w.signFor) + " cannot download this release: its folder is not shared with the group.";
+        }
+        const s = w.v.sharing;
+        if (!s) return "";
+        return s.library ? "The library folder " + s.folder + " is not shared: others cannot download this release."
+            : s.folder + " is not in a library folder: others cannot download this release.";
+    }
     // The findings shown before their box scrolls: five; in a short window three at most, fewer when the Release tab
     // would not have room for its fields and a two-line comment.
     readonly property int findRows: {
@@ -191,8 +204,8 @@ Win {
         const gap = content.spacing;
         const shown = (x) => x.visible ? x.height + gap : 0;
         // The margins, the header, the tab bar and the Release tab, what shows below it and the box's own margins.
-        const rest = 24 + head.height + 3 * gap + tabBar.height + release + shown(failureText) + shown(shareBox)
-            + shown(errorText) + signRow.height + 8;
+        const rest = 24 + head.height + 3 * gap + tabBar.height + release + shown(failureText) + shown(unsharedMsg)
+            + shown(shareBox) + shown(errorText) + signRow.height + 8;
         return Math.max(1, Math.min(3, Math.floor((w.height - rest) / (Theme.rowH + 2))));
     }
 
@@ -1059,6 +1072,13 @@ Win {
         }
 
         // Signing.
+        Msg {
+            id: unsharedMsg
+            objectName: "review-unshared"
+            kind: "warn"
+            // Until the box below shares the folder with them.
+            text: w.unshared !== "" && !(shareBox.visible && shareBox.checked) ? w.unshared : ""
+        }
         Check {
             id: shareBox
             objectName: "review-share"

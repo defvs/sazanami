@@ -101,6 +101,17 @@ Flickable {
     }
     // The IDs of the groups the release's folder is shared with (the page gives them as {id, name}).
     readonly property var folderGroups: folder ? (folder.groups || []).map((g) => g && g.id ? g.id : g) : []
+    // Whom the release's folder is shared with, after its path; for your own record, who cannot download it when the
+    // folder is not shared with them.
+    readonly property string sharing: {
+        if (!r || cls === "local") return "";
+        const said = folderGroups.length ? "Shared with " + App.sharedWith(folder)
+            : cls === "unshared" || (folder && !folder.shared) ? "Not shared" : "Shared";
+        if (cls !== "own" || !folder) return said;
+        const gid = r.group ? String(r.group.id || r.group) : "";
+        if (gid) return folderGroups.includes(gid) ? said : "Not shared with " + groupName + ": its members cannot download it";
+        return folder.shared ? said : said + ": others cannot download it";
+    }
 
     contentWidth: width
     contentHeight: col.implicitHeight + 2 * margin
@@ -225,9 +236,7 @@ Flickable {
                     visible: !!pg.r && !!pg.r.path
                     muted: true
                     elide: Text.ElideMiddle
-                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? ""
-                        : pg.folderGroups.length ? " · Shared with " + App.sharedWith(pg.folder)
-                        : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.sharing ? " · " + pg.sharing : "")
                 }
 
                 Flow {

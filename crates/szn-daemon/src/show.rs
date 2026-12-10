@@ -47,9 +47,26 @@ pub fn name_of(node: &Node, k: &PublicKey) -> Option<String> {
     node.store.profile(k).ok().flatten().map(|(_, p)| p.name)
 }
 
-/// An author with class, priority and profile name.
+/// The name to show for a key: its active profile's name, else the name one of the node's groups knows it by when it
+/// is a member (SPEC §13), and the node's groups it is a member of.
+pub fn display_name(node: &Node, k: &PublicKey) -> (Option<String>, Vec<szn_store::MemberOf>) {
+    let groups = node.store.member_of(k).unwrap_or_default();
+    let name = name_of(node, k)
+        .filter(|n| !n.is_empty())
+        .or_else(|| groups.iter().find_map(|g| g.name.clone().filter(|n| !n.is_empty())));
+    (name, groups)
+}
+
+/// An author with class, priority and name (SPEC §10: as [`display_name`] gives it), and `groups` (`[{id, name}]`)
+/// when it is a member of one of the node's groups.
 pub fn author(node: &Node, k: &PublicKey, t: &TrustSets) -> Value {
-    author_json(k, Some(t), name_of(node, k).as_deref())
+    let (name, groups) = display_name(node, k);
+    let mut v = author_json(k, Some(t), name.as_deref());
+    if !groups.is_empty() {
+        v["groups"] =
+            json!(groups.iter().map(|g| json!({ "id": g.group.to_hex(), "name": g.group_name })).collect::<Vec<_>>());
+    }
+    v
 }
 
 /// The corrections of a record from followed keys' `metadata` notes (SPEC §5, §6): per field, the highest key in the
@@ -121,8 +138,9 @@ pub fn corrections_by(
 }
 
 fn reason_text(node: &Node, r: &RankReason) -> Value {
-    let who =
-        |k: &PublicKey| name_of(node, k).unwrap_or_else(|| szn_model::fingerprint(k, szn_model::KeyRole::Identity));
+    let who = |k: &PublicKey| {
+        display_name(node, k).0.unwrap_or_else(|| szn_model::fingerprint(k, szn_model::KeyRole::Identity))
+    };
     match r {
         RankReason::BadRip { by, note } => {
             json!({"kind": "bad_rip", "by": root_text(by), "note": note.to_hex(), "text": format!("marked bad rip by {}", who(by))})
@@ -240,6 +258,7 @@ pub fn show(node: &Node, text: &str) -> Result<Value> {
         let e = valid_entry(node, &id)?.ok_or_else(|| not_valid(node, text, &id))?;
         let trust = node.store.trust_sets()?;
         let mut v = views::entry_json(&id, &e, Some(&trust));
+        v["author"] = author(node, &e.author, &trust);
         v["group"] = crate::private_groups::entry_group_ref(node, &id);
         return Ok(json!({ "entry": v }));
     }

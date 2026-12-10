@@ -99,6 +99,9 @@ pub(crate) struct Rel {
     pub thumb: Option<(BlobHash, bool)>,
     /// The library folder (or ZIP) holding it here, whether that folder is shared, and its library folder's ID.
     pub folder: Option<(PathBuf, bool, i64)>,
+    /// Whether a library folder holding a track of it here is shared publicly, and the IDs of the library folders
+    /// holding its tracks here (sorted): to whom this node can serve it.
+    pub reach: (bool, Vec<i64>),
     pub added_ms: u64,
     /// For a local release: its folder in [`Catalog::locals`].
     pub local: Option<usize>,
@@ -152,6 +155,9 @@ pub(crate) struct User {
     pub records: usize,
     /// The node's groups the user is a member of.
     pub groups: Vec<GroupId>,
+    /// On the public side: an identity of the node, followed, trusted or blocked, or the author of a visible public
+    /// record (`show=public` keeps it).
+    pub public: bool,
     pub hay: String,
     pub name_n: String,
 }
@@ -485,8 +491,12 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
     let lib = Lib::new(&index);
     let mut parts = Parts::default();
     let mut record_counts: HashMap<PublicKey, usize> = HashMap::new();
+    let mut public_authors: HashSet<PublicKey> = HashSet::new();
     for v in &visible {
         *record_counts.entry(v.author).or_default() += 1;
+        if v.group.is_none() {
+            public_authors.insert(v.author);
+        }
     }
     let groups = node_groups(node)?;
     let mut root_groups: HashMap<i64, Vec<GroupId>> = HashMap::new();
@@ -510,7 +520,7 @@ fn build(node: &Node, tags: &Arc<TagCache>, stamp: (String, u64)) -> Result<Cata
         by_version: parts.rels.iter().enumerate().filter_map(|(i, r)| r.version.map(|v| (v, i))).collect(),
         artist_ids: HashMap::new(),
         user_ids: HashMap::new(),
-        users: users(&t, &profiles, &record_counts, &groups.members),
+        users: users(&t, &profiles, &record_counts, &public_authors, &groups.members),
         trust: t,
         rels: parts.rels,
         tracks: parts.tracks,
@@ -649,6 +659,9 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
         } else {
             Class::Unshared
         };
+        let mut roots: Vec<i64> = folders.keys().map(|&f| lib.root_id(&lib.folders[f])).collect();
+        roots.sort_unstable();
+        roots.dedup();
         let folder = folders
             .into_iter()
             .max_by_key(|&(f, n)| (n, std::cmp::Reverse(f)))
@@ -686,6 +699,7 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
             trusted_only,
             thumb: r.files.iter().find(|f| f.role == FileRole::Thumb).map(|f| (f.blob, false)),
             folder,
+            reach: (shared, roots),
             added_ms,
             local: None,
             credits: Vec::new(),
@@ -908,6 +922,7 @@ fn local(
         trusted_only: false,
         thumb,
         folder: Some((path, lib.shared(folder), lib.root_id(folder))),
+        reach: (lib.shared(folder), vec![lib.root_id(folder)]),
         added_ms: folder.files.iter().map(|&i| lib.index.files[i].1.mtime_ms).max().unwrap_or(0),
         local: Some(parts.locals.len()),
         credits: Vec::new(),
@@ -1038,6 +1053,7 @@ fn users(
     t: &TrustSets,
     profiles: &HashMap<PublicKey, Profile>,
     records: &HashMap<PublicKey, usize>,
+    public_authors: &HashSet<PublicKey>,
     members: &HashMap<PublicKey, (Vec<GroupId>, Option<String>)>,
 ) -> Vec<User> {
     let mut keys: Vec<PublicKey> = Vec::new();
@@ -1069,9 +1085,11 @@ fn users(
             let fp = szn_model::fingerprint(&k, szn_model::KeyRole::Identity);
             let key = crate::views::root_text(&k);
             let name_n = norm(name.as_deref().unwrap_or(&fp));
+            let class = user_class(t, &k);
             User {
                 key: k,
-                class: user_class(t, &k),
+                class,
+                public: class != "other" || public_authors.contains(&k),
                 priority: t.priority(&k),
                 avatar: p.and_then(|p| p.avatar),
                 records: records.get(&k).copied().unwrap_or(0),

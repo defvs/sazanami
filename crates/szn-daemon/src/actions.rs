@@ -526,8 +526,9 @@ pub fn entry(node: &Node, text: &str) -> Result<Value> {
     let info = node.store.entry_info(&id)?.ok_or_else(|| anyhow!("unknown entry"))?;
     let mut v = match node.store.entry(&id)? {
         Some(e) => views::entry_json(&id, &e, Some(&t)),
-        None => json!({ "id": id.to_hex(), "type": info.type_name, "author": author(node, &info.author, &t) }),
+        None => json!({ "id": id.to_hex(), "type": info.type_name }),
     };
+    v["author"] = author(node, &info.author, &t);
     v["group"] = crate::private_groups::group_ref(node, info.group.as_ref());
     v["status"] = json!(views::status_name(info.status));
     v["reason"] = json!(info.reason);

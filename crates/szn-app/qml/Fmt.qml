@@ -119,7 +119,10 @@ QtObject {
     function userClass(u) {
         if (!u) return "";
         if (u.class === "own") return u.key && u.key === App.mainKey() ? "You" : "Your identity";
-        return ({ followed: "Followed", trusted: "Trusted", blocked: "Blocked" })[u.class] || "Not followed";
+        const known = ({ followed: "Followed", trusted: "Trusted", blocked: "Blocked" })[u.class];
+        if (known) return known;
+        const groups = App.groupNames(u.groups);
+        return groups.length ? "Member of " + groups.join(", ") : "Not followed";
     }
 
     // "12 releases", "Appears on 3 releases".

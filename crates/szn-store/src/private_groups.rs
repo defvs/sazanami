@@ -122,6 +122,17 @@ impl GroupMemberInfo {
     }
 }
 
+/// A group of the node that an identity is a member of ([`Store::member_of`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemberOf {
+    /// The group.
+    pub group: GroupId,
+    /// The group's name.
+    pub group_name: String,
+    /// The name the group knows the identity by, if any.
+    pub name: Option<String>,
+}
+
 /// A member's group node, from a `peer` entry that counts (SPEC §13, validity 5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupNode {
@@ -394,6 +405,42 @@ impl Store {
             .db()?
             .exists(params![id.0, key.0])
             .db()
+    }
+
+    /// The node's groups an identity is a member of now, in group ID order, each with the name the group knows it by
+    /// (as [`GroupMemberInfo::name`]: its latest `peer` entry that counts and has one, else the founder's latest
+    /// certificate that has one).
+    pub fn member_of(&self, key: &PublicKey) -> Result<Vec<MemberOf>> {
+        let g = self.reader_fresh()?;
+        let mut st = g
+            .prepare_cached(
+                "SELECT g.id, g.name,
+                    (SELECT n.name FROM group_nodes n WHERE n.grp = g.id AND n.author = ?1 AND n.name IS NOT NULL
+                     ORDER BY n.ts DESC, n.id DESC LIMIT 1),
+                    (SELECT c.name FROM group_certs c JOIN group_founders f ON f.grp = c.grp AND f.key = c.author
+                     WHERE c.grp = g.id AND c.key = ?1 AND c.on_ = 1 AND c.name IS NOT NULL
+                     ORDER BY c.ts DESC, c.id DESC LIMIT 1)
+                 FROM my_groups g
+                 WHERE EXISTS (SELECT 1 FROM group_members m WHERE m.grp = g.id AND m.key = ?1)
+                 ORDER BY g.id",
+            )
+            .db()?;
+        let rows = st
+            .query_map([key.0], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .db()?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, group_name, peer, cert) = row.db()?;
+            out.push(MemberOf { group: GroupId(b32(&id)?), group_name, name: peer.or(cert) });
+        }
+        Ok(out)
     }
 
     /// The current members of a group, the founder included.

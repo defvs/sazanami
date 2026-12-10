@@ -133,13 +133,21 @@ fn who(a: &Value) -> String {
     a["name"].as_str().map(str::to_owned).unwrap_or_else(|| s(&a["fp"]).to_owned())
 }
 
-/// An author: name or fingerprint, with the class.
+/// An author: name or fingerprint, with the class; one the node does not follow or trust, as a member of the node's
+/// groups when it is one.
 fn author(a: &Value) -> String {
     let who = who(a);
+    let groups: Vec<&str> = a["groups"].as_array().into_iter().flatten().filter_map(|g| g["name"].as_str()).collect();
     match a["class"].as_str() {
         Some(c) if c != "unknown" => format!("{who} ({c})"),
+        _ if !groups.is_empty() => format!("{who} (member of {})", groups.join(", ")),
         _ => format!("{who} (unknown signer)"),
     }
+}
+
+/// `  for <group>` after a record or note of a group (`group`, `{id, name}`); empty for a public one.
+fn for_group(group: &Value) -> String {
+    group["name"].as_str().map(|n| format!("  for {n}")).unwrap_or_default()
 }
 
 /// `szn status`.
@@ -364,8 +372,9 @@ pub fn candidates(v: &Value) {
     }
 }
 
-/// The import review: every file, tracks, findings with the text they point at.
-pub fn review(v: &Value, full: bool) {
+/// The import review: every file, tracks, findings with the text they point at; last, who cannot download the
+/// release: the members of `group` (`{id, name}`, the group the record would be for), else others.
+pub fn review(v: &Value, full: bool, group: &Value) {
     let r = &v["release"];
     println!("{} {}  {}  ({})", bold("Import"), v["id"], s(&v["path"]), s(&v["state"]));
     if r.is_null() {
@@ -482,10 +491,16 @@ pub fn review(v: &Value, full: bool) {
             }
         }
     }
-    if let Some(line) = not_shared(&v["sharing"]) {
+    if let Some(line) = cannot_download(v, group) {
         println!();
         println!("{line}");
     }
+}
+
+/// The import review's last line, from its view: the members of `group` (`{id, name}`, the group the record would be
+/// for) cannot download the release, else others cannot (a public record); `None` when they can.
+pub fn cannot_download(v: &Value, group: &Value) -> Option<String> {
+    if group.is_object() { crate::import::not_shared_with_group(v, group) } else { not_shared(&v["sharing"]) }
 }
 
 fn span_at(span: &Value, k: &str) -> usize {
@@ -540,13 +555,14 @@ fn record_line(r: &Value) -> String {
     }
     let flags = if flags.is_empty() { String::new() } else { format!("  [{}]", flags.join(", ")) };
     format!(
-        "{}  {} \"{}\" — {}  {}  {}{flags}",
+        "{}  {} \"{}\" — {}  {}  {}{}{flags}",
         short(&r["entry"]),
         s(&r["kind"]),
         s(&sh["title"]),
         s(&sh["artist"]),
         author(&r["author"]),
         time(&r["ts"]),
+        for_group(&r["group"]),
     )
 }
 
@@ -560,6 +576,9 @@ pub fn show(v: &Value) {
     let top = &records[s(&v["record"])];
     let sh = &top["shown"];
     println!("{} — {}", bold(s(&sh["title"])), s(&sh["artist"]));
+    if let Some(g) = top["group"]["name"].as_str() {
+        println!("for {g}");
+    }
     if let Some(c) = sh["catalog"].as_str() {
         println!("catalog {c}");
     }
@@ -597,12 +616,13 @@ pub fn show(v: &Value) {
                 .map(|f| f.iter().map(|(k, x)| format!("{k}={}", s(x))).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default();
             println!(
-                "  {} {}  {}  {}{}{applied}",
+                "  {} {}  {}  {}{}{applied}{}",
                 short(&n["id"]),
                 s(&n["kind"]),
                 author(&n["author"]),
                 n["text"].as_str().unwrap_or(""),
-                if fields.is_empty() { String::new() } else { format!(" [{fields}]") }
+                if fields.is_empty() { String::new() } else { format!(" [{fields}]") },
+                for_group(&n["group"]),
             );
         }
     }
@@ -1062,5 +1082,61 @@ mod tests {
         assert!(line.ends_with("[group feur]  (no member shares the rest)"), "{line}");
         assert_eq!(waiting_text(&d("running", 0, json!("no_peers"), g)), "no member online");
         assert_eq!(waiting_text(&d("running", 0, json!("not_answering"), Value::Null)), "peers not answering");
+    }
+
+    #[test]
+    fn signers_and_groups() {
+        let club = json!([{ "id": "aa".repeat(32), "name": "Listening Club" }]);
+        let member = json!({ "fp": "ab12", "name": "Erin", "class": "unknown", "groups": club });
+        assert_eq!(author(&member), "Erin (member of Listening Club)");
+        let followed = json!({ "fp": "ab12", "name": "Alice", "class": "followed", "groups": club });
+        assert_eq!(author(&followed), "Alice (followed)");
+        assert_eq!(author(&json!({ "fp": "ab12", "class": "unknown" })), "ab12 (unknown signer)");
+        let r = json!({
+            "entry": "cd".repeat(32), "kind": "cd", "shown": { "title": "Glass", "artist": "Tide" },
+            "author": member, "ts": 0, "group": club[0],
+        });
+        assert!(record_line(&r).contains("Erin (member of Listening Club)"), "{}", record_line(&r));
+        assert!(record_line(&r).ends_with("  for Listening Club"), "{}", record_line(&r));
+        let mut public = r.clone();
+        public["group"] = Value::Null;
+        assert!(!record_line(&public).contains(" for "), "{}", record_line(&public));
+    }
+
+    #[test]
+    fn who_cannot_download() {
+        let id = "aa".repeat(32);
+        let club = json!({ "id": id, "name": "Listening Club" });
+        // In a library folder shared with the group only.
+        let mut v = json!({
+            "sharing": { "folder": "/music/club", "library": true },
+            "shared_with": { "folder": "/music/club", "public": false, "groups": [id] },
+        });
+        assert_eq!(cannot_download(&v, &club), None);
+        assert_eq!(
+            cannot_download(&v, &Value::Null).as_deref(),
+            Some("The library folder /music/club is not shared: others cannot download this release.")
+        );
+        // Shared publicly, not with the group.
+        v["sharing"] = Value::Null;
+        v["shared_with"] = json!({ "folder": "/music/all", "public": true, "groups": [] });
+        assert_eq!(
+            cannot_download(&v, &club).as_deref(),
+            Some(
+                "Members of Listening Club cannot download this release: its folder is not shared with the group. To \
+                 share it: szn library add /music/all --group 'Listening Club'"
+            )
+        );
+        assert_eq!(cannot_download(&v, &Value::Null), None);
+        // In no library folder.
+        v["sharing"] = json!({ "folder": "/home/u/rips", "library": false, "others": 0 });
+        v["shared_with"] = Value::Null;
+        assert_eq!(
+            cannot_download(&v, &club).as_deref(),
+            Some(
+                "Members of Listening Club cannot download this release: its folder is not shared with the group. To \
+                 share it: szn library add /home/u/rips --no-share --group 'Listening Club'"
+            )
+        );
     }
 }

@@ -191,9 +191,12 @@ fn group_records_stay_in_the_group() {
     let f = Daemon::start_net("");
     let a = Daemon::start_net("");
     let p = Daemon::start_net("");
+    // F's public profile: its name goes into F's `peer` entry in the group.
+    let profile = f.post("/api/profile", json!({ "name": "Fay" }))["entry"].as_str().unwrap().to_owned();
     let id = f.post("/api/groups", json!({ "name": "Band" }))["id"].as_str().unwrap().to_owned();
     joined(&f, &a, &id, "Alice");
     let band = json!({ "id": id, "name": "Band" });
+    let (fk, ak) = (identity(&f), identity(&a));
     // P follows F on the public network.
     p.post("/api/peers/connect", json!({ "addr": p2p_addr(&f) }));
     p.post("/api/follow", json!({ "key": identity(&f) }));
@@ -208,8 +211,13 @@ fn group_records_stay_in_the_group() {
     let entry = s["entry"].as_str().unwrap().to_owned();
     assert_eq!(f.get(&format!("/api/entries/{entry}"))["group"], band);
     assert_eq!(group(&f, &id)["records"], 1);
-    // And a public profile, to see P sync F's public feed.
-    let profile = f.post("/api/profile", json!({ "name": "Fay" }))["entry"].as_str().unwrap().to_owned();
+    // Its page says whom F's node can serve it to: no one while no library folder holds it; the group once its
+    // folder is shared with the group.
+    let reach = || f.get(&format!("/api/release/{entry}"))["reach"].clone();
+    assert_eq!(reach(), json!({ "public": false, "groups": [] }));
+    f.post("/api/library/add", json!({ "path": f.dir("rips"), "shared": false, "groups": [id] }));
+    let shared = json!({ "public": false, "groups": [band] });
+    assert!(wait_for(LONG, || reach() == shared).is_some(), "{}", reach());
 
     // A gets the record from the group's node and browses it with its group.
     wait_group(&a, &id, "A holds the record", |v| v["records"] == 1);
@@ -224,10 +232,47 @@ fn group_records_stay_in_the_group() {
     let page = a.get(&format!("/api/release/{}", all[0]["id"].as_str().unwrap()));
     assert_eq!((&page["group"], &page["groups"]), (&band, &json!([band])), "{page}");
     assert_eq!(a.get(&format!("/api/entries/{entry}"))["group"], band);
-    // F, a member, is a user of A's library, with the group.
-    let users = a.get("/api/browse?kind=users&class=own,followed,trusted,other")["items"].clone();
-    let fay = users.as_array().unwrap().iter().find(|u| u["key"] == identity(&f).as_str());
-    assert_eq!(fay.map(|u| u["groups"].clone()), Some(json!([band])), "{users:#}");
+    // Its tracks carry the group, in lists and on the release page.
+    let tracks = a.get(&format!("/api/browse?kind=tracks&show=group:{id}"))["items"].clone();
+    let tracks = tracks.as_array().unwrap();
+    assert!(!tracks.is_empty() && tracks.iter().all(|t| t["groups"] == json!([band])), "{tracks:#?}");
+    let on_page = page["discs"][0]["tracks"][0].clone();
+    assert_eq!(on_page["groups"], json!([band]), "{on_page}");
+
+    // F, a member A does not follow, is a user of A's library by default, named as the group knows them, with the
+    // group; `public` and `group:` keep users as they keep releases.
+    let users = |show: &str| -> Vec<String> {
+        let v = a.get(&format!("/api/browse?kind=users&show={show}"));
+        let mut keys: Vec<String> =
+            v["items"].as_array().unwrap().iter().map(|u| u["key"].as_str().unwrap().to_owned()).collect();
+        keys.sort();
+        keys
+    };
+    let list = a.get("/api/browse?kind=users")["items"].clone();
+    let fay = list.as_array().unwrap().iter().find(|u| u["key"] == fk.as_str());
+    let fay = fay.unwrap_or_else(|| panic!("F is not listed: {list:#}"));
+    assert_eq!((&fay["name"], &fay["class"], &fay["groups"]), (&json!("Fay"), &json!("other"), &json!([band])));
+    let mut both = vec![ak.clone(), fk.clone()];
+    both.sort();
+    assert_eq!(users(""), both);
+    assert_eq!(users(&format!("group:{id}")), both);
+    assert_eq!(users("public"), vec![ak.clone()]);
+    assert_eq!(users(&format!("public,group:{id}")), both);
+    // Leaving members out by `class` hides F.
+    assert_eq!(a.get("/api/browse?kind=users&class=own,followed")["total"], 1);
+    // The signer is named, with the group, wherever its record shows.
+    let named = |x: &Value| (x["name"].clone(), x["groups"].clone());
+    let fay_in_band = (json!("Fay"), json!([band]));
+    let show = a.get(&format!("/api/show/{entry}"));
+    assert_eq!(named(&show["records"][&entry]["author"]), fay_in_band, "{show:#}");
+    assert_eq!(show["records"][&entry]["group"], band);
+    let title = all[0]["title"].as_str().unwrap();
+    let hits = a.get(&format!("/api/search?q={}", title.replace(' ', "%20")));
+    let hit = hits.as_array().unwrap().iter().find(|h| h["entry"] == entry.as_str());
+    assert_eq!(hit.map(|h| named(&h["author"])), Some(fay_in_band.clone()), "{hits:#}");
+    assert_eq!(named(&a.get(&format!("/api/entries/{entry}"))["author"]), fay_in_band);
+    assert_eq!(named(&a.get(&format!("/api/key/{fk}"))), fay_in_band);
+    assert_eq!(named(&page["signer"]), fay_in_band, "{page}");
 
     // Notes about the record are signed for the group; a public one is refused.
     let e = a.post_refused("/api/note", json!({ "target": entry, "kind": "comment", "text": "x" }), 400);
@@ -237,6 +282,9 @@ fn group_records_stay_in_the_group() {
     let note = n["entry"].as_str().unwrap().to_owned();
     assert!(wait_for(LONG, || holds(&f, &note)).is_some(), "F gets A's note");
     assert_eq!(f.get(&format!("/api/entries/{note}"))["group"], band);
+    let notes = f.get(&format!("/api/show/{entry}"))["notes"].clone();
+    let by = notes.as_array().unwrap().iter().find(|n| n["id"] == note.as_str()).map(|n| named(&n["author"]));
+    assert_eq!(by, Some((json!("Alice"), json!([band]))), "{notes:#}");
     // The charter cannot be retracted.
     let e = f.post_refused("/api/retract", json!({ "entry": id }), 400);
     assert!(e.contains("cannot be retracted"), "{e}");
@@ -399,10 +447,22 @@ fn removal_spreads_to_members() {
     let entry =
         f.post(&format!("/api/import/{imp}/sign"), json!({ "group": id }))["entry"].as_str().unwrap().to_owned();
     wait_group(&a, &id, "A holds the record", |v| v["records"] == 1);
+    // B lists A as a user, a member of the group, named as the group knows them.
+    let choir = json!([{ "id": id, "name": "Choir" }]);
+    let user = |d: &Daemon, key: &str| -> Option<Value> {
+        let v = d.get("/api/browse?kind=users");
+        v["items"].as_array().unwrap().iter().find(|u| u["key"] == key).cloned()
+    };
+    let ua = user(&b, &ak).expect("B lists A");
+    assert_eq!((&ua["name"], &ua["groups"]), (&json!("Alice"), &choir), "{ua}");
 
     // F removes A: B learns it from F and closes A's connections; A learns it and its node stops.
     f.post(&format!("/api/groups/{id}/remove"), json!({ "key": ak }));
     let gb = wait_group(&b, &id, "B holds the revocation", |v| member(v, &ak)["state"] == "removed");
+    // A, no longer a member, is no longer one of B's users, nor named or shown with the group.
+    assert_eq!(user(&b, &ak), None);
+    let ka = b.get(&format!("/api/key/{ak}"));
+    assert!(ka["name"].is_null() && ka["groups"].as_array().is_none_or(Vec::is_empty), "{ka}");
     assert_eq!(member(&gb, &ak)["online"], false);
     wait_group(&b, &id, "B no longer connected to A", |v| {
         v["net"]["connected"].as_array().is_some_and(|c| !c.iter().any(|x| x["peer"] == a_peer.as_str()))

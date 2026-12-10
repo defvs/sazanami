@@ -2,10 +2,14 @@
 Group… (no Groups section in Settings, the Shared check box in Library folders, no From in the filter pane, no "for"
 in the review window). Then bob founds a group and invites alice; alice joins in an app of her own; her release
 signed for the group shows in bob's library with the group's mark and passes the From filter; bob shares folders with
-the group, signs a release for it, downloads alice's into the group's folder, and removes her; she forgets the group.
-What the apps show is compared with what the nodes answer. Runs last: it changes the world."""
+the group, signs a release for it; erin, whom no one follows, joins and signs one from the command line, and shows in
+bob's Users and as its signer; bob downloads alice's release into the group's folder, and removes her; she forgets the
+group. What the apps show is compared with what the nodes answer. Runs last: it changes the world."""
 
 import json
+import os
+import re
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -13,19 +17,22 @@ import urllib.request
 import seed
 from checks_downloads import wait_api, window
 from checks_library import chip, grid, home, hover_tip, release_loaded
-from checks_review import open_review, review
+from checks_review import open_review, reopen, review, unticked, warning
 from checks_settings import confirm, pick, rows, section
 from driver import Fail, need
 from helpers import js_str, szn
 
 ORDER = 95
 STEPS = ["groups_none", "groups_create", "groups_join", "groups_from", "groups_folders", "groups_sign",
-         "groups_download", "groups_remove"]
+         "groups_users", "groups_download", "groups_remove"]
 
 GROUP = "Listening Club"
 # alice's release for the group, and bob's.
 ALICE_ALBUM = ("Velvet Static", "Private Pressing", ["Low Light", "Backroom", "Closing Time"])
 BOB_ALBUM = ("Quiet Hours", "Night Tapes", ["Porch", "Streetlamp"])
+ERIN_ALBUM = ("Paper Lanterns", "Small Hours Club", ["Lantern", "Ferry"])
+# bob's release outside his library folders, reviewed and discarded.
+LOOSE_ALBUM = ("Quiet Hours", "Loose Ends", ["Draft", "Demo"])
 
 # What the steps hand on: the group's id, the invite link, alice's app, …
 S = {}
@@ -377,7 +384,10 @@ def check_groups_folders(t):
 
 def check_groups_sign(t):
     """bob's release in a folder shared with the group only: the review signs it for the group by default (no share
-    offer: the folder is shared with it); for everyone asks first; the release page says "for" the group."""
+    offer or warning: the folder is shared with it); for everyone asks first; the release page says "for" the group,
+    and once the folder is no longer shared with it, that its members cannot download it. A release outside the
+    library folders: unticking the share box shows a warning of who cannot download it, for the group and for
+    everyone."""
     gid = S["gid"]
     app = t.app
     d = album(t, "bob", BOB_ALBUM, 7202)
@@ -389,11 +399,13 @@ def check_groups_sign(t):
     app.wait("for the group", f"return d.shell().review.signFor === {js_str(gid)};", 15)
     need(app.js("const c = d.find('review-sign-for'); return !!c && d.shown(c);"), "no for")
     need(not app.js("const c = d.find('review-share'); return !!c && d.shown(c);"), "a share offer for a folder shared with the group")
+    need(warning(app) == "", f"a warning for a folder shared with the group: {warning(app)!r}")
     t.shoot("review-for-group", window="review-window", views=[("light", (1440, 900)), ("dark", (800, 600))])
     # For everyone: a question.
     review(app, "r.signFor = ''; return true;")
     app.idle()
     offer = app.js("const c = d.find('review-share'); return c && d.shown(c) ? c.text : '';")
+    need(warning(app) == "", f"a warning while the box shares the folder: {warning(app)!r}")
     app.click("review-sign")
     app.wait("the question", "return !!d.find('msgbox-ok');", 10)
     heading = app.js("return d.find('msgbox-heading').text;")
@@ -440,8 +452,251 @@ def check_groups_sign(t):
     app.wait("the question", "return d.shell().msgBox.visible;")
     app.click("msgbox-ok")
     app.wait("retracted", f"return !d.texts().some((x) => x.indexOf({js_str(text)}) >= 0);", 30)
+
+    need(app.js("const x = d.find('release-unshared'); return !!x && d.shown(x);") is False, "a warning on the page")
+    # Its folder no longer shared with the group: the page says its members cannot download it. Shared again.
+    t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [], "scan": False})
+    not_with = f"Members of {GROUP} cannot download this release: its folder is not shared with the group."
+
+    def page_not_shared(a):
+        a.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
+        release_loaded(a, rid)
+        a.js("d.find('release-page').load(true); return true;")
+        a.wait("the page read again", "const x = d.find('release-unshared'); return !!x && d.shown(x) && "
+               f"x.text === {js_str(not_with)} && d.find('release-path').text.endsWith(' · Not shared');", 30)
+        a.idle()
+    page_not_shared(app)
+    t.shoot("release-not-shared-group", views=[("light", (1440, 900)), ("dark", (800, 600))], prepare=page_not_shared)
+    t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [gid], "scan": False})
+    app.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
+    release_loaded(app, rid)
+    app.js("d.find('release-page').load(true); return true;")
+    app.wait("shared again", "const x = d.find('release-unshared'); "
+             f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)}) && (!x || !d.shown(x));", 30)
     app.js("Nav.home(); return true;")
-    return f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, {path.split(' · ')[-1]!r}; a note for the group, retracted"
+
+    # A release outside the library folders, for the group: the box adds its folder shared with the group; unticked,
+    # a warning says the group's members cannot download it, gone once ticked; for everyone, that others cannot.
+    # Discarded.
+    loose = album(t, "bob-loose", LOOSE_ALBUM, 7206)
+    lid = open_review(t, f"Nav.importPath({js_str(str(loose))})")
+
+    def loose_for(a, who):
+        reopen(a, lid, 0)
+        a.wait("the review read again", "return !d.shell().review.fresh;", 30)
+        review(a, f"r.signFor = {js_str(who)}; return true;")
+        a.idle()
+    loose_for(app, gid)
+    box = app.js("const c = d.find('review-share'); return c && d.shown(c) ? [c.text, c.checked] : null;")
+    need(box == [f"Add {loose} to the library and share it with {GROUP}", True], f"the share box {box}")
+    need(warning(app) == "", f"a warning while the box shares the folder: {warning(app)!r}")
+    unticked(app)
+    members = f"Members of {GROUP} cannot download this release: its folder is not shared with the group."
+    need(warning(app) == members, f"the warning {warning(app)!r}")
+    t.shoot("review-unshared-group", window="review-window",
+            views=[(th, sz) for sz in [(1440, 900), (800, 600)] for th in ["light", "dark"]],
+            prepare=lambda a: (loose_for(a, gid), unticked(a)))
+    loose_for(app, gid)
+    unticked(app)
+    app.click("review-share")
+    app.wait("the warning gone", "const m = d.find('review-unshared'); return !m || !d.shown(m);", 10)
+    loose_for(app, "")
+    unticked(app)
+    others = f"{loose} is not in a library folder: others cannot download this release."
+    need(warning(app) == others, f"the warning for everyone {warning(app)!r}")
+    app.click("review-discard")
+    app.wait("the question", "return !!d.find('msgbox-ok');", 10)
+    app.click("msgbox-ok")
+    app.wait("discarded and closed", "return !d.shell().review.visible;", 30)
+    app.js("Nav.home(); return true;")
+    return (f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, "
+            f"{path.split(' · ')[-1]!r}; a note for the group, retracted; unshared: page {not_with!r}, "
+            f"review warned for the group and for everyone")
+
+
+def szn_text(t, *args, data_dir, timeout=120):
+    """`szn …` as a person reads it (no --json), with no terminal: what it prints."""
+    cmd = [str(t.bin / "szn"), "--data-dir", str(data_dir)] + [str(a) for a in args]
+    e = {k: v for k, v in os.environ.items() if k not in ("SZN_DATA_DIR", "SZN_CONFIG", "SZN_PASSPHRASE")}
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=e, stdin=subprocess.DEVNULL)
+    need(r.returncode == 0, f"szn {args[0]}: {r.stderr.strip()[-300:]}")
+    return r.stdout
+
+
+def browse_users(t, show):
+    """The keys of bob's Users with a `show` (as the app sends it; "" for none)."""
+    q = "/api/browse?kind=users&limit=200" + (f"&show={urllib.parse.quote(show, safe='')}" if show else "")
+    return sorted(u["key"] for u in t.api(q)["items"])
+
+
+def table_marks(app, section):
+    """The marks of the shown track rows inside the shown item named `section`: whether each is the group's."""
+    return app.js(f"""const s = d.find({js_str(section)}); if (!s) return null;
+        return d.all(s).filter((m) => m.objectName === 'mark' && m.tip && !m.onCover && d.shown(m)).map((m) => m.grouped);""")
+
+
+def results_ready(app):
+    app.wait("the results", "return !d.find('results').loading;", 30)
+    app.idle()
+
+
+def users_shown(app, section):
+    """The shown user tiles inside `section`: key, subtitle, and whether the tile has the group mark."""
+    return app.js(f"""const s = d.find({js_str(section)}); if (!s) return null;
+        const all = d.all(s);
+        return all.filter((x) => x.objectName === 'user-tile' && d.shown(x) && x.u).map((x) => ({{
+            key: x.u.key, name: x.u.name,
+            sub: (all.find((y) => y.objectName === 'tile-sub' && y.parent === x) || {{}}).text,
+            mark: all.some((y) => y.objectName === 'user-mark' && y.parent === x && d.shown(y)) }}));""")
+
+
+def check_groups_users(t):
+    """erin, whom no one follows, joins and signs a release for the group from the command line (whose review says
+    nothing of sharing: the folder is shared with the group). In bob's library: erin among his Users with the group's
+    mark, and the From filter keeping users as it keeps releases; the group's tracks with its mark at home and under
+    Tracks; her release page and user page naming her, `szn show` and `szn search` too. Then bob removes her: gone
+    from his Users."""
+    gid = S["gid"]
+    app = t.app
+    club = [{"id": gid, "name": GROUP}]
+    erin = t.st["nodes"]["erin"]
+    ek, e_dir = erin["key"], erin["data_dir"]
+    bk, ak = t.bob["key"], alice(t)["key"]
+    carol = t.st["nodes"]["carol"]["key"]
+    inv = t.api(f"/api/groups/{gid}/invite", {"name": "Erin"})
+    node_api(t, "erin", "/api/groups/join", {"link": inv["link"]})
+    wait_api("erin joined", lambda: node_api(t, "erin", f"/api/groups/{gid}")["state"] == "joined", 120, 2)
+    # Her release, in a folder shared with the group only, reviewed and signed with `szn import --group`.
+    d = album(t, "erin", ERIN_ALBUM, 7303)
+    szn(t, "library", "add", d.parent, "--no-share", "--group", gid, data_dir=e_dir)
+    out = szn_text(t, "import", d, "--group", gid, data_dir=e_dir, timeout=300)
+    m = re.search(r"szn import --sign (\d+) --group (\S+)", out)
+    need(m and m.group(2) == gid, f"no sign hint with the group: {out[-300:]!r}")
+    need("not shared" not in out and "cannot download" not in out, f"the review on sharing: {out[-300:]!r}")
+    signed = szn(t, "import", "--sign", m.group(1), "--group", gid, data_dir=e_dir, timeout=300)
+    entry = signed["entry"]
+    title = ERIN_ALBUM[1]
+
+    def at_bob():
+        sync_both(t)
+        try:
+            node_api(t, "erin", f"/api/groups/{gid}/sync", {})
+        except Fail:
+            pass
+        x = t.api("/api/browse?kind=releases&limit=200&q=" + title.replace(" ", "+"))
+        return next((r for r in x["items"] if r["title"] == title), None)
+    row = wait_api("erin's group release at bob's", at_bob, 120, 2)
+    signer = row.get("signer") or {}
+    need((signer.get("name"), signer.get("class"), signer.get("groups")) == ("Erin", "other", club), f"signer {signer}")
+
+    # The nodes: the users bob lists by default; with Public only, those with something public at his node (erin
+    # too: he holds her public release, Quiet Harbour); with the group only, its members.
+    pub_only = "net,local,shared,unshared,own,trusted,public"
+    grp_only = f"net,local,shared,unshared,own,trusted,group:{gid}"
+    every = browse_users(t, "")
+    need(ek in every and carol in every, f"bob's users {every}")
+    pub, grp = browse_users(t, pub_only), browse_users(t, grp_only)
+    need(carol in pub and ek in pub and bk in pub, f"Public only {pub}")
+    need(grp == sorted([bk, ak, ek]), f"the group only: {grp}")
+
+    # The app: the Users chip, every source, then each alone.
+    home(app)
+    chip(app, "users")
+    tiles = {u["key"]: u for u in users_shown(app, "results-grid")}
+    need(sorted(tiles) == every, f"tiles {sorted(tiles)} != {every}")
+    need(tiles[ek]["sub"] == f"Member of {GROUP}" and tiles[ek]["name"] == "Erin", f"erin's tile {tiles[ek]}")
+    need(tiles[ak]["sub"] == "Followed", f"alice's tile {tiles[ak]}")
+    marked = sorted(k for k, u in tiles.items() if u["mark"])
+    need(marked == sorted([bk, ak, ek]), f"group marks on {marked}")
+    i = app.js(f"return d.findAll('user-mark').findIndex((m) => m.parent.u && m.parent.u.key === {js_str(ek)});")
+    hover_tip(app, "user-mark", i)
+    tip = app.js("return d.findAll('tip').map((x) => x.text);")
+    need(tip == [GROUP], f"the mark's hover text {tip}")
+    t.shoot("users-group", views=[("light", (1440, 900)), ("dark", (800, 600))], filters=True,
+            prepare=lambda a: (home(a), chip(a, "users")))
+    app.cmd({"cmd": "hover", "name": "chip-users"})
+    app.wait("gone", "return d.findAll('tip').length === 0;", 30)
+
+    def from_only(a, public):
+        """Leaves the group (public) or the public network (not public) out of From, then the Users chip."""
+        home(a)
+        a.click(f"filter-group-{gid}" if public else "filter-public")
+        a.wait("the filter", f"return Nav.params().show === {js_str(pub_only if public else grp_only)};")
+        chip(a, "users")
+        results_ready(a)
+    for public, show, name in [(True, pub_only, "users-from-public"), (False, grp_only, "users-from-group")]:
+        from_only(app, public)
+        keys = sorted(u["key"] for u in users_shown(app, "results-grid"))
+        need(keys == browse_users(t, show), f"{name}: tiles {keys}, node {browse_users(t, show)}")
+        t.shoot(name, views=[("light", (1440, 900))], filters=True, prepare=lambda a, p=public: from_only(a, p))
+
+    # Track rows: the group's mark, at home (the Tracks section) and under the Tracks chip, From the group only.
+    def home_group_only(a):
+        home(a)
+        a.click("filter-public")
+        a.wait("the filter", f"return Nav.params().show === {js_str(grp_only)};")
+        results_ready(a)
+    home_group_only(app)
+    app.wait("tracks at home", "const s = d.find('tracks'); return !!s && d.shown(s);", 30)
+    at_home = table_marks(app, "tracks")
+    need(at_home and all(at_home), f"marks of the tracks at home: {at_home}")
+    t.shoot("home-from-group", views=[("light", (1440, 900)), ("dark", (1440, 900))], filters=True,
+            prepare=home_group_only)
+    chip(app, "tracks")
+    results_ready(app)
+    rows_ = app.js("const t = d.find('tracks-table'); const o = []; for (let i = 0; i < t.count; i++) o.push(t.rowAt(i).groups); return o;")
+    need(rows_ and all(g == club for g in rows_), f"the track rows' groups {rows_[:3]}")
+    marks = table_marks(app, "tracks-table")
+    need(marks and all(marks), f"the track rows' marks {marks}")
+    hover_tip(app, "mark", app.js("return d.findAll('mark').findIndex((m) => m.tip && !m.onCover && m.grouped && d.shown(m));"))
+    tip = app.js("return d.findAll('tip').map((x) => x.text);")
+    need(len(tip) == 1 and tip[0].startswith(GROUP + " · "), f"a track's mark: {tip}")
+    t.shoot("tracks-group-marks", views=[("light", (1440, 900)), ("dark", (800, 600))],
+            prepare=lambda a: (home_group_only(a), chip(a, "tracks")))
+    app.cmd({"cmd": "hover", "name": "chip-tracks"})
+    app.click("filter-reset")
+    app.wait("reset", "return !Nav.filtered;")
+
+    # Her release page and user page name her.
+    app.js(f"d.closePopups(); Nav.open('release', {js_str(row['id'])}); return true;")
+    release_loaded(app)
+    by = app.js("return d.find('release-signer').text;")
+    need(by == "Erin", f"signed by {by!r}")
+    t.shoot("release-by-member", views=[("light", (1440, 900)), ("dark", (800, 600))],
+            prepare=lambda a: (a.js(f"Nav.open('release', {js_str(row['id'])}); return true;"), release_loaded(a)))
+
+    def user_page(a):
+        a.js(f"d.closePopups(); Nav.open('user', {js_str(ek)}); return true;")
+        a.wait("her page", f"const p = d.find('user-page'); return !!p && !!p.u && p.u.key === {js_str(ek)};", 30)
+        a.idle()
+    user_page(app)
+    need(app.js("const g = d.find('user-groups'); return !!g && d.shown(g);"), "no groups line on her page")
+    need(f"Member of {GROUP}" in app.texts(), f"her page: {[x for x in app.texts() if 'Member' in x]}")
+    need(app.js("return d.find('user-name').text;") == "Erin", "her page's name")
+    t.shoot("user-page-member", views=[("light", (1440, 900)), ("dark", (800, 600))], prepare=user_page)
+    t.guard(app)
+
+    # The command line at bob's: the signer named, and the record for the group.
+    b_dir = t.bob["data_dir"]
+    shown = szn_text(t, "show", entry, data_dir=b_dir)
+    need(f"Erin (member of {GROUP})" in shown and "unknown signer" not in shown, f"szn show: {shown!r}")
+    need(f"\nfor {GROUP}\n" in shown and f"  for {GROUP}" in shown, f"szn show, for the group: {shown!r}")
+    found = szn_text(t, "search", title, data_dir=b_dir)
+    need(f"Erin (member of {GROUP})" in found, f"szn search: {found!r}")
+    hit = next((h for h in szn(t, "search", title, data_dir=b_dir) if h["entry"] == entry), None)
+    need(hit and hit["author"].get("name") == "Erin" and hit["author"].get("groups") == club, f"search JSON {hit}")
+
+    # bob removes erin: no longer one of his users, her release gone.
+    t.api(f"/api/groups/{gid}/remove", {"key": ek})
+    wait_api("erin gone from bob's users", lambda: ek not in browse_users(t, ""), 30)
+    home(app)
+    chip(app, "users")
+    app.wait("her tile gone", f"return !d.findAll('user-tile').some((x) => d.shown(x) && x.u && x.u.key === {js_str(ek)});", 30)
+    home(app)
+    line = next((ln for ln in shown.splitlines() if "Erin" in ln), "")
+    return (f"erin's tile {tiles[ek]['sub']!r} with the mark; users: every {len(every)}, Public only "
+            f"{len(pub)}, the group only {len(grp)}; tracks marked ({len(at_home)} at home, {len(marks)} "
+            f"under Tracks); signer 'Erin'; szn show {line.strip()!r}; removed: gone")
 
 
 def check_groups_download(t):

@@ -114,6 +114,17 @@ Flickable {
     }
     // The IDs of the groups the release's folder is shared with (the page gives them as {id, name}).
     readonly property var folderGroups: folder ? (folder.groups || []).map((g) => g && g.id ? g.id : g) : []
+    // For your own record, who cannot download the release, no folder holding it here shared with them (`reach`; the
+    // words of the review window), or "".
+    readonly property string unreachable: {
+        if (!r || cls !== "own" || !r.reach) return "";
+        const gs = (r.reach.groups || []).map((g) => g && g.id ? g.id : g);
+        const gid = r.group ? String(r.group.id || r.group) : "";
+        if (gid) return gs.includes(gid) ? ""
+            : "Members of " + groupName + " cannot download this release: its folder is not shared with the group.";
+        return r.reach["public"] ? "" : "Others cannot download this release: its folder is not shared"
+            + (gs.length ? " with everyone." : ".");
+    }
 
     contentWidth: width
     contentHeight: col.implicitHeight + 2 * margin
@@ -241,6 +252,14 @@ Flickable {
                     text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? ""
                         : pg.folderGroups.length ? " · Shared with " + App.sharedWith(pg.folder)
                         : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                }
+                T {
+                    objectName: "release-unshared"
+                    Layout.fillWidth: true
+                    visible: text !== "" && !!pg.r && !!pg.r.path
+                    text: pg.unreachable
+                    color: Theme.warn
+                    wrapMode: Text.Wrap
                 }
 
                 Flow {

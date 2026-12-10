@@ -12,7 +12,7 @@ use szn_model::conformance::{T0, TestIdentity, id_of};
 use szn_model::invite::{INVITE_LIFETIME_MS, Invite};
 use szn_model::store::*;
 use szn_model::*;
-use szn_store::{GroupScope, GroupState, InviteRefusal, InviteState, PrivateGroup, Status, Store};
+use szn_store::{GroupScope, GroupState, InviteRefusal, InviteState, MemberOf, PrivateGroup, Status, Store};
 
 struct Fixture {
     store: Arc<Store>,
@@ -277,6 +277,49 @@ fn invites_work_once() {
     // A claim given back is open again.
     f.store.release_group_invite(&[1; 16]).unwrap();
     assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &y).unwrap(), Ok(Some("Sam".into())));
+}
+
+#[test]
+fn members_named_as_their_groups_know_them() {
+    let f = fixture();
+    let (a, b) = (ident(11), ident(12));
+    let of = |k: &TestIdentity| f.store.member_of(&k.key()).unwrap();
+    // A group the node is not in names nobody.
+    assert!(of(&f.founder).is_empty());
+    f.store
+        .add_private_group(&PrivateGroup {
+            id: f.id,
+            name: "Friday listening".into(),
+            founder: f.founder.key(),
+            identity: f.founder.key(),
+            state: GroupState::Joined,
+            folder: None,
+            joined: T0 + 100,
+            invite: None,
+            error: None,
+            created: None,
+        })
+        .unwrap();
+    let named = |name: Option<&str>| {
+        vec![MemberOf { group: f.id, group_name: "Friday listening".into(), name: name.map(str::to_owned) }]
+    };
+    // The founder: a member without a certificate, named by their peer entry once there is one.
+    assert_eq!(of(&f.founder), named(None));
+    put(&f.scope, &peer(&f.founder, &f.id, T0 + 11, 9, "Fay"));
+    assert_eq!(of(&f.founder), named(Some("Fay")));
+    // A member: the certificate's name, then their peer entry's.
+    put(&f.scope, &a.device_entry(T0));
+    put(&f.scope, &b.device_entry(T0));
+    put(&f.scope, &member(&f.founder, &f.id, T0 + 20, &a, "Alex"));
+    assert_eq!(of(&a), named(Some("Alex")));
+    put(&f.scope, &peer(&a, &f.id, T0 + 21, 1, "Alexandra"));
+    assert_eq!(of(&a), named(Some("Alexandra")));
+    // Someone with a peer entry and no certificate is not a member.
+    put(&f.scope, &peer(&b, &f.id, T0 + 22, 2, "Bo"));
+    assert!(of(&b).is_empty());
+    // Removed: no longer a member.
+    put(&f.scope, &unmember(&f.founder, &f.id, T0 + 30, &a));
+    assert!(of(&a).is_empty());
 }
 
 #[test]

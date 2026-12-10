@@ -471,8 +471,8 @@ def check_groups_sign(t):
     app.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
     release_loaded(app, rid)
     app.js("d.find('release-page').load(true); return true;")
-    app.wait("shared again", f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)}) && "
-             "!d.shown(d.find('release-unshared'));", 30)
+    app.wait("shared again", "const x = d.find('release-unshared'); "
+             f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)}) && (!x || !d.shown(x));", 30)
     app.js("Nav.home(); return true;")
 
     # A release outside the library folders, for the group: the box adds its folder shared with the group; unticked,

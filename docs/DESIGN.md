@@ -374,7 +374,10 @@ Default order, with the reasons shown to the user:
   bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
   (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
   below the release folder they all share; until the download is written, "Saved to" is that folder in the download
-  folder.
+  folder. A running download that fetches nothing says why in its state (its `waiting`: "Looking for peers", "No
+  peer has the rest", "Peers busy", "Peers not answering"; a group's: "No member online", "No member shares the
+  rest"), as does the bar on its release page. That bar is `bytes_done` over `bytes_total`, asked every second, one
+  request at a time, an older answer never shown over a newer one.
 - The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
   example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
   a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,

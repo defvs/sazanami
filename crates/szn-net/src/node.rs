@@ -37,7 +37,7 @@ use libp2p::{
     ping, relay, tcp, upnp, yamux,
 };
 use rand::rngs::StdRng;
-use szn_model::{Announce, EntryBundle, FindKeys, PublicKey, SignedEntry};
+use szn_model::{Announce, BlobHash, EntryBundle, FindKeys, PcmId, PublicKey, SignedEntry, TrackHolding};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -50,8 +50,8 @@ use crate::group::{Gate, GroupMode};
 use crate::keys::DhtKey;
 use crate::limits::{
     AUDIO_RESPONSE_MAX, AUDIO_TIMEOUT, CONNECTIONS_PER_PEER, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET,
-    DEFAULT_UPLOAD_SLOTS, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER, KAD_PROTOCOL,
-    OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
+    DEFAULT_UPLOAD_SLOTS, DROPPED_RETRY, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER,
+    KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
@@ -107,8 +107,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
 /// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
-/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`].
+/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`], and requests in flight against
+/// their timeout and [`STUCK_MARGIN`].
 const PUNCH_TICK: Duration = Duration::from_secs(2);
+/// How long past its timeout a request libp2p has neither answered nor failed is failed as timed out.
+const STUCK_MARGIN: Duration = Duration::from_secs(60);
 /// How long requests wait for a direct connection after the relayed connection closed while hole punching ran: the
 /// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
 /// hole-punched connection does.
@@ -174,6 +177,9 @@ pub struct NodeConfig {
     pub audio_timeout: Duration,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
+    /// How long a download keeps a peer dropped for timeouts before asking it again ([`DROPPED_RETRY`], lower in
+    /// tests).
+    pub dropped_retry: Duration,
     /// Resume running downloads at start.
     pub resume: bool,
     /// Run for a private group (SPEC §13, Group nodes): the peer protocols only with admitted peers, `/szn/group/1`,
@@ -211,6 +217,7 @@ impl NodeConfig {
             unsent_budget: UNSENT_BUDGET,
             audio_timeout: AUDIO_TIMEOUT,
             have_interval: Duration::from_secs(5),
+            dropped_retry: DROPPED_RETRY,
             resume: true,
             group: None,
         }
@@ -698,6 +705,8 @@ struct Pending {
     peer: PeerId,
     reply: Reply,
     sent: Instant,
+    /// When it was last handed to libp2p (sent, or sent again).
+    handed: Instant,
     /// The request, to send again once if its connection closes while the peer has another (a relayed connection
     /// closed for a direct one). Only requests that can be repeated: not `/szn/feed/1`, whose rounds have state.
     again: Option<Request>,
@@ -852,7 +861,10 @@ impl Task {
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
                 _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
-                _ = punch.tick() => self.expire_punch_waits(),
+                _ = punch.tick() => {
+                    self.expire_punch_waits();
+                    self.expire_stuck();
+                }
             }
         }
     }
@@ -1148,13 +1160,7 @@ impl Task {
         }
         // On a group node, the peer protocols run only over connections opened while the peer was admitted (SPEC §13,
         // Admission): with none, a request would wait for ever (the protocol's behaviour does not see the others).
-        if proto != Proto::Group
-            && let Some(g) = &self.gate
-            && !self
-                .conns
-                .get(&peer)
-                .is_some_and(|c| c.iter().any(|(id, c)| c.kind != PathKind::Relayed && !g.is_shut(id)))
-        {
+        if !self.carries(&peer, proto) {
             let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
             for (_, reply) in q.waiting.drain(..) {
                 let _ = reply.send(Err(RequestError::Unsupported));
@@ -1182,7 +1188,8 @@ impl Task {
             q.in_flight += 1;
             let again = (proto != Proto::Feed).then(|| req.clone());
             let id = self.send(peer, req, addrs.clone());
-            self.pending.insert((proto, id), Pending { peer, reply, sent: Instant::now(), again });
+            let now = Instant::now();
+            self.pending.insert((proto, id), Pending { peer, reply, sent: now, handed: now, again });
         }
     }
 
@@ -1190,6 +1197,36 @@ impl Task {
     fn pump_peer(&mut self, peer: PeerId) {
         for proto in Proto::ALL {
             self.pump(peer, proto);
+        }
+    }
+
+    /// Whether a connection to `peer` carries `proto` now: a direct one, and on a group node (but for `/szn/group/1`)
+    /// one opened while the peer was admitted.
+    fn carries(&self, peer: &PeerId, proto: Proto) -> bool {
+        self.conns.get(peer).is_some_and(|c| {
+            c.iter().any(|(id, c)| {
+                c.kind != PathKind::Relayed
+                    && (proto == Proto::Group || self.gate.as_ref().is_none_or(|g| !g.is_shut(id)))
+            })
+        })
+    }
+
+    /// Fails the requests libp2p holds for longer than their timeout and [`STUCK_MARGIN`]: one sent to a peer over a
+    /// connection the protocol does not run on waits in libp2p for a connection, with no timeout.
+    fn expire_stuck(&mut self) {
+        let now = Instant::now();
+        let stuck: Vec<(Proto, OutboundRequestId)> = self
+            .pending
+            .iter()
+            .filter(|((proto, _), p)| {
+                let timeout = if *proto == Proto::Audio { self.audio_timeout } else { proto.timeout() };
+                now.duration_since(p.handed) > timeout + STUCK_MARGIN
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for (proto, id) in stuck {
+            tracing::debug!("{proto:?} request {id}: no answer nor failure from libp2p; failed as timed out");
+            self.complete(proto, id, Err(RequestError::Timeout));
         }
     }
 
@@ -1287,16 +1324,16 @@ impl Task {
     }
 
     fn complete(&mut self, proto: Proto, id: OutboundRequestId, mut r: Result<Response, RequestError>) {
-        let Some(Pending { peer, reply, sent, again }) = self.pending.remove(&(proto, id)) else { return };
+        let Some(Pending { peer, reply, sent, again, .. }) = self.pending.remove(&(proto, id)) else { return };
         if matches!(r, Err(RequestError::ConnectionClosed))
             && let Some(req) = again
-            && self.way(&peer) == Way::Direct
+            && self.carries(&peer, proto)
             && !reply.is_closed()
         {
             tracing::debug!(%peer, "{proto:?} request: connection closed, sending it again over another");
             let addrs = self.book.lock().unwrap().get(&peer);
             let id = self.send(peer, req, addrs);
-            self.pending.insert((proto, id), Pending { peer, reply, sent, again: None });
+            self.pending.insert((proto, id), Pending { peer, reply, sent, handed: Instant::now(), again: None });
             return;
         }
         // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
@@ -2152,6 +2189,7 @@ struct Inner {
     served: Arc<ServeLog>,
     have_interval: Duration,
     audio_timeout: Duration,
+    dropped_retry: Duration,
     origins: Arc<Origins>,
     dials: Arc<DialBudget>,
     downloads: Mutex<HashMap<DownloadId, Running>>,
@@ -2311,6 +2349,7 @@ impl Node {
                 served,
                 have_interval: cfg.have_interval,
                 audio_timeout: cfg.audio_timeout,
+                dropped_retry: cfg.dropped_retry,
                 origins,
                 dials: Arc::default(),
                 downloads: Mutex::default(),
@@ -2591,6 +2630,7 @@ impl Node {
             local: self.peer_id,
             have_interval: self.inner.have_interval,
             audio_timeout: self.inner.audio_timeout,
+            dropped_retry: self.inner.dropped_retry,
             origins: self.inner.origins.clone(),
             dials: self.inner.dials.clone(),
         }
@@ -2617,7 +2657,18 @@ impl Node {
     /// Downloads with progress.
     pub async fn downloads(&self) -> Result<Vec<DownloadInfo>, NodeError> {
         let ds = self.inner.dstore.clone();
-        Ok(blocking(move || ds.list()).await??)
+        let stores = self.inner.stores.clone();
+        Ok(blocking(move || {
+            // Blobs fetched whole are in the blob store, and what the node held when the download started is done too.
+            ds.list_with(&|id, track| {
+                if track {
+                    matches!(stores.library.holding(&PcmId(*id)), Ok(Some(TrackHolding::Complete)))
+                } else {
+                    matches!(stores.blobs.size(&BlobHash(*id)), Ok(Some(_)))
+                }
+            })
+        })
+        .await??)
     }
 
     /// Pauses a running download: the scheduler stops, its verified pieces stay, and its state is

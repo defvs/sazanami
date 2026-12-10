@@ -754,6 +754,7 @@ impl Net {
                 v["down_rate"] = json!(transfers::down_rate(&s, now));
                 if matches!(i.state, DownloadState::Running) {
                     v["eta_secs"] = json!(transfers::eta_secs(&s, &i, now));
+                    v["waiting"] = json!(s.waiting.map(|w| w.as_str()));
                 }
                 v["peers"] = json!(s.peers.values().filter(|p| p.pieces > 0).count());
                 v["peak_peers"] = json!(s.peak_peers);

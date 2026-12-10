@@ -328,6 +328,54 @@ fn group_download_lands_in_the_group_folder() {
     assert!(!ann.iter().any(|x| matches!(x, szn_model::Announce::Version { id, .. } if *id == version)), "{ann:?}");
 }
 
+/// A member signs a release for the group from a folder it does not share with the group (signing changes no
+/// sharing): its group node answers `Have` without the tracks. The other member's download says why it waits
+/// (`not_held`), never counts past its total, and goes on by itself once the folder is shared with the group.
+#[test]
+fn group_download_waits_for_a_shared_folder() {
+    let f = Daemon::start_net("");
+    let a = Daemon::start_net("");
+    let id = f.post("/api/groups", json!({ "name": "Band" }))["id"].as_str().unwrap().to_owned();
+    joined(&f, &a, &id, "Alice");
+    let rips = f.dir("rips");
+    let spec = RipSpec { log: None, cue: false, layout: Layout::Tracks, codec: Codec::FlacInternal, ..sample_disc() };
+    let rip = write_rip(&rips.join("Album"), &spec).unwrap();
+    let lib = f.post("/api/library/add", json!({ "path": rips, "shared": false, "groups": [], "scan": false }));
+    assert_eq!((&lib["shared"], &lib["groups"]), (&json!(false), &json!([])), "{lib}");
+    f.post("/api/library/scan", json!({ "path": rips }));
+    let (imp, v) = f.import(&rip.dir);
+    assert_eq!(v["shared_with"]["groups"], json!([]), "{v}");
+    let entry =
+        f.post(&format!("/api/import/{imp}/sign"), json!({ "group": id }))["entry"].as_str().unwrap().to_owned();
+
+    wait_group(&a, &id, "A holds the record", |v| v["records"] == 1);
+    let job = a.post("/api/get", json!({ "target": entry }));
+    let job_of = || {
+        let list = a.get("/api/downloads")["downloads"].clone();
+        let d = list.as_array().unwrap().iter().find(|x| x["id"] == job["id"]).cloned().unwrap_or_default();
+        assert!(d["bytes_done"].as_u64() <= d["bytes_total"].as_u64(), "{d:#}");
+        d
+    };
+    let mut d = Value::Null;
+    let waits = wait_for(LONG, || {
+        d = job_of();
+        d["waiting"] == "not_held"
+    });
+    assert!(waits.is_some(), "{d:#}");
+    assert_eq!(d["state"], "running", "{d:#}");
+
+    // F shares the folder with the group: A's download finishes without being touched.
+    let ch = f.post("/api/library/add", json!({ "path": rips, "groups": [id] }));
+    assert_eq!(ch["changed"], true, "{ch}");
+    let done = wait_for(LONG, || {
+        d = job_of();
+        matches!(d["state"].as_str(), Some("done" | "failed"))
+    });
+    assert!(done.is_some() && d["state"] == "done", "{d:#}");
+    assert_eq!((&d["bytes_done"], &d["waiting"]), (&d["bytes_total"], &Value::Null), "{d:#}");
+    assert!(flacs(&PathBuf::from(d["output"].as_str().unwrap())) >= spec.tracks.len());
+}
+
 #[test]
 fn removal_spreads_to_members() {
     let f = Daemon::start_net("");

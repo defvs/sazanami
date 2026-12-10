@@ -28,7 +28,7 @@ pub mod served;
 mod tcp;
 pub mod wire;
 
-pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats};
+pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats, Waiting};
 pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
 pub use group::{Gate, GroupHandler, GroupMode};
 pub use keys::DhtKey;

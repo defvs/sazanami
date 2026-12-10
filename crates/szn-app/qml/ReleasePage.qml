@@ -40,7 +40,7 @@ Flickable {
     readonly property bool playingThis: !!Player.current && !!Player.current.release && !!r
         && Player.current.release.id === r.id && (Player.playing || Player.buffering)
 
-    onRidChanged: { contentY = 0; tabBar.currentIndex = 0; job = null; load(false); }
+    onRidChanged: { contentY = 0; tabBar.currentIndex = 0; job = null; jobAskedAt = 0; load(false); }
     Component.onCompleted: if (rid !== "") load(false)
 
     function load(again) {
@@ -70,17 +70,30 @@ Flickable {
 
     function jobState(j) { return !j ? "" : j.state || (j.paused ? "paused" : "running"); }
     readonly property bool jobLive: ["running", "paused", "rebuilding"].includes(jobState(job))
+    // The download's progress, asked every second: one request at a time (another goes when one has had no answer for
+    // 10 s, as an answer is dropped when the Library moves), and an answer older than the one shown is dropped.
+    property int jobAsked: 0
+    property int jobShown: 0
+    property real jobAskedAt: 0
     Timer {
-        interval: 1500
+        interval: 1000
         repeat: true
         running: pg.visible && pg.jobLive
-        onTriggered: App.get("/api/downloads/" + encodeURIComponent(pg.job.id), (j) => {
-            if (!pg.job || j.id !== pg.job.id) return;
-            const was = pg.jobState(pg.job);
-            pg.job = j;
-            // Done: the release is here now.
-            if (was !== pg.jobState(j) && !pg.jobLive) pg.load(true);
-        }, () => {})
+        onTriggered: {
+            const now = Date.now();
+            if (pg.jobAskedAt > 0 && now - pg.jobAskedAt < 10000) return;
+            const n = ++pg.jobAsked;
+            pg.jobAskedAt = now;
+            App.get("/api/downloads/" + encodeURIComponent(pg.job.id), (j) => {
+                if (n === pg.jobAsked) pg.jobAskedAt = 0;
+                if (n <= pg.jobShown || !pg.job || j.id !== pg.job.id) return;
+                pg.jobShown = n;
+                const was = pg.jobState(pg.job);
+                pg.job = j;
+                // Done: the release is here now.
+                if (was !== pg.jobState(j) && !pg.jobLive) pg.load(true);
+            }, () => { if (n === pg.jobAsked) pg.jobAskedAt = 0; });
+        }
     }
 
     // Download… with the tracks ticked (all when none are).
@@ -364,19 +377,24 @@ Flickable {
                     visible: pg.jobLive
                     Layout.fillWidth: true
                     spacing: 8
-                    readonly property real part: pg.job && Number(pg.job.size) > 0 ? Number(pg.job.bytes_done) / Number(pg.job.size) : 0
+                    // What is held of what the download fetches (the decoded audio and the files), never past the end.
+                    readonly property real part: !pg.job ? 0 : pg.jobState(pg.job) === "rebuilding" ? 1
+                        : Number(pg.job.bytes_total) > 0 ? Math.min(1, Math.max(0, Number(pg.job.bytes_done) / Number(pg.job.bytes_total))) : 0
                     ProgressBar {
+                        objectName: "release-job-bar"
                         Layout.preferredWidth: 220
                         value: parent.part
                         indeterminate: pg.jobState(pg.job) === "rebuilding"
                     }
                     T {
+                        objectName: "release-job-text"
                         muted: true
                         Layout.fillWidth: true
-                        readonly property string pct: (parent.part * 100).toFixed(1) + " %"
+                        readonly property string pct: (Math.floor(parent.part * 1000) / 10).toFixed(1) + " %"
+                        readonly property string how: Fmt.waiting(pg.job) || Fmt.speed(Number(pg.job ? pg.job.down_rate : 0) || 0)
                         text: !pg.job ? "" : pg.jobState(pg.job) === "rebuilding" ? "Checking and writing files"
                             : pg.jobState(pg.job) === "paused" ? "Paused · " + pct
-                            : pct + " · " + Fmt.speed(Number(pg.job.down_rate) || 0)
+                            : how ? pct + " · " + how : pct
                     }
                     Link {
                         text: "Downloads"

@@ -661,8 +661,11 @@ is undecodable: the receiver resets the stream. Semantics:
   a peer that time out together count as one round. After a round the peer is backed off a quarter of the timeout
   (30 s for `/szn/audio/1`), doubled after each further round, and takes fewer `/szn/audio/1` and `/szn/blob/1`
   requests at a time (2, then 1). Data from it that passes its checks starts its count over; the third round in a
-  row drops it for the download. What timed out is not asked of that peer again while another peer holds it. A
-  resumed or restarted download gives dropped peers a new chance.
+  row drops it, and 5 minutes later the download asks it `Have` again and sends it one request at a time (one more
+  round drops it again). What timed out is not asked of that peer again while another peer holds it. A resumed or
+  restarted download gives dropped peers a new chance. A request still unanswered a minute past its timeout (one
+  waiting for a connection that never comes) fails as a timeout. Requests go only over a direct connection that
+  carries the protocol (a group's node: one the group lets it on).
 - An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
   answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
 - **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
@@ -681,7 +684,7 @@ is undecodable: the receiver resets the stream. Semantics:
 | timeout, `/szn/audio/1` | 120 s |
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
-| timeout rounds in a row before a peer is dropped for a download | 3 |
+| timeout rounds in a row before a peer is dropped for a download | 3; asked again 5 minutes later |
 | answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
 | peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
 | first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
@@ -828,13 +831,13 @@ once.
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
-- `szn downloads` lists downloads with progress; `szn downloads cancel <id>` stops one and deletes its pieces and
-  partial files. A running download can be paused (`POST /api/downloads/{id}/pause`): it stops asking peers, the
-  pieces already verified stay, and it fetches nothing until it is resumed (`/resume`), which starts it again from
-  those pieces, as after a restart. A paused download stays paused across restarts, and it can be cancelled. A
-  download being rebuilt can be cancelled too: the rebuild stops at its next step, its staging folder is removed,
-  nothing is placed, and its pieces are deleted (a cancel that comes while the files are renamed into place is too
-  late: the job ends `done`).
+- `szn downloads` lists downloads with progress (and `waiting`, in words); `szn downloads cancel <id>` stops one and
+  deletes its pieces and partial files. A running download can be paused (`POST /api/downloads/{id}/pause`): it stops
+  asking peers, the pieces already verified stay, and it fetches nothing until it is resumed (`/resume`), which starts
+  it again from those pieces, as after a restart. A paused download stays paused across restarts, and it can be
+  cancelled. A download being rebuilt can be cancelled too: the rebuild stops at its next step, its staging folder is
+  removed, nothing is placed, and its pieces are deleted (a cancel that comes while the files are renamed into place
+  is too late: the job ends `done`).
 - A download is a job in `downloads.json` with a number, the record, the version, the output folder, the options of
   `get`, its state, the tracks and files to fetch, and per-peer counts of pieces and bytes received. States: `running`
   (fetching; tracks and files already in the library, in files still on disk, are not fetched), `rebuilding`
@@ -1207,8 +1210,15 @@ For the desktop app:
 - `GET /api/downloads` gives each job `size` (bytes of what is written: estimated from the record until the job is
   done, as the free-space check does per file: a file's blob size, a one-track file's `orig.size`, else 0.6 × its PCM
   bytes), `bytes_done` and `bytes_total` (bytes of `S` and blobs fetched and to fetch), `down_rate` and `up_rate`
-  (bytes per second), `uploaded` (bytes of the job's tracks and blobs sent to peers since the daemon started),
-  `peers` (how many sent pieces), `eta_secs`, `added_ms` and `what` (`release`, or `tracks` with `chosen`). Rates are
+  (bytes per second), `uploaded` (bytes of the job's tracks and blobs sent to peers since the daemon started), `peers`
+  (how many sent pieces), `eta_secs`, `added_ms`, `what` (`release`, or `tracks` with `chosen`) and `waiting`.
+  `bytes_done` counts the pieces verified (each once), blobs fetched whole, and tracks and blobs the node holds
+  already; it is at most `bytes_total`, and equal to it once the job is `rebuilding` or `done`. `waiting` says why a
+  running job fetches nothing when no request has been out for 10 s: `no_peers` (no peer answered `Have`: none found
+  or none reached; for a group's job, no member connected), `not_held` (the peers that answered hold none of what is
+  missing; for a group's job, no member shares it with the group), `busy` (the peers holding it answer busy) or
+  `not_answering` (they time out, are dropped for timeouts, or went away); else `null`. The job goes on by itself when
+  that changes: a download asks `Have` again every 5 s of each peer that lacks some of what is missing. Rates are
   bytes on the wire over the last 5 seconds: piece payloads (the FLAC streams of track pieces, blob bytes), not the
   bytes of `S` they decode to. `eta_secs` is the `S` and blob bytes left, scaled by the ratio of wire bytes to bytes
   verified so far, over `down_rate`; `null` before the first piece, while nothing arrives, and when the job is not

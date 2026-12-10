@@ -832,13 +832,28 @@ pub fn download_started(v: &Value) {
     println!("Download {}{group}: {} ({what}) into {}", v["id"], s(&v["title"]), s(&v["out_dir"]));
 }
 
+/// Why a running download fetches nothing (`waiting`, SPEC §10), in words; empty when it fetches.
+pub fn waiting_text(d: &Value) -> &'static str {
+    let group = d["group"].is_object();
+    match (d["waiting"].as_str().unwrap_or_default(), group) {
+        ("no_peers", false) => "looking for peers",
+        ("no_peers", true) => "no member online",
+        ("not_held", false) => "no peer has the rest",
+        ("not_held", true) => "no member shares the rest",
+        ("busy", _) => "peers busy",
+        ("not_answering", _) => "peers not answering",
+        _ => "",
+    }
+}
+
 /// One download's progress line.
 pub fn download_line(d: &Value) -> String {
     let total = d["bytes_total"].as_u64().unwrap_or(0);
-    let done = d["bytes_done"].as_u64().unwrap_or(0);
+    let done = d["bytes_done"].as_u64().unwrap_or(0).min(total);
     let pct = (done * 100).checked_div(total).unwrap_or(if d["state"] == "done" { 100 } else { 0 });
+    let waiting = waiting_text(d);
     format!(
-        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}{}",
+        "{:>3}  {:<10} {:>3}%  {} / {}  {} peer(s)  {}{}{}",
         d["id"].to_string(),
         s(&d["state"]),
         pct,
@@ -846,7 +861,8 @@ pub fn download_line(d: &Value) -> String {
         bytes(total),
         d["peers"].as_u64().unwrap_or(0),
         s(&d["title"]),
-        d["group"]["name"].as_str().map(|n| format!("  [group {n}]")).unwrap_or_default()
+        d["group"]["name"].as_str().map(|n| format!("  [group {n}]")).unwrap_or_default(),
+        if waiting.is_empty() { String::new() } else { format!("  ({waiting})") }
     )
 }
 
@@ -1026,5 +1042,25 @@ mod tests {
         assert_eq!(quota(&pooled), "850 MB of 1 GB");
         pooled["shared"] = json!(true);
         assert_eq!(quota(&pooled), "850 MB of 1 GB, shared by 40 trusted keys");
+    }
+
+    #[test]
+    fn download_lines() {
+        let d = |state: &str, done: u64, waiting: Value, group: Value| {
+            json!({ "id": 1, "state": state, "bytes_done": done, "bytes_total": 2 << 20, "peers": 1,
+                "title": "Lux", "waiting": waiting, "group": group })
+        };
+        let line = download_line(&d("running", 1 << 19, Value::Null, Value::Null));
+        assert!(line.contains(" 25%") && line.ends_with("Lux"), "{line}");
+        // Never past the total.
+        let line = download_line(&d("running", 2_600_000, Value::Null, Value::Null));
+        assert!(line.contains("100%") && line.contains("2.0 MiB / 2.0 MiB"), "{line}");
+        let line = download_line(&d("running", 1 << 19, json!("not_held"), Value::Null));
+        assert!(line.ends_with("  (no peer has the rest)"), "{line}");
+        let g = json!({ "id": "ab", "name": "feur" });
+        let line = download_line(&d("running", 1 << 19, json!("not_held"), g.clone()));
+        assert!(line.ends_with("[group feur]  (no member shares the rest)"), "{line}");
+        assert_eq!(waiting_text(&d("running", 0, json!("no_peers"), g)), "no member online");
+        assert_eq!(waiting_text(&d("running", 0, json!("not_answering"), Value::Null)), "peers not answering");
     }
 }

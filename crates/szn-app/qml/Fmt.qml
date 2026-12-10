@@ -15,6 +15,19 @@ QtObject {
         return (n >= 100 ? n.toFixed(0) : n >= 10 ? n.toFixed(1) : n.toFixed(2)) + " " + u[i];
     }
 
+    // Why a running download fetches nothing (its `waiting`); "" when it fetches. A group's download asks members.
+    function waiting(j) {
+        if (!j || !j.waiting) return "";
+        const group = !!j.group;
+        switch (j.waiting) {
+        case "no_peers": return group ? "No member online" : "Looking for peers";
+        case "not_held": return group ? "No member shares the rest" : "No peer has the rest";
+        case "busy": return "Peers busy";
+        case "not_answering": return "Peers not answering";
+        }
+        return "";
+    }
+
     // "" when nothing moves.
     function speed(n) {
         if (!n || n < 1) return "";

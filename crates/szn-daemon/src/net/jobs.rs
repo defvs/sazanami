@@ -763,7 +763,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "peers": j.sources.values().filter(|(p, _)| *p > 0).count(),
         "size": j.size, "added_ms": j.started_ms,
         "what": if j.chosen.is_empty() || j.chosen.len() == j.release_tracks { "release" } else { "tracks" },
-        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null, "group": j.group,
+        "down_rate": 0, "up_rate": 0, "uploaded": 0, "eta_secs": null, "waiting": null, "group": j.group,
     });
     if let Some(l) = live
         && let Some(o) = l.as_object()

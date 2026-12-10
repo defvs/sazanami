@@ -9,9 +9,12 @@
 //! A peer that sends data failing verification is dropped for the rest of the download. A request that times out
 //! goes to another peer that holds the same data when there is one, and backs its peer off: a quarter of the audio
 //! timeout, doubled after each further timeout, with fewer requests in flight to it; a peer whose requests time out
-//! three rounds in a row, with no data in between, is dropped for the download (requests in flight together count as
-//! one round). `busy`, `not_found` and lost connections are not failures: the piece goes back to the pool and the peer
-//! is tried again later.
+//! three rounds in a row, with no data in between, is dropped (requests in flight together count as one round), and
+//! asked again [`Ctx::dropped_retry`] later. `busy`, `not_found` and lost connections are not failures: the piece
+//! goes back to the pool and the peer is tried again later.
+//!
+//! When nothing has been in flight for a while, the scheduler says why ([`Waiting`]): no peer to ask, no peer holding
+//! what is missing, the holders busy, or the holders not answering.
 //!
 //! Peers listed in `Have` answers are taken within limits (SPEC §9): at most 30 per answer and 200 per download, only
 //! addresses [`keep_from_have`] keeps, first contacts at a rate shared by all downloads, and a peer that cannot be
@@ -56,6 +59,8 @@ pub(crate) struct Ctx {
     pub local: PeerId,
     pub have_interval: Duration,
     pub audio_timeout: Duration,
+    /// How long a peer dropped for timeouts stays dropped before it is asked again.
+    pub dropped_retry: Duration,
     pub origins: Arc<Origins>,
     pub dials: Arc<DialBudget>,
 }
@@ -135,6 +140,33 @@ pub struct DownloadStats {
     /// What is held, arriving and missing of each track and blob still to fetch, in the spec's order (tracks, then
     /// blobs; those the node already held when the scheduler started are not listed). Refreshed a few times a second.
     pub contents: Vec<ContentProgress>,
+    /// Why nothing is being fetched, when nothing has been in flight for twice the `Have` interval.
+    pub waiting: Option<Waiting>,
+}
+
+/// Why a running download fetches nothing (SPEC §10, `waiting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waiting {
+    /// No peer has answered `Have`: none known, or none reached.
+    NoPeers,
+    /// The peers that answered hold none of what is missing.
+    NotHeld,
+    /// The peers holding what is missing answer `busy`.
+    Busy,
+    /// The peers holding what is missing time out or cannot be reached.
+    NotAnswering,
+}
+
+impl Waiting {
+    /// The API's name of it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoPeers => "no_peers",
+            Self::NotHeld => "not_held",
+            Self::Busy => "busy",
+            Self::NotAnswering => "not_answering",
+        }
+    }
 }
 
 /// Where the pieces of one track or blob of a download are.
@@ -200,7 +232,11 @@ struct Peer {
     audio_in_flight: usize,
     blob_in_flight: usize,
     dropped: bool,
+    /// When a peer dropped for timeouts is asked again (`None`: dropped for good, or not dropped).
+    retry_at: Option<Instant>,
     backoff_until: Option<Instant>,
+    /// The backoff follows a `busy` answer (else a failure).
+    backoff_busy: bool,
     /// Timeout rounds in a row with no data in between, and when the last one began.
     strikes: u32,
     last_strike: Option<Instant>,
@@ -324,6 +360,8 @@ struct Sched {
     /// (peer, content, piece or [`OUTBOARD`]) whose request timed out: not asked of that peer again while another
     /// peer holds it.
     avoid: HashSet<(PeerId, usize, u32)>,
+    /// Since when nothing has been in flight.
+    idle_since: Option<Instant>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -383,6 +421,7 @@ impl Sched {
             failed: None,
             published: None,
             avoid: HashSet::new(),
+            idle_since: None,
         };
         s.publish();
         let given = s.spec.peers.clone();
@@ -421,6 +460,13 @@ impl Sched {
             }
             self.lookup();
             self.schedule();
+            let moving =
+                self.contents.iter().any(|c| !c.in_flight.is_empty() || c.whole_in_flight || c.ob_fetch.is_some());
+            if moving {
+                self.idle_since = None;
+            } else {
+                self.idle_since.get_or_insert_with(Instant::now);
+            }
             if self.published.is_none_or(|t| t.elapsed() >= PUBLISH_EVERY) {
                 self.publish();
             }
@@ -456,7 +502,58 @@ impl Sched {
                 }
             })
             .collect();
-        self.stats.lock().unwrap().contents = contents;
+        let waiting = self.waiting(Instant::now());
+        let mut st = self.stats.lock().unwrap();
+        st.contents = contents;
+        st.waiting = waiting;
+    }
+
+    /// Why nothing is fetched, once nothing has been in flight for twice the `Have` interval (see [`Waiting`]).
+    fn waiting(&self, now: Instant) -> Option<Waiting> {
+        if self.contents.iter().all(Content::complete)
+            || self.idle_since.is_none_or(|t| now.duration_since(t) < self.ctx.have_interval * 2)
+        {
+            return None;
+        }
+        // Whether a peer's holdings have something still missing.
+        let useful = |h: &Holdings| {
+            self.contents.iter().any(|c| {
+                !c.complete()
+                    && if c.whole {
+                        h.blobs.contains(&c.id)
+                    } else {
+                        (0..c.pieces).any(|k| !c.done[k as usize] && h.has(c, k))
+                    }
+            })
+        };
+        let (mut holders, mut ready, mut all_busy, mut lost, mut answered) = (false, false, true, false, false);
+        for peer in self.peers.values() {
+            let Some(h) = &peer.holdings else { continue };
+            if peer.dropped {
+                // Dropped for timeouts: asked again later, so not answering for now. For bad data: as if it held
+                // nothing.
+                lost |= peer.retry_at.is_some() && useful(h);
+                continue;
+            }
+            answered = true;
+            if !useful(h) {
+                continue;
+            }
+            holders = true;
+            if peer.backoff_until.is_some_and(|t| t > now) {
+                all_busy &= peer.backoff_busy;
+            } else {
+                ready = true;
+            }
+        }
+        match (holders, ready) {
+            (true, true) => None,
+            (true, false) if all_busy => Some(Waiting::Busy),
+            (true, false) => Some(Waiting::NotAnswering),
+            (false, _) if lost => Some(Waiting::NotAnswering),
+            (false, _) if answered => Some(Waiting::NotHeld),
+            (false, _) => Some(Waiting::NoPeers),
+        }
     }
 
     /// Looks the version's providers up in the DHT, again every minute.
@@ -516,6 +613,7 @@ impl Sched {
 
     fn schedule(&mut self) {
         let now = Instant::now();
+        self.retry_dropped(now);
         // Availability of each needed piece among usable peers, for rarest first.
         let mut avail: HashMap<(usize, u32), u32> = HashMap::new();
         for peer in self.peers.values().filter(|p| !p.dropped) {
@@ -666,16 +764,44 @@ impl Sched {
         self.push(async move { Ev::Piece(p, ci, k, sent, r.request(p, req).await) });
     }
 
+    /// Drops `p` for the rest of the download.
     fn drop_peer(&mut self, p: PeerId, why: String) {
+        self.drop_until(p, why, None);
+    }
+
+    /// Drops `p` until `retry_at` (for good with `None`).
+    fn drop_until(&mut self, p: PeerId, why: String, retry_at: Option<Instant>) {
         tracing::info!(peer = %p, "dropped for the download: {why}");
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.dropped = true;
+            peer.retry_at = retry_at;
         }
         self.stats.lock().unwrap().peers.entry(p).or_default().dropped = Some(why);
         for c in &mut self.contents {
             if c.ob_fetch.as_ref().is_some_and(|f| f.peer == p) {
                 c.ob_fetch = None;
             }
+        }
+    }
+
+    /// Peers dropped for timeouts whose time has come are asked again (`Have` first), one request at a time: one more
+    /// timeout round drops them again.
+    fn retry_dropped(&mut self, now: Instant) {
+        let due: Vec<PeerId> = self
+            .peers
+            .iter()
+            .filter(|(_, x)| x.dropped && x.retry_at.is_some_and(|t| t <= now))
+            .map(|(p, _)| *p)
+            .collect();
+        for p in due {
+            tracing::info!(peer = %p, "asking a dropped peer again");
+            let peer = self.peers.get_mut(&p).unwrap();
+            peer.dropped = false;
+            peer.retry_at = None;
+            peer.holdings = None;
+            peer.backoff_until = None;
+            peer.strikes = TIMEOUT_ROUNDS_DROP - 1;
+            self.stats.lock().unwrap().peers.entry(p).or_default().dropped = None;
         }
     }
 
@@ -713,9 +839,11 @@ impl Sched {
             peer.strikes += 1;
             peer.last_strike = Some(now);
             if peer.strikes >= TIMEOUT_ROUNDS_DROP {
-                format!("{} timeouts in a row", peer.strikes)
+                let why = format!("{} timeouts in a row", peer.strikes);
+                return self.drop_until(p, why, Some(now + self.ctx.dropped_retry));
             } else {
                 peer.backoff_until = Some(now + base * (1 << (peer.strikes - 1)));
+                peer.backoff_busy = false;
                 return;
             }
         } else if peer.hinted && !peer.reached {
@@ -724,10 +852,12 @@ impl Sched {
                 format!("not reached at the addresses a `Have` answer gave ({e})")
             } else {
                 peer.backoff_until = Some(now + Duration::from_secs(5) * (1 << (peer.fails - 1)));
+                peer.backoff_busy = false;
                 return;
             }
         } else {
             peer.backoff_until = Some(now + Duration::from_secs(5));
+            peer.backoff_busy = false;
             return;
         };
         self.drop_peer(p, why);
@@ -744,6 +874,7 @@ impl Sched {
         self.stats.lock().unwrap().peers.entry(p).or_default().busy += 1;
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.backoff_until = Some(Instant::now() + Duration::from_secs(1));
+            peer.backoff_busy = true;
         }
     }
 
@@ -774,6 +905,7 @@ impl Sched {
                 // Refused or malformed: try again later.
                 if let Some(peer) = self.peers.get_mut(&p) {
                     peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                    peer.backoff_busy = false;
                 }
                 return;
             }
@@ -782,6 +914,7 @@ impl Sched {
         if tracks.len() != self.track_ids.len() || blobs.len() != self.blob_ids.len() {
             if let Some(peer) = self.peers.get_mut(&p) {
                 peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                peer.backoff_busy = false;
             }
             return;
         }
@@ -1055,6 +1188,7 @@ impl Sched {
                 tracing::debug!(peer = %p, "piece refused: {r:?}");
                 if let Some(peer) = self.peers.get_mut(&p) {
                     peer.backoff_until = Some(Instant::now() + Duration::from_secs(10));
+                    peer.backoff_busy = false;
                 }
             }
             (_, other) => {
@@ -1069,15 +1203,19 @@ impl Sched {
         c.in_flight.remove(&k);
         match r {
             Ok((len, received)) => {
-                if !c.done[k as usize] {
+                // A piece already held (it came twice) counts as received only.
+                let new = !c.done[k as usize];
+                if new {
                     c.done[k as usize] = true;
                     c.n_done += 1;
                 }
                 let now = Instant::now();
                 let mut st = self.stats.lock().unwrap();
                 let ps = st.peers.entry(p).or_default();
-                ps.pieces += 1;
-                ps.bytes += len;
+                if new {
+                    ps.pieces += 1;
+                    ps.bytes += len;
+                }
                 ps.received += received;
                 ps.first_piece.get_or_insert(now);
                 ps.last_piece = Some(now);
@@ -1157,13 +1295,16 @@ impl Sched {
         c.whole_in_flight = false;
         match r {
             Ok(len) => {
+                let new = !c.complete();
                 c.done.iter_mut().for_each(|d| *d = true);
                 c.n_done = c.pieces;
                 let now = Instant::now();
                 let mut st = self.stats.lock().unwrap();
                 let ps = st.peers.entry(p).or_default();
-                ps.pieces += 1;
-                ps.bytes += len;
+                if new {
+                    ps.pieces += 1;
+                    ps.bytes += len;
+                }
                 ps.received += len;
                 ps.first_piece.get_or_insert(now);
                 ps.last_piece = Some(now);

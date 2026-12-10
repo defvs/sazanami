@@ -422,6 +422,8 @@ pub struct FakeLibrary {
     pub holding_delay_ms: AtomicU64,
     /// Pieces whose first request stalls for 125 s (past the 120 s timeout).
     pub stall_once: Mutex<HashSet<(PcmId, u32)>>,
+    /// Piece requests wait while set (at most a minute): a peer that stops answering.
+    pub hang: AtomicBool,
     /// Pieces served, in order.
     pub served: Mutex<Vec<(PcmId, u32)>>,
     /// Pieces asked for, in the order the requests arrived (before any delay).
@@ -462,6 +464,10 @@ impl PieceSource for FakeLibrary {
         self.asked.lock().unwrap().push((*pcm_id, k));
         if self.stall_once.lock().unwrap().remove(&(*pcm_id, k)) {
             std::thread::sleep(Duration::from_secs(125));
+        }
+        let t0 = Instant::now();
+        while self.hang.load(Ordering::Relaxed) && t0.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let d = self.piece_delay_ms.load(Ordering::Relaxed);
         if d > 0 {

@@ -64,6 +64,7 @@ Item {
     function stateText(r) {
         if (!r) return "";
         if (r.dir === "up") return r.state === "uploading" ? "Uploading" : "Idle";
+        if (r.state === "running") return Fmt.waiting(r.job) || "Downloading";
         return ({ running: "Downloading", orphaned: "Downloading", rebuilding: "Rebuilding", paused: "Paused", done: "Done",
             failed: "Failed", cancelled: "Cancelled" })[r.state] || r.state;
     }
@@ -173,7 +174,9 @@ Item {
         // A group's download: in the group's folder, shared with that group alone.
         if (j.group) out.push(["Shared with", (App.groupNames([j.group])[0] || "") + " only"]);
         out.push(["Size", Fmt.size(j.size !== null && j.size !== undefined ? j.size : j.bytes_total) + " (" + Fmt.plural(nfiles, "file", "files") + ")"]);
-        out.push(["Done", Fmt.size(r.done || 0) + " · " + ((r.frac || 0) * 100).toFixed(1) + " %"]);
+        // Of the size written (the bytes fetched are the decoded audio, larger).
+        const size = j.size !== null && j.size !== undefined ? j.size : j.bytes_total;
+        out.push(["Done", Fmt.size(Math.round((r.frac || 0) * (Number(size) || 0))) + " · " + ((r.frac || 0) * 100).toFixed(1) + " %"]);
         if (j.pieces && typeof j.pieces === "object") out.push(["Pieces", Fmt.count(j.pieces.total) + " × " + pieceSize(j.pieces.size) + " · " + Fmt.count(j.pieces.held) + " held"]);
         out.push(["Uploaded", Fmt.size(j.uploaded || 0)]);
         out.push(["Added", Fmt.stamp(j.started_ms)]);

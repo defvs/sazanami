@@ -139,6 +139,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     v["signed_ms"] = json!(ts);
     v["group"] = crate::private_groups::entry_group_ref(node, &record);
     v["folder"] = folder_json(c, rel);
+    v["reach"] = reach_json(c, rel);
 
     // Discs, with sizes from the catalog's tracks of the version.
     let sizes: HashMap<(u32, u32, PcmId), u64> =
@@ -294,6 +295,15 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     Ok(v)
 }
 
+/// `reach` of a release page: whether a library folder holding a track of it here is shared publicly, and the groups
+/// such folders are shared with.
+fn reach_json(c: &Catalog, rel: &super::Rel) -> Value {
+    let mut groups: Vec<_> = rel.reach.1.iter().filter_map(|r| c.root_groups.get(r)).flatten().copied().collect();
+    groups.sort_unstable();
+    groups.dedup();
+    json!({ "public": rel.reach.0, "groups": super::query::groups_json(c, &groups) })
+}
+
 /// `folder` of a release page: the library folder holding it here, whether it is shared publicly, and the groups it
 /// is shared with.
 fn folder_json(c: &Catalog, rel: &super::Rel) -> Value {
@@ -375,6 +385,7 @@ fn local_page(node: &Node, c: &Catalog, i: usize) -> Result<Value> {
     v["log"] = Value::Null;
     v["signed_ms"] = Value::Null;
     v["folder"] = folder_json(c, rel);
+    v["reach"] = reach_json(c, rel);
     v["group"] = Value::Null;
     let mut discs: Vec<(u32, Vec<Value>)> = Vec::new();
     for ti in rel.tracks.clone() {

@@ -211,6 +211,13 @@ fn group_records_stay_in_the_group() {
     let entry = s["entry"].as_str().unwrap().to_owned();
     assert_eq!(f.get(&format!("/api/entries/{entry}"))["group"], band);
     assert_eq!(group(&f, &id)["records"], 1);
+    // Its page says whom F's node can serve it to: no one while no library folder holds it; the group once its
+    // folder is shared with the group.
+    let reach = || f.get(&format!("/api/release/{entry}"))["reach"].clone();
+    assert_eq!(reach(), json!({ "public": false, "groups": [] }));
+    f.post("/api/library/add", json!({ "path": f.dir("rips"), "shared": false, "groups": [id] }));
+    let shared = json!({ "public": false, "groups": [band] });
+    assert!(wait_for(LONG, || reach() == shared).is_some(), "{}", reach());
 
     // A gets the record from the group's node and browses it with its group.
     wait_group(&a, &id, "A holds the record", |v| v["records"] == 1);

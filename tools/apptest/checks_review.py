@@ -684,7 +684,8 @@ def check_review_kept(t):
 
 def check_review_from_page(t):
     """Sign… on the page of a release in the library that no one signed (a rip copied into bob's inbox folder): the
-    review opens; once signed, the page shows the record, with Edit… in place of Sign…."""
+    review opens; once signed without sharing, the page shows the record, with Edit… in place of Sign… and a warning
+    that others cannot download it."""
     app = t.app
     inbox = Path(t.st["paths"]["bob_inbox"])
     d = inbox / "Page Rip"
@@ -726,6 +727,9 @@ def check_review_from_page(t):
     app.idle()
     need(app.has(name="release-edit"), "no Edit… after signing")
     need(not app.has(name="release-sign"), "Sign… still shown after signing")
+    # Signed without sharing its folder: the page says others cannot download it.
+    warn = app.js("const x = d.find('release-unshared'); return x && d.shown(x) ? x.text : '';")
+    need(warn == "Others cannot download this release: its folder is not shared.", f"the page's warning {warn!r}")
     t.guard(app)
     t.shoot("release-signed-here", views=[("light", (1440, 900)), ("dark", (800, 600))])
     return f"{rel['title']}: Sign… on its page → review {iid} → signed {entry[:12]}; the page shows Edit…; {msg}"

@@ -1461,7 +1461,8 @@ Rows:
 `?record=` shows another visible record of the version. The answer is the release row with the shown record's
 title, artist, kind, date, label, catalog number, signer and thumbnail, plus:
 - `credits` (the artist's names, in order), `event`, `signed_ms` (the record's `ts`), `folder` (`{path, shared}` or
-  null);
+  null), `reach` (`{public}`: whether a library folder holding a track of it here is shared, not only the one in
+  `folder`);
 - `store`: `{store, url, as_downloaded}` for a digital record; for a local release the store a tag names, with
   `url` and `as_downloaded` null; else null;
 - `log`: `{score, accuraterip}`, the log score and AccurateRip match the node checked for the record (else for the
@@ -1875,7 +1876,8 @@ Elsewhere in the API:
   they keep releases: `public` the node's identities, followed, trusted and blocked keys and the authors of a visible
   public record, `group:<id>` the members of that group. Track rows add `groups` (their release's).
 - `GET /api/release/{id}`: adds `groups` (as the row) and `group` (the shown record's, or null); each `versions` row
-  adds `group`; `folder` adds `groups`; its tracks add `groups` as track rows do.
+  adds `group`; `folder` adds `groups`, and `reach` the groups any library folder holding a track of it here is
+  shared with; its tracks add `groups` as track rows do.
 - Authors (`author` of `GET /api/show/{id}`, `/api/entries/{id}`, `/api/search` and notes; `GET /api/key/{key}`): a
   key without a profile name the node holds is named as one of the node's groups knows it (as in `members`), and
   they add `groups`, `[{id, name}]`, the node's groups the key is a member of, when there is one. `szn show` and `szn

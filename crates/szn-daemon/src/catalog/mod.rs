@@ -99,6 +99,9 @@ pub(crate) struct Rel {
     pub thumb: Option<(BlobHash, bool)>,
     /// The library folder (or ZIP) holding it here, whether that folder is shared, and its library folder's ID.
     pub folder: Option<(PathBuf, bool, i64)>,
+    /// Whether a library folder holding a track of it here is shared publicly, and the IDs of the library folders
+    /// holding its tracks here (sorted): to whom this node can serve it.
+    pub reach: (bool, Vec<i64>),
     pub added_ms: u64,
     /// For a local release: its folder in [`Catalog::locals`].
     pub local: Option<usize>,
@@ -656,6 +659,9 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
         } else {
             Class::Unshared
         };
+        let mut roots: Vec<i64> = folders.keys().map(|&f| lib.root_id(&lib.folders[f])).collect();
+        roots.sort_unstable();
+        roots.dedup();
         let folder = folders
             .into_iter()
             .max_by_key(|&(f, n)| (n, std::cmp::Reverse(f)))
@@ -693,6 +699,7 @@ fn signed(parts: &mut Parts, visible: Vec<VisibleRelease>, t: &TrustSets, lib: &
             trusted_only,
             thumb: r.files.iter().find(|f| f.role == FileRole::Thumb).map(|f| (f.blob, false)),
             folder,
+            reach: (shared, roots),
             added_ms,
             local: None,
             credits: Vec::new(),
@@ -915,6 +922,7 @@ fn local(
         trusted_only: false,
         thumb,
         folder: Some((path, lib.shared(folder), lib.root_id(folder))),
+        reach: (lib.shared(folder), vec![lib.root_id(folder)]),
         added_ms: folder.files.iter().map(|&i| lib.index.files[i].1.mtime_ms).max().unwrap_or(0),
         local: Some(parts.locals.len()),
         credits: Vec::new(),

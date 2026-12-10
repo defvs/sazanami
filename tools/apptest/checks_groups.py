@@ -453,15 +453,17 @@ def check_groups_sign(t):
     app.click("msgbox-ok")
     app.wait("retracted", f"return !d.texts().some((x) => x.indexOf({js_str(text)}) >= 0);", 30)
 
+    need(app.js("const x = d.find('release-unshared'); return !!x && d.shown(x);") is False, "a warning on the page")
     # Its folder no longer shared with the group: the page says its members cannot download it. Shared again.
     t.api("/api/library/add", {"path": str(d.parent), "shared": False, "groups": [], "scan": False})
-    not_with = f" · Not shared with {GROUP}: its members cannot download it"
+    not_with = f"Members of {GROUP} cannot download this release: its folder is not shared with the group."
 
     def page_not_shared(a):
         a.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
         release_loaded(a, rid)
         a.js("d.find('release-page').load(true); return true;")
-        a.wait("the page read again", f"return d.find('release-path').text.endsWith({js_str(not_with)});", 30)
+        a.wait("the page read again", "const x = d.find('release-unshared'); return !!x && d.shown(x) && "
+               f"x.text === {js_str(not_with)} && d.find('release-path').text.endsWith(' · Not shared');", 30)
         a.idle()
     page_not_shared(app)
     t.shoot("release-not-shared-group", views=[("light", (1440, 900)), ("dark", (800, 600))], prepare=page_not_shared)
@@ -469,7 +471,8 @@ def check_groups_sign(t):
     app.js(f"d.closePopups(); Nav.open('release', {js_str(rid)}); return true;")
     release_loaded(app, rid)
     app.js("d.find('release-page').load(true); return true;")
-    app.wait("shared again", f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)});", 30)
+    app.wait("shared again", f"return d.find('release-path').text.endsWith({js_str(' · Shared with ' + GROUP)}) && "
+             "!d.shown(d.find('release-unshared'));", 30)
     app.js("Nav.home(); return true;")
 
     # A release outside the library folders, for the group: the box adds its folder shared with the group; unticked,
@@ -507,7 +510,7 @@ def check_groups_sign(t):
     app.wait("discarded and closed", "return !d.shell().review.visible;", 30)
     app.js("Nav.home(); return true;")
     return (f"signed {entry[:12]} for {GROUP}; for everyone asked {heading!r} (offer {offer!r}); page {words.strip()!r}, "
-            f"{path.split(' · ')[-1]!r}; a note for the group, retracted; unshared: page {not_with.strip(' ·')!r}, "
+            f"{path.split(' · ')[-1]!r}; a note for the group, retracted; unshared: page {not_with!r}, "
             f"review warned for the group and for everyone")
 
 
@@ -586,13 +589,15 @@ def check_groups_users(t):
     signer = row.get("signer") or {}
     need((signer.get("name"), signer.get("class"), signer.get("groups")) == ("Erin", "other", club), f"signer {signer}")
 
-    # The nodes: the users bob lists by default, with Public only, with the group only.
+    # The nodes: the users bob lists by default; with Public only, those with something public at his node (erin
+    # too: he holds her public release, Quiet Harbour); with the group only, its members.
     pub_only = "net,local,shared,unshared,own,trusted,public"
     grp_only = f"net,local,shared,unshared,own,trusted,group:{gid}"
     every = browse_users(t, "")
     need(ek in every and carol in every, f"bob's users {every}")
-    need(ek not in browse_users(t, pub_only) and carol in browse_users(t, pub_only), "Public only")
-    need(browse_users(t, grp_only) == sorted([bk, ak, ek]), f"the group only: {browse_users(t, grp_only)}")
+    pub, grp = browse_users(t, pub_only), browse_users(t, grp_only)
+    need(carol in pub and ek in pub and bk in pub, f"Public only {pub}")
+    need(grp == sorted([bk, ak, ek]), f"the group only: {grp}")
 
     # The app: the Users chip, every source, then each alone.
     home(app)
@@ -690,7 +695,7 @@ def check_groups_users(t):
     home(app)
     line = next((ln for ln in shown.splitlines() if "Erin" in ln), "")
     return (f"erin's tile {tiles[ek]['sub']!r} with the mark; users: every {len(every)}, Public only "
-            f"{len(browse_users(t, pub_only))}, the group only 3; tracks marked ({len(at_home)} at home, {len(marks)} "
+            f"{len(pub)}, the group only {len(grp)}; tracks marked ({len(at_home)} at home, {len(marks)} "
             f"under Tracks); signer 'Erin'; szn show {line.strip()!r}; removed: gone")
 
 

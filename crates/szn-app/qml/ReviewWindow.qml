@@ -183,9 +183,10 @@ Win {
                 + (n > 0 ? ", with the " + Fmt.plural(n, "other file or folder", "other files and folders") + " in it" : "") };
     }
     // Who cannot download the release once signed, its folder not shared with them: the sentence (the words of
-    // `szn import`), or "". In Edit, once the record replaced says whom it was for.
+    // `szn import`), or "". Not in Edit, which has no share box: the folder it reads may be one of several holding
+    // the release, and the release page says how it is shared.
     readonly property string unshared: {
-        if (!w.ready || !w.v || (w.editing && !w.old)) return "";
+        if (!w.ready || !w.v || w.editing) return "";
         if (w.signFor) {
             if (w.sharedWith && (w.sharedWith.groups || []).includes(w.signFor)) return "";
             return "Members of " + App.groupName(w.signFor) + " cannot download this release: its folder is not shared with the group.";

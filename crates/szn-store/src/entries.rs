@@ -246,13 +246,16 @@ struct NewRow<'a> {
     status: Status,
     reason: Option<&'a str>,
     now: u64,
+    /// Stored in the unknown-author cache rather than in the author's feed.
+    cached: bool,
 }
 
 fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
     let keep = row.status.keeps_bytes();
     conn.prepare_cached(
-        "INSERT INTO entries (id, author, signer, ts, type, v, bytes, sig, status, wait_blob, reason, received, last_used)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+        "INSERT INTO entries
+         (id, author, signer, ts, type, v, bytes, sig, status, wait_blob, reason, received, last_used, cached)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13)",
     )
     .db()?
     .execute(params![
@@ -268,6 +271,7 @@ fn insert_row(conn: &Connection, row: NewRow<'_>) -> Result<i64> {
         row.status.wait_blob().map(|b| b.0),
         row.reason,
         i(row.now),
+        row.cached,
     ])
     .db()?;
     Ok(conn.last_insert_rowid())
@@ -291,8 +295,19 @@ pub struct Arrival<'a> {
     pub revokes_device: bool,
 }
 
-/// Whether an arriving entry is taken (see [`Store::insert_if`]).
-pub type Fits<'a> = &'a mut dyn FnMut(&Arrival<'_>) -> bool;
+/// Whether and where an arriving entry is stored (see [`Store::insert_if`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Take {
+    /// Not stored or recorded: the ID stays unknown.
+    No,
+    /// Stored in its author's feed, which the node replicates (SPEC §6).
+    Feed,
+    /// Stored in the unknown-author cache (SPEC §9): its author is not replicated.
+    Cache,
+}
+
+/// Whether and where an arriving entry is stored (see [`Store::insert_if`]).
+pub type Fits<'a> = &'a mut dyn FnMut(&Arrival<'_>) -> Take;
 
 fn insert_in(
     conn: &Connection,
@@ -314,10 +329,11 @@ fn insert_in(
     let entry = match env.to_entry() {
         Ok(entry) => entry,
         Err(err) => {
-            if !fits(&arrival(Status::Invalid, false)) {
-                return Ok(InsertOutcome::Known);
-            }
-            let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now };
+            let cached = match fits(&arrival(Status::Invalid, false)) {
+                Take::No => return Ok(InsertOutcome::Known),
+                take => take == Take::Cache,
+            };
+            let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now, cached };
             insert_row(conn, row)?;
             return Ok(InsertOutcome::Invalid(err.0));
         }
@@ -331,10 +347,11 @@ fn insert_in(
             }
             _ => false,
         };
-    if !fits(&arrival(status, revokes_device)) {
-        return Ok(InsertOutcome::Known);
-    }
-    let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now })?;
+    let cached = match fits(&arrival(status, revokes_device)) {
+        Take::No => return Ok(InsertOutcome::Known),
+        take => take == Take::Cache,
+    };
+    let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now, cached })?;
     changed(conn, keys, rowid, id, &entry, None, status, now)?;
     // Retracts that arrived before their target are checked again now (rule 7).
     let retracts: Vec<i64> = conn
@@ -700,8 +717,15 @@ fn encode_cursor((rank, id): (u8, [u8; 32])) -> Vec<u8> {
     c
 }
 
+/// Where an entry of `author` goes when the caller does not say: its feed while the author is replicated, else the
+/// unknown-author cache.
+fn take_by(replicated: &HashSet<PublicKey>, author: &PublicKey) -> Take {
+    if replicated.contains(author) { Take::Feed } else { Take::Cache }
+}
+
 impl Store {
-    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>, fits: Fits<'_>) -> Result<InsertOutcome> {
+    /// Inserts an entry; `fits` says whether and where it goes, or, when `None`, the trust sets now ([`take_by`]).
+    fn insert_checked(&self, e: &SignedEntry, refuse: Option<&str>, fits: Option<Fits<'_>>) -> Result<InsertOutcome> {
         let id = entry_id(&e.entry_bytes);
         let now = self.now();
         let mut g = self.lock();
@@ -720,13 +744,33 @@ impl Store {
             Err(reason) => return Ok(InsertOutcome::Rejected(reason)),
         };
         let tx = conn.unchecked_transaction().db()?;
-        let res = match refuse {
-            Some(reason) => {
-                let row = NewRow { id: &id, env: &env, signed: e, status: Status::Refused, reason: Some(reason), now };
-                insert_row(&tx, row).map(|_| InsertOutcome::Invalid(reason.to_string()))
+        let res = (|| {
+            let mut by_trust;
+            let fits: Fits<'_> = match fits {
+                Some(f) => f,
+                None => {
+                    let replicated = crate::leaving::replicated(&tx)?;
+                    by_trust = move |a: &Arrival<'_>| take_by(&replicated, a.author);
+                    &mut by_trust
+                }
+            };
+            match refuse {
+                Some(reason) => {
+                    let cached = fits(&Arrival {
+                        author: &env.author,
+                        type_name: &env.type_name,
+                        ts: env.ts,
+                        size: e.entry_bytes.len() as u64,
+                        status: Status::Refused,
+                        revokes_device: false,
+                    }) == Take::Cache;
+                    let status = Status::Refused;
+                    let row = NewRow { id: &id, env: &env, signed: e, status, reason: Some(reason), now, cached };
+                    insert_row(&tx, row).map(|_| InsertOutcome::Invalid(reason.to_string()))
+                }
+                None => insert_in(&tx, keys, e, &id, &env, now, fits),
             }
-            None => insert_in(&tx, keys, e, &id, &env, now, fits),
-        };
+        })();
         match res {
             Ok(out) => {
                 tx.commit().db()?;
@@ -743,15 +787,17 @@ impl Store {
     /// reads as [`EntryState::Invalid`], so it is not fetched again until [`Store::forget_refused`] clears the
     /// author's refusals. The size, encoding and signature checks run first, as for [`EntryStore::insert`].
     pub fn refuse(&self, e: &SignedEntry, reason: &str) -> Result<InsertOutcome> {
-        self.insert_checked(e, Some(reason), &mut |_| true)
+        self.insert_checked(e, Some(reason), None)
     }
 
     /// Inserts an entry as [`EntryStore::insert`] does, if `fits` takes it. After the size, encoding and signature
     /// checks, `fits` sees the entry's author, type and the status it would be stored with (the store's lock is held:
-    /// it must not call the store). When it says no, nothing is recorded and the outcome is
-    /// [`InsertOutcome::Known`]: the ID stays unknown, so a later sync may fetch it again.
+    /// it must not call the store), and says where it goes: the author's feed, or the unknown-author cache
+    /// ([`Store::drop_unreplicated`] drops the first once the author is not replicated, the cache's own rules the
+    /// second). When it says no, nothing is recorded and the outcome is [`InsertOutcome::Known`]: the ID stays unknown,
+    /// so a later sync may fetch it again.
     pub fn insert_if(&self, e: &SignedEntry, fits: Fits<'_>) -> Result<InsertOutcome> {
-        self.insert_checked(e, None, fits)
+        self.insert_checked(e, None, Some(fits))
     }
 
     /// Forgets the refused entry IDs of an author (after an unblock, or a raised quota), so they can be fetched again.
@@ -760,7 +806,8 @@ impl Store {
         g.conn.execute("DELETE FROM entries WHERE author = ?1 AND status = ?2", params![author.0, REFUSED]).db()
     }
 
-    /// Several entries in one transaction, `device` and `revoke` entries first (as a response's entries go in).
+    /// Several entries, `device` and `revoke` entries first (as a response's entries go in); each into its author's
+    /// feed or the unknown-author cache by the trust sets before the first.
     pub fn insert_all(&self, entries: &[SignedEntry]) -> Result<Vec<InsertOutcome>> {
         let mut order: Vec<usize> = (0..entries.len()).collect();
         let root = |e: &SignedEntry| {
@@ -768,9 +815,10 @@ impl Store {
                 .is_ok_and(|env| env.v == 1 && szn_model::validity::root_signed(&env.type_name))
         };
         order.sort_by_key(|&n| !root(&entries[n]));
+        let replicated = crate::leaving::replicated(&*self.reader_fresh()?)?;
         let mut out = vec![InsertOutcome::Known; entries.len()];
         for n in order {
-            out[n] = self.insert_checked(&entries[n], None, &mut |_| true)?;
+            out[n] = self.insert_checked(&entries[n], None, Some(&mut |a| take_by(&replicated, a.author)))?;
         }
         Ok(out)
     }
@@ -884,8 +932,9 @@ impl EntryStore for Store {
         row.map(|(b, s)| signed(b, s)).transpose()
     }
 
+    /// Into the author's feed while the author is replicated, else into the unknown-author cache.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.insert_checked(entry, None, &mut |_| true)
+        self.insert_checked(entry, None, None)
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

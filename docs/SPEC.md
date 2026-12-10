@@ -397,6 +397,24 @@ releases supersede one record and are themselves not superseded, all of them are
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
   again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
   past the room left are not stored or recorded (they read as already known), so they are fetched once they fit.
+- **Leaving the replicated feeds.** When the node stops replicating an author, for whatever reason (the user
+  unfollows, untrusts or blocks them, a followed key's `untrust` or `block` arrives, the followed key whose `trust`
+  carried them is unfollowed), it drops the author's feed at once: every entry of theirs it holds or has recorded,
+  whatever its status. An author still replicated another way (followed, or trusted by the user or another followed
+  key) keeps everything; the node's identities are always replicated. The node keeps what the user acted on: the
+  author's records the user downloads (from the moment the download starts) or holds a track of (in a library folder
+  or the download store), with what they need to stay valid and shown: the author's `device` and `revoke` entries,
+  active `profile` and `retract`s of those records. They stay from then on, whatever the trust sets (the user acted on
+  them, §9). The rest goes: other records, notes, `trust`s and `block`s, pending and invalid entries. Entries stored
+  while their author was not replicated (from `Find`, §9) are the unknown-author cache, with its own rules; when
+  their author becomes replicated they join the feed. Following the author again brings the feed back at the next
+  sync round; until then a sync takes no entry of theirs (a round running when the author left stores none past its
+  end, when the feeds are checked again). The node checks after every follow, unfollow, change of priority order,
+  `trust`, `untrust`, `block`, `unblock` and retract of a `trust` or `block` of the user's, after each sync round,
+  every 10 minutes and at start: a feed left while the daemon was stopped, or before this rule, goes then. (A node
+  holding entries from before this rule counts them all as feed entries, so those it had from `Find` of authors
+  not replicated go once too, but for the records of tracks it holds.) Stored blobs that nothing references any more
+  go with the daily sweep (§9); library files, and so downloaded ones, are never deleted.
 
 ## 7. Album groups and ranking (local)
 
@@ -609,10 +627,12 @@ Semantics:
   `authors_first` come first, then the responder's own trusted authors; a node sends its first 10,000 followed
   authors there. The answer is built as for `Get`, and the cursor follows the last entry sent. Receivers keep only
   the entries that mention an asked `pcm_id` or `toc_id`, with what they need, as for `Get`, and count them like
-  synced ones (§6). They keep entries by authors outside their replicated feeds in a cache (LRU, 30 days, size
-  setting) and keep them only when the user acts on them (follow, download, import). The cache counts its entries'
-  bytes and stored small blobs, and 128 bytes per recorded invalid ID; it is pruned to its size after each peer's
-  answers.
+  synced ones (§6). They keep the entries by authors outside their replicated feeds in a cache (LRU, 30 days, size
+  setting) and keep them only when the user acts on them (follow, download, import): a download keeps its record,
+  and once their author is replicated (a follow) they join the feed. A feed the node stops replicating is not cached:
+  it goes at once (§6). The cache counts its entries' bytes and stored small blobs, and 128 bytes per recorded
+  invalid ID; it is pruned to its size after each peer's answers. Within a sync (`Get` answers), entries of an
+  author not replicated are not taken.
 - **Stored blobs.** Once a day the node deletes the stored blobs (not library files) that nothing has referenced
   since a day after they were last stored: a blob stays while it is a file of a release the node holds (cached ones
   included), a picture in such a release's tags snapshot, an avatar, a keep list, or a blob a pending entry waits for.

@@ -35,10 +35,16 @@ pub struct Daemon {
 impl Daemon {
     /// Creates a node in a new temp dir and starts a daemon on it; `extra` is added to its `config.toml`.
     pub fn start(extra: &str) -> Self {
+        Self::start_with(extra, |_| {})
+    }
+
+    /// As [`Daemon::start`], with `prepare` run on the new node's data dir before the daemon starts.
+    pub fn start_with(extra: &str, prepare: impl FnOnce(&Path)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let out = tmp.path().join("root.key");
         szn_daemon::state::init(&Paths::new(&data), RootSource::New { out, passphrase: None }, None).unwrap();
+        prepare(&data);
         let downloads = toml::Value::String(tmp.path().join("downloads").display().to_string());
         let config = format!(
             "accuraterip = false\napi_listen = \"127.0.0.1:0\"\ndownload_dir = {downloads}\nmdns = false\nupnp = false\n\

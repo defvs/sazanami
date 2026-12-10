@@ -11,7 +11,7 @@ use szn_model::Result;
 use crate::Db;
 
 /// Schema version in `PRAGMA user_version`.
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -34,7 +34,7 @@ CREATE TABLE entries (
     reason TEXT,              -- why invalid or refused
     received INTEGER NOT NULL,
     last_used INTEGER NOT NULL,
-    kept INTEGER NOT NULL DEFAULT 0  -- the user acted on it: never dropped from the unknown-author cache
+    kept INTEGER NOT NULL DEFAULT 0  -- the user acted on it: never dropped (SPEC §6, §9)
 );
 CREATE INDEX entries_author ON entries (author, status);
 CREATE INDEX entries_signer ON entries (author, signer);
@@ -168,12 +168,17 @@ CREATE INDEX track_locations_pcm ON track_locations (pcm_id);
 const BASE_VERSION: i64 = 2;
 
 /// The changes from each version to the next, from [`BASE_VERSION`] on.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     // 3: the per-author limits the user sets (SPEC §6), in bytes of small blobs.
     "CREATE TABLE author_limits (key BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;",
     // 4: the files downloads wrote besides the releases' tracks (SPEC §10): the library scan never decodes them.
     "CREATE TABLE download_extras (blake3 BLOB PRIMARY KEY, size INTEGER NOT NULL, added INTEGER NOT NULL) WITHOUT ROWID;
      CREATE INDEX download_extras_size ON download_extras (size);",
+    // 5: entries stored while their author was not replicated (a `Find` answer): the unknown-author cache (SPEC §9).
+    // The others are the author's feed, dropped once the author leaves the replicated feeds (SPEC §6); those held
+    // before this version count as feed entries, so that the feeds of authors already left are dropped too.
+    "ALTER TABLE entries ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;
+     CREATE INDEX entries_cached ON entries (author) WHERE cached = 1;",
 ];
 
 /// Sets the connection up, creates the schema in a new database and brings an older one up to date.

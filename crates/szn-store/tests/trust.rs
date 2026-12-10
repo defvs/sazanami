@@ -592,18 +592,22 @@ fn schema_2_migrates() {
     drop(Store::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        c.execute_batch("DROP TABLE author_limits; DROP TABLE download_extras; PRAGMA user_version = 2;").unwrap();
+        c.execute_batch(
+            "DROP TABLE author_limits; DROP TABLE download_extras; DROP INDEX entries_cached;
+             ALTER TABLE entries DROP COLUMN cached; PRAGMA user_version = 2;",
+        )
+        .unwrap();
     }
     let s = Store::open(&path).unwrap();
     s.set_limit(&k, Some(5)).unwrap();
     assert_eq!(s.limit(&k).unwrap(), Some(5));
     drop(s);
     let c = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
     let extras = "SELECT count(*) FROM download_extras";
     assert_eq!(c.query_row(extras, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // Newer than this build: refused.
-    c.execute_batch("PRAGMA user_version = 5;").unwrap();
+    c.execute_batch("PRAGMA user_version = 6;").unwrap();
     drop(c);
     assert!(Store::open(&path).is_err());
 }

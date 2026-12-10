@@ -2,7 +2,7 @@
 //!
 //! One [`Store`] holds a node's database: entries with their validity state and what they mean (records, notes,
 //! registers, retracts), blobs compressed with zstd, the library index (files, ZIP members with their raw names, track
-//! locations), follows, the unknown-author cache, full-text search (SPEC §11), trust and quotas (§6), album groups and
+//! locations), follows, the unknown-author cache and the feeds of authors no longer replicated, full-text search (SPEC §11), trust and quotas (§6), album groups and
 //! ranking (§7), and announces (§8). It implements the `EntryStore`, `BlobStore` and `AnnounceSource` traits of
 //! `szn-model`.
 //!
@@ -19,6 +19,7 @@ pub mod catalog;
 mod conns;
 mod entries;
 pub mod groups;
+mod leaving;
 pub mod library;
 mod schema;
 pub mod search;
@@ -36,8 +37,9 @@ use szn_model::{Error, PublicKey, Result};
 
 pub use cache::Pruned;
 pub(crate) use conns::{Reader, Readers, Writer};
-pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status};
+pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status, Take};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
+pub use leaving::Left;
 pub use library::{LibraryFile, LibraryRoot, TrackLocation, TrackStats};
 pub use search::SearchHit;
 pub use trust::{AuthorClass, PoolUse, Quota, QuotaLevel, QuotaMeasure, QuotaUse, SyncScope, TrustSets};

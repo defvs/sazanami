@@ -11,6 +11,7 @@ use szn_model::{
     follow_link,
 };
 
+use szn_model::validity::Register;
 use szn_store::trust::MAX_LIMIT;
 use szn_store::{QuotaLevel, QuotaMeasure, QuotaUse};
 
@@ -234,16 +235,19 @@ pub fn follow(node: &Node, key: &str, limit: Option<&Value>) -> Result<PublicKey
     }
     node.store.follow(&k)?;
     node.store.forget_refused(&k)?;
+    node.drop_unreplicated();
     if let Some(l) = limit {
         set_limit(node, key, l)?;
     }
     Ok(k)
 }
 
-/// Stops following a key.
+/// Stops following a key. Its feed is dropped unless the key stays replicated (SPEC §6), and so are those of the keys
+/// only it trusted.
 pub fn unfollow(node: &Node, key: &str) -> Result<PublicKey> {
     let k = resolve::identity_key(key)?;
     node.store.unfollow(&k)?;
+    node.drop_unreplicated();
     Ok(k)
 }
 
@@ -263,7 +267,9 @@ pub fn order(node: &Node, keys: &[String]) -> Result<()> {
             new.push(k);
         }
     }
-    Ok(node.store.set_follows(&new)?)
+    node.store.set_follows(&new)?;
+    node.drop_unreplicated();
+    Ok(())
 }
 
 /// `szn profile set`.
@@ -339,6 +345,7 @@ pub fn register(node: &Node, what: &str, key: &str, text: Option<String>, as_: O
     };
     let id = node.publish_as(&identity, body)?;
     node.store.forget_refused(&k)?;
+    node.drop_unreplicated();
     Ok(id)
 }
 
@@ -392,7 +399,13 @@ pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<EntryId> {
     if matches!(e.body, EntryBody::Device(_) | EntryBody::Revoke(_) | EntryBody::Retract(_)) {
         bail!("device, revoke and retract entries cannot be retracted");
     }
-    node.publish_as(&identity, EntryBody::Retract(Retract { entry: id }))
+    let register = matches!(Register::of(&e.body), Some(Register::Trust(_) | Register::Block(_)));
+    let id = node.publish_as(&identity, EntryBody::Retract(Retract { entry: id }))?;
+    if register {
+        // A trust or block taken back.
+        node.drop_unreplicated();
+    }
+    Ok(id)
 }
 
 /// An identity's devices: key, fingerprint, label, revoked, this computer.

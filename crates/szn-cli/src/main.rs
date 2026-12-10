@@ -140,7 +140,7 @@ enum Cmd {
         /// A size, double or default.
         limit: Option<String>,
     },
-    /// Stop following a key.
+    /// Stop following a key. Unless it stays trusted, its feed goes, but for the releases downloaded or held.
     Unfollow {
         /// Key.
         key: String,

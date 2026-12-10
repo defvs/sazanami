@@ -11,7 +11,7 @@ use szn_model::Result;
 use crate::Db;
 
 /// Schema version in `PRAGMA user_version`.
-const VERSION: i64 = 5;
+const VERSION: i64 = 4;
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;
@@ -168,18 +168,32 @@ CREATE INDEX track_locations_pcm ON track_locations (pcm_id);
 const BASE_VERSION: i64 = 2;
 
 /// The changes from each version to the next, from [`BASE_VERSION`] on.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 2] = [
     // 3: the per-author limits the user sets (SPEC §6), in bytes of small blobs.
     "CREATE TABLE author_limits (key BLOB PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID;",
     // 4: the files downloads wrote besides the releases' tracks (SPEC §10): the library scan never decodes them.
     "CREATE TABLE download_extras (blake3 BLOB PRIMARY KEY, size INTEGER NOT NULL, added INTEGER NOT NULL) WITHOUT ROWID;
      CREATE INDEX download_extras_size ON download_extras (size);",
-    // 5: entries stored while their author was not replicated (a `Find` answer): the unknown-author cache (SPEC §9).
-    // The others are the author's feed, dropped once the author leaves the replicated feeds (SPEC §6); those held
-    // before this version count as feed entries, so that the feeds of authors already left are dropped too.
-    "ALTER TABLE entries ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;
-     CREATE INDEX entries_cached ON entries (author) WHERE cached = 1;",
 ];
+
+/// `entries.cached`: entries stored while their author was not replicated (a `Find` answer), the unknown-author cache
+/// (SPEC §9). The others are the author's feed, dropped once the author leaves the replicated feeds (SPEC §6); those
+/// held before the column existed count as feed entries, so that the feeds of authors already left are dropped too.
+/// It is added wherever it is missing, without a new schema version, so that it never takes a version number another
+/// change needs and builds that know only this version still open the database.
+fn ensure_cached(conn: &Connection) -> Result<()> {
+    let has: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_table_info('entries') WHERE name = 'cached'", [], |r| r.get(0))
+        .db()?;
+    if has == 0 {
+        conn.execute_batch(
+            "ALTER TABLE entries ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS entries_cached ON entries (author) WHERE cached = 1;",
+        )
+        .db()?;
+    }
+    Ok(())
+}
 
 /// Sets the connection up, creates the schema in a new database and brings an older one up to date.
 pub(crate) fn init(conn: &Connection) -> Result<()> {
@@ -192,7 +206,7 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     .db()?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).db()?;
     if version == VERSION {
-        return Ok(());
+        return ensure_cached(conn);
     }
     if version != 0 && !(BASE_VERSION..VERSION).contains(&version) {
         return Err(szn_model::Error::Unsupported(format!("database schema version {version}")));
@@ -207,6 +221,7 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     for step in &MIGRATIONS[(from - BASE_VERSION) as usize..] {
         tx.execute_batch(step).db()?;
     }
+    ensure_cached(&tx)?;
     tx.pragma_update(None, "user_version", VERSION).db()?;
     tx.commit().db()
 }

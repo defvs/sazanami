@@ -603,11 +603,13 @@ fn schema_2_migrates() {
     assert_eq!(s.limit(&k).unwrap(), Some(5));
     drop(s);
     let c = rusqlite::Connection::open(&path).unwrap();
-    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+    let cached = "SELECT count(*) FROM pragma_table_info('entries') WHERE name = 'cached'";
+    assert_eq!(c.query_row(cached, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     let extras = "SELECT count(*) FROM download_extras";
     assert_eq!(c.query_row(extras, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // Newer than this build: refused.
-    c.execute_batch("PRAGMA user_version = 6;").unwrap();
+    c.execute_batch("PRAGMA user_version = 5;").unwrap();
     drop(c);
     assert!(Store::open(&path).is_err());
 }

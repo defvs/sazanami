@@ -1407,7 +1407,8 @@ What the catalog holds:
     forms are equal; the most common spelling is shown. An artist's `releases` are those whose artist names it,
     `appears` those where only tracks do.
 - Users: the node's identities (class `own`), followed keys (`followed`, with `priority`), trusted (`trusted`) and
-  blocked (`blocked`) keys, and the other authors of visible records (`other`).
+  blocked (`blocked`) keys, and the other authors of visible records and members of the node's private groups (§13)
+  (`other`).
 
 Rows:
 - Release row: `{id, version, record, title, artist, kind, date, year, label, catalog, bits, rate, format, discs,
@@ -1439,8 +1440,9 @@ Rows:
   (`bits/kHz`), `from` and `to` years (inclusive; releases without a date are left out). `by` keeps releases with a
   visible record by that key. `artist` keeps the releases whose artist or tracks name that artist, and the tracks
   that credit it; with `kind=artists`, only that artist. Tracks follow their release's filters; an artist is listed
-  when one of its releases passes. `class` picks the user classes (`own`, `followed`, `trusted`, `blocked`, `other`;
-  default `own` and `followed`, `trusted` when `show` keeps it, and `blocked` when `show` has it).
+  when one of its releases passes. `class` picks the user classes (`own`, `followed`, `trusted`, `blocked`, `other`,
+  and `member` for the members of the node's private groups (§13) of any class but `blocked`; default `own`,
+  `followed` and `member`, `trusted` when `show` keeps it, and `blocked` when `show` has it).
 - Order: `sort` is `relevance` (default), `title`, `artist`, `date`, `release` or `length`; `desc` (`true` or `1`)
   reverses it. Relevance is by score, ties in the default order; without `q` it is the default order: releases by
   artist then title, tracks by artist then the release's date, disc and number, artists and users by name. `title`
@@ -1868,9 +1870,18 @@ Elsewhere in the API:
   when they are all public, and for a local release). `show` also takes `public` and `group:<id>` (full hex): when it
   lists one or more of them, only releases with a visible record of a listed kind pass (`public`: a public record; a
   local release counts as public); when it lists none, every release passes as before. User rows add `groups`, the
-  node's groups the user is a member of; a member with no profile the node holds is named as in `members`.
+  node's groups the user is a member of; a member with no profile the node holds is named as in `members`. The
+  members are listed by default (`class` `member`, Library browsing), and `public` and `group:<id>` keep users as
+  they keep releases: `public` the node's identities, followed, trusted and blocked keys and the authors of a visible
+  public record, `group:<id>` the members of that group. Track rows add `groups` (their release's).
 - `GET /api/release/{id}`: adds `groups` (as the row) and `group` (the shown record's, or null); each `versions` row
-  adds `group`; `folder` adds `groups`.
+  adds `group`; `folder` adds `groups`; its tracks add `groups` as track rows do.
+- Authors (`author` of `GET /api/show/{id}`, `/api/entries/{id}`, `/api/search` and notes; `GET /api/key/{key}`): a
+  key without a profile name the node holds is named as one of the node's groups knows it (as in `members`), and
+  they add `groups`, `[{id, name}]`, the node's groups the key is a member of, when there is one. `szn show` and `szn
+  search` show such an author as "<name> (member of <group>)", and a record or note of a group with "for <group>".
+- `szn import --group <id>`: the review's last line says when the release's folder is not shared with that group (the
+  record superseded, when it is a group's, likewise without `--group`).
 
 ## Appendix A. Golden test vectors
 

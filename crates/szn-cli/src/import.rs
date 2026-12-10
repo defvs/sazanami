@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::Args;
 use serde_json::{Value, json};
-use szn_daemon::client::Client;
+use szn_daemon::client::{Client, query};
 
 use crate::{Ctx, clean, out, pairs};
 
@@ -154,7 +154,8 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         ctx.print(&v, |_| {});
         bail!("{}", v["error"].as_str().unwrap_or("the import failed"));
     }
-    ctx.print(&v, |v| out::review(v, a.full));
+    let group = audience(&c, &v, who(&a))?;
+    ctx.print(&v, |v| out::review(v, a.full, &clean::out(&group)));
     let interactive = interactive(ctx);
     if v["blocked"] == true {
         if !ctx.json {
@@ -174,11 +175,17 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
     if !interactive {
         if !ctx.json {
             println!();
-            println!("Not signed. Sign with: szn import --sign {id}   (or discard: szn import --discard {id})");
+            let g = a.group.as_deref().map(|g| format!(" --group {}", shell_word(g))).unwrap_or_default();
+            println!(
+                "{}",
+                clean::out_text(&format!(
+                    "Not signed. Sign with: szn import --sign {id}{g}   (or discard: szn import --discard {id})"
+                ))
+            );
         }
         return Ok(());
     }
-    review_loop(ctx, &c, id, a.full, choice, who(&a))
+    review_loop(ctx, &c, id, a.full, choice, who(&a), &group)
 }
 
 /// Who signs: `--as` and `--group`.
@@ -190,6 +197,19 @@ struct Who<'a> {
 
 fn who(a: &ImportArgs) -> Who<'_> {
     Who { as_: a.as_.as_deref(), group: a.group.as_deref() }
+}
+
+/// The group a record signed from an import would be for (SPEC §13): the one `--group` names, else the group of the
+/// record it supersedes; `{id, name}`, or null for a public record.
+fn audience(c: &Client, view: &Value, who: Who<'_>) -> Result<Value> {
+    if let Some(g) = who.group {
+        let v = c.get(&format!("/api/groups/{}", query(g)))?;
+        return Ok(json!({ "id": v["id"], "name": v["name"] }));
+    }
+    match view["supersedes"].as_str() {
+        Some(e) => Ok(c.get(&format!("/api/entries/{}", query(e)))?["group"].clone()),
+        None => Ok(Value::Null),
+    }
 }
 
 /// Waits for the importer.
@@ -293,7 +313,7 @@ fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, who: Who<'_>, show
     let view = c.get(&format!("/api/import/{id}"))?;
     let sharing = &view["sharing"];
     // A record for a group is for its members: sharing the folder publicly is not offered.
-    let plan = if who.group.is_some() { Plan::Sign } else { plan(&view, choice, interactive(ctx)) };
+    let plan = if audience(c, &view, who)?.is_object() { Plan::Sign } else { plan(&view, choice, interactive(ctx)) };
     let share = match plan {
         Plan::Sign => false,
         Plan::Share => true,
@@ -327,16 +347,16 @@ fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, who: Who<'_>, show
         if let Some(s) = v["log_score"].as_u64() {
             println!("        log score {s}{}", if v["accurate_rip"] == true { ", AccurateRip: accurate" } else { "" });
         }
-        if let Some(line) = not_shared_with_group(&view, &v["group"]) {
+        if !shown && let Some(line) = not_shared_with_group(&view, &v["group"]) {
             println!("{}", clean::out_text(&line));
         }
     });
     Ok(())
 }
 
-/// The line saying that the members of the group a record was signed for (`group`, `{id, name}`) cannot download
-/// the release, from the import view's `shared_with` and `sharing` (`None` when they can, or for a public record).
-fn not_shared_with_group(view: &Value, group: &Value) -> Option<String> {
+/// The line saying that the members of the group a record is for (`group`, `{id, name}`) cannot download the release,
+/// from the import view's `shared_with` and `sharing` (`None` when they can, or for a public record).
+pub(crate) fn not_shared_with_group(view: &Value, group: &Value) -> Option<String> {
     let (id, name) = (group["id"].as_str()?, group["name"].as_str()?);
     let w = &view["shared_with"];
     let groups: Vec<&str> = w["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -349,14 +369,23 @@ fn not_shared_with_group(view: &Value, group: &Value) -> Option<String> {
         None => (view["sharing"]["folder"].as_str()?, " --no-share".to_owned()),
     };
     Some(format!(
-        "Members of {name} cannot download it: its folder is not shared with the group. To share it: szn library add \
-         {}{flags} --group {}",
+        "Members of {name} cannot download this release: its folder is not shared with the group. To share it: \
+         szn library add {}{flags} --group {}",
         shell_word(folder),
         shell_word(name)
     ))
 }
 
-fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bool>, who: Who<'_>) -> Result<()> {
+fn review_loop(
+    ctx: &Ctx,
+    c: &Client,
+    id: u64,
+    mut full: bool,
+    choice: Option<bool>,
+    who: Who<'_>,
+    group: &Value,
+) -> Result<()> {
+    let group = clean::out(group);
     let stdin = std::io::stdin();
     loop {
         println!();
@@ -372,7 +401,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
         let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
         let edit = |body: Value| -> Result<()> {
             let v = c.post(&format!("/api/import/{id}/edit"), &body)?;
-            out::review(&clean::out(&v), full);
+            out::review(&clean::out(&v), full, &group);
             Ok(())
         };
         let r = match cmd {
@@ -394,7 +423,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
             }
             "f" | "full" => {
                 full = true;
-                c.get(&format!("/api/import/{id}")).map(|v| out::review(&clean::out(&v), true))
+                c.get(&format!("/api/import/{id}")).map(|v| out::review(&clean::out(&v), true, &group))
             }
             _ => {
                 println!("?");

@@ -144,6 +144,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     let sizes: HashMap<(u32, u32, PcmId), u64> =
         c.tracks[rel.tracks.clone()].iter().map(|x| ((x.disc, x.n, x.pcm), x.size)).collect();
     let thumb = v["thumb"].clone();
+    let groups = query::groups_json(c, &rel.groups);
     let short = json!({ "id": rel.id, "title": r.title, "artist": r.artist, "year": year });
     v["discs"] = json!(
         r.discs
@@ -164,6 +165,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
                             "held": c.here.contains(&tr.pcm_id),
                             "class": rel.class.name(),
                             "thumb": thumb,
+                            "groups": groups,
                             "release": short,
                         })
                     })

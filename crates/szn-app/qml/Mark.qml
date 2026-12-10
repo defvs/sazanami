@@ -16,7 +16,8 @@ Item {
     property bool tip: true
     readonly property bool grouped: !!groups && groups.length > 0
     readonly property bool shows: grouped || cls === "net" || cls === "own" || cls === "unshared"
-    readonly property string meaning: (grouped ? App.groupNames(groups).join(", ") + " · " : "") + (Nav.classNames[cls] || "")
+    readonly property string meaning: [grouped ? App.groupNames(groups).join(", ") : "", Nav.classNames[cls] || ""]
+        .filter((x) => x !== "").join(" · ")
     readonly property bool tipShown: tipLoader.item ? tipLoader.item.visible : false
     visible: shows
     implicitWidth: size

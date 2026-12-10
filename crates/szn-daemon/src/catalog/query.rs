@@ -42,8 +42,8 @@ pub struct BrowseQuery {
     pub by: Option<String>,
     /// Releases and tracks crediting this artist.
     pub artist: Option<String>,
-    /// User classes kept (`own,followed,trusted,blocked,other`; default the first two, `trusted` and `blocked` as
-    /// `show` keeps them).
+    /// User classes kept (`own,followed,trusted,blocked,other`, and `member` for the members of the node's groups;
+    /// default `own`, `followed` and `member`, `trusted` and `blocked` as `show` keeps them).
     pub class: Option<String>,
     /// How many to skip.
     #[serde(default)]
@@ -178,6 +178,20 @@ impl Filter {
         ))
     }
 
+    /// Whether something public (`public`) or of these groups passes the `public` and `group:<id>` of `show`.
+    fn in_scope(&self, public: bool, of: &[GroupId]) -> bool {
+        match &self.scopes {
+            None => true,
+            Some((p, groups)) => (*p && public) || of.iter().any(|g| groups.contains(g)),
+        }
+    }
+
+    /// Whether a user passes the `public` and `group:<id>` of `show`, as a release does: a user on the public side
+    /// (see [`User::public`]) as public, a member of a group as of that group.
+    pub(crate) fn user_in_scope(&self, u: &User) -> bool {
+        self.in_scope(u.public, &u.groups)
+    }
+
     /// Whether a release passes; `format` false leaves out the format filter, `artist` false the artist one.
     fn passes(&self, c: &Catalog, i: usize, format: bool, artist: bool) -> bool {
         let r = &c.rels[i];
@@ -187,10 +201,7 @@ impl Filter {
         if r.trusted_only && !self.trusted {
             return false;
         }
-        if let Some((public, groups)) = &self.scopes
-            && !(*public && r.public)
-            && !r.groups.iter().any(|g| groups.contains(g))
-        {
+        if !self.in_scope(r.public, &r.groups) {
             return false;
         }
         if format
@@ -379,19 +390,20 @@ pub fn browse(node: &Node, c: &Catalog, q: &BrowseQuery) -> Result<Value> {
         bail!("kind: {kind} is not all, releases, tracks, users or artists");
     }
     let (f, show_blocked) = Filter::new(c, q)?;
-    let user_classes = match list(q.class.as_deref(), "class", &["own", "followed", "trusted", "blocked", "other"])? {
-        Some(cl) => cl,
-        None => {
-            let mut d: HashSet<String> = ["own", "followed"].map(String::from).into();
-            if f.trusted {
-                d.insert("trusted".into());
+    let user_classes =
+        match list(q.class.as_deref(), "class", &["own", "followed", "trusted", "blocked", "other", "member"])? {
+            Some(cl) => cl,
+            None => {
+                let mut d: HashSet<String> = ["own", "followed", "member"].map(String::from).into();
+                if f.trusted {
+                    d.insert("trusted".into());
+                }
+                if show_blocked {
+                    d.insert("blocked".into());
+                }
+                d
             }
-            if show_blocked {
-                d.insert("blocked".into());
-            }
-            d
-        }
-    };
+        };
     let search = Search::new(q.q.as_deref());
     let sort = Sort::parse(q.sort.as_deref())?;
     let desc = flag(q.desc.as_deref(), "desc")?;
@@ -436,7 +448,11 @@ pub fn browse(node: &Node, c: &Catalog, q: &BrowseQuery) -> Result<Value> {
     let users: Vec<(usize, f64)> = if want("users") {
         c.user_order
             .iter()
-            .filter(|&&i| user_classes.contains(c.users[i].class))
+            .filter(|&&i| {
+                let u = &c.users[i];
+                let member = !u.groups.is_empty() && u.class != "blocked" && user_classes.contains("member");
+                (member || user_classes.contains(u.class)) && f.user_in_scope(u)
+            })
             .map(|&i| (i, search.score(&c.users[i].hay, &c.users[i].name_n)))
             .filter(|h| h.1 > 0.0)
             .collect()
@@ -596,6 +612,7 @@ pub(crate) fn track_row(node: &Node, c: &Catalog, i: usize) -> Value {
         "held": t.held,
         "class": r.class.name(),
         "thumb": thumb(node, c, t.rel),
+        "groups": groups_json(c, &r.groups),
         "release": { "id": r.id, "title": r.title, "artist": r.artist, "year": r.year },
     })
 }
@@ -668,12 +685,9 @@ pub(crate) fn user_json(
 pub fn key_row(node: &Node, k: &PublicKey, t: &szn_store::TrustSets) -> Result<Value> {
     let profile = node.store.profile(k)?.map(|(_, p)| p);
     let mut v = user_json(node, k, t, profile.as_ref(), node.store.records_by(k)?.len());
-    let mut groups = Vec::new();
-    for g in node.store.private_groups()? {
-        if node.store.is_group_member(&g.id, k)? {
-            groups.push(json!({ "id": g.id.to_hex(), "name": g.name }));
-        }
-    }
-    v["groups"] = json!(groups);
+    let (name, groups) = crate::show::display_name(node, k);
+    v["name"] = json!(name);
+    v["groups"] =
+        json!(groups.iter().map(|g| json!({ "id": g.group.to_hex(), "name": g.group_name })).collect::<Vec<_>>());
     Ok(v)
 }

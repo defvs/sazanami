@@ -41,7 +41,7 @@ pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status};
 pub use groups::{EdgeReason, Group, GroupEdge, GroupMember, RankReason, RankedVersion, RecordFacts};
 pub use library::{LibraryFile, LibraryRoot, Shares, TrackLocation, TrackStats};
 pub use private_groups::{
-    GroupInvite, GroupMemberInfo, GroupNode, GroupScope, GroupState, InviteRefusal, InviteState, PeerOwner,
+    GroupInvite, GroupMemberInfo, GroupNode, GroupScope, GroupState, InviteRefusal, InviteState, MemberOf, PeerOwner,
     PrivateGroup,
 };
 pub use search::SearchHit;

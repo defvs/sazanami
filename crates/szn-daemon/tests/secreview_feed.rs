@@ -509,7 +509,7 @@ fn h4_find_answers_keep_only_entries_that_mention_the_tracks() {
         c.sign(T0 + 3, EntryBody::Release(Box::new(test_release("Other", &[PcmId([6; 32])], None, &[]))));
     let junk = noise(1, MIB);
     let (out, _) = feed::insert_answer(
-        &*quota,
+        &quota.lookups(),
         &*mine,
         &Asked::find(&FindKeys::Tracks(vec![PcmId([5; 32])])),
         vec![found.clone(), other.clone(), other_record.clone()],

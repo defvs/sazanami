@@ -15,7 +15,7 @@ use szn_model::invite::{Invite, invite_id};
 use szn_model::store::{EntryBundle, EntryState, EntryStore, FindPage, FindQuery, InsertOutcome, SyncItem};
 use szn_model::{EntryBody, EntryId, Error, GroupId, PublicKey, Result, SignedEntry};
 
-use crate::entries::{IN_SYNC_SET, bundle_of, find_in, i, u, underive};
+use crate::entries::{Arrival, IN_SYNC_SET, Take, bundle_of, find_in, i, u, underive};
 use crate::library::{bytes_path, path_bytes};
 use crate::{Db, Store, b32};
 
@@ -916,7 +916,7 @@ impl EntryStore for GroupScope {
     /// The group's entries, and the public `device` and `revoke` entries; anything else is rejected
     /// ([`szn_model::RejectReason::Scope`]). No quota applies.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.store.insert_checked(entry, None, &mut |_| true, Some(&self.group))
+        self.store.insert_checked(entry, None, Some(&mut |_: &Arrival<'_>| Take::Feed), Some(&self.group))
     }
 
     /// The group's entries by those of `authors` who are members now.

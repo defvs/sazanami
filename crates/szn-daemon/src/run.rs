@@ -74,6 +74,8 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
     crate::settings::add_download_dir(&node)?;
+    // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
+    node.drop_unreplicated();
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
     rt.block_on(serve(node, listen, token.trim().to_string(), net))
@@ -185,6 +187,7 @@ impl Workers {
         let s = stop.clone();
         threads.push(spawn("szn-prune", move || {
             every(&s, Duration::from_secs(600), || {
+                node.drop_unreplicated();
                 let p = node.store.prune_cache()?;
                 tracing::debug!("cache pruned: {p:?}");
                 Ok(())

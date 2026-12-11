@@ -592,13 +592,13 @@ fn schema_2_migrates() {
     drop(Store::open(&path).unwrap());
     {
         let c = rusqlite::Connection::open(&path).unwrap();
-        // What versions 3 to 5 add (5: private groups).
+        // What versions 3 to 5 add (5: private groups), and the `cached` column.
         c.execute_batch(
             "DROP TABLE author_limits; DROP TABLE download_extras;
              DROP VIEW visible_records; DROP VIEW group_nodes; DROP VIEW group_members; DROP VIEW group_founders;
              DROP TABLE group_certs; DROP TABLE group_peers; DROP TABLE my_groups; DROP TABLE group_invites;
-             DROP TABLE root_groups; DROP TABLE entry_blobs; DROP INDEX entries_grp;
-             ALTER TABLE entries DROP COLUMN grp;
+             DROP TABLE root_groups; DROP TABLE entry_blobs; DROP INDEX entries_grp; DROP INDEX entries_cached;
+             ALTER TABLE entries DROP COLUMN grp; ALTER TABLE entries DROP COLUMN cached;
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -611,6 +611,8 @@ fn schema_2_migrates() {
     assert_eq!(c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
     assert_eq!(c.query_row("SELECT count(*) FROM my_groups", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     assert_eq!(c.query_row("SELECT count(*) FROM entry_blobs", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    let cached = "SELECT count(*) FROM pragma_table_info('entries') WHERE name = 'cached'";
+    assert_eq!(c.query_row(cached, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
     let extras = "SELECT count(*) FROM download_extras";
     assert_eq!(c.query_row(extras, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     // Newer than this build: refused.

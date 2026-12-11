@@ -593,6 +593,22 @@ impl Node {
         Ok(id)
     }
 
+    /// Drops the feeds of the authors the node no longer replicates, but for what the user downloaded or holds
+    /// tracks of (SPEC §6 "Leaving the replicated feeds"). Called after anything that can change the trust sets, after
+    /// each sync round, and at start. A failure is logged: the next call does the work.
+    pub fn drop_unreplicated(&self) {
+        match self.store.drop_unreplicated() {
+            Ok(l) if l.authors > 0 => tracing::info!(
+                "dropped the feeds of {} authors no longer replicated: {} entries, {} kept",
+                l.authors,
+                l.entries,
+                l.kept
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("dropping the feeds of authors no longer replicated: {e:#}"),
+        }
+    }
+
     /// Stores an entry signed elsewhere (a `device` or `revoke` signed with the root key by the CLI).
     pub fn submit(&self, signed: &SignedEntry) -> Result<(EntryId, InsertOutcome)> {
         let id = entry_id(&signed.entry_bytes);

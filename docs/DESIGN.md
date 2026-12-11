@@ -208,7 +208,9 @@ Default order, with the reasons shown to the user:
 - Following a key = replicating its entries. Peers compare what they hold with **set reconciliation** (Negentropy)
   and send only the difference. Anyone can relay entries; every entry is checked on arrival. A node remembers the
   IDs of entries it rejected (for example from a revoked device), so it does not fetch them again; it neither relays
-  them nor counts them against quotas.
+  them nor counts them against quotas. Unfollowing cleans the slate: once a feed is no longer replicated (unfollowed,
+  untrusted, blocked), its entries go at once, but for the releases the user downloaded or holds a track of, with the
+  author's keys and profile they need to stay valid and named. Following again syncs the rest back.
 - Logs, cues, tags snapshots and thumbnails travel **with** the entries, so a release's provenance survives as long
   as anyone holds the feed. Covers at full size and scans are fetched on demand from peers serving the release.
 - **The DHT only holds pointers** (libp2p Kademlia provider records): who serves a version's audio, who holds a feed,

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
-use szn_model::{BlobStore, FindKeys, GroupId, PcmId, PublicKey, Release, TocId, version_id};
+use szn_model::{BlobStore, EntryId, FindKeys, GroupId, PcmId, PublicKey, Release, TocId, version_id};
 use szn_net::{BlobSpec, DhtKey, DownloadSpec, DownloadState, NodeConfig, Stores};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
@@ -350,10 +350,12 @@ impl Net {
         if results.iter().any(|r| r["more"] == true && r["stored"].as_u64().unwrap_or(0) > 0) {
             self.wake.notify_one();
         }
-        // What the authors use after the round.
+        // What the authors use after the round; then the feeds of the authors it made the node stop replicating (a
+        // followed key's `untrust` or `block`) go, after the refresh so that no peer still syncing stores them again.
         let (quota, node) = (self.quota.clone(), self.node.clone());
         let warnings = tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
             quota.refresh()?;
+            node.drop_unreplicated();
             crate::actions::quota_warnings(&node, &quota.warnings())
         })
         .await??;
@@ -431,7 +433,7 @@ impl Net {
     fn store_found(&self, keys: &FindKeys, found: szn_net::Found) -> Result<usize> {
         let asked = szn_net::feed::Asked::find(keys);
         let (out, _) = szn_net::feed::insert_answer(
-            &*self.quota,
+            &self.quota.lookups(),
             &*self.node.blobs,
             &asked,
             found.bundle.entries,
@@ -905,6 +907,7 @@ impl NetApi for Net {
             None => {
                 job.state = "rebuilding".into();
                 let job = self.jobs.add(job)?;
+                self.keep_record(&job);
                 me.spawn_rebuild(job.id);
                 Ok(jobs::job_json(&job, None))
             }
@@ -917,6 +920,7 @@ impl NetApi for Net {
                 let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
                 job.download = Some(did);
                 let job = self.jobs.add(job)?;
+                self.keep_record(&job);
                 me.spawn_waiter(job.id);
                 Ok(jobs::job_json(&job, None))
             }
@@ -1055,5 +1059,17 @@ impl NetApi for Net {
 impl Net {
     fn self_arc(&self) -> Result<Arc<Self>> {
         self.me.get().and_then(|w| w.upgrade()).ok_or_else(|| anyhow!("the network has stopped"))
+    }
+
+    /// Marks the record a download starts from as acted on by the user: it stays when its author leaves the
+    /// replicated feeds, or the unknown-author cache (SPEC §6, §9).
+    fn keep_record(&self, job: &jobs::Job) {
+        let kept = job.record.parse::<EntryId>().map_err(|_| anyhow!("bad record ID")).and_then(|id| {
+            self.node.store.keep(&id)?;
+            Ok(())
+        });
+        if let Err(e) = kept {
+            tracing::warn!("download {}: keeping its record: {e:#}", job.id);
+        }
     }
 }

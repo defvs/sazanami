@@ -763,6 +763,10 @@ async fn limit(State(app): State<Arc<App>>, Json(b): Json<LimitBody>) -> R {
 async fn unfollow(State(app): State<Arc<App>>, Json(b): Json<KeyBody>) -> R {
     let node = app.node.clone();
     let k = blocking(move || actions::unfollow(&node, &b.key)).await?;
+    if let Some(n) = &app.net {
+        // The next round's authors.
+        n.changed();
+    }
     Ok(Json(json!({ "unfollowed": crate::views::root_text(&k) })))
 }
 

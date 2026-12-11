@@ -56,7 +56,12 @@ fn launch(data: &Path, net: bool) -> (JoinHandle<anyhow::Result<()>>, SocketAddr
 impl Daemon {
     /// Creates a node in a new temp dir and starts a daemon on it; `extra` is added to its `config.toml`.
     pub fn start(extra: &str) -> Self {
-        Self::start_with(extra, false)
+        Self::start_full(extra, false, |_| {})
+    }
+
+    /// As [`Daemon::start`], with `prepare` run on the new node's data dir before the daemon starts.
+    pub fn start_with(extra: &str, prepare: impl FnOnce(&Path)) -> Self {
+        Self::start_full(extra, false, prepare)
     }
 
     /// [`Daemon::start`] with the network: the public node listens on 127.0.0.1 (TCP, a free port), with no
@@ -69,10 +74,10 @@ impl Daemon {
     pub fn start_net_on(listen: &str, extra: &str) -> Self {
         let net =
             format!("p2p_listen = [\"{listen}\"]\nbootstrap = []\nsync_interval_secs = 5\nrelay_server = false\n");
-        Self::start_with(&format!("{net}{extra}"), true)
+        Self::start_full(&format!("{net}{extra}"), true, |_| {})
     }
 
-    fn start_with(extra: &str, net: bool) -> Self {
+    fn start_full(extra: &str, net: bool, prepare: impl FnOnce(&Path)) -> Self {
         // `SZN_LOG` (an `EnvFilter`) logs every daemon of the test, with the test's output.
         if let Ok(f) = std::env::var("SZN_LOG") {
             let filter = tracing_subscriber::EnvFilter::new(f);
@@ -82,6 +87,7 @@ impl Daemon {
         let data = tmp.path().join("data");
         let out = tmp.path().join("root.key");
         szn_daemon::state::init(&Paths::new(&data), RootSource::New { out, passphrase: None }, None).unwrap();
+        prepare(&data);
         let downloads = toml::Value::String(tmp.path().join("downloads").display().to_string());
         let config = format!(
             "accuraterip = false\napi_listen = \"127.0.0.1:0\"\ndownload_dir = {downloads}\nmdns = false\nupnp = false\n\

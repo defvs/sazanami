@@ -34,7 +34,7 @@ CREATE TABLE entries (
     reason TEXT,              -- why invalid or refused
     received INTEGER NOT NULL,
     last_used INTEGER NOT NULL,
-    kept INTEGER NOT NULL DEFAULT 0  -- the user acted on it: never dropped from the unknown-author cache
+    kept INTEGER NOT NULL DEFAULT 0  -- the user acted on it: never dropped (SPEC §6, §9)
 );
 CREATE INDEX entries_author ON entries (author, status);
 CREATE INDEX entries_signer ON entries (author, signer);
@@ -280,6 +280,24 @@ CREATE TABLE root_groups (
     PRIMARY KEY (root, grp)
 ) WITHOUT ROWID;
 "#;
+/// `entries.cached`: entries stored while their author was not replicated (a `Find` answer), the unknown-author cache
+/// (SPEC §9). The others are the author's feed, dropped once the author leaves the replicated feeds (SPEC §6); those
+/// held before the column existed count as feed entries, so that the feeds of authors already left are dropped too.
+/// It is added wherever it is missing, without a new schema version, so that it never takes a version number another
+/// change needs and builds that know only this version still open the database.
+fn ensure_cached(conn: &Connection) -> Result<()> {
+    let has: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_table_info('entries') WHERE name = 'cached'", [], |r| r.get(0))
+        .db()?;
+    if has == 0 {
+        conn.execute_batch(
+            "ALTER TABLE entries ADD COLUMN cached INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS entries_cached ON entries (author) WHERE cached = 1;",
+        )
+        .db()?;
+    }
+    Ok(())
+}
 
 /// Sets the connection up, creates the schema in a new database and brings an older one up to date.
 pub(crate) fn init(conn: &Connection) -> Result<()> {
@@ -292,7 +310,7 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     .db()?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).db()?;
     if version == VERSION {
-        return Ok(());
+        return ensure_cached(conn);
     }
     if version != 0 && !(BASE_VERSION..VERSION).contains(&version) {
         return Err(szn_model::Error::Unsupported(format!("database schema version {version}")));
@@ -310,6 +328,7 @@ pub(crate) fn init(conn: &Connection) -> Result<()> {
     if from < 5 {
         fill_entry_blobs(&tx)?;
     }
+    ensure_cached(&tx)?;
     tx.pragma_update(None, "user_version", VERSION).db()?;
     tx.commit().db()
 }

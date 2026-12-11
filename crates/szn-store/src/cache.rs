@@ -1,6 +1,8 @@
-//! The unknown-author cache (SPEC §9): entries by authors outside the replicated feeds (found by `Find`) are kept for
-//! 30 days after their last use and within a size setting, least recently used first out, unless the user acted on
-//! them (download, import: [`Store::keep`]; follow: the author becomes replicated).
+//! The unknown-author cache (SPEC §9): entries stored while their author was outside the replicated feeds (found by
+//! `Find`) are kept for 30 days after their last use and within a size setting, least recently used first out, unless
+//! the user acted on them (download: [`Store::keep`]; follow: the author becomes replicated and they join the feed,
+//! [`Store::drop_unreplicated`]). The feed of an author who leaves the replicated feeds is not a cache: it is dropped
+//! at once ([`crate::leaving`]).
 //!
 //! An author's `device` and `revoke` entries stay while any other entry of theirs does. Small blobs that only pruned
 //! entries referenced go with them. Pruned entries are forgotten entirely, so a later `Find` may bring them back.
@@ -16,7 +18,7 @@ use szn_model::codec::decode_entry;
 use szn_model::{BlobHash, EntryBody, EntryId, FileRole, PublicKey, Result, TagsSnapshot};
 
 use crate::entries::{EXPIRES, i, u, underive};
-use crate::trust::sets;
+use crate::leaving::replicated;
 use crate::{Db, Inner, Store, b32, blobs, get_meta, set_meta};
 
 /// How long an unused cached entry stays: 30 days.
@@ -63,7 +65,7 @@ struct Cached {
     last_used: u64,
 }
 
-fn delete_entry(conn: &Connection, rowid: i64, freed: &mut HashSet<BlobHash>) -> Result<()> {
+pub(crate) fn delete_entry(conn: &Connection, rowid: i64, freed: &mut HashSet<BlobHash>) -> Result<()> {
     let mut st = conn.prepare_cached("SELECT blob FROM small_blobs WHERE entry = ?1").db()?;
     for b in st.query_map([rowid], |r| r.get::<_, Vec<u8>>(0)).db()? {
         freed.insert(BlobHash(b32(&b.db()?)?));
@@ -86,7 +88,8 @@ impl Store {
         set_meta(&self.lock().conn, "cache_bytes", &bytes.to_le_bytes())
     }
 
-    /// Marks an entry as acted on by the user (download, import): it stays in the cache.
+    /// Marks an entry as acted on by the user (a download): it stays in the cache, and when its author leaves the
+    /// replicated feeds.
     pub fn keep(&self, id: &EntryId) -> Result<bool> {
         let g = self.lock();
         Ok(g.conn.execute("UPDATE entries SET kept = 1 WHERE id = ?1", [id.0]).db()? > 0)
@@ -199,7 +202,7 @@ impl Store {
 /// bytes and their stored small blobs; recorded invalid IDs count [`ROW_BYTES`] and go after 30 days like the rest
 /// (a week, through the expiry of [`PENDING_TTL_MS`]).
 fn cached(conn: &Connection) -> Result<Vec<Cached>> {
-    let trust = sets(conn)?;
+    let feeds = replicated(conn)?;
     let mut authors = conn.prepare("SELECT DISTINCT author FROM entries").db()?;
     let authors: Vec<Vec<u8>> = authors.query_map([], |r| r.get(0)).db()?.collect::<rusqlite::Result<_>>().db()?;
     let mut st = conn
@@ -214,7 +217,7 @@ fn cached(conn: &Connection) -> Result<Vec<Cached>> {
     let mut out = Vec::new();
     for a in authors {
         let author = PublicKey(b32(&a)?);
-        if trust.is_trusted(&author) || trust.is_local(&author) {
+        if feeds.contains(&author) {
             continue;
         }
         let rows = st

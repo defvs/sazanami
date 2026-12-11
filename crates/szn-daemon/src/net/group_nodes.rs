@@ -8,7 +8,7 @@
 //! member's node it is not admitted by, and syncs the group's feed with the connected members.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -227,6 +227,10 @@ pub struct GroupNet {
     stop: watch::Sender<bool>,
     rounds: tokio::sync::Mutex<Rounds>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// The node's folder, which keeps its ports in `listen`.
+    dir: PathBuf,
+    /// The addresses the node was asked to listen on (port 0: any).
+    asked: Vec<Multiaddr>,
 }
 
 impl GroupNet {
@@ -334,6 +338,8 @@ impl GroupNet {
         }
         let g = db(node, move |n| n.store.private_group(&id)).await?.ok_or_else(|| anyhow!("no such group"))?;
         self.refresh_gate(node, &own)?;
+        // Listeners report their ports after the node starts: they are kept once known.
+        save_listen(&self.dir, &self.asked, &p2p.listen_addrs().await.unwrap_or_default());
         self.resign(node, &p2p, &g, &mut r).await?;
         if self.admit_all(node, &p2p, &g, &mut r).await? {
             tracing::warn!("group {}: the founder removed this node's identity", g.name);
@@ -683,28 +689,44 @@ fn with_port(a: &Multiaddr, n: u16) -> Multiaddr {
         .collect()
 }
 
+/// The kept listen addresses; `None` when there are none (blank lines are skipped).
 fn read_listen(dir: &Path) -> Option<Vec<Multiaddr>> {
     let text = std::fs::read_to_string(dir.join(LISTEN_FILE)).ok()?;
-    let list: Vec<Multiaddr> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    let list: Vec<Multiaddr> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter_map(|l| l.parse().ok())
+        .filter(|a: &Multiaddr| port(a).is_some())
+        .collect();
     (!list.is_empty()).then_some(list)
 }
 
-/// Keeps the ports the node took, for its next start.
+/// Keeps the ports the node took, for its next start: each asked address with the port bound for its transport (an
+/// asked address not bound yet stays at port 0). Writes only when that changes something, and never an empty list.
 fn save_listen(dir: &Path, asked: &[Multiaddr], bound: &[Multiaddr]) {
     let bound: Vec<&Multiaddr> = bound.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2pCircuit)).collect();
     let mut lines = Vec::new();
     for a in asked {
-        let got = if port(a).is_some_and(|n| n != 0) {
-            Some(a.clone())
-        } else {
-            bound.iter().find(|b| kind(b) == kind(a)).and_then(|b| port(b)).map(|n| with_port(a, n))
+        let got = match port(a) {
+            Some(0) => {
+                bound.iter().find(|b| kind(b) == kind(a)).and_then(|b| port(b)).map_or(a.clone(), |n| with_port(a, n))
+            }
+            Some(_) => a.clone(),
+            None => continue,
         };
-        if let Some(g) = got {
-            lines.push(g.to_string());
-        }
+        lines.push(got.to_string());
     }
-    if let Err(e) = std::fs::write(dir.join(LISTEN_FILE), lines.join("\n") + "\n") {
-        tracing::warn!("saving {}: {e}", dir.join(LISTEN_FILE).display());
+    if lines.is_empty() {
+        return;
+    }
+    let text = lines.join("\n") + "\n";
+    let file = dir.join(LISTEN_FILE);
+    if std::fs::read_to_string(&file).is_ok_and(|t| t == text) {
+        return;
+    }
+    if let Err(e) = std::fs::write(&file, text) {
+        tracing::warn!("saving {}: {e}", file.display());
     }
 }
 
@@ -844,6 +866,8 @@ impl GroupNets {
                 retire: false,
             }),
             tasks: Mutex::new(Vec::new()),
+            dir: dir.clone(),
+            asked,
         });
         let own = net.p2p()?.peer_id();
         net.refresh_gate(&self.node, &own).context("the group node's gate")?;
@@ -903,5 +927,44 @@ impl GroupNets {
     pub fn view(&self, id: &GroupId) -> Option<GroupNetView> {
         let net = self.get(id)?;
         self.rt.block_on(net.view())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addrs(l: &[&str]) -> Vec<Multiaddr> {
+        l.iter().map(|a| a.parse().unwrap()).collect()
+    }
+
+    #[test]
+    fn kept_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // The file the old code wrote when nothing was bound yet: no addresses kept.
+        std::fs::write(d.join(LISTEN_FILE), "\n").unwrap();
+        assert_eq!(read_listen(d), None);
+        let asked = addrs(&["/ip4/0.0.0.0/tcp/0", "/ip4/0.0.0.0/udp/0/quic-v1", "/ip6/::/tcp/0"]);
+        // Just after the start nothing is reported: the asked addresses stay at port 0.
+        save_listen(d, &asked, &[]);
+        assert_eq!(read_listen(d), Some(asked.clone()));
+        // Bound on every interface, IPv6 not (yet), a relayed address beside them.
+        let bound = addrs(&[
+            "/ip4/127.0.0.1/tcp/4001",
+            "/ip4/192.168.1.2/tcp/4001",
+            "/ip4/192.168.1.2/udp/4002/quic-v1",
+            "/ip4/1.2.3.4/tcp/7000/p2p/12D3KooWAQjzBWMQ4p8xVPQ8C3s8qmpWhHxYcwGvrF13wrpzz2m6/p2p-circuit",
+        ]);
+        save_listen(d, &asked, &bound);
+        let kept = addrs(&["/ip4/0.0.0.0/tcp/4001", "/ip4/0.0.0.0/udp/4002/quic-v1", "/ip6/::/tcp/0"]);
+        assert_eq!(read_listen(d), Some(kept.clone()));
+        // Started again on the kept ports: they stay, and IPv6 now bound is kept too.
+        save_listen(d, &kept, &addrs(&["/ip4/192.168.1.2/tcp/4001", "/ip6/::1/tcp/4003"]));
+        let kept = addrs(&["/ip4/0.0.0.0/tcp/4001", "/ip4/0.0.0.0/udp/4002/quic-v1", "/ip6/::/tcp/4003"]);
+        assert_eq!(read_listen(d), Some(kept));
+        // An empty list never replaces the kept one.
+        save_listen(d, &[], &[]);
+        assert!(read_listen(d).is_some());
     }
 }

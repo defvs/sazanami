@@ -476,3 +476,42 @@ fn removal_spreads_to_members() {
         wait_group(d, &id, "F and B online", |v| member(v, &other)["online"] == true);
     }
 }
+
+/// The group node's direct listen addresses (relayed ones left out).
+fn group_listen(d: &Daemon, id: &str) -> Vec<String> {
+    let mut l: Vec<String> = group(d, id)["net"]["listen"]
+        .as_array()
+        .map(|l| {
+            l.iter().filter_map(|a| a.as_str()).filter(|a| !a.contains("p2p-circuit")).map(str::to_owned).collect()
+        })
+        .unwrap_or_default();
+    l.sort();
+    l
+}
+
+#[test]
+fn group_nodes_keep_their_ports() {
+    // On every interface, as by default: listeners there report their ports a moment after the node starts.
+    let mut f = Daemon::start_net_on("/ip4/0.0.0.0/tcp/0", "");
+    let a = Daemon::start_net("");
+    let g = f.post("/api/groups", json!({ "name": "Ports" }));
+    let id = g["id"].as_str().unwrap().to_owned();
+    joined(&f, &a, &id, "A");
+    let before = group_listen(&f, &id);
+    assert!(!before.is_empty(), "the founder's group node listens: {:#}", group(&f, &id));
+    // The kept ports are written once the listeners report them.
+    let file = std::fs::read_dir(f.data.join("groups")).unwrap().flatten().next().unwrap().path().join("net/listen");
+    let kept =
+        wait_for(LONG, || std::fs::read_to_string(&file).is_ok_and(|t| t.contains("/tcp/") && !t.contains("/tcp/0\n")));
+    assert!(kept.is_some(), "{} keeps a port: {:?}", file.display(), std::fs::read_to_string(&file));
+    // After a restart the founder's group node listens on the same ports, and A's node, which knows only those from
+    // the founder's `peer` entry, finds it again.
+    f.restart();
+    let after =
+        wait_group(&f, &id, "the group node listens", |v| v["net"]["listen"].as_array().is_some_and(|l| !l.is_empty()));
+    assert_eq!(group_listen(&f, &id), before, "{after:#}");
+    let fk = identity(&f);
+    wait_group(&a, &id, "A sees the founder online again", |v| {
+        v["members"].as_array().is_some_and(|l| l.iter().any(|x| x["key"] == fk.as_str() && x["online"] == true))
+    });
+}

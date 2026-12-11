@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
@@ -347,7 +347,7 @@ impl GroupNet {
             r.retire = true;
             return Ok(json!({ "peers": [], "stored": 0, "state": "removed" }));
         }
-        let results = self.sync(node, &p2p).await?;
+        let results = self.sync(node, &p2p, &mut r).await?;
         let stored: u64 = results.iter().filter_map(|v| v["stored"].as_u64()).sum();
         self.refresh_gate(node, &own)?;
         // An `unmember` entry for this node's identity may have come with the sync.
@@ -552,8 +552,10 @@ impl GroupNet {
         Ok(removed)
     }
 
-    /// Syncs the group's feed with each connected peer the gate admits.
-    async fn sync(&self, node: &Arc<Node>, p2p: &Arc<szn_net::Node>) -> Result<Vec<Value>> {
+    /// Syncs the group's feed with each connected peer the gate admits. A peer whose sync failed is asked to admit this
+    /// node again next round: the request may have dialled a new connection, which the peer has not admitted (the one
+    /// it admitted closed meanwhile, as when the founder drops a removed member's node).
+    async fn sync(&self, node: &Arc<Node>, p2p: &Arc<szn_net::Node>, r: &mut Rounds) -> Result<Vec<Value>> {
         let id = self.id;
         let authors: Vec<PublicKey> = db(node, move |n| n.store.group_member_keys(&id)).await?;
         let connected = p2p.connected().await.unwrap_or_default();
@@ -573,12 +575,15 @@ impl GroupNet {
                     Ok(Err(e)) => out["error"] = json!(e.to_string()),
                     Err(_) => out["error"] = json!("timed out"),
                 }
-                out
+                (peer, out)
             });
         }
         let mut results = Vec::new();
-        while let Some(r) = syncs.join_next().await {
-            if let Ok(v) = r {
+        while let Some(done) = syncs.join_next().await {
+            if let Ok((peer, v)) = done {
+                if v.get("error").is_some() {
+                    r.admitted_by.remove(&peer);
+                }
                 results.push(v);
             }
         }
@@ -764,14 +769,22 @@ pub struct GroupNets {
     /// The public node's outboard cache: each group's node uses its files, vouching for what it serves.
     outboards: Arc<OutboardCache>,
     nets: Mutex<HashMap<GroupId, Arc<GroupNet>>>,
+    /// The groups whose node is stopping (out of `nets`, its files still open), and a signal when one stopped.
+    stopping: (Mutex<HashSet<GroupId>>, Condvar),
     me: std::sync::OnceLock<Weak<GroupNets>>,
 }
 
 impl GroupNets {
     /// No group node yet.
     pub fn new(node: Arc<Node>, rt: Handle, outboards: Arc<OutboardCache>) -> Arc<Self> {
-        let n =
-            Arc::new(Self { node, rt, outboards, nets: Mutex::new(HashMap::new()), me: std::sync::OnceLock::new() });
+        let n = Arc::new(Self {
+            node,
+            rt,
+            outboards,
+            nets: Mutex::new(HashMap::new()),
+            stopping: (Mutex::new(HashSet::new()), Condvar::new()),
+            me: std::sync::OnceLock::new(),
+        });
         let _ = n.me.set(Arc::downgrade(&n));
         n
     }
@@ -810,6 +823,8 @@ impl GroupNets {
             n.wake.notify_one();
             return Ok(());
         }
+        // A node stopping still holds the group's folder.
+        self.wait_stopped(id);
         let g = self.node.store.private_group(id)?.ok_or_else(|| anyhow!("no such group"))?;
         if !matches!(g.state, GroupState::Joining | GroupState::Joined) {
             return Ok(());
@@ -885,9 +900,34 @@ impl GroupNets {
         }
     }
 
-    /// Stops a group's node. Runs on a blocking thread.
+    /// Stops a group's node; returns once its files are closed, also when another call (the node's loop, once refused
+    /// or removed) was stopping it already. Runs on a blocking thread.
     pub fn stop(&self, id: &GroupId) {
-        let Some(net) = self.nets.lock().unwrap_or_else(|e| e.into_inner()).remove(id) else { return };
+        let net = {
+            let mut nets = self.nets.lock().unwrap_or_else(|e| e.into_inner());
+            let net = nets.remove(id);
+            if net.is_some() {
+                self.stopping.0.lock().unwrap_or_else(|e| e.into_inner()).insert(*id);
+            }
+            net
+        };
+        let Some(net) = net else {
+            self.wait_stopped(id);
+            return;
+        };
+        self.shut(id, &net);
+        self.stopping.0.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        self.stopping.1.notify_all();
+    }
+
+    /// Waits (a while at most) until no call is stopping a group's node.
+    fn wait_stopped(&self, id: &GroupId) {
+        let (set, done) = &self.stopping;
+        let set = set.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = done.wait_timeout_while(set, Duration::from_secs(20), |s| s.contains(id));
+    }
+
+    fn shut(&self, id: &GroupId, net: &GroupNet) {
         let _ = net.stop.send(true);
         for t in net.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();

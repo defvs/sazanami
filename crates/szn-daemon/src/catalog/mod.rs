@@ -72,7 +72,7 @@ pub(crate) struct Rel {
     pub records: usize,
     /// The private groups of those records (SPEC §13), sorted; empty when they are all public.
     pub groups: Vec<GroupId>,
-    /// One of those records is public (a local release counts as public).
+    /// One of those records is public (a local release has none).
     pub public: bool,
     pub title: String,
     pub artist: String,
@@ -902,7 +902,7 @@ fn local(
         authors: Vec::new(),
         records: 0,
         groups: Vec::new(),
-        public: true,
+        public: false,
         title,
         artist,
         kind,

@@ -4,7 +4,7 @@ import QtQuick.Layouts
 import net.sazanami.app
 
 // The search's filters: classes (with their marks) and what trusted users alone bring, where releases come from (the
-// public network and each private group, once the node is in one), type, format, years.
+// public network, the unsigned releases here and each private group the node is in), type, format, years.
 ScrollView {
     id: f
     objectName: "filter-pane"
@@ -108,7 +108,6 @@ ScrollView {
         Group {
             objectName: "filter-from"
             title: "From"
-            visible: Nav.sourceKeys.length > 0
             Layout.fillWidth: true
             ColumnLayout {
                 spacing: 0
@@ -117,6 +116,12 @@ ScrollView {
                     key: "public"
                     cls: "public"
                     text: "Public"
+                }
+                Flag {
+                    group: "sources"
+                    key: "unsigned"
+                    cls: "local"
+                    text: Nav.classNames.local
                 }
                 Repeater {
                     model: App.sourceGroups

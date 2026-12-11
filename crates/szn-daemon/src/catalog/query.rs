@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use szn_model::{BlobHash, GroupId, PublicKey};
 
-use super::{Catalog, Class, User, format_name, norm};
+use super::{Catalog, Class, Rel, User, format_name, norm};
 use crate::state::Node;
 
 /// `GET /api/browse`.
@@ -22,8 +22,8 @@ pub struct BrowseQuery {
     pub kind: Option<String>,
     /// Release classes kept, comma-separated (default all five), with `trusted` (keeps what trusted keys alone bring,
     /// and the trusted users) and `blocked` (also shows blocked users); without it, all five and `trusted`. Also
-    /// `public` and `group:<id>` (SPEC §13): when one or more is given, only releases with a visible record of one
-    /// of them.
+    /// `public`, `unsigned` and `group:<id>` (SPEC §13): when one or more is given, only releases with a visible
+    /// record of one of them, and the unsigned releases here with `unsigned`.
     pub show: Option<String>,
     /// Release kinds kept (`cd,digital,vinyl,cassette,other`).
     #[serde(rename = "type")]
@@ -102,11 +102,22 @@ fn list(v: Option<&str>, name: &str, allowed: &[&str]) -> Result<Option<HashSet<
     Ok(Some(out))
 }
 
+/// The `public`, `unsigned` and `group:<id>` of `show`: where the releases kept come from.
+#[derive(Default)]
+struct Scopes {
+    /// Releases with a public record.
+    public: bool,
+    /// The unsigned releases here (class `local`).
+    unsigned: bool,
+    /// Releases with a record of one of these groups.
+    groups: HashSet<GroupId>,
+}
+
 /// The filters on releases.
 pub(crate) struct Filter {
     classes: HashSet<Class>,
-    /// `public` and `group:<id>` of `show`: keep releases with a public record (`.0`) or one of these groups'.
-    scopes: Option<(bool, HashSet<GroupId>)>,
+    /// `None`: no source given, every release passes.
+    scopes: Option<Scopes>,
     /// Keep the releases trusted keys alone bring.
     trusted: bool,
     kinds: Option<HashSet<String>>,
@@ -122,15 +133,17 @@ pub(crate) struct Filter {
 
 impl Filter {
     fn new(c: &Catalog, q: &BrowseQuery) -> Result<(Filter, bool)> {
-        // `public` and `group:<id>` apart from the classes.
-        let mut scopes: Option<(bool, HashSet<GroupId>)> = None;
+        // `public`, `unsigned` and `group:<id>` apart from the classes.
+        let mut scopes: Option<Scopes> = None;
         let mut rest: Vec<&str> = Vec::new();
         for x in q.show.as_deref().unwrap_or("").split(',').map(str::trim).filter(|x| !x.is_empty()) {
             if x == "public" {
-                scopes.get_or_insert_default().0 = true;
+                scopes.get_or_insert_default().public = true;
+            } else if x == "unsigned" {
+                scopes.get_or_insert_default().unsigned = true;
             } else if let Some(g) = x.strip_prefix("group:") {
                 let id: GroupId = g.parse().map_err(|_| anyhow!("show: {x} is not group:<the group's ID, 64 hex>"))?;
-                scopes.get_or_insert_default().1.insert(id);
+                scopes.get_or_insert_default().groups.insert(id);
             } else {
                 rest.push(x);
             }
@@ -139,7 +152,7 @@ impl Filter {
         let show = list(
             Some(rest.as_str()),
             "show",
-            &["net", "local", "shared", "unshared", "own", "trusted", "blocked", "public", "group:<id>"],
+            &["net", "local", "shared", "unshared", "own", "trusted", "blocked", "public", "unsigned", "group:<id>"],
         )?;
         let mut classes: HashSet<Class> =
             show.iter().flatten().filter_map(|s| Class::from_name(s)).collect::<HashSet<_>>();
@@ -182,7 +195,15 @@ impl Filter {
     fn in_scope(&self, public: bool, of: &[GroupId]) -> bool {
         match &self.scopes {
             None => true,
-            Some((p, groups)) => (*p && public) || of.iter().any(|g| groups.contains(g)),
+            Some(s) => (s.public && public) || of.iter().any(|g| s.groups.contains(g)),
+        }
+    }
+
+    /// Whether a release passes the sources of `show`: an unsigned one here with `unsigned` only.
+    fn rel_in_scope(&self, r: &Rel) -> bool {
+        match &self.scopes {
+            Some(s) if r.class == Class::Local => s.unsigned,
+            _ => self.in_scope(r.public, &r.groups),
         }
     }
 
@@ -201,7 +222,7 @@ impl Filter {
         if r.trusted_only && !self.trusted {
             return false;
         }
-        if !self.in_scope(r.public, &r.groups) {
+        if !self.rel_in_scope(r) {
             return false;
         }
         if format

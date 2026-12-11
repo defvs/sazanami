@@ -142,12 +142,16 @@ def check_groups_none(t):
     need("groups" not in listed, f"a Groups section without a group: {listed}")
     need(not app.has(name="settings-section-groups"), "a Groups item in the Settings list")
     need(app.has(name="folder-shared") and not app.has(name="folder-share"), "not the Shared check boxes")
-    # The Library's filters: no From.
+    # The Library's filters: From has Public and the unsigned releases here only.
     home(app)
-    need(not app.js("const f = d.find('filter-from'); return !!f && d.shown(f);"), "a From group in the filter pane")
+    need(app.js("const f = d.find('filter-from'); return !!f && d.shown(f);"), "no From group in the filter pane")
+    flags = app.js("return d.all(d.find('filter-from')).map((x) => x.objectName).filter((n) => n.startsWith('filter-'))"
+                   ".filter((n) => n !== 'filter-from');")
+    need(flags == ["filter-public", "filter-unsigned"], f"From's boxes {flags}")
+    need(not app.has(name="filter-local"), "Here, unsigned still under Show")
     need(app.js("return Nav.params().show === undefined;"), "a show filter sent")
     need(app.js("return d.shell().review.audiences.length;") == 1, "a group to sign for")
-    return f"File menu: New Group…, Join Group…; Settings sections {listed}; Shared check boxes; no From in the filters"
+    return f"File menu: New Group…, Join Group…; Settings sections {listed}; Shared check boxes; From: Public, Here, unsigned"
 
 
 def _has_route(t):
@@ -290,11 +294,14 @@ def check_groups_from(t):
             prepare=lambda a: (home(a), chip(a, "releases"), hover_tip(a, "mark", i)))
     app.cmd({"cmd": "hover", "name": "chip-releases"})
     app.wait("gone", "return d.findAll('tip').length === 0;", 30)
-    # From: the public network left out: only the group's releases.
+    # From: the public network and the unsigned releases here left out: only the group's releases.
     need(app.js("const f = d.find('filter-from'); return !!f && d.shown(f);"), "no From group")
     app.click("filter-public")
+    kept = f"net,local,shared,unshared,own,trusted,unsigned,group:{gid}"
+    app.wait("public left out", f"return Nav.params().show === {js_str(kept)};")
+    app.click("filter-unsigned")
     want = f"net,local,shared,unshared,own,trusted,group:{gid}"
-    app.wait("public left out", f"return Nav.params().show === {js_str(want)};")
+    app.wait("unsigned left out", f"return Nav.params().show === {js_str(want)};")
     app.wait("the grid", "const g = d.find('results-grid'); return !!g && !d.find('results').loading;")
     app.idle()
     shown = grid(app, "release-tile", "r.title") or []
@@ -591,7 +598,7 @@ def check_groups_users(t):
 
     # The nodes: the users bob lists by default; with Public only, those with something public at his node (erin
     # too: he holds her public release, Quiet Harbour); with the group only, its members.
-    pub_only = "net,local,shared,unshared,own,trusted,public"
+    pub_only = "net,local,shared,unshared,own,trusted,public,unsigned"
     grp_only = f"net,local,shared,unshared,own,trusted,group:{gid}"
     every = browse_users(t, "")
     need(ek in every and carol in every, f"bob's users {every}")
@@ -620,7 +627,8 @@ def check_groups_users(t):
     def from_only(a, public):
         """Leaves the group (public) or the public network (not public) out of From, then the Users chip."""
         home(a)
-        a.click(f"filter-group-{gid}" if public else "filter-public")
+        for n in [f"filter-group-{gid}"] if public else ["filter-public", "filter-unsigned"]:
+            a.click(n)
         a.wait("the filter", f"return Nav.params().show === {js_str(pub_only if public else grp_only)};")
         chip(a, "users")
         results_ready(a)
@@ -634,6 +642,7 @@ def check_groups_users(t):
     def home_group_only(a):
         home(a)
         a.click("filter-public")
+        a.click("filter-unsigned")
         a.wait("the filter", f"return Nav.params().show === {js_str(grp_only)};")
         results_ready(a)
     home_group_only(app)

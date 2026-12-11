@@ -19,13 +19,12 @@ QtObject {
     onFiltersShownChanged: store.filters = filtersShown
     // Classes shown and `trusted` (what trusted users alone bring shown), kept across restarts; kinds shown, formats
     // left out ("16/44.1" …: the formats come from the node), years (0: any).
-    property var classes: ({ net: true, local: true, shared: true, unshared: true, own: true, trusted: true })
+    property var classes: ({ net: true, shared: true, unshared: true, own: true, trusted: true })
     onClassesChanged: {
         const j = JSON.stringify(classes);
         if (store.classes !== j) store.classes = j;
     }
-    // Where releases come from, once the node is in a group: `public` and each group by id, false when left out;
-    // kept across restarts.
+    // Where releases come from: `public`, `unsigned` and each group by id, false when left out; kept across restarts.
     property var sources: ({})
     onSourcesChanged: {
         const j = JSON.stringify(sources);
@@ -59,18 +58,20 @@ QtObject {
     }
 
     readonly property var classOrder: ["net", "local", "shared", "unshared", "own"]
-    // The filter pane's Show group: the classes, then what trusted users alone bring.
-    readonly property var showOrder: classOrder.concat(["trusted"])
+    // The filter pane's Show group: the classes but `local` (From's "Here, unsigned"), then what trusted users alone
+    // bring.
+    readonly property var showOrder: ["net", "shared", "unshared", "own", "trusted"]
     // The Show group's words (for the classes, also the marks' hover text).
     readonly property var classNames: ({ net: "On the network", local: "Here, unsigned", shared: "Here, shared",
         unshared: "Here, not shared", own: "Signed by you", trusted: "From trusted users" })
     readonly property var kindOrder: ["cd", "digital", "vinyl", "cassette"]
-    // The filter pane's From group (none without a group): the public network (and what is here), then the groups.
-    readonly property var sourceKeys: App.sourceGroups.length ? ["public"].concat(App.sourceGroups.map((g) => g.id)) : []
+    // The filter pane's From group: the public network, the unsigned releases here, then the groups.
+    readonly property var sourceKeys: ["public", "unsigned"].concat(App.sourceGroups.map((g) => g.id))
 
-    // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too).
+    // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too). `local` is not one: the
+    // unsigned releases are a source.
     function readClasses(json) {
-        const m = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
+        const m = { net: true, shared: true, unshared: true, own: true, trusted: true };
         try {
             const s = JSON.parse(json || "{}");
             for (const k in m) if (typeof s[k] === "boolean") m[k] = s[k];
@@ -88,7 +89,7 @@ QtObject {
         formatsOff = m;
     }
     function resetFilters() {
-        classes = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
+        classes = { net: true, shared: true, unshared: true, own: true, trusted: true };
         kinds = { cd: true, digital: true, vinyl: true, cassette: true };
         formatsOff = {};
         sources = {};
@@ -106,14 +107,18 @@ QtObject {
     // The filters and sort as `/api/browse` takes them (filters only when they leave something out).
     function params() {
         const p = {};
-        // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it).
-        const cl = classOrder.filter((c) => classes[c]);
-        // With a source left out, the sources kept go too (`public`, `group:<id>`: releases with a record of one).
+        // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it). `local`
+        // always goes: From's `unsigned` keeps or leaves out those releases.
+        const cl = classOrder.filter((c) => c === "local" || classes[c]);
+        // With a source left out, the sources kept go too (`public`, `unsigned`, `group:<id>`: releases with a record
+        // of one).
         const src = sourceKeys.filter((k) => sources[k] !== false);
         const srcOff = src.length < sourceKeys.length;
-        const from = srcOff ? src.map((k) => k === "public" ? k : "group:" + k) : [];
+        const from = srcOff ? src.map((k) => k === "public" || k === "unsigned" ? k : "group:" + k) : [];
+        // Nothing: no source, or no class but `local` without the unsigned releases.
+        const none = !src.length || (cl.length === 1 && !src.includes("unsigned"));
         if (cl.length < classOrder.length || !classes.trusted || srcOff)
-            p.show = cl.length && (!srcOff || src.length) ? cl.concat(classes.trusted ? ["trusted"] : [], from).join(",") : "none";
+            p.show = none ? "none" : cl.concat(classes.trusted ? ["trusted"] : [], from).join(",");
         const ki = kindOrder.filter((k) => kinds[k]);
         if (ki.length < kindOrder.length) p.type = ki.length ? ki.join(",") : "none";
         const off = Object.keys(formatsOff).filter((f) => formatsOff[f]);

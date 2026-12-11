@@ -1899,14 +1899,15 @@ Elsewhere in the API:
   (`{id, name}`, or null). `GET /api/uploads` lists what every node uploads: rows of a group's node add `group`
   (`{id, name}`; null for the public node's) and their `id` starts with the group's ID in hex and `-`. The transfer
   rates sum every node's, and the speed limits apply to each node.
-- `GET /api/browse`: release rows add `groups`, `[{id, name}]`, the groups of the release's visible records (empty
-  when they are all public, and for a local release). `show` also takes `public` and `group:<id>` (full hex): when it
-  lists one or more of them, only releases with a visible record of a listed kind pass (`public`: a public record; a
-  local release counts as public); when it lists none, every release passes as before. User rows add `groups`, the
-  node's groups the user is a member of; a member with no profile the node holds is named as in `members`. The
-  members are listed by default (`class` `member`, Library browsing), and `public` and `group:<id>` keep users as
-  they keep releases: `public` the node's identities, followed, trusted and blocked keys and the authors of a visible
-  public record, `group:<id>` the members of that group. Track rows add `groups` (their release's).
+- `GET /api/browse`: release rows add `groups`, `[{id, name}]`, the groups of the release's visible records (empty when
+  they are all public, and for a local release). `show` also takes `public`, `unsigned` and `group:<id>` (full hex):
+  when it lists one or more of them, only releases with a visible record of a listed kind pass (`public`: a public
+  record), and the local releases (class `local`, no record) pass with `unsigned` only; when it lists none, every
+  release passes as before. User rows add `groups`, the node's groups the user is a member of; a member with no profile
+  the node holds is named as in `members`. The members are listed by default (`class` `member`, Library browsing), and
+  `public` and `group:<id>` keep users as they keep releases: `public` the node's identities, followed, trusted and
+  blocked keys and the authors of a visible public record, `group:<id>` the members of that group (`unsigned` keeps
+  none). Track rows add `groups` (their release's).
 - `GET /api/release/{id}`: adds `groups` (as the row) and `group` (the shown record's, or null); each `versions` row
   adds `group`; `folder` adds `groups`, and `reach` the groups any library folder holding a track of it here is
   shared with; its tracks add `groups` as track rows do.

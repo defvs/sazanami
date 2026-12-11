@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::daemon::Daemon;
 use common::wait_for;
 use serde_json::{Value, json};
-use szn_fixtures::{Codec, Layout, RipSpec, sample_disc, write_rip};
+use szn_fixtures::{Codec, Layout, RipSpec, SECTOR, Signal, TrackSpec, sample_disc, write_rip};
 
 /// How long joining, admitting or removal may take on a loaded machine (rounds run every 5 seconds).
 const LONG: Duration = Duration::from_secs(120);
@@ -227,6 +227,22 @@ fn group_records_stay_in_the_group() {
     assert_eq!(releases(&a, &format!("group:{id}")).len(), 1);
     assert_eq!(releases(&a, &format!("public,group:{id}")).len(), 1);
     assert!(releases(&a, "public").is_empty());
+    // An unsigned release in A's library comes from neither: `unsigned` keeps it, and only it.
+    let hum = vec![TrackSpec::new("Hum", 120 * SECTOR, Signal::Tone { hz: 220.0, level: 0.3 })];
+    let loose = RipSpec { album: "Loose".into(), htoa: None, tracks: hum, ..spec.clone() };
+    write_rip(&a.dir("loose").join("Loose"), &loose).unwrap();
+    a.post("/api/library/add", json!({ "path": a.dir("loose"), "shared": false, "groups": [] }));
+    assert!(wait_for(LONG, || releases(&a, "").len() == 2).is_some(), "{:?}", releases(&a, ""));
+    let classes = |show: &str| -> Vec<String> {
+        let mut v: Vec<String> = releases(&a, show).iter().map(|r| r["class"].as_str().unwrap().to_owned()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(classes("unsigned"), ["local"]);
+    assert!(classes("public").is_empty());
+    assert_eq!(classes(&format!("public,group:{id}")), ["net"]);
+    assert_eq!(classes(&format!("unsigned,group:{id}")), ["local", "net"]);
+    assert_eq!(classes(&format!("net,own,unsigned,group:{id}")), ["net"], "the classes still apply");
     let e = a.get_refused("/api/browse?kind=releases&show=group:abc", 400);
     assert!(e.contains("is not group:"), "{e}");
     let page = a.get(&format!("/api/release/{}", all[0]["id"].as_str().unwrap()));
@@ -258,6 +274,7 @@ fn group_records_stay_in_the_group() {
     assert_eq!(users(&format!("group:{id}")), both);
     assert_eq!(users("public"), vec![ak.clone()]);
     assert_eq!(users(&format!("public,group:{id}")), both);
+    assert!(users("unsigned").is_empty());
     // Leaving members out by `class` hides F.
     assert_eq!(a.get("/api/browse?kind=users&class=own,followed")["total"], 1);
     // The signer is named, with the group, wherever its record shows.
@@ -308,7 +325,7 @@ fn group_records_stay_in_the_group() {
     let r = f.post("/api/retract", json!({ "entry": entry }));
     assert_eq!(r["group"], band);
     wait_group(&a, &id, "the retract reaches A", |v| v["records"] == 0);
-    assert!(releases(&a, "").is_empty());
+    assert_eq!(classes(""), ["local"], "A's own folder only");
 }
 
 #[test]

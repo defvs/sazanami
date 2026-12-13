@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use rusqlite::OptionalExtension;
-use szn_model::{EntryBody, EntryId, Error, Profile, PublicKey, Release, Result, VersionId};
+use szn_model::{EntryBody, EntryId, Error, GroupId, Profile, PublicKey, Release, Result, VersionId};
 
 use crate::library::{FILE_COLUMNS, TRACK_COLUMNS, bytes_path, file_from_row, track_from_row};
 use crate::trust::not_retracted;
@@ -23,6 +23,8 @@ pub struct VisibleRelease {
     pub ts: u64,
     /// The release.
     pub release: Release,
+    /// The private group the record was signed for; `None` for a public record.
+    pub group: Option<GroupId>,
 }
 
 /// The library index in full.
@@ -39,8 +41,9 @@ pub struct LibraryIndex {
 impl Store {
     /// Text that changes when the visible records, the trust sets, the node's identities, the profiles, the library
     /// index or the stored blobs may have changed (counts and highest row IDs of the tables they come from, the
-    /// follows in order, the folders with their sharing, the files' sizes and times, the count and newest time of the
-    /// stored blobs). Cheap next to reading them.
+    /// follows in order, the folders with their sharing (publicly and with groups), the node's groups with their state
+    /// and name, the files' sizes and times, the count and newest time of the stored blobs). Cheap next to reading
+    /// them.
     pub fn catalog_stamp(&self) -> Result<String> {
         let g = self.reader_fresh()?;
         let (a, b, c): (String, String, String) = g
@@ -52,7 +55,9 @@ impl Store {
                      || (SELECT ifnull(max(entry), 0) FROM retracts) || ',' || (SELECT count(*) FROM registers) || ','
                      || (SELECT ifnull(max(entry), 0) FROM registers) || ',' || (SELECT count(*) FROM identities),
                    (SELECT ifnull(group_concat(hex(key) || ':' || priority, ','), '') FROM follows) || ';'
-                     || (SELECT ifnull(group_concat(id || ':' || shared, ','), '') FROM library_roots),
+                     || (SELECT ifnull(group_concat(id || ':' || shared, ','), '') FROM library_roots) || ';'
+                     || (SELECT ifnull(group_concat(hex(id) || ':' || state || ':' || name, ','), '') FROM my_groups)
+                     || ';' || (SELECT ifnull(group_concat(root || ':' || hex(grp), ','), '') FROM root_groups),
                    (SELECT count(*) || ',' || ifnull(max(id), 0) || ',' || total(size) || ',' || total(mtime)
                       FROM library_files) || ','
                      || (SELECT count(*) FROM track_locations) || ','
@@ -75,30 +80,35 @@ impl Store {
     /// Every visible record (valid, not retracted, not superseded) with its release. The rows are read in one read
     /// transaction and decoded after it.
     pub fn visible_releases(&self) -> Result<Vec<VisibleRelease>> {
-        type Row = (Vec<u8>, Vec<u8>, Vec<u8>);
+        type Row = (Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
         let rows: Vec<Row> = {
             let g = self.reader_fresh()?;
             // The `visible_records` view, written out: the `+` keeps SQLite from walking each author's entries for
             // every record (seconds on thousands of records) instead of looking retracts and supersedes up by target.
             let mut st = g
                 .prepare(
-                    "SELECT e.id, r.version, e.bytes FROM records r JOIN entries e ON e.rowid = r.entry
+                    "SELECT e.id, r.version, e.bytes, e.grp FROM records r JOIN entries e ON e.rowid = r.entry
                      WHERE e.status = 0 AND e.bytes IS NOT NULL
+                       AND (e.grp IS NULL
+                            OR EXISTS (SELECT 1 FROM group_members m WHERE m.grp = e.grp AND m.key = e.author))
                        AND NOT EXISTS (
                            SELECT 1 FROM retracts x JOIN entries xe ON xe.rowid = x.entry
                            WHERE x.target = e.id AND +xe.author = e.author)
                        AND NOT EXISTS (
                            SELECT 1 FROM records s JOIN entries se ON se.rowid = s.entry
-                           WHERE s.supersedes = e.id AND +se.author = e.author
+                           WHERE s.supersedes = e.id AND +se.author = e.author AND se.grp IS e.grp
                              AND NOT EXISTS (
                                  SELECT 1 FROM retracts y JOIN entries ye ON ye.rowid = y.entry
                                  WHERE y.target = se.id AND +ye.author = se.author))",
                 )
                 .db()?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).db()?.collect::<rusqlite::Result<_>>().db()?
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .db()?
+                .collect::<rusqlite::Result<_>>()
+                .db()?
         };
         let mut out = Vec::with_capacity(rows.len());
-        for (id, version, bytes) in rows {
+        for (id, version, bytes, grp) in rows {
             let e = szn_model::decode_entry(&bytes).map_err(|e| Error::Encoding(e.to_string()))?;
             if let EntryBody::Release(r) = e.body {
                 out.push(VisibleRelease {
@@ -107,6 +117,7 @@ impl Store {
                     version: VersionId(b32(&version)?),
                     ts: e.ts,
                     release: *r,
+                    group: grp.map(|g| b32(&g).map(GroupId)).transpose()?,
                 });
             }
         }

@@ -29,36 +29,80 @@ pub struct Daemon {
     pub token: String,
     /// A client of the API (what the `szn` command uses).
     pub client: Client,
+    net: bool,
     thread: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+/// Starts a daemon on an initialised data dir; returns once its API answers.
+fn launch(data: &Path, net: bool) -> (JoinHandle<anyhow::Result<()>>, SocketAddr, String, Client) {
+    let opts = Options { data_dir: data.to_owned(), config: None, listen: Some("127.0.0.1:0".parse().unwrap()) };
+    let thread = std::thread::Builder::new()
+        .name("daemon".into())
+        .spawn(move || szn_daemon::run::run(opts, if net { szn_daemon::net::starter() } else { None }))
+        .unwrap();
+    let api = Paths::new(data).api();
+    let up = wait_for(SLOW, || api.exists() || thread.is_finished());
+    if thread.is_finished() {
+        panic!("the daemon stopped at start: {:?}", thread.join().unwrap().err());
+    }
+    assert!(up.is_some(), "no api.json after {SLOW:?}");
+    let file: ApiFile = serde_json::from_slice(&std::fs::read(&api).unwrap()).unwrap();
+    assert!(file.addr.ip().is_loopback() && file.addr.port() != 0, "{file:?}");
+    let token = std::fs::read_to_string(Paths::new(data).token()).unwrap().trim().to_owned();
+    let client = Client::for_data_dir(data).unwrap();
+    (thread, file.addr, token, client)
 }
 
 impl Daemon {
     /// Creates a node in a new temp dir and starts a daemon on it; `extra` is added to its `config.toml`.
     pub fn start(extra: &str) -> Self {
+        Self::start_full(extra, false, |_| {})
+    }
+
+    /// As [`Daemon::start`], with `prepare` run on the new node's data dir before the daemon starts.
+    pub fn start_with(extra: &str, prepare: impl FnOnce(&Path)) -> Self {
+        Self::start_full(extra, false, prepare)
+    }
+
+    /// [`Daemon::start`] with the network: the public node listens on 127.0.0.1 (TCP, a free port), with no
+    /// bootstrap peers, and syncs every 5 seconds.
+    pub fn start_net(extra: &str) -> Self {
+        Self::start_net_on("/ip4/127.0.0.1/tcp/0", extra)
+    }
+
+    /// [`Daemon::start_net`] with the public node listening on `listen`.
+    pub fn start_net_on(listen: &str, extra: &str) -> Self {
+        let net =
+            format!("p2p_listen = [\"{listen}\"]\nbootstrap = []\nsync_interval_secs = 5\nrelay_server = false\n");
+        Self::start_full(&format!("{net}{extra}"), true, |_| {})
+    }
+
+    fn start_full(extra: &str, net: bool, prepare: impl FnOnce(&Path)) -> Self {
+        // `SZN_LOG` (an `EnvFilter`) logs every daemon of the test, with the test's output.
+        if let Ok(f) = std::env::var("SZN_LOG") {
+            let filter = tracing_subscriber::EnvFilter::new(f);
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).with_test_writer().try_init();
+        }
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let out = tmp.path().join("root.key");
         szn_daemon::state::init(&Paths::new(&data), RootSource::New { out, passphrase: None }, None).unwrap();
+        prepare(&data);
         let downloads = toml::Value::String(tmp.path().join("downloads").display().to_string());
         let config = format!(
             "accuraterip = false\napi_listen = \"127.0.0.1:0\"\ndownload_dir = {downloads}\nmdns = false\nupnp = false\n\
              {extra}"
         );
         std::fs::write(data.join("config.toml"), config).unwrap();
-        let opts = Options { data_dir: data.clone(), config: None, listen: Some("127.0.0.1:0".parse().unwrap()) };
-        let thread =
-            std::thread::Builder::new().name("daemon".into()).spawn(move || szn_daemon::run::run(opts, None)).unwrap();
-        let api = Paths::new(&data).api();
-        let up = wait_for(SLOW, || api.exists() || thread.is_finished());
-        if thread.is_finished() {
-            panic!("the daemon stopped at start: {:?}", thread.join().unwrap().err());
-        }
-        assert!(up.is_some(), "no api.json after {SLOW:?}");
-        let file: ApiFile = serde_json::from_slice(&std::fs::read(&api).unwrap()).unwrap();
-        assert!(file.addr.ip().is_loopback() && file.addr.port() != 0, "{file:?}");
-        let token = std::fs::read_to_string(Paths::new(&data).token()).unwrap().trim().to_owned();
-        let client = Client::for_data_dir(&data).unwrap();
-        Self { tmp, data, addr: file.addr, token, client, thread: Some(thread) }
+        let (thread, addr, token, client) = launch(&data, net);
+        Self { tmp, data, addr, token, client, net, thread: Some(thread) }
+    }
+
+    /// Stops the daemon and starts it again on the same data dir.
+    pub fn restart(&mut self) {
+        self.shutdown().unwrap();
+        let (thread, addr, token, client) = launch(&self.data, self.net);
+        (self.addr, self.token, self.client, self.thread) = (addr, token, client, Some(thread));
     }
 
     /// A folder in the temp dir (created).

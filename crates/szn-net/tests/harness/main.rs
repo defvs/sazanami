@@ -5,6 +5,8 @@ mod common;
 mod dht;
 mod download;
 mod feed;
+mod group;
 mod have;
 mod limits;
 mod relay;
+mod stall;

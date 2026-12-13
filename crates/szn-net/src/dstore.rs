@@ -371,31 +371,47 @@ impl DownloadStore {
             .map_err(db_err)
     }
 
-    /// A download's state and progress.
+    /// A download's state and progress, from its pieces kept here.
     pub fn info(&self, id: DownloadId) -> Result<Option<DownloadInfo>> {
-        let conn = self.conn.lock().unwrap();
-        let head: Option<(String, String, Option<String>, Vec<u8>)> = conn
-            .query_row("SELECT label, state, error, spec FROM downloads WHERE id = ?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })
-            .optional()
-            .map_err(db_err)?;
-        let Some((label, state, error, spec)) = head else { return Ok(None) };
-        let preview = decode::<SpecRow>(&spec).is_ok_and(|s| s.preview);
-        let mut st = conn
-            .prepare(
-                "SELECT c.size, (SELECT COUNT(*) FROM pieces p WHERE p.content = c.id),
-                        (SELECT COALESCE(SUM(len), 0) FROM pieces p WHERE p.content = c.id)
-                 FROM members m JOIN content c ON c.id = m.content WHERE m.download = ?1",
-            )
-            .map_err(db_err)?;
-        let rows = st
-            .query_map([id], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, i64>(2)? as u64))
-            })
-            .map_err(db_err)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_err)?;
+        self.info_with(id, &|_, _| false)
+    }
+
+    /// [`DownloadStore::info`], counting as done each track or blob not all kept here that `held` says the node holds
+    /// elsewhere (`held(id, is_track)`): a blob fetched whole goes to the blob store, and a track or blob may be held
+    /// before the download starts.
+    pub fn info_with(&self, id: DownloadId, held: &dyn Fn(&[u8; 32], bool) -> bool) -> Result<Option<DownloadInfo>> {
+        let (label, state, error, preview, rows) = {
+            let conn = self.conn.lock().unwrap();
+            let head: Option<(String, String, Option<String>, Vec<u8>)> = conn
+                .query_row("SELECT label, state, error, spec FROM downloads WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()
+                .map_err(db_err)?;
+            let Some((label, state, error, spec)) = head else { return Ok(None) };
+            let preview = decode::<SpecRow>(&spec).is_ok_and(|s| s.preview);
+            let mut st = conn
+                .prepare(
+                    "SELECT c.id, c.kind, c.size, (SELECT COUNT(*) FROM pieces p WHERE p.content = c.id),
+                            (SELECT COALESCE(SUM(len), 0) FROM pieces p WHERE p.content = c.id)
+                     FROM members m JOIN content c ON c.id = m.content WHERE m.download = ?1",
+                )
+                .map_err(db_err)?;
+            let rows = st
+                .query_map([id], |r| {
+                    Ok((
+                        r.get::<_, [u8; 32]>(0)?,
+                        r.get::<_, i64>(1)? == 0,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)? as u64,
+                        r.get::<_, i64>(4)? as u64,
+                    ))
+                })
+                .map_err(db_err)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_err)?;
+            (label, state, error, preview, rows)
+        };
         let mut info = DownloadInfo {
             id,
             label,
@@ -406,19 +422,30 @@ impl DownloadStore {
             bytes_total: 0,
             preview,
         };
-        for (size, n, bytes) in rows {
-            info.pieces_total += piece_count(size) as u64;
-            info.pieces_done += n;
+        for (content, track, size, n, bytes) in rows {
+            let pieces = piece_count(size) as u64;
+            info.pieces_total += pieces;
             info.bytes_total += size;
-            info.bytes_done += bytes;
+            if n < pieces && held(&content, track) {
+                info.pieces_done += pieces;
+                info.bytes_done += size;
+            } else {
+                info.pieces_done += n.min(pieces);
+                info.bytes_done += bytes.min(size);
+            }
         }
         Ok(Some(info))
     }
 
     /// Every download with its progress.
     pub fn list(&self) -> Result<Vec<DownloadInfo>> {
+        self.list_with(&|_, _| false)
+    }
+
+    /// [`DownloadStore::list`] with what the node holds elsewhere counted as done ([`DownloadStore::info_with`]).
+    pub fn list_with(&self, held: &dyn Fn(&[u8; 32], bool) -> bool) -> Result<Vec<DownloadInfo>> {
         let ids = self.ids(None)?;
-        Ok(ids.into_iter().filter_map(|id| self.info(id).ok().flatten()).collect())
+        Ok(ids.into_iter().filter_map(|id| self.info_with(id, held).ok().flatten()).collect())
     }
 
     fn kind(&self, conn: &Connection, id: &[u8; 32]) -> Result<Option<ContentKind>> {
@@ -837,6 +864,12 @@ mod tests {
         assert!(s.content_path(&ContentId::from(blob)).exists());
         let info = s.info(id).unwrap().unwrap();
         assert_eq!((info.pieces_done, info.pieces_total, info.bytes_done), (2, 6, (1 << 20) + 10));
+        // A track or blob the node holds elsewhere counts as done (a blob fetched whole goes to the blob store).
+        let info = s.info_with(id, &|c, track| !track && *c == blob.0).unwrap().unwrap();
+        assert_eq!((info.pieces_done, info.bytes_done), (1 + 3, (1 << 20) + 3_000_000));
+        for i in s.list_with(&|_, _| true).unwrap() {
+            assert_eq!((i.pieces_done, i.bytes_done), (i.pieces_total, i.bytes_total));
+        }
         s.remove(id).unwrap();
         assert!(!s.content_path(&ContentId::from(blob)).exists());
         assert!(s.content_path(&ContentId::from(pcm)).exists());

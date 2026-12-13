@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use szn_model::GroupId;
 
 use crate::library::{Candidate, CandidateKind, RootStatus, ScanError, ScanReport};
 use crate::state::Node;
@@ -12,9 +13,9 @@ fn error_json(e: &ScanError) -> Value {
     json!({ "path": e.path, "member": e.member, "message": e.message })
 }
 
-fn root_json(r: &RootStatus) -> Value {
+fn root_json(r: &RootStatus, groups: &[GroupId]) -> Value {
     json!({
-        "id": r.id, "path": r.path, "shared": r.shared, "files": r.files, "zips": r.zips,
+        "id": r.id, "path": r.path, "shared": r.shared, "groups": hexes(groups), "files": r.files, "zips": r.zips,
         "audio_files": r.audio_files, "tracks": r.tracks, "pcm_ids": r.pcm_ids, "bytes": r.bytes,
         "last_scan_ms": r.last_scan_ms, "last_report": r.last_report.as_ref().map(report_json),
         "scanning": r.scanning.map(|p| json!({ "done": p.done, "seen": p.seen })),
@@ -47,9 +48,15 @@ fn candidate_json(c: &Candidate) -> Value {
     })
 }
 
+fn hexes(groups: &[GroupId]) -> Vec<String> {
+    groups.iter().map(|g| g.to_hex()).collect()
+}
+
 /// `szn library list|status`.
 pub fn status(node: &Node) -> Result<Value> {
-    let roots: Vec<Value> = node.library.status()?.iter().map(root_json).collect();
+    let shared = node.store.root_groups()?;
+    let of = |root: i64| -> Vec<GroupId> { shared.iter().filter(|(r, _)| *r == root).map(|(_, g)| *g).collect() };
+    let roots: Vec<Value> = node.library.status()?.iter().map(|r| root_json(r, &of(r.id))).collect();
     Ok(json!({ "folders": roots }))
 }
 
@@ -73,29 +80,49 @@ fn root_of(node: &Node, path: &Path) -> Result<i64> {
         .ok_or_else(|| anyhow::anyhow!("{} is not a library folder", path.display()))
 }
 
-/// `szn library add`: adds a folder; the library watcher scans it in the background unless `scan` is false (then the
-/// next full scan does). On a library folder already, only whether it is shared changes (it is not scanned). The
-/// answer says whether the folder was `added`, and whether anything `changed` (a new folder, or its sharing).
+/// [`add_to`], leaving the groups a folder is shared with as they are.
 pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> {
+    add_to(node, path, Some(shared), None, scan)
+}
+
+/// `szn library add`: adds a folder, shared publicly or not, and with exactly `groups` when given (SPEC §13); the
+/// library watcher scans it in the background unless `scan` is false (then the next full scan does). On a library
+/// folder already, only its sharing changes (it is not scanned). Without `shared`, a library folder stays as it is
+/// and a new one is shared publicly unless `groups` is given. The answer says whether the folder was `added`, and
+/// whether anything `changed` (a new folder, or its sharing).
+pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[GroupId]>, scan: bool) -> Result<Value> {
     let p = folder(path)?;
     if let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == p) {
-        let changed = r.shared != shared;
+        let before = crate::private_groups::groups_of_root(node, r.id)?;
+        let shared = shared.unwrap_or(r.shared);
+        let mut changed = r.shared != shared;
         if changed {
             node.store.add_root(&p, shared)?;
-            if !shared {
-                sweep(node);
-            }
         }
-        return Ok(json!({ "id": r.id, "path": p, "shared": shared, "scanning": false, "added": false,
-                          "changed": changed }));
+        let after = match groups {
+            Some(g) => {
+                changed |= node.store.set_root_groups(r.id, g)?;
+                g.to_vec()
+            }
+            None => before.clone(),
+        };
+        if (r.shared && !shared) || before.iter().any(|g| !after.contains(g)) {
+            sweep(node);
+        }
+        return Ok(json!({ "id": r.id, "path": p, "shared": shared, "groups": hexes(&after), "scanning": false,
+                          "added": false, "changed": changed }));
     }
     // `p` is canonical: so is the data folder it is compared with.
     let data = szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
     if p.starts_with(&data) || data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
+    let shared = shared.unwrap_or(groups.is_none());
     let id = node.library.add_with(&p, shared, scan)?;
-    Ok(json!({ "id": id, "path": p, "shared": shared, "scanning": scan, "added": true, "changed": true }))
+    let groups = groups.unwrap_or_default();
+    node.store.set_root_groups(id, groups)?;
+    Ok(json!({ "id": id, "path": p, "shared": shared, "groups": hexes(groups), "scanning": scan, "added": true,
+               "changed": true }))
 }
 
 /// `szn library remove`.

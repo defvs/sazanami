@@ -7,6 +7,7 @@ Usage (see README.md for the venv): python tools/vectors/gen.py [--out DIR] [--c
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -588,6 +589,96 @@ def gen_entries(cd_vec, toc_vec):
     }
 
 
+# -------------------------------------------------------------------------------------------------------------- groups.json
+
+def group_case(name, typ, body, ts, signer, group):
+    value = entry_value(typ, body, ts, signer)
+    if group is not None:
+        value["group"] = group
+    eb = cbor.encode(value)
+    sig = sign_entry(eb, signer)
+    return {
+        "name": name, "type": typ, "signer": "root" if signer is ROOT else "device",
+        "group": group.hex() if group is not None else None,
+        "diag": cbor.diag(value),
+        "entry_bytes": eb.hex(), "entry_id": b3(eb).hex(), "sig": sig.hex(), "wire": wire(eb, sig).hex(),
+    }
+
+
+def base64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+# A libp2p peer ID of an ed25519 key: the identity multihash (0x00, length 36) of the protobuf public key
+# (type 1 = Ed25519, data = 32 bytes).
+def peer_id(pub):
+    return bytes([0x00, 0x24, 0x08, 0x01, 0x12, 0x20]) + pub
+
+
+# Multiaddrs: /ip4/<a>/tcp/<port> and /ip4/<a>/udp/<port>/quic-v1.
+def ma_tcp(ip, port):
+    return bytes([0x04]) + bytes(ip) + bytes([0x06]) + port.to_bytes(2, "big")
+
+
+def ma_quic(ip, port):
+    return bytes([0x04]) + bytes(ip) + bytes([0x91, 0x02]) + port.to_bytes(2, "big") + bytes([0xcc, 0x03])
+
+
+def gen_groups():
+    entries = []
+    charter = group_case("group (charter)", "group",
+                         {"name": "テストバンド", "nonce": bytes(range(16))}, T0, DEVICE, None)
+    entries.append(charter)
+    g = bytes.fromhex(charter["entry_id"])
+    entries.append(group_case("member", "member", {"key": OTHER.pub, "name": "Alice"}, T0 + 1, DEVICE, g))
+    entries.append(group_case("member without a name", "member", {"key": OTHER.pub}, T0 + 2, DEVICE, g))
+    entries.append(group_case("unmember", "unmember", {"key": OTHER.pub}, T0 + 3, DEVICE, g))
+    node = peer_id(b3(b"founder's group node key"))
+    addrs = [ma_tcp([192, 0, 2, 1], 41641), ma_quic([192, 0, 2, 1], 41641), ma_tcp([127, 0, 0, 1], 41641)]
+    entries.append(group_case("peer", "peer", {"peer": node, "addrs": addrs, "name": "テスト"}, T0 + 4, DEVICE, g))
+    entries.append(group_case("peer without addresses or name", "peer", {"peer": node}, T0 + 5, DEVICE, g))
+    pid = b3(audio.s_header(48000, 24, 2) + audio.sample_bytes(audio.lcg_samples(300, 960, 24), 24))
+    release = {
+        "kind": "digital", "folder": "Group Album", "title": "Group Album", "artist": "Test Artist",
+        "digital": {"store": "Bandcamp", "as_downloaded": True},
+        "discs": [{"n": 1, "tracks": [{"n": 1, "pcm_id": pid, "rate": 48000, "bits": 24, "channels": 2,
+                                       "frames": 480, "title": "Track 1", "path": "01 Track 1.flac"}]}],
+        "files": [],
+    }
+    entries.append(group_case("release in the group", "release", release, T0 + 6, DEVICE, g))
+    rel_id = bytes.fromhex(entries[-1]["entry_id"])
+    entries.append(group_case("note in the group", "note", {
+        "target": {"entry": rel_id}, "kind": "comment", "text": "For the band only"}, T0 + 7, DEVICE, g))
+    note_id = bytes.fromhex(entries[-1]["entry_id"])
+    entries.append(group_case("retract in the group", "retract", {"entry": note_id}, T0 + 8, DEVICE, g))
+
+    token = bytes(range(0xa0, 0xb0))
+    invite = {
+        "v": 1, "group": g, "name": "テストバンド", "founder": ROOT.pub, "peer": node, "addrs": addrs,
+        "token": token, "expires": T0 + 7 * 24 * 3600 * 1000,
+    }
+    ib = cbor.encode(invite)
+    data = base64url(ib)
+    return {
+        "description": "Entries of a private group (SPEC §13), as in entries.json: founder (author) = RFC 8032 test "
+                       "key 1, signed by its device (test key 2); the member = test key 3. `group` is the hex of "
+                       "the entry's `group` field (null for the charter, whose own entry_id is the group's ID). "
+                       "`peer` holds a libp2p peer ID (identity multihash of an ed25519 key) and multiaddrs as "
+                       "bytes. `invite`: the invite map of an invite link, its deterministic CBOR, the unpadded "
+                       "base64url of that, the link, and the invite's ID (the first 8 bytes of BLAKE3 of the "
+                       "token). Every entry here is valid.",
+        "spec": "§13",
+        "generator": GENERATOR,
+        "keys": {"root": ROOT.pub.hex(), "device": DEVICE.pub.hex(), "other": OTHER.pub.hex()},
+        "group": g.hex(),
+        "entries": entries,
+        "invite": {
+            "diag": cbor.diag(invite), "cbor": ib.hex(), "data": data, "link": "sazanami://join/" + data,
+            "id": b3(token)[:8].hex(),
+        },
+    }
+
+
 # ------------------------------------------------------------------------------------------------------ cbor_reject.json
 
 def kv(k, raw_value):
@@ -868,6 +959,7 @@ def main():
         "toc.json": toc_vec,
         "version.json": version_vec,
         "entries.json": gen_entries(cd_vec, toc_vec),
+        "groups.json": gen_groups(),
         "cbor_reject.json": gen_cbor_reject(),
         "keys.json": gen_keys(),
         "phrase.json": gen_phrase(),

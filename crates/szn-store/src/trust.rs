@@ -92,6 +92,15 @@ pub(crate) fn not_retracted(t: &str) -> String {
     )
 }
 
+/// SQL condition on a table aliased `t` with an `entry` column (the entry's rowid): the entry is public, or of a
+/// private group its author is a member of (SPEC §13, validity 6).
+pub(crate) fn counts_in_group(t: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM entries ge WHERE ge.rowid = {t}.entry AND ge.grp IS NOT NULL
+                     AND NOT EXISTS (SELECT 1 FROM group_members gm WHERE gm.grp = ge.grp AND gm.key = ge.author))"
+    )
+}
+
 /// The keys `author` has an active `trust` (kind 0) or `block` (kind 1) for: per register key, the valid,
 /// non-retracted entry with the highest `(ts, entry_id)`, and whether it is a trust/block rather than an
 /// untrust/unblock (SPEC §5 Clocks).

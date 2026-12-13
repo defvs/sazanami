@@ -231,6 +231,15 @@ impl SecretKey {
         entry.encode().map(|b| self.sign_entry_bytes(b))
     }
 
+    /// [`SecretKey::sign_entry`] for an entry of a private group (SPEC §13): `group` goes into the entry map.
+    pub fn sign_entry_in(
+        &self,
+        entry: &crate::entry::Entry,
+        group: Option<&crate::id::GroupId>,
+    ) -> Option<SignedEntry> {
+        entry.encode_in(group).map(|b| self.sign_entry_bytes(b))
+    }
+
     /// Signs entry bytes: `[entry_bytes, sig]` with the signature over `"SZE1" || entry_bytes`. The caller makes
     /// sure the entry's `signer` is this key.
     pub fn sign_entry_bytes(&self, entry_bytes: Vec<u8>) -> SignedEntry {

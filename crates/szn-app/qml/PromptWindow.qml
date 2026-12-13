@@ -6,7 +6,8 @@ import net.sazanami.app
 
 // A title, one field (and a check box, when it has a text), the buttons. `accept(text, checked)` runs on the default
 // button; it calls `fail(message)` to keep the window open with the message, or `close()`. With `folder` the field
-// has a Choose… button that picks a folder.
+// has a Choose… button that picks a folder. With `share` ([value, label] pairs) a "Share with" list replaces the check
+// box, and `accept` gets the value chosen.
 Win {
     id: p
     objectName: "prompt"
@@ -15,6 +16,7 @@ Win {
     property string checkText: ""
     property string okText: "OK"
     property bool folder: false
+    property var share: null
     property var accept: null
     property string error: ""
     property bool busy: false
@@ -32,6 +34,8 @@ Win {
         checkText = o.checkText || "";
         okText = o.okText || "OK";
         folder = !!o.folder;
+        share = o.share || null;
+        shareList.value = share ? share[0][0] : "";
         accept = o.accept;
         field.text = o.text || "";
         check.checked = o.checked !== undefined ? o.checked : true;
@@ -52,7 +56,7 @@ Win {
         error = "";
         if (typeof accept !== "function") { close(); return; }
         busy = true;
-        accept(field.text.trim(), check.checked);
+        accept(field.text.trim(), share ? shareList.value : check.checked);
     }
 
     ColumnLayout {
@@ -87,8 +91,19 @@ Win {
         Check {
             id: check
             objectName: "prompt-check"
-            visible: p.checkText !== ""
+            visible: p.checkText !== "" && !p.share
             text: p.checkText
+        }
+        RowLayout {
+            visible: !!p.share
+            spacing: 8
+            T { text: "Share with" }
+            Combo {
+                id: shareList
+                objectName: "prompt-share"
+                Layout.preferredWidth: 220
+                choices: p.share || []
+            }
         }
         PText {
             objectName: "prompt-error"

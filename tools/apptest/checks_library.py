@@ -199,8 +199,8 @@ def check_filters(t):
     app.idle()
     after = grid(app, "release-tile", "r.class") or []
     need(len(after) == len(before), f"after Reset {len(after)} releases, before {len(before)}")
-    # Every class unticked: nothing.
-    for c in ("net", "local", "shared", "unshared", "own"):
+    # Every class unticked, and the unsigned releases (From): nothing.
+    for c in ("net", "unsigned", "shared", "unshared", "own"):
         app.click(f"filter-{c}")
     app.wait("nothing", "return Nav.params().show === 'none' && !!d.find('nothing-found');")
     app.click("filter-reset")
@@ -300,7 +300,7 @@ def check_marks(t):
     app.cmd({"cmd": "hover", "name": "chip-releases"})
     app.wait("gone", "return d.findAll('tip').length === 0;", 30)
     # The filter pane shows the same words beside the same marks.
-    pane = app.js("return ['net', 'local', 'shared', 'unshared', 'own'].map((c) => d.find('filter-' + c).text);")
+    pane = app.js("return ['net', 'unsigned', 'shared', 'unshared', 'own'].map((c) => d.find('filter-' + c).text);")
     need(pane == [words[c] for c in ("net", "local", "shared", "unshared", "own")], f"filter pane {pane}")
     home(app)
     return ("hover texts " + ", ".join(f"{k}: {v!r}" for k, v in seen.items()) + " = the filter pane's; "

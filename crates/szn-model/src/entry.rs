@@ -59,11 +59,19 @@ pub enum EntryType {
     Note,
     /// `retract`
     Retract,
+    /// `group`: a private group's charter (SPEC §13).
+    Group,
+    /// `member`: a member certificate of a group.
+    Member,
+    /// `unmember`: the revocation of a member certificate.
+    Unmember,
+    /// `peer`: a member's group node.
+    Peer,
 }
 
 impl EntryType {
     /// Every known type.
-    pub const ALL: [EntryType; 10] = [
+    pub const ALL: [EntryType; 14] = [
         EntryType::Device,
         EntryType::Revoke,
         EntryType::Profile,
@@ -74,6 +82,10 @@ impl EntryType {
         EntryType::Unblock,
         EntryType::Note,
         EntryType::Retract,
+        EntryType::Group,
+        EntryType::Member,
+        EntryType::Unmember,
+        EntryType::Peer,
     ];
 
     /// The `type` text.
@@ -89,6 +101,10 @@ impl EntryType {
             EntryType::Unblock => "unblock",
             EntryType::Note => "note",
             EntryType::Retract => "retract",
+            EntryType::Group => "group",
+            EntryType::Member => "member",
+            EntryType::Unmember => "unmember",
+            EntryType::Peer => "peer",
         }
     }
 
@@ -100,6 +116,25 @@ impl EntryType {
     /// Whether the root key signs this type (`device`, `revoke`); every other type is signed by a device key.
     pub const fn signed_by_root(self) -> bool {
         matches!(self, EntryType::Device | EntryType::Revoke)
+    }
+
+    /// Whether this type exists only in private groups (`group`, `member`, `unmember`, `peer`; SPEC §13).
+    pub const fn group_only(self) -> bool {
+        matches!(self, EntryType::Group | EntryType::Member | EntryType::Unmember | EntryType::Peer)
+    }
+
+    /// Whether an entry of this type may carry a `group` field (SPEC §13): `member`, `unmember`, `peer` must, and
+    /// `release`, `note`, `retract` may.
+    pub const fn may_carry_group(self) -> bool {
+        matches!(
+            self,
+            EntryType::Member
+                | EntryType::Unmember
+                | EntryType::Peer
+                | EntryType::Release
+                | EntryType::Note
+                | EntryType::Retract
+        )
     }
 }
 
@@ -126,6 +161,14 @@ pub enum EntryBody {
     Note(Note),
     /// `retract`
     Retract(Retract),
+    /// `group`: a private group's charter.
+    Group(Charter),
+    /// `member`: a member certificate.
+    Member(Member),
+    /// `unmember`: a member certificate's revocation.
+    Unmember(KeyTarget),
+    /// `peer`: a member's group node.
+    Peer(PeerNode),
     /// Stored and relayed, not interpreted: an unknown `type`, a `v` other than 1, or a `note` with an unknown `kind`
     /// or `target` variant (SPEC §5).
     Uninterpreted {
@@ -148,6 +191,10 @@ impl EntryBody {
             EntryBody::Unblock(_) => EntryType::Unblock,
             EntryBody::Note(_) => EntryType::Note,
             EntryBody::Retract(_) => EntryType::Retract,
+            EntryBody::Group(_) => EntryType::Group,
+            EntryBody::Member(_) => EntryType::Member,
+            EntryBody::Unmember(_) => EntryType::Unmember,
+            EntryBody::Peer(_) => EntryType::Peer,
             EntryBody::Uninterpreted { .. } => return None,
         })
     }
@@ -214,6 +261,35 @@ pub struct Block {
 pub struct Retract {
     /// An entry of the same author whose type is not `device`, `revoke` or `retract`.
     pub entry: EntryId,
+}
+
+/// `group {name, nonce}`: a private group's charter (SPEC §13). Its `entry_id` is the group's ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Charter {
+    /// The group's name: 1 to 100 bytes, no control characters.
+    pub name: String,
+    /// Random, so that two groups of one name and founder differ.
+    pub nonce: [u8; 16],
+}
+
+/// `member {key, name?}`: the founder admits an identity to the group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// The member's identity key.
+    pub key: PublicKey,
+    /// The name the founder gave the invite.
+    pub name: Option<String>,
+}
+
+/// `peer {peer, addrs?, name?}`: the group node a member's device runs for the group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerNode {
+    /// The libp2p peer ID, as bytes.
+    pub peer: Vec<u8>,
+    /// Multiaddrs it listens on, as bytes (at most 16).
+    pub addrs: Vec<Vec<u8>>,
+    /// The name the member shows in the group.
+    pub name: Option<String>,
 }
 
 /// `note {target, kind, text?, fields?, other?}`

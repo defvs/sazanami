@@ -181,6 +181,16 @@ pub fn tags_json(t: &TagsSnapshot) -> Value {
     })).collect::<Vec<_>>())
 }
 
+/// A peer ID given as bytes (a `peer` entry's), as text; hex when it does not decode.
+pub fn libp2p_peer_text(b: &[u8]) -> String {
+    libp2p::PeerId::from_bytes(b).map(|p| p.to_string()).unwrap_or_else(|_| hex::encode(b))
+}
+
+/// A multiaddr given as bytes, as text; hex when it does not decode.
+pub fn addr_text(b: &[u8]) -> String {
+    libp2p::Multiaddr::try_from(b.to_vec()).map(|a| a.to_string()).unwrap_or_else(|_| hex::encode(b))
+}
+
 /// An entry's body.
 pub fn body_json(b: &EntryBody) -> Value {
     match b {
@@ -199,6 +209,14 @@ pub fn body_json(b: &EntryBody) -> Value {
         EntryBody::Block(b) => json!({ "key": root_text(&b.key), "reason": b.reason }),
         EntryBody::Note(n) => note_json(n),
         EntryBody::Retract(r) => json!({ "entry": r.entry.to_hex() }),
+        EntryBody::Group(c) => json!({ "name": c.name }),
+        EntryBody::Member(m) => json!({ "key": root_text(&m.key), "name": m.name }),
+        EntryBody::Unmember(k) => json!({ "key": root_text(&k.key) }),
+        EntryBody::Peer(p) => json!({
+            "peer": libp2p_peer_text(&p.peer),
+            "addrs": p.addrs.iter().map(|a| addr_text(a)).collect::<Vec<_>>(),
+            "name": p.name,
+        }),
         EntryBody::Uninterpreted { type_name } => json!({ "type": type_name }),
     }
 }

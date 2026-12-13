@@ -137,13 +137,15 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
         _ => Value::Null,
     };
     v["signed_ms"] = json!(ts);
-    v["folder"] =
-        rel.folder.as_ref().map_or(Value::Null, |f| json!({ "path": f.0.display().to_string(), "shared": f.1 }));
+    v["group"] = crate::private_groups::entry_group_ref(node, &record);
+    v["folder"] = folder_json(c, rel);
+    v["reach"] = reach_json(c, rel);
 
     // Discs, with sizes from the catalog's tracks of the version.
     let sizes: HashMap<(u32, u32, PcmId), u64> =
         c.tracks[rel.tracks.clone()].iter().map(|x| ((x.disc, x.n, x.pcm), x.size)).collect();
     let thumb = v["thumb"].clone();
+    let groups = query::groups_json(c, &rel.groups);
     let short = json!({ "id": rel.id, "title": r.title, "artist": r.artist, "year": year });
     v["discs"] = json!(
         r.discs
@@ -164,6 +166,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
                             "held": c.here.contains(&tr.pcm_id),
                             "class": rel.class.name(),
                             "thumb": thumb,
+                            "groups": groups,
                             "release": short,
                         })
                     })
@@ -292,6 +295,24 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     Ok(v)
 }
 
+/// `reach` of a release page: whether a library folder holding a track of it here is shared publicly, and the groups
+/// such folders are shared with.
+fn reach_json(c: &Catalog, rel: &super::Rel) -> Value {
+    let mut groups: Vec<_> = rel.reach.1.iter().filter_map(|r| c.root_groups.get(r)).flatten().copied().collect();
+    groups.sort_unstable();
+    groups.dedup();
+    json!({ "public": rel.reach.0, "groups": super::query::groups_json(c, &groups) })
+}
+
+/// `folder` of a release page: the library folder holding it here, whether it is shared publicly, and the groups it
+/// is shared with.
+fn folder_json(c: &Catalog, rel: &super::Rel) -> Value {
+    rel.folder.as_ref().map_or(Value::Null, |f| {
+        let groups = c.root_groups.get(&f.2).map(Vec::as_slice).unwrap_or_default();
+        json!({ "path": f.0.display().to_string(), "shared": f.1, "groups": super::query::groups_json(c, groups) })
+    })
+}
+
 /// A version of the album group.
 fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Option<EntryId>) -> Result<Value> {
     let r = &c.rels[i];
@@ -310,6 +331,7 @@ fn version_json(node: &Node, c: &Catalog, i: usize, current: bool, record: Optio
     }
     Ok(json!({
         "record": record.map(|e| e.to_hex()),
+        "group": record.map_or(Value::Null, |e| crate::private_groups::entry_group_ref(node, &e)),
         "version": r.version.map(|v| v.to_hex()),
         "title": r.title,
         "artist": r.artist,
@@ -362,7 +384,9 @@ fn local_page(node: &Node, c: &Catalog, i: usize) -> Result<Value> {
     };
     v["log"] = Value::Null;
     v["signed_ms"] = Value::Null;
-    v["folder"] = json!({ "path": lf.path.display().to_string(), "shared": lf.shared });
+    v["folder"] = folder_json(c, rel);
+    v["reach"] = reach_json(c, rel);
+    v["group"] = Value::Null;
     let mut discs: Vec<(u32, Vec<Value>)> = Vec::new();
     for ti in rel.tracks.clone() {
         let d = c.tracks[ti].disc;

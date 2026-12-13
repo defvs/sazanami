@@ -132,3 +132,17 @@ computer is lost or stolen, revoke its key with the root key: anything it signs 
   their own.
 
 Losing the root key and its recovery words loses the identity: the people who follow it have to follow a new one.
+
+## Private groups
+
+A group shares releases among its members only, beside the public network.
+
+- In the app, File → New Group… makes one. Its founder invites each person with a link of their own, which works
+  once, within a week; they paste it into File → Join Group…. Only the founder invites and removes members;
+  members see each other's names.
+- A group's releases show in your library with the public ones, marked with two people. The filter pane's From box
+  shows the public network, a group, or both.
+- In Settings → Library folders, each folder is shared with everyone, with some of your groups, or with nobody.
+  When you sign a release, you sign it for everyone or for one group. Releases you download from a group go to that
+  group's own folder, shared with that group alone.
+- Nothing of a group goes to the public network: people outside it can't see its releases or fetch its files.

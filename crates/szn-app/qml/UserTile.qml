@@ -1,7 +1,8 @@
 import QtQuick
 import net.sazanami.app
 
-// A user in a grid: their picture, name and how this node knows them.
+// A user in a grid: their picture, name and how this node knows them; the group mark on the picture for a member of
+// the node's groups.
 Item {
     id: t
     property var user: null
@@ -56,5 +57,12 @@ Item {
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: Nav.open("user", t.u.key)
+    }
+    Mark {
+        objectName: "user-mark"
+        x: 12 + t.size - width
+        y: t.size - height
+        groups: t.u ? t.u.groups || [] : []
+        size: Math.max(18, Math.round(t.size * 0.22))
     }
 }

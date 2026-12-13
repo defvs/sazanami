@@ -9,6 +9,7 @@ Item {
     property var release: null
     property string thumb: release ? (release.thumb || "") : ""
     property string cls: release ? (release.class || "") : ""
+    property var groups: release ? (release.groups || []) : []
     property string seed: release ? (release.id || "") : ""
     property string title: release ? (release.title || "") : ""
     property bool marked: true
@@ -50,6 +51,7 @@ Item {
     Mark {
         visible: c.marked && shows
         cls: c.cls
+        groups: c.groups
         size: c.markSize
         anchors.top: parent.top
         anchors.right: parent.right

@@ -35,17 +35,20 @@ QtObject {
         ready = false;
         bootError = "";
         message = "";
-        let st = null, ids = null;
+        let st = null, ids = null, gs = null;
         const both = () => {
-            if (!st || !ids) return;
+            if (!st || !ids || !gs) return;
             status = st;
             identities = ids.identities;
+            groups = gs;
             const saved = store.value("as/" + mainKey(), "");
             actAs = saved && local(saved) && saved !== mainKey() ? saved : "";
             ready = true;
         };
         call("/api/status", undefined, (v) => { st = v; both(); }, (m) => { bootError = m; }, true);
         call("/api/identities", undefined, (v) => { ids = v; both(); }, (m) => { bootError = m; }, true);
+        // A node without groups (or one that knows none) starts the app as before.
+        call("/api/groups", undefined, (v) => { gs = v.groups || []; both(); }, () => { gs = []; both(); }, true);
     }
 
     function reloadIdentities(done) {
@@ -84,6 +87,44 @@ QtObject {
     }
 
     property Settings store: Settings { category: "node" }
+
+    // ---- Private groups ----
+
+    // `GET /api/groups`: the groups this node founded, is in, is joining, or was refused or removed from. Most nodes
+    // have none, and then the app shows nothing of groups but File → New Group… and Join Group….
+    property var groups: []
+    readonly property bool hasGroups: groups.length > 0
+    // A group by id (a summary of `/api/groups`), or null.
+    function group(id) { return id ? groups.find((g) => g.id === id) || null : null; }
+    function groupName(id) { const g = group(id); return g ? g.name || "" : ""; }
+    // The groups the node is in (not joining, refused or removed): those records can be signed for and folders shared
+    // with.
+    function joinedGroups() { return groups.filter((g) => g.state === "joined"); }
+    // The groups whose records the node holds (the filter pane's From): joined, or removed from and not left yet.
+    readonly property var sourceGroups: groups.filter((g) => g.state === "joined" || g.state === "removed")
+    // The groups of a row (`[{id, name}]` or ids) as names.
+    function groupNames(list) {
+        return (list || []).map((x) => typeof x === "object" && x ? x.name || groupName(x.id) : groupName(x)).filter((n) => n);
+    }
+    // Whom a library folder (a row of `GET /api/library`) is shared with: "Everyone", its groups' names, both, or
+    // "Nobody".
+    function sharedWith(f) {
+        if (!f) return "";
+        const names = (f.shared ? ["Everyone"] : []).concat(groupNames(f.groups));
+        return names.length ? names.join(", ") : "Nobody";
+    }
+    // The status lists the groups with their state and members online: when that changes (a join goes through, a
+    // member is removed or comes online), the groups are read again.
+    property string groupsSeen: ""
+    onStatusChanged: {
+        const j = JSON.stringify(status && status.groups || []);
+        if (j === groupsSeen) return;
+        groupsSeen = j;
+        if (ready) reloadGroups();
+    }
+    function reloadGroups(done) {
+        call("/api/groups", undefined, (v) => { groups = v.groups || []; if (done) done(); }, () => {}, true);
+    }
 
     // ---- The app's own settings ----
 

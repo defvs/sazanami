@@ -18,6 +18,7 @@ pub mod librarian;
 pub mod library;
 pub mod net;
 pub mod play;
+pub mod private_groups;
 pub mod resolve;
 pub mod run;
 pub mod settings;

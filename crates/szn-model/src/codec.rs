@@ -10,10 +10,10 @@ use std::fmt;
 
 use crate::cbor::{self, CborError, Value};
 use crate::entry::{
-    Block, Device, Entry, EntryBody, EntryType, KeyTarget, Note, NoteKind, NoteTarget, Profile, Retract, Revoke,
-    SignedEntry, Trust,
+    Block, Charter, Device, Entry, EntryBody, EntryType, KeyTarget, Member, Note, NoteKind, NoteTarget, PeerNode,
+    Profile, Retract, Revoke, SignedEntry, Trust,
 };
-use crate::id::{BlobHash, EntryId, PcmId, PublicKey, Signature, TocId, VersionId};
+use crate::id::{BlobHash, EntryId, GroupId, PcmId, PublicKey, Signature, TocId, VersionId};
 use crate::release::{
     CdDisc, Container, Digital, Disc, DiscLayout, FileRole, OrigFile, Picture, Release, ReleaseFile, ReleaseIds,
     ReleaseKind, TAGS_SNAPSHOT_ITEMS, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot, TocEntry, Track,
@@ -184,6 +184,19 @@ pub fn body_value(body: &EntryBody) -> Option<Value> {
             ("other", n.other.as_ref().map(target_value)),
         ]),
         EntryBody::Retract(r) => map(vec![("entry", Some(b32(&r.entry.0)))]),
+        EntryBody::Group(g) => {
+            map(vec![("name", Some(text(&g.name))), ("nonce", Some(Value::Bytes(g.nonce.to_vec())))])
+        }
+        EntryBody::Member(m) => map(vec![("key", Some(b32(&m.key.0))), ("name", opt_text(&m.name))]),
+        EntryBody::Unmember(k) => map(vec![("key", Some(b32(&k.key.0)))]),
+        EntryBody::Peer(p) => map(vec![
+            ("peer", Some(Value::Bytes(p.peer.clone()))),
+            (
+                "addrs",
+                (!p.addrs.is_empty()).then(|| Value::Array(p.addrs.iter().map(|a| Value::Bytes(a.clone())).collect())),
+            ),
+            ("name", opt_text(&p.name)),
+        ]),
         EntryBody::Uninterpreted { .. } => return None,
     })
 }
@@ -191,6 +204,11 @@ pub fn body_value(body: &EntryBody) -> Option<Value> {
 impl Entry {
     /// The entry map as a CBOR value; `None` for an [`EntryBody::Uninterpreted`] body.
     pub fn to_value(&self) -> Option<Value> {
+        self.to_value_in(None)
+    }
+
+    /// The entry map of an entry of a private group (`group`: its ID; SPEC §13), or a public one (`None`).
+    pub fn to_value_in(&self, group: Option<&GroupId>) -> Option<Value> {
         let body = body_value(&self.body)?;
         let type_name = self.body.entry_type()?.name();
         Some(map(vec![
@@ -200,12 +218,18 @@ impl Entry {
             ("ts", Some(uint(self.ts))),
             ("type", Some(text(type_name))),
             ("body", Some(body)),
+            ("group", group.map(|g| b32(&g.0))),
         ]))
     }
 
     /// `entry_bytes`: the deterministic CBOR of the entry; `None` for an [`EntryBody::Uninterpreted`] body.
     pub fn encode(&self) -> Option<Vec<u8>> {
-        self.to_value().map(|v| cbor::encode(&v))
+        self.encode_in(None)
+    }
+
+    /// `entry_bytes` of an entry of a private group (`Some`), or of a public one.
+    pub fn encode_in(&self, group: Option<&GroupId>) -> Option<Vec<u8>> {
+        self.to_value_in(group).map(|v| cbor::encode(&v))
     }
 }
 
@@ -424,6 +448,8 @@ pub struct Envelope {
     pub type_name: String,
     /// `body`, not yet checked against the type.
     pub body: Value,
+    /// `group`: the private group the entry belongs to (SPEC §13); `None` for a public entry (and a charter).
+    pub group: Option<GroupId>,
 }
 
 /// Checks `entry_bytes` for size and the strict encoding, and reads the entry map: `v`, `author`, `signer`, `ts`,
@@ -446,6 +472,7 @@ pub fn decode_envelope(entry_bytes: &[u8]) -> Result<Envelope, DecodeError> {
         ts: f.uint("ts").map_err(shape)?,
         type_name: f.text("type").map_err(shape)?,
         body: body.clone(),
+        group: f.opt_b32("group").map_err(shape)?.map(GroupId),
     })
 }
 
@@ -462,6 +489,21 @@ impl Envelope {
             return Ok(EntryBody::Uninterpreted { type_name: self.type_name.clone() });
         };
         decode_body(t, &self.body)
+    }
+
+    /// The private group the entry is of (SPEC §13): its `group` field, or for a charter (`group` type, `v` 1) its own
+    /// ID; `None` for a public entry.
+    pub fn scope(&self, id: &EntryId) -> Option<GroupId> {
+        if self.group.is_none() && self.entry_type() == Some(EntryType::Group) {
+            return Some(GroupId(id.0));
+        }
+        self.group
+    }
+
+    /// Whether this is an entry of a private group (SPEC §13 validity 1): it has a `group` field or one of the
+    /// group-only types, whatever its `v`.
+    pub fn is_group_entry(&self) -> bool {
+        self.group.is_some() || EntryType::from_name(&self.type_name).is_some_and(EntryType::group_only)
     }
 
     /// The typed entry, with [`Envelope::body`].
@@ -537,6 +579,24 @@ fn decode_body(t: EntryType, body: &Value) -> BodyResult<EntryBody> {
         EntryType::Block => EntryBody::Block(Block { key: key(&f)?, reason: f.opt_text("reason")? }),
         EntryType::Unblock => EntryBody::Unblock(KeyTarget { key: key(&f)? }),
         EntryType::Retract => EntryBody::Retract(Retract { entry: EntryId(f.b32("entry")?) }),
+        EntryType::Group => {
+            let nonce = f.bytes("nonce")?;
+            EntryBody::Group(Charter {
+                name: f.text("name")?,
+                nonce: nonce.try_into().map_err(|_| BodyError("group.nonce is not 16 bytes".into()))?,
+            })
+        }
+        EntryType::Member => EntryBody::Member(Member { key: key(&f)?, name: f.opt_text("name")? }),
+        EntryType::Unmember => EntryBody::Unmember(KeyTarget { key: key(&f)? }),
+        EntryType::Peer => EntryBody::Peer(PeerNode {
+            peer: f.bytes("peer")?,
+            addrs: f
+                .get("addrs")
+                .map(|v| f.array_of("addrs", v)?.iter().map(|x| f.bytes_of("addrs", x)).collect())
+                .transpose()?
+                .unwrap_or_default(),
+            name: f.opt_text("name")?,
+        }),
         EntryType::Note => {
             let kind = match f.text("kind")?.as_str() {
                 "preferred" => Some(NoteKind::Preferred),

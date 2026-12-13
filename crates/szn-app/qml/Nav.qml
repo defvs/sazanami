@@ -19,10 +19,16 @@ QtObject {
     onFiltersShownChanged: store.filters = filtersShown
     // Classes shown and `trusted` (what trusted users alone bring shown), kept across restarts; kinds shown, formats
     // left out ("16/44.1" …: the formats come from the node), years (0: any).
-    property var classes: ({ net: true, local: true, shared: true, unshared: true, own: true, trusted: true })
+    property var classes: ({ net: true, shared: true, unshared: true, own: true, trusted: true })
     onClassesChanged: {
         const j = JSON.stringify(classes);
         if (store.classes !== j) store.classes = j;
+    }
+    // Where releases come from: `public`, `unsigned` and each group by id, false when left out; kept across restarts.
+    property var sources: ({})
+    onSourcesChanged: {
+        const j = JSON.stringify(sources);
+        if (store.sources !== j) store.sources = j;
     }
     property var kinds: ({ cd: true, digital: true, vinyl: true, cassette: true })
     property var formatsOff: ({})
@@ -43,21 +49,29 @@ QtObject {
         category: "library"
         property bool filters: true
         property string classes: ""
+        property string sources: ""
         // Once the stored values are read.
-        Component.onCompleted: n.classes = n.readClasses(classes)
+        Component.onCompleted: {
+            n.classes = n.readClasses(classes);
+            try { n.sources = JSON.parse(sources || "{}") || {}; } catch (e) {}
+        }
     }
 
     readonly property var classOrder: ["net", "local", "shared", "unshared", "own"]
-    // The filter pane's Show group: the classes, then what trusted users alone bring.
-    readonly property var showOrder: classOrder.concat(["trusted"])
+    // The filter pane's Show group: the classes but `local` (From's "Here, unsigned"), then what trusted users alone
+    // bring.
+    readonly property var showOrder: ["net", "shared", "unshared", "own", "trusted"]
     // The Show group's words (for the classes, also the marks' hover text).
     readonly property var classNames: ({ net: "On the network", local: "Here, unsigned", shared: "Here, shared",
         unshared: "Here, not shared", own: "Signed by you", trusted: "From trusted users" })
     readonly property var kindOrder: ["cd", "digital", "vinyl", "cassette"]
+    // The filter pane's From group: the public network, the unsigned releases here, then the groups.
+    readonly property var sourceKeys: ["public", "unsigned"].concat(App.sourceGroups.map((g) => g.id))
 
-    // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too).
+    // The classes stored as JSON, over all shown for a class it does not hold (`trusted` too). `local` is not one: the
+    // unsigned releases are a source.
     function readClasses(json) {
-        const m = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
+        const m = { net: true, shared: true, unshared: true, own: true, trusted: true };
         try {
             const s = JSON.parse(json || "{}");
             for (const k in m) if (typeof s[k] === "boolean") m[k] = s[k];
@@ -75,9 +89,10 @@ QtObject {
         formatsOff = m;
     }
     function resetFilters() {
-        classes = { net: true, local: true, shared: true, unshared: true, own: true, trusted: true };
+        classes = { net: true, shared: true, unshared: true, own: true, trusted: true };
         kinds = { cd: true, digital: true, vinyl: true, cassette: true };
         formatsOff = {};
+        sources = {};
         yearFrom = 0;
         yearTo = 0;
     }
@@ -85,16 +100,25 @@ QtObject {
         for (const k in classes) if (!classes[k]) return true;
         for (const k in kinds) if (!kinds[k]) return true;
         for (const k in formatsOff) if (formatsOff[k]) return true;
+        if (sourceKeys.some((k) => sources[k] === false)) return true;
         return yearFrom > 0 || yearTo > 0;
     }
 
     // The filters and sort as `/api/browse` takes them (filters only when they leave something out).
     function params() {
         const p = {};
-        // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it).
-        const cl = classOrder.filter((c) => classes[c]);
-        if (cl.length < classOrder.length || !classes.trusted)
-            p.show = cl.length ? cl.concat(classes.trusted ? ["trusted"] : []).join(",") : "none";
+        // `trusted` goes with the classes whenever they are sent (the node leaves it out of a list without it). `local`
+        // always goes: From's `unsigned` keeps or leaves out those releases.
+        const cl = classOrder.filter((c) => c === "local" || classes[c]);
+        // With a source left out, the sources kept go too (`public`, `unsigned`, `group:<id>`: releases with a record
+        // of one).
+        const src = sourceKeys.filter((k) => sources[k] !== false);
+        const srcOff = src.length < sourceKeys.length;
+        const from = srcOff ? src.map((k) => k === "public" || k === "unsigned" ? k : "group:" + k) : [];
+        // Nothing: no source, or no class but `local` without the unsigned releases.
+        const none = !src.length || (cl.length === 1 && !src.includes("unsigned"));
+        if (cl.length < classOrder.length || !classes.trusted || srcOff)
+            p.show = none ? "none" : cl.concat(classes.trusted ? ["trusted"] : [], from).join(",");
         const ki = kindOrder.filter((k) => kinds[k]);
         if (ki.length < kindOrder.length) p.type = ki.length ? ki.join(",") : "none";
         const off = Object.keys(formatsOff).filter((f) => formatsOff[f]);
@@ -210,6 +234,9 @@ QtObject {
     signal jobShown(string jobId)
     // The Settings tab at a section.
     signal settingsSection(string section)
+    // File → New Group… and Join Group… (`link`: an invite link to fill in, or "").
+    signal newGroupRequested()
+    signal joinGroupRequested(string link)
 
     // Imports a folder or ZIP on the node's machine and opens its review.
     function importPath(path) {

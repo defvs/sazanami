@@ -1,7 +1,7 @@
 """Checks of the download window (name template and the node's example line, extras, tracks, a ZIP, tracks of
 several releases), the Downloads tab (filters with counts, a slow download paused, resumed and cancelled, its
-details, Clear finished, an upload to a peer) and the text window. What the app shows is compared with what bob's
-node answers."""
+details, Clear finished, an upload to a peer), the text window, and a slow download's bar on its release page. What
+the app shows is compared with what bob's node answers."""
 
 import json
 import re
@@ -11,7 +11,7 @@ from driver import Fail, need
 from helpers import js_str
 
 ORDER = 50
-STEPS = ["download_window", "download_tracks", "downloads_tab", "uploads", "text_window"]
+STEPS = ["download_window", "download_tracks", "downloads_tab", "uploads", "text_window", "release_progress"]
 
 TEMPLATE = "%artist%/%album%/%tracknum% %track%"
 
@@ -286,3 +286,90 @@ def check_text_window(t):
     t.shoot("text-window", window="text-window")
     app.js("d.closePopups(); return true;")
     return f"{log['path']}: {len(text)} characters as /api/text gives them"
+
+
+PCT = re.compile(r"^(?:Paused · )?(\d+(?:\.\d)?) %")
+
+
+def check_release_progress(t):
+    """Long Crossing from carol (slow), on its release page: the bar and its percentage follow the bytes held (as
+    `GET /api/downloads/{id}` gives them), never more than 3 s behind, never go back and never pass 100 %; once the
+    job is done the bar goes and the page is the held release's. The samples go to release_progress.json."""
+    from checks_library import release_loaded
+    app = t.app
+    following(t, "carol")
+    rel = ready(t, "long")
+    job = t.api("/api/get", {"target": rel["version"], "record": rel["record"]})
+    jid = job["id"]
+    app.js(f"d.closePopups(); Nav.reset(); Nav.open('release', {js_str(rel['id'])}); return true;")
+    release_loaded(app, rel["id"])
+    app.wait("the bar", "const b = d.find('release-job-bar'); return !!b && d.shown(b);", 60)
+    probe = """const pg = d.find('release-page'); const b = d.find('release-job-bar'); const x = d.find('release-job-text');
+        return {state: pg && pg.job ? pg.jobState(pg.job) : '', shown: !!b && d.shown(b), value: b ? b.value : -1,
+                text: x ? x.text : '', held: !!pg && !!pg.r && !!pg.r.path};"""
+    start = time.time()
+    samples = []
+    shot_mid = shot_rebuild = False
+    while time.time() - start < 400:
+        ui = app.js(probe)
+        seen = time.time() - start
+        node = t.api(f"/api/downloads/{jid}")
+        now = time.time() - start
+        total = node.get("bytes_total") or 0
+        frac = min(1.0, (node.get("bytes_done") or 0) / total) if total else 0.0
+        samples.append((seen, ui, node["state"], frac, now))
+        if ui["shown"]:
+            need(0 <= ui["value"] <= 1, f"bar at {ui['value']}")
+            m = PCT.match(ui["text"])
+            if ui["state"] in ("running", "paused"):
+                need(m, f"the bar's line {ui['text']!r}")
+                need(float(m.group(1)) <= 100.0, f"the bar's line {ui['text']!r}")
+                need(abs(float(m.group(1)) - ui["value"] * 100) < 0.11, f"{ui['text']!r} for a bar at {ui['value']}")
+        if not shot_mid and ui["state"] == "running" and 0.3 <= ui["value"] <= 0.7:
+            t.shoot("release-downloading", views=[("light", (1440, 900)), ("dark", (800, 600))])
+            shot_mid = True
+        if not shot_rebuild and ui["state"] == "rebuilding" and ui["shown"]:
+            t.shoot("release-rebuilding", views=[("light", (1440, 900))])
+            shot_rebuild = True
+        if node["state"] in ("done", "failed", "cancelled"):
+            break
+        time.sleep(0.25)
+    (t.scratch / "release_progress.json").write_text(json.dumps(
+        [{"ui_at": a, "ui": u, "state": st, "node_frac": f, "node_at": n} for a, u, st, f, n in samples]))
+    need(samples[-1][2] == "done", f"job {samples[-1][2]}")
+    # The bar never went back.
+    running = [(at, ui["value"], frac) for at, ui, st, frac, _ in samples if ui["shown"] and ui["state"] == "running"]
+    need(len(running) >= 20, f"{len(running)} samples while running")
+    for (_, a, _), (at, b, _) in zip(running, running[1:]):
+        need(b >= a - 1e-9, f"the bar went back from {a:.4f} to {b:.4f} at {at:.1f} s")
+    off = max(abs(v - f) for _, v, f in running)
+    # It follows the node's count: the bar shows at least what the node had LAG seconds before (the page asks every
+    # second; a slow answer may take another). Time spent taking stills counts too, so this is a bound on lag only.
+    lag = 3.0
+    nodes = [(n, f) for _, _, st, f, n in samples if st == "running"]
+    late = []
+    for at, v, _ in running:
+        before = [f for n, f in nodes if n <= at - lag]
+        if before and v < before[-1] - 1e-9:
+            late.append(f"{v:.4f} at {at:.1f} s, the node at {before[-1]:.4f} {lag:.0f} s before")
+    need(not late, f"the bar fell behind {len(late)} times, first {late[0] if late else ''}")
+    moves = sum(1 for (_, a, _), (_, b, _) in zip(running, running[1:]) if b != a)
+    # The node's own longest stretch without a new byte while running (pieces arrive in bursts).
+    still, since, last = 0.0, None, None
+    for n, f in nodes:
+        if last is None or f != last:
+            since, last = n, f
+        still = max(still, n - since)
+    # Done: the page is the held release's, without the bar.
+    app.wait("the held release", "const pg = d.find('release-page'); const b = d.find('release-job-bar'); return !!pg && !!pg.r && !!pg.r.path && !(b && d.shown(b));", 30)
+    t.shoot("release-downloaded", views=[("light", (1440, 900)), ("dark", (800, 600))])
+    top = max(float(PCT.match(ui["text"]).group(1)) for _, ui, _, _, _ in samples
+              if ui["shown"] and ui["state"] == "running" and PCT.match(ui["text"]))
+    # Lines saying why nothing arrives (not a speed).
+    waits = sorted({ui["text"].split(" · ", 1)[1] for _, ui, _, _, _ in samples
+                    if ui["shown"] and ui["state"] == "running" and " · " in ui["text"] and not ui["text"].endswith("/s")})
+    return (f"Long Crossing in {samples[-1][0]:.0f} s: {len(running)} samples running, {moves} moves of the bar, "
+            f"never {lag:.0f} s behind the node, at most {off * 100:.1f} points from its count at the same moment, the node "
+            f"still for {still:.1f} s at most, top {top} %"
+            + (", rebuilding shown" if shot_rebuild else "") + (f"; waiting lines {waits}" if waits else ""))
+

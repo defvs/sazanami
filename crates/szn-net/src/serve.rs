@@ -16,6 +16,7 @@ use szn_model::{
 
 use crate::dstore::DownloadStore;
 use crate::feed::FeedSessions;
+use crate::group::GroupMode;
 use crate::limits::{
     AUDIO_DATA_MAX, AUDIO_TIMEOUT, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX,
 };
@@ -23,8 +24,8 @@ use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
 use crate::served::ServeLog;
 use crate::wire::{
-    AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, FeedRequest, FeedResponse, HaveRequest,
-    HaveResponse, RecsRequest, RecsResponse, Refusal, WireHolding, WirePeer,
+    AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, FeedRequest, FeedResponse, GroupRequest,
+    GroupResponse, HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal, WireHolding, WirePeer,
 };
 
 /// The stores a node works against (SPEC §8–§10). Phase B passes `szn-store` (entries, blobs, announces) and
@@ -58,6 +59,8 @@ pub enum Request {
     Audio(AudioRequest),
     /// `/szn/blob/1`.
     Blob(BlobRequest),
+    /// `/szn/group/1` (group nodes only).
+    Group(GroupRequest),
 }
 
 /// A response of any protocol.
@@ -73,6 +76,8 @@ pub enum Response {
     Audio(AudioResponse),
     /// `/szn/blob/1`.
     Blob(BlobResponse),
+    /// `/szn/group/1`.
+    Group(GroupResponse),
 }
 
 impl Request {
@@ -84,6 +89,7 @@ impl Request {
             Self::Have(_) => Response::Have(HaveResponse::Busy),
             Self::Audio(_) => Response::Audio(AudioResponse::Busy),
             Self::Blob(_) => Response::Blob(BlobResponse::Busy),
+            Self::Group(_) => Response::Group(GroupResponse::Busy),
         }
     }
 
@@ -94,6 +100,8 @@ impl Request {
             Self::Have(_) => Response::Have(HaveResponse::Refused(r)),
             Self::Audio(_) => Response::Audio(AudioResponse::Refused(r)),
             Self::Blob(_) => Response::Blob(BlobResponse::Refused(r)),
+            // `/szn/group/1` has no generic refusal: a failed answer is `busy`.
+            Self::Group(_) => Response::Group(GroupResponse::Busy),
         }
     }
 }
@@ -108,6 +116,7 @@ impl Response {
                 | Self::Have(HaveResponse::Busy)
                 | Self::Audio(AudioResponse::Busy)
                 | Self::Blob(BlobResponse::Busy)
+                | Self::Group(GroupResponse::Busy)
         )
     }
 
@@ -507,6 +516,8 @@ pub struct Server {
     pub(crate) stats: Arc<ServeStats>,
     pub(crate) log: Arc<ServeLog>,
     pub(crate) decodes: DecodeTurns,
+    /// A group node's admission and `/szn/group/1` handler.
+    pub(crate) group: Option<GroupMode>,
 }
 
 impl Server {
@@ -596,6 +607,15 @@ impl Server {
             Request::Have(r) => Response::Have(self.have(peer, r)),
             Request::Audio(r) => Response::Audio(self.audio(peer, r)),
             Request::Blob(r) => Response::Blob(self.blob(r)),
+            Request::Group(r) => Response::Group(self.group(peer, r)),
+        }
+    }
+
+    fn group(&self, peer: PeerId, r: GroupRequest) -> GroupResponse {
+        let Some(g) = &self.group else { return GroupResponse::Busy };
+        match g.handler.handle(peer, r) {
+            GroupResponse::Admitted { .. } => GroupResponse::Admitted { fresh: g.gate.shut_out(&peer) },
+            other => other,
         }
     }
 

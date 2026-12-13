@@ -51,10 +51,15 @@ impl TestIdentity {
 
     /// An entry with this body signed by the device key (or by the root for `device` and `revoke`).
     pub fn sign(&self, ts: u64, body: EntryBody) -> SignedEntry {
+        self.sign_in(ts, body, None)
+    }
+
+    /// [`TestIdentity::sign`] with a `group` field (SPEC §13).
+    pub fn sign_in(&self, ts: u64, body: EntryBody, group: Option<&crate::id::GroupId>) -> SignedEntry {
         let root = body.entry_type().is_some_and(|t| t.signed_by_root());
         let signer = if root { &self.root } else { &self.device };
         let e = Entry { v: 1, author: self.key(), signer: signer.public(), ts, body };
-        signer.sign_entry(&e).expect("known type")
+        signer.sign_entry_in(&e, group).expect("known type")
     }
 }
 

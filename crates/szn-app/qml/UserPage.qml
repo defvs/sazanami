@@ -149,6 +149,24 @@ Flickable {
                         }
                     }
                 }
+                // The node's groups they are a member of.
+                RowLayout {
+                    objectName: "user-groups"
+                    Layout.fillWidth: true
+                    visible: !!pg.u && (pg.u.groups || []).length > 0
+                    spacing: 6
+                    Icon {
+                        name: "group"
+                        size: 14
+                        color: Theme.muted
+                    }
+                    T {
+                        Layout.fillWidth: true
+                        muted: true
+                        wrapMode: Text.Wrap
+                        text: pg.u ? "Member of " + App.groupNames(pg.u.groups).join(", ") : ""
+                    }
+                }
                 T {
                     objectName: "user-records"
                     Layout.fillWidth: true

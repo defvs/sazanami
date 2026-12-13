@@ -6,7 +6,7 @@ use szn_model::validity::Register;
 use szn_model::{BlobHash, EntryBody, EntryId, HexPrefix, NoteTarget, PcmId, Profile, PublicKey, Result, VersionId};
 
 use crate::entries::{IN_SYNC_SET, u};
-use crate::trust::{BLOCK, TRUST, not_retracted};
+use crate::trust::{BLOCK, TRUST, counts_in_group, not_retracted};
 use crate::{Db, Store, b32};
 
 const PROFILE: i64 = 2;
@@ -107,8 +107,9 @@ impl Store {
         let mut st = g
             .prepare_cached(&format!(
                 "SELECT n.id, n.author, n.kind, n.ts FROM notes n
-                 WHERE ((n.target_kind = ?1 AND n.target = ?2) OR (n.other_kind = ?1 AND n.other = ?2)) AND {}",
-                not_retracted("n")
+                 WHERE ((n.target_kind = ?1 AND n.target = ?2) OR (n.other_kind = ?1 AND n.other = ?2)) AND {} AND {}",
+                not_retracted("n"),
+                counts_in_group("n")
             ))
             .db()?;
         let mut out = Vec::new();

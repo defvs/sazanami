@@ -3,7 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// The search's filters: classes (with their marks) and what trusted users alone bring, type, format, years.
+// The search's filters: classes (with their marks) and what trusted users alone bring, where releases come from (the
+// public network, the unsigned releases here and each private group the node is in), type, format, years.
 ScrollView {
     id: f
     objectName: "filter-pane"
@@ -18,6 +19,7 @@ ScrollView {
         implicitWidth: 18
         implicitHeight: 18
         readonly property bool cover: cls === "local" || cls === "shared"
+        readonly property string icon: ({ trusted: "trusted", group: "group", "public": "globe" })[cls] || ""
         Rectangle {
             visible: sw.cover
             anchors.fill: parent
@@ -26,7 +28,7 @@ ScrollView {
             border.color: Theme.frame
         }
         Mark {
-            visible: !sw.cover && sw.cls !== "trusted"
+            visible: !sw.cover && !sw.icon
             cls: sw.cls
             tip: false
             onCover: false
@@ -34,13 +36,13 @@ ScrollView {
             anchors.centerIn: parent
         }
         Icon {
-            visible: sw.cls === "trusted"
-            name: "trusted"
+            visible: sw.icon !== ""
+            name: sw.icon
             size: 18
             anchors.centerIn: parent
         }
     }
-    // A check box of a group of Nav ("classes", "kinds"), or a format.
+    // A check box of a group of Nav ("classes", "sources", "kinds"), or a format.
     component Flag: CheckBox {
         id: cb
         property string group: ""
@@ -99,6 +101,37 @@ ScrollView {
                         key: modelData
                         cls: modelData
                         text: Nav.classNames[modelData]
+                    }
+                }
+            }
+        }
+        Group {
+            objectName: "filter-from"
+            title: "From"
+            Layout.fillWidth: true
+            ColumnLayout {
+                spacing: 0
+                Flag {
+                    group: "sources"
+                    key: "public"
+                    cls: "public"
+                    text: "Public"
+                }
+                Flag {
+                    group: "sources"
+                    key: "unsigned"
+                    cls: "local"
+                    text: Nav.classNames.local
+                }
+                Repeater {
+                    model: App.sourceGroups
+                    delegate: Flag {
+                        required property var modelData
+                        objectName: "filter-group-" + modelData.id
+                        group: "sources"
+                        key: modelData.id
+                        cls: "group"
+                        text: modelData.name
                     }
                 }
             }

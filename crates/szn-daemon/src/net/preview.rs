@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use szn_model::{EntryId, PcmFormat, PcmId, TrackShape, version_id};
+use szn_model::{EntryId, GroupId, PcmFormat, PcmId, TrackShape, version_id};
 use szn_net::{DownloadSpec, DownloadState, TrackSpec};
 use tokio::sync::watch;
 
@@ -24,6 +24,8 @@ pub const UNREAD: Duration = Duration::from_secs(120);
 const REAP_EVERY: Duration = Duration::from_secs(10);
 
 struct Preview {
+    /// The group whose node runs it (SPEC §13), for a track of a group's record; else the public node.
+    group: Option<GroupId>,
     download: i64,
     tracks: Vec<PcmId>,
     last_read: Instant,
@@ -49,11 +51,11 @@ impl Previews {
         found
     }
 
-    fn take(&self, f: impl Fn(&Preview) -> bool) -> Vec<i64> {
+    fn take(&self, f: impl Fn(&Preview) -> bool) -> Vec<(Option<GroupId>, i64)> {
         let mut l = self.lock();
         let (gone, kept): (Vec<Preview>, Vec<Preview>) = l.drain(..).partition(|p| f(p));
         *l = kept;
-        gone.into_iter().map(|p| p.download).collect()
+        gone.into_iter().map(|p| (p.group, p.download)).collect()
     }
 }
 
@@ -75,11 +77,17 @@ impl Net {
         let mut tracks = Vec::new();
         let mut version = None;
         let mut label = None;
+        // The tracks of a group's record are fetched on the group's node, from its members (SPEC §13).
+        let mut group: Option<Option<GroupId>> = None;
         for pcm in &pcms {
             if !seen.insert(*pcm) || previewed.contains(pcm) || crate::library::held(&self.node.store, pcm)? {
                 continue;
             }
-            let (release, t) = self.track_of(record.as_ref(), pcm)?;
+            let (rec, release, t) = self.track_of(record.as_ref(), pcm)?;
+            let g = crate::private_groups::entry_group(&self.node, &rec)?;
+            if *group.get_or_insert(g) != g {
+                bail!("a preview fetches the tracks of one group's records, or of public ones");
+            }
             version.get_or_insert_with(|| version_id(&release));
             label.get_or_insert_with(|| format!("preview: {} - {}", release.artist, release.title));
             let shape = TrackShape {
@@ -90,7 +98,8 @@ impl Net {
             tracks.push(TrackSpec { shape, orig_size: t.orig.as_ref().map(|o| o.size) });
         }
         if !tracks.is_empty() {
-            let p2p = self.p2p()?;
+            let group = group.flatten();
+            let p2p = self.node_of(group.as_ref())?;
             let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
             let spec = DownloadSpec {
                 label: label.unwrap_or_default(),
@@ -102,6 +111,7 @@ impl Net {
             };
             let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
             self.previews.lock().push(Preview {
+                group,
                 download: did,
                 tracks: tracks.iter().map(|t| t.shape.pcm_id).collect(),
                 last_read: Instant::now(),
@@ -114,7 +124,7 @@ impl Net {
                     Err(e) => e.to_string(),
                     Ok(_) => return,
                 };
-                for p in me.previews.lock().iter_mut().filter(|p| p.download == did) {
+                for p in me.previews.lock().iter_mut().filter(|p| (p.group, p.download) == (group, did)) {
                     p.failed = Some(why.clone());
                 }
             });
@@ -131,15 +141,19 @@ impl Net {
         Ok(json!({ "tracks": states }))
     }
 
-    /// A track of the record given, or of a record holding it.
-    fn track_of(&self, record: Option<&EntryId>, pcm: &PcmId) -> Result<(szn_model::Release, szn_model::Track)> {
+    /// A track of the record given, or of a record holding it, with the record.
+    fn track_of(
+        &self,
+        record: Option<&EntryId>,
+        pcm: &PcmId,
+    ) -> Result<(EntryId, szn_model::Release, szn_model::Track)> {
         let mut recs: Vec<EntryId> = record.copied().into_iter().collect();
         recs.extend(self.node.store.records_with_track(pcm)?);
         for id in recs {
             if let Some((_, _, r)) = crate::show::release(&self.node, &id)?
                 && let Some(t) = r.discs.iter().flat_map(|d| &d.tracks).find(|t| t.pcm_id == *pcm).cloned()
             {
-                return Ok((r, t));
+                return Ok((id, r, t));
             }
         }
         bail!("no record holds track {}", pcm.to_hex())
@@ -152,10 +166,10 @@ impl Net {
         ids.len()
     }
 
-    fn free_previews(&self, ids: &[i64]) {
-        let Ok(p2p) = self.p2p() else { return };
-        for &did in ids {
-            if let Err(e) = self.rt.block_on(p2p.cancel(did)) {
+    fn free_previews(&self, ids: &[(Option<GroupId>, i64)]) {
+        for (group, did) in ids {
+            let Ok(p2p) = self.node_of(group.as_ref()) else { continue };
+            if let Err(e) = self.rt.block_on(p2p.cancel(*did)) {
                 tracing::warn!("removing preview {did}: {e}");
             }
         }
@@ -164,13 +178,18 @@ impl Net {
     /// A track a preview or a download fetches (marking its previews read).
     pub(super) fn preview_arriving(&self, pcm: &PcmId) -> Option<Arriving> {
         let previewed = self.previews.touch(pcm);
-        let p2p = self.p2p().ok()?;
-        let store = p2p.download_store().clone();
-        let shape = store.track_shape(pcm).ok().flatten();
-        if shape.is_none() && previewed.is_none() {
-            return None;
+        // The download store of the node fetching it: the public one, or a group's.
+        let mut first = None;
+        for (_, p2p) in self.all_p2p() {
+            let store = p2p.download_store().clone();
+            let shape = store.track_shape(pcm).ok().flatten();
+            if shape.is_some() {
+                return Some(Arriving { store, shape, failed: previewed.flatten() });
+            }
+            first.get_or_insert(store);
         }
-        Some(Arriving { store, shape, failed: previewed.flatten() })
+        let store = first?;
+        previewed.map(|failed| Arriving { store, shape: None, failed })
     }
 
     /// Removes previews not read for [`UNREAD`], until the network stops.
@@ -184,8 +203,8 @@ impl Net {
             if ids.is_empty() {
                 continue;
             }
-            let Ok(p2p) = self.p2p() else { continue };
-            for did in ids {
+            for (group, did) in ids {
+                let Ok(p2p) = self.node_of(group.as_ref()) else { continue };
                 tracing::info!("preview {did} not read for {} s: removed", UNREAD.as_secs());
                 if let Err(e) = p2p.cancel(did).await {
                     tracing::warn!("removing preview {did}: {e}");

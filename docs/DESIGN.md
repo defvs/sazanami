@@ -208,7 +208,9 @@ Default order, with the reasons shown to the user:
 - Following a key = replicating its entries. Peers compare what they hold with **set reconciliation** (Negentropy)
   and send only the difference. Anyone can relay entries; every entry is checked on arrival. A node remembers the
   IDs of entries it rejected (for example from a revoked device), so it does not fetch them again; it neither relays
-  them nor counts them against quotas.
+  them nor counts them against quotas. Unfollowing cleans the slate: once a feed is no longer replicated (unfollowed,
+  untrusted, blocked), its entries go at once, but for the releases the user downloaded or holds a track of, with the
+  author's keys and profile they need to stay valid and named. Following again syncs the rest back.
 - Logs, cues, tags snapshots and thumbnails travel **with** the entries, so a release's provenance survives as long
   as anyone holds the feed. Covers at full size and scans are fetched on demand from peers serving the release.
 - **The DHT only holds pointers** (libp2p Kademlia provider records): who serves a version's audio, who holds a feed,
@@ -338,7 +340,9 @@ Default order, with the reasons shown to the user:
   that problems stay in view. Closing it (Cancel, Escape) signs nothing and leaves the import on the node until the node
   restarts; Discard, shown for a folder or ZIP outside the library folders (a dropped one), makes the node forget it.
   Signing shares first when the share box is ticked; it is ticked by default, except when the folder to add holds other
-  files and folders (the box then says how many). Edit has no share box (sharing stays as the owner left it), signs as
+  files and folders (the box then says how many). While signing would leave the release's folder unshared with whom
+  it is signed for (the box unticked), a warning above the box says who cannot download it, in the words of `szn
+  import`. Edit has no share box (sharing stays as the owner left it), signs as
   the record's author ("Sign as" locked) and needs a change (a field, a dropped file or a tag, compared with the draft
   as it opened). A file whose tags the node cannot write says why on the Tags tab while "Write tag fixes into my files"
   is on, and its row in the tracks list shows the warning mark even after an edit; the record takes the fix all the
@@ -374,19 +378,39 @@ Default order, with the reasons shown to the user:
   bar (size, bytes sent, rate, peers); the node drops it 30 s after its last activity. The details of a download
   (`GET /api/downloads/{id}`) are its facts, its peers, its files and a map of its pieces. The files are listed
   below the release folder they all share; until the download is written, "Saved to" is that folder in the download
-  folder.
+  folder. A running download that fetches nothing says why in its state (its `waiting`: "Looking for peers", "No
+  peer has the rest", "Peers busy", "Peers not answering"; a group's: "No member online", "No member shares the
+  rest"), as does the bar on its release page. That bar is `bytes_done` over `bytes_total`, asked every second, one
+  request at a time, an older answer never shown over a newer one.
 - The download window sends one `POST /api/get` per release (tracks of several releases make one job each). Its
   example line is the node's `POST /api/name` for the first release picked. Extras are Auto, All, None, or Some with
   a box for each kind of file the release has. "One ZIP, as published" takes the whole release and no template,
   extras or cover (the template is put aside while it is ticked). The text window reads `GET /api/text/{blob}`, fetching the file from peers first (`POST
   /api/files/fetch`) when the node does not hold it.
-- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app. Node and app shows
-  every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says "Takes
-  effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE --keep-all`
-  (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name template
-  the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
-  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name
-  once the node has its profile).
+- Settings has four panes: Library folders, Following and trusts, Identity, and Node and app (and Groups, below). Node
+  and app shows every key of `GET /api/settings` and sends each change at once; a key the node lists in `pending` says
+  "Takes effect after a restart." beside it. Revoking a device runs `szn device revoke <device> --root-key FILE
+  --keep-all` (the device's records stay); a passphrase for the root key goes to `szn` in its environment only. A name
+  template the node refuses shows its reason under the field (without the list of placeholders, shown under it already).
+  The followed, trusted and blocked lists are read again every 5 s while shown (a key just followed gets its name once
+  the node has its profile).
+- Private groups sit beside the public network, and a node in none shows nothing of them but File → New Group… and
+  Join Group…. Once the node is in a group (or joining one), Settings gets a Groups pane: the groups (with "Waiting
+  for the founder" while a join waits), the selected one's members with who is online, its folder, and for the
+  founder Invite… (who it is for, then a link to copy, used once, with its end date), the invites made (Cancel) and
+  Remove; a member can leave. New Group… makes the group and asks at once who to invite. Everywhere else a group is
+  one more source and destination of the one library, marked quietly: a release with a group's record shows the
+  group's mark (two people) instead of the class mark, its hover text naming the groups; the filter pane gets a From
+  group (Public, then each group: releases with a record of a kind ticked, kept across restarts); Library folders
+  has a "Shared with" menu (Everyone and each group, ticked independently, or Nobody) instead of the Shared check
+  box, and going public from groups only asks first; the review window signs "for" Everyone or a group, by default
+  the group the release's folder is shared with when it is one group, offers to share that folder with the group
+  signed for, and asks before signing for everyone from a group-only folder; the release page says "Signed by X for
+  <group>", "Shared with …" (for your own record that no folder here shares with whom it is for, a warning under it:
+  "Others cannot download this release: …", "Members of <group> cannot download this release: …") and, in
+  Versions, who each record is for; a note on a group's record is signed for that
+  group ("Note for <group>" in its field); the download window of a group's release shows the group's folder, where
+  the node saves it, shared with that group only.
 - Light and dark (the system's by default, with a switch), keyboard navigation, HiDPI, from about 800×600 up.
 
 ## Security
@@ -454,19 +478,87 @@ Default order, with the reasons shown to the user:
 
 - The public network is the default. On it, anyone holding the records can derive the DHT keys and list the IPs
   serving a release, as with BitTorrent. Lookups also tell other nodes which tracks a user holds.
-- v2 adds private groups (no friend-to-friend mode):
-  - A group is a secret. An invite carries it; the founder signs a member certificate for each member's key, and
-    group peers talk only to holders of a valid certificate.
-  - The group's records (releases, trusts, notes) are encrypted with a key derived from the secret, the signature
-    inside, so outsiders see neither the content nor the signer.
-  - DHT keys are `HMAC(secret, id)`: without the secret nobody can derive them or tell which release one stands for.
-  - One node key per group, so a member's public node and group nodes cannot be linked by key.
-  - Sharing is per library folder and per group: a folder is shared publicly, with chosen groups, or nowhere. A track
-    fetched in a group lands in a folder shared only with that group, so it is never announced publicly.
-  - Removing a member: the founder revokes the certificate and makes a new secret, sent encrypted to each remaining
-    member. The removed member keeps what they already have.
-  - Limits: members can pass on what they get, members see each other's IPs, and someone watching the DHT can tell
-    that a node takes part in a group, not what it shares.
+- v2 adds private groups: a set of people who share records and audio among themselves only. There is no
+  friend-to-friend mode, and no node ever carries another's data. Exact formats: SPEC §13. (A private group is
+  neither an album group nor an identity several people sign for, above.)
+
+### What runs
+
+- One daemon, as before. It runs the public node exactly as today and, for each group the user is in, one more
+  network node: the group's node.
+- Each group node has its own peer key and its own ports. Members of a group see that group node, not the public
+  node, and cannot tell by key that it belongs to the same person as a public node or as another group's node. (They
+  do see its IP address, which is the computer's; members know who they share with anyway.)
+- A group node uses no DHT, no bootstrap list and no LAN discovery. Groups are small, so members ask each other
+  directly: every group node knows the others from the group's signed records of who runs which node, and dials them.
+  Nothing about a group is ever put on the public DHT.
+- A group node talks only to members. When a peer connects, it must show a certificate: the founder's identity signed
+  it for that member's identity key. A peer without a valid, unrevoked certificate gets nothing but the chance to
+  show one.
+- Hole punching works as on the public network, but only through a reachable member, and only to set up the direct
+  connection. Records and audio never go through a relay. So two members who are both unreachable, with no reachable
+  member between them, cannot connect.
+
+### Joining and leaving
+
+- Only the founder invites. An invite link is for one person, works once and expires after 7 days. It holds the
+  group's ID and name, the founder's identity, the founder's group node's address and a one-time token.
+- When the invitee opens it, their node starts a group node and contacts the founder's. If the founder's node is
+  online, it signs the newcomer's certificate at once; otherwise the invitee's node keeps trying until it is, or the
+  invite expires.
+- Removing a member: the founder signs a revocation. It spreads to every member by the group's sync, and each group
+  node then drops and refuses the removed member's nodes. The removed member keeps what they have; their records stop
+  showing for the others, and come back only if the founder invites them again.
+- Members can always pass on what they get. That is accepted; nothing tries to prevent it.
+
+### No shared group secret
+
+An earlier draft had a secret per group that encrypted its records and hid its DHT keys. With the decisions above it
+has nothing left to do, so there is none:
+- Admission is by certificate. A secret would admit whoever holds it, including someone a member passed it to, and
+  removing a member would mean making and handing out a new one.
+- Records are only ever sent to admitted members, over connections that are already encrypted (Noise), so there is
+  nothing to encrypt with a group key.
+- Groups use no DHT, so there are no keys to hide behind a secret.
+- The invite needs a one-time token that only the founder's node checks, not a secret everyone holds.
+
+### Signing for a group, or for everyone
+
+- A record signed for everyone is as today: public, synced to followers, announced on the DHT.
+- A record signed for a group carries the group's ID inside its signed bytes. The public node refuses it, other
+  groups' nodes refuse it, and only that group's members ever receive it. Because the ID is signed, nobody can turn it
+  into a public record under the author's name. The same album can have a public record and a group record.
+- Group records are releases, notes and retracts. Trust, follows, blocks and profiles stay public only.
+
+### One store, kept apart
+
+- Everything lives in the one store: public entries, and each group's entries marked with their group.
+- The public node sees only public entries: it never sends, announces or looks up a group entry, never takes one from
+  a peer, and does not serve a picture or log that only group records use.
+- A group's node sees only that group's entries (plus the public key entries needed to check signatures), and takes
+  nothing else from its peers.
+- The library pages mix them: a group record shows like any other, with the groups it is in. The app can filter by
+  `public` or by group, next to its existing filters.
+
+### Folders and downloads
+
+- Each library folder is shared publicly, with chosen groups, with both, or with nobody. The public node serves only
+  publicly shared folders, as now; a group's node serves only folders shared with its group.
+- Each group has its own folder, by default in the download folder under `Groups/<name>`, shared with that group
+  only. A download made from a group record runs on the group's node, asks the members only, and lands in that folder.
+  It is never announced publicly, and the public node never serves it.
+
+### What a user without groups sees
+
+Nothing changes. No group node runs; the public node, its sync, announces and downloads work as before. The API
+answers gain empty `groups` fields.
+
+### Limits
+
+- Members can pass on what they get, and see each other's names and IP addresses.
+- The founder's node must be online for someone to join. If the founder loses their identity, the group goes on, but
+  nobody can be invited or removed.
+- A group node connects to every member: groups are meant for tens of people, not thousands.
 - Later: rotating the public node key so announces cannot be linked over time, and lookups that do not reveal the
   exact track.
 

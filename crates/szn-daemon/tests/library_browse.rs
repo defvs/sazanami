@@ -699,6 +699,7 @@ fn release_artist_and_key_pages() {
             fields: BTreeMap::new(),
             other: None,
             as_: None,
+            group: None,
         },
     )
     .unwrap();

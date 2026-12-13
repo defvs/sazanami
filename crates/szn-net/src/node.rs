@@ -37,7 +37,7 @@ use libp2p::{
     ping, relay, tcp, upnp, yamux,
 };
 use rand::rngs::StdRng;
-use szn_model::{Announce, EntryBundle, FindKeys, PublicKey, SignedEntry};
+use szn_model::{Announce, BlobHash, EntryBundle, FindKeys, PcmId, PublicKey, SignedEntry, TrackHolding};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -46,11 +46,12 @@ use crate::direct::DirectOnly;
 use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
 use crate::feed::{self, SyncError, SyncReport};
+use crate::group::{Gate, GroupMode};
 use crate::keys::DhtKey;
 use crate::limits::{
     AUDIO_RESPONSE_MAX, AUDIO_TIMEOUT, CONNECTIONS_PER_PEER, DEFAULT_ANNOUNCE_PER_HOUR, DEFAULT_RECORD_BUDGET,
-    DEFAULT_UPLOAD_SLOTS, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER, KAD_PROTOCOL,
-    OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
+    DEFAULT_UPLOAD_SLOTS, DROPPED_RETRY, ESTABLISHED_INCOMING, FIND_PAGE, INBOUND_HELD_PER_PEER, INBOUND_PER_PEER,
+    KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
@@ -61,7 +62,7 @@ use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stor
 use crate::served::{ServeLog, Upload};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, Codec, FeedRequest, FeedResponse, Fixed,
-    HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
+    GroupRequest, GroupResponse, HaveRequest, HaveResponse, RecsRequest, RecsResponse, Refusal,
 };
 
 /// The built-in bootstrap list (multiaddrs with `/p2p/`): the public nodes, on IPv4 and IPv6. Each address is dialled,
@@ -106,8 +107,11 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
 /// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
 /// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
-/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`].
+/// How often waiting requests are checked against [`PUNCH_WAIT`] and [`PUNCH_TWIN`], and requests in flight against
+/// their timeout and [`STUCK_MARGIN`].
 const PUNCH_TICK: Duration = Duration::from_secs(2);
+/// How long past its timeout a request libp2p has neither answered nor failed is failed as timed out.
+const STUCK_MARGIN: Duration = Duration::from_secs(60);
 /// How long requests wait for a direct connection after the relayed connection closed while hole punching ran: the
 /// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
 /// hole-punched connection does.
@@ -173,8 +177,15 @@ pub struct NodeConfig {
     pub audio_timeout: Duration,
     /// How often a download asks again peers that hold part of what it needs.
     pub have_interval: Duration,
+    /// How long a download keeps a peer dropped for timeouts before asking it again ([`DROPPED_RETRY`], lower in
+    /// tests).
+    pub dropped_retry: Duration,
     /// Resume running downloads at start.
     pub resume: bool,
+    /// Run for a private group (SPEC §13, Group nodes): the peer protocols only with admitted peers, `/szn/group/1`,
+    /// no DHT (the routing table is never fed, Kademlia stays a client), relay reservations and AutoNAT for admitted
+    /// peers only. The caller also turns mDNS off and empties the bootstrap list.
+    pub group: Option<GroupMode>,
 }
 
 impl NodeConfig {
@@ -206,7 +217,9 @@ impl NodeConfig {
             unsent_budget: UNSENT_BUDGET,
             audio_timeout: AUDIO_TIMEOUT,
             have_interval: Duration::from_secs(5),
+            dropped_retry: DROPPED_RETRY,
             resume: true,
+            group: None,
         }
     }
 }
@@ -490,8 +503,8 @@ struct Behaviour {
     ping: ping::Behaviour,
     mdns: Toggle<mdns::tokio::Behaviour>,
     dcutr: Toggle<HolePunch>,
-    autonat_client: crate::autonat::Autonat,
-    autonat_server: autonat::v2::server::Behaviour<StdRng>,
+    autonat_client: DirectOnly<crate::autonat::Autonat>,
+    autonat_server: DirectOnly<autonat::v2::server::Behaviour<StdRng>>,
     upnp: Toggle<Upnp>,
     kad: kad::Behaviour<ProviderStore>,
     feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
@@ -499,19 +512,23 @@ struct Behaviour {
     have: DirectOnly<rr::Behaviour<Codec<HaveRequest, HaveResponse>>>,
     audio: DirectOnly<rr::Behaviour<Codec<AudioRequest, AudioResponse>>>,
     blob: DirectOnly<rr::Behaviour<Codec<BlobRequest, BlobResponse>>>,
+    /// `/szn/group/1`, on group nodes only.
+    group: Toggle<DirectOnly<rr::Behaviour<Codec<GroupRequest, GroupResponse>>>>,
 }
 
-/// A peer protocol, on direct connections only (SPEC §8).
+/// A peer protocol, on direct connections only (SPEC §8), and on a group node only with admitted peers.
 fn rr_behaviour<Req: crate::wire::Message, Resp: crate::wire::Message>(
     protocol: StreamProtocol,
     timeout: Duration,
     refused: &Arc<AtomicU64>,
+    gate: Option<&Gate>,
 ) -> DirectOnly<rr::Behaviour<Codec<Req, Resp>>> {
     DirectOnly::new(rr::Behaviour::with_codec(
         Codec::for_protocol(&protocol).counting_refused(refused.clone()),
         [(protocol, ProtocolSupport::Full)],
         rr::Config::default().with_request_timeout(timeout).with_max_concurrent_streams(STREAMS_PER_CONNECTION),
     ))
+    .gated(gate.cloned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -521,10 +538,11 @@ enum Proto {
     Have,
     Audio,
     Blob,
+    Group,
 }
 
 impl Proto {
-    const ALL: [Proto; 5] = [Proto::Feed, Proto::Recs, Proto::Have, Proto::Audio, Proto::Blob];
+    const ALL: [Proto; 6] = [Proto::Feed, Proto::Recs, Proto::Have, Proto::Audio, Proto::Blob, Proto::Group];
 
     /// The SPEC §9 timeout.
     fn timeout(self) -> Duration {
@@ -542,6 +560,7 @@ impl Proto {
             Self::Have => Response::Have(HaveResponse::Busy),
             Self::Audio => Response::Audio(AudioResponse::Busy),
             Self::Blob => Response::Blob(BlobResponse::Busy),
+            Self::Group => Response::Group(GroupResponse::Busy),
         }
     }
 
@@ -552,6 +571,7 @@ impl Proto {
             Request::Have(_) => Self::Have,
             Request::Audio(_) => Self::Audio,
             Request::Blob(_) => Self::Blob,
+            Request::Group(_) => Self::Group,
         }
     }
 }
@@ -562,6 +582,7 @@ enum Channel {
     Have(ResponseChannel<HaveResponse>),
     Audio(ResponseChannel<AudioResponse>),
     Blob(ResponseChannel<BlobResponse>),
+    Group(ResponseChannel<GroupResponse>),
 }
 
 type Reply = oneshot::Sender<Result<Response, RequestError>>;
@@ -651,6 +672,8 @@ struct Task {
     hole_punching: bool,
     /// Peers connected only through a relay, or whose relayed connection closed while hole punching ran (SPEC §8).
     punch: HashMap<PeerId, Punch>,
+    /// A group node's admitted peers (SPEC §13): no DHT, relays only at admitted peers.
+    gate: Option<Gate>,
 }
 
 /// How requests can reach a peer now.
@@ -682,6 +705,8 @@ struct Pending {
     peer: PeerId,
     reply: Reply,
     sent: Instant,
+    /// When it was last handed to libp2p (sent, or sent again).
+    handed: Instant,
     /// The request, to send again once if its connection closes while the peer has another (a relayed connection
     /// closed for a direct one). Only requests that can be repeated: not `/szn/feed/1`, whose rounds have state.
     again: Option<Request>,
@@ -836,7 +861,10 @@ impl Task {
                 _ = cache.tick() => self.save_peer_cache(),
                 _ = reach.tick() => self.reserve_relays(),
                 _ = sessions.tick() => self.server.sessions.sweep(std::time::Instant::now()),
-                _ = punch.tick() => self.expire_punch_waits(),
+                _ = punch.tick() => {
+                    self.expire_punch_waits();
+                    self.expire_stuck();
+                }
             }
         }
     }
@@ -1002,6 +1030,10 @@ impl Task {
                     return;
                 }
                 let proto = Proto::of(&req);
+                if proto == Proto::Group && self.gate.is_none() {
+                    let _ = reply.send(Err(RequestError::Unsupported));
+                    return;
+                }
                 self.out.entry((peer, proto)).or_default().waiting.push_back((req, reply));
                 self.pump(peer, proto);
             }
@@ -1019,7 +1051,9 @@ impl Task {
             }
             Command::AddAddress { peer, addr } => {
                 self.book.lock().unwrap().add(peer, addr.clone());
-                self.kad().add_address(&peer, addr);
+                if self.gate.is_none() {
+                    self.kad().add_address(&peer, addr);
+                }
             }
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer);
@@ -1046,6 +1080,16 @@ impl Task {
             }
             Command::Status(reply) => {
                 let _ = reply.send(self.net_status());
+            }
+            // A group node never looks anything up in the DHT (SPEC §13): the providers are the admitted peers
+            // connected now, which a download then asks (`Have`).
+            Command::GetProviders { reply, .. } if self.gate.is_some() => {
+                let gate = self.gate.clone();
+                for p in self.swarm.connected_peers() {
+                    if gate.as_ref().is_some_and(|g| g.admits(p)) {
+                        let _ = reply.send(*p);
+                    }
+                }
             }
             Command::GetProviders { key, reply } => {
                 let id = self.kad().get_providers(key.record_key());
@@ -1114,6 +1158,18 @@ impl Task {
                 return;
             }
         }
+        // On a group node, the peer protocols run only over connections opened while the peer was admitted (SPEC §13,
+        // Admission): with none, a request would wait for ever (the protocol's behaviour does not see the others).
+        if !self.carries(&peer, proto) {
+            let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
+            for (_, reply) in q.waiting.drain(..) {
+                let _ = reply.send(Err(RequestError::Unsupported));
+            }
+            if q.in_flight == 0 {
+                self.out.remove(&(peer, proto));
+            }
+            return;
+        }
         let addrs = self.book.lock().unwrap().get(&peer);
         loop {
             let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
@@ -1132,7 +1188,8 @@ impl Task {
             q.in_flight += 1;
             let again = (proto != Proto::Feed).then(|| req.clone());
             let id = self.send(peer, req, addrs.clone());
-            self.pending.insert((proto, id), Pending { peer, reply, sent: Instant::now(), again });
+            let now = Instant::now();
+            self.pending.insert((proto, id), Pending { peer, reply, sent: now, handed: now, again });
         }
     }
 
@@ -1140,6 +1197,36 @@ impl Task {
     fn pump_peer(&mut self, peer: PeerId) {
         for proto in Proto::ALL {
             self.pump(peer, proto);
+        }
+    }
+
+    /// Whether a connection to `peer` carries `proto` now: a direct one, and on a group node (but for `/szn/group/1`)
+    /// one opened while the peer was admitted.
+    fn carries(&self, peer: &PeerId, proto: Proto) -> bool {
+        self.conns.get(peer).is_some_and(|c| {
+            c.iter().any(|(id, c)| {
+                c.kind != PathKind::Relayed
+                    && (proto == Proto::Group || self.gate.as_ref().is_none_or(|g| !g.is_shut(id)))
+            })
+        })
+    }
+
+    /// Fails the requests libp2p holds for longer than their timeout and [`STUCK_MARGIN`]: one sent to a peer over a
+    /// connection the protocol does not run on waits in libp2p for a connection, with no timeout.
+    fn expire_stuck(&mut self) {
+        let now = Instant::now();
+        let stuck: Vec<(Proto, OutboundRequestId)> = self
+            .pending
+            .iter()
+            .filter(|((proto, _), p)| {
+                let timeout = if *proto == Proto::Audio { self.audio_timeout } else { proto.timeout() };
+                now.duration_since(p.handed) > timeout + STUCK_MARGIN
+            })
+            .map(|(k, _)| *k)
+            .collect();
+        for (proto, id) in stuck {
+            tracing::debug!("{proto:?} request {id}: no answer nor failure from libp2p; failed as timed out");
+            self.complete(proto, id, Err(RequestError::Timeout));
         }
     }
 
@@ -1228,20 +1315,25 @@ impl Task {
             Request::Have(r) => b.have.send_request_with_addresses(&peer, r, a),
             Request::Audio(r) => b.audio.send_request_with_addresses(&peer, r, a),
             Request::Blob(r) => b.blob.send_request_with_addresses(&peer, r, a),
+            Request::Group(r) => match b.group.as_mut() {
+                Some(g) => g.send_request_with_addresses(&peer, r, a),
+                // Not a group node: the request goes nowhere; `request` refuses it before.
+                None => unreachable!("a /szn/group/1 request on a node not in group mode"),
+            },
         }
     }
 
     fn complete(&mut self, proto: Proto, id: OutboundRequestId, mut r: Result<Response, RequestError>) {
-        let Some(Pending { peer, reply, sent, again }) = self.pending.remove(&(proto, id)) else { return };
+        let Some(Pending { peer, reply, sent, again, .. }) = self.pending.remove(&(proto, id)) else { return };
         if matches!(r, Err(RequestError::ConnectionClosed))
             && let Some(req) = again
-            && self.way(&peer) == Way::Direct
+            && self.carries(&peer, proto)
             && !reply.is_closed()
         {
             tracing::debug!(%peer, "{proto:?} request: connection closed, sending it again over another");
             let addrs = self.book.lock().unwrap().get(&peer);
             let id = self.send(peer, req, addrs);
-            self.pending.insert((proto, id), Pending { peer, reply, sent, again: None });
+            self.pending.insert((proto, id), Pending { peer, reply, sent, handed: Instant::now(), again: None });
             return;
         }
         // The responder's own timer for the request starts after we sent it, and it resets the stream when it runs
@@ -1316,6 +1408,7 @@ impl Task {
             (Channel::Have(c), Response::Have(r)) => b.have.send_response(c, r).is_ok(),
             (Channel::Audio(c), Response::Audio(r)) => b.audio.send_response(c, r).is_ok(),
             (Channel::Blob(c), Response::Blob(r)) => b.blob.send_response(c, r).is_ok(),
+            (Channel::Group(c), Response::Group(r)) => b.group.as_mut().is_some_and(|g| g.send_response(c, r).is_ok()),
             _ => false,
         };
         if !sent {
@@ -1374,7 +1467,7 @@ impl Task {
                     let _ = w.send(Ok(peer_id));
                 }
                 self.pump_peer(peer_id);
-                if !self.bootstrapped && self.routing_peers() > 0 {
+                if !self.bootstrapped && self.gate.is_none() && self.routing_peers() > 0 {
                     self.bootstrapped = self.kad().bootstrap().is_ok();
                 }
             }
@@ -1491,14 +1584,16 @@ impl Task {
                 continue;
             }
             self.book.lock().unwrap().add(peer, a.clone());
-            if kad && reach::kad_worthy(&a, via.as_ref()) {
+            if kad && self.gate.is_none() && reach::kad_worthy(&a, via.as_ref()) {
                 self.kad().add_address(&peer, a.clone());
             }
             kept.push(a);
         }
         // A peer offering a relay, connected directly: the address this node's circuit addresses through it are
         // made of (`reach::relay_address`: a public one when known).
-        let hop = info.protocols.contains(&relay::HOP_PROTOCOL_NAME);
+        // A group node listens only through admitted peers' relays (SPEC §13).
+        let hop =
+            info.protocols.contains(&relay::HOP_PROTOCOL_NAME) && self.gate.as_ref().is_none_or(|g| g.admits(&peer));
         let direct = self.conns.get(&peer).and_then(|c| c.get(&conn)).filter(|c| c.kind != PathKind::Relayed);
         match direct {
             Some(c) if hop => {
@@ -1620,6 +1715,9 @@ impl Task {
                 on_rr!(self, e, Proto::Audio, Request::Audio, Response::Audio, Channel::Audio)
             }
             BehaviourEvent::Blob(e) => on_rr!(self, e, Proto::Blob, Request::Blob, Response::Blob, Channel::Blob),
+            BehaviourEvent::Group(e) => {
+                on_rr!(self, e, Proto::Group, Request::Group, Response::Group, Channel::Group)
+            }
             BehaviourEvent::Kad(e) => self.on_kad(e),
             BehaviourEvent::Identify(identify::Event::Received { connection_id, peer_id, info }) => {
                 self.on_identify(connection_id, peer_id, info)
@@ -1669,6 +1767,10 @@ impl Task {
 
     fn on_kad(&mut self, e: kad::Event) {
         match e {
+            // A group node keeps no routing table (SPEC §13): a Kademlia server it dialled is not kept.
+            kad::Event::RoutingUpdated { peer, .. } if self.gate.is_some() => {
+                self.kad().remove_peer(&peer);
+            }
             kad::Event::InboundRequest { request: kad::InboundRequest::AddProvider { record: Some(mut record) } } => {
                 // Kademlia accepts a provider record only from the provider itself.
                 let origin = self.origin_of(&record.provider);
@@ -1777,7 +1879,8 @@ impl Task {
 
     /// Computes the announce plan off the swarm task (the announce source reads the stores).
     fn start_announce(&mut self) {
-        if self.announcing || self.routing_peers() == 0 {
+        // A group node announces nothing (SPEC §13), its download store's versions included.
+        if self.announcing || self.routing_peers() == 0 || self.gate.is_some() {
             return;
         }
         self.announcing = true;
@@ -1908,7 +2011,7 @@ fn load_peer_cache(store: &ProviderStore) -> Vec<(PeerId, Vec<Multiaddr>)> {
 }
 
 /// Loads `<data_dir>/node.key`, or creates it (private: mode 0600, or an owner-only access list on Windows).
-fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
+pub fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
     let path = data_dir.join("node.key");
     match fs::read(&path) {
         Ok(b) => Keypair::from_protobuf_encoding(&b).map_err(|e| NodeError::Libp2p(format!("node.key: {e}"))),
@@ -1937,6 +2040,7 @@ fn build_swarm(
     let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.kad_server, cfg.hole_punching);
     let audio_timeout = cfg.audio_timeout;
+    let gate = cfg.group.as_ref().map(|g| g.gate.clone());
     let swarm = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_quic()
@@ -1970,7 +2074,12 @@ fn build_swarm(
             // automatic mode: that one counts relay circuit addresses as reachable.
             kad.set_mode(Some(if kad_mode == Some(true) { kad::Mode::Server } else { kad::Mode::Client }));
             let relay_server = relay_on.then(|| {
-                let mut r = relay::Behaviour::new(id, relay::Config::default());
+                let mut rc = relay::Config::default();
+                // A group node takes reservations from admitted peers only (SPEC §13): circuits then reach only them.
+                if let Some(g) = gate.clone() {
+                    rc.reservation_rate_limiters.push(Box::new(move |peer: PeerId, _: &Multiaddr, _| g.admits(&peer)));
+                }
+                let mut r = relay::Behaviour::new(id, rc);
                 // Offered once the node is known to be public (`Task::update_reach`).
                 r.set_status(Some(relay::Status::Disable));
                 r
@@ -1990,15 +2099,19 @@ fn build_swarm(
                 ping: ping::Behaviour::default(),
                 mdns: mdns.into(),
                 dcutr: dcutr_on.then(|| HolePunch::new(id)).into(),
-                autonat_client: crate::autonat::Autonat::new(),
-                autonat_server: autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()),
+                autonat_client: DirectOnly::new(crate::autonat::Autonat::new()).any_path().gated(gate.clone()),
+                autonat_server: DirectOnly::new(autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()))
+                    .any_path()
+                    .gated(gate.clone()),
                 upnp: upnp_on.then(Upnp::default).into(),
                 kad,
-                feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused),
-                recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused),
-                have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused),
-                audio: rr_behaviour(crate::wire::AUDIO, audio_timeout, &refused),
-                blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused),
+                feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused, gate.as_ref()),
+                recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused, gate.as_ref()),
+                have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused, gate.as_ref()),
+                audio: rr_behaviour(crate::wire::AUDIO, audio_timeout, &refused, gate.as_ref()),
+                blob: rr_behaviour(crate::wire::BLOB, OTHER_TIMEOUT, &refused, gate.as_ref()),
+                // Not gated: a peer not admitted yet presents its credentials over it.
+                group: gate.is_some().then(|| rr_behaviour(crate::wire::GROUP, OTHER_TIMEOUT, &refused, None)).into(),
             })
         })
         .map_err(|e| err(&e))?
@@ -2076,6 +2189,7 @@ struct Inner {
     served: Arc<ServeLog>,
     have_interval: Duration,
     audio_timeout: Duration,
+    dropped_retry: Duration,
     origins: Arc<Origins>,
     dials: Arc<DialBudget>,
     downloads: Mutex<HashMap<DownloadId, Running>>,
@@ -2109,7 +2223,13 @@ fn now_ms() -> u64 {
 impl Node {
     /// Starts a node: opens its stores, listens, dials the peer cache and the bootstrap list, and resumes running
     /// downloads. Must be called within a Tokio runtime.
-    pub async fn start(cfg: NodeConfig, stores: Stores) -> Result<Self, NodeError> {
+    pub async fn start(mut cfg: NodeConfig, stores: Stores) -> Result<Self, NodeError> {
+        if cfg.group.is_some() {
+            // No DHT, no discovery on the local network, no public bootstrap (SPEC §13, Group nodes).
+            cfg.kad_server = Some(false);
+            cfg.mdns = false;
+            cfg.bootstrap.clear();
+        }
         fs::create_dir_all(&cfg.data_dir)?;
         let key = match &cfg.keypair {
             Some(k) => k.clone(),
@@ -2175,6 +2295,7 @@ impl Node {
             stats: serve_stats.clone(),
             log: served.clone(),
             decodes: Default::default(),
+            group: cfg.group.clone(),
         });
         let (tx, rx) = mpsc::unbounded_channel();
         let status = Arc::new(Mutex::new(None));
@@ -2210,6 +2331,7 @@ impl Node {
             reach,
             hole_punching: cfg.hole_punching,
             punch: HashMap::new(),
+            gate: cfg.group.as_ref().map(|g| g.gate.clone()),
         };
         let handle = tokio::spawn(task.run());
         let node = Self {
@@ -2227,6 +2349,7 @@ impl Node {
                 served,
                 have_interval: cfg.have_interval,
                 audio_timeout: cfg.audio_timeout,
+                dropped_retry: cfg.dropped_retry,
                 origins,
                 dials: Arc::default(),
                 downloads: Mutex::default(),
@@ -2507,6 +2630,7 @@ impl Node {
             local: self.peer_id,
             have_interval: self.inner.have_interval,
             audio_timeout: self.inner.audio_timeout,
+            dropped_retry: self.inner.dropped_retry,
             origins: self.inner.origins.clone(),
             dials: self.inner.dials.clone(),
         }
@@ -2533,7 +2657,18 @@ impl Node {
     /// Downloads with progress.
     pub async fn downloads(&self) -> Result<Vec<DownloadInfo>, NodeError> {
         let ds = self.inner.dstore.clone();
-        Ok(blocking(move || ds.list()).await??)
+        let stores = self.inner.stores.clone();
+        Ok(blocking(move || {
+            // Blobs fetched whole are in the blob store, and what the node held when the download started is done too.
+            ds.list_with(&|id, track| {
+                if track {
+                    matches!(stores.library.holding(&PcmId(*id)), Ok(Some(TrackHolding::Complete)))
+                } else {
+                    matches!(stores.blobs.size(&BlobHash(*id)), Ok(Some(_)))
+                }
+            })
+        })
+        .await??)
     }
 
     /// Pauses a running download: the scheduler stops, its verified pieces stay, and its state is

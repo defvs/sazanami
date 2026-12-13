@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use szn_audio::track::{TrackLocation, TrackLocator};
 use szn_model::{FileRef, PcmId, Result};
-use szn_store::Store;
+use szn_store::{Shares, Store};
 
 /// ZIP files whose members' compression is remembered.
 const ZIPS_KEPT: usize = 256;
@@ -25,14 +25,19 @@ struct ZipInfo {
 /// members (unpacked from their start). Files no longer on disk are left out ([`on_disk`]).
 pub struct StoreLocator {
     store: Arc<Store>,
-    shared_only: bool,
+    shares: Shares,
     zips: Mutex<HashMap<PathBuf, ZipInfo>>,
 }
 
 impl StoreLocator {
     /// A locator over the index; `shared_only` leaves out folders that are not shared (for serving peers).
     pub fn new(store: Arc<Store>, shared_only: bool) -> Self {
-        Self { store, shared_only, zips: Mutex::new(HashMap::new()) }
+        Self::in_folders(store, Shares::shared_only(shared_only))
+    }
+
+    /// A locator over the folders of `shares` (a group's node serves those shared with the group, SPEC §13).
+    pub fn in_folders(store: Arc<Store>, shares: Shares) -> Self {
+        Self { store, shares, zips: Mutex::new(HashMap::new()) }
     }
 
     /// Whether a ZIP member is stored without compression; `None` when the ZIP cannot be read.
@@ -98,7 +103,7 @@ impl TrackLocator for StoreLocator {
     fn locate(&self, pcm_id: &PcmId) -> Result<Vec<TrackLocation>> {
         let mut found: Vec<(u8, TrackLocation)> = self
             .store
-            .locations(pcm_id, self.shared_only)?
+            .locations_in(pcm_id, self.shares)?
             .into_iter()
             .filter(|(file, _)| on_disk(file))
             .map(|(file, t)| {
@@ -112,6 +117,6 @@ impl TrackLocator for StoreLocator {
 
     /// The index alone (a shared folder for serving), without looking at the disk.
     fn vouches(&self, pcm_id: &PcmId) -> Result<bool> {
-        self.store.holds_track(pcm_id, self.shared_only)
+        self.store.holds_track_in(pcm_id, self.shares)
     }
 }

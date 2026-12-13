@@ -24,6 +24,10 @@ Win {
     // `GET /api/release/{id}` of each release here, by id.
     property var rels: ({})
     readonly property var r: multi ? null : rels[rid] || null
+    // A release whose record is a group's: the node saves it into the group's folder (shared with that group only).
+    readonly property var grp: r ? w.groupOf(r) : null
+    // The node's download folder (its setting).
+    property string baseDir: ""
     // The track rows listed.
     property var all: []
     property bool loading: false
@@ -90,6 +94,7 @@ Win {
                 const m = {};
                 m[w.rid] = v;
                 w.rels = m;
+                w.place();
                 const list = [];
                 for (const d of v.discs || []) for (const t of d.tracks || []) list.push(t);
                 w.list(list, w.asked);
@@ -118,7 +123,8 @@ Win {
         name.restart();
     }
     function defaults(s) {
-        to.text = s.download_dir || "";
+        baseDir = s.download_dir || "";
+        place();
         template.text = s.download_name || "";
         const e = String(s.download_extras || "auto");
         if (["auto", "all", "none"].includes(e)) { extras.value = e; kinds = []; }
@@ -126,6 +132,17 @@ Win {
         embed.checked = !!s.download_embed_cover;
         corr.checked = !!s.download_apply_corrections;
         name.restart();
+    }
+    // The group of a release's record (`group`: {id, name} or an id), as a summary of App.groups, or null.
+    function groupOf(rel) {
+        const x = rel ? rel.group : null;
+        if (!x) return null;
+        const id = typeof x === "object" ? x.id : x;
+        return App.group(id) || { id: id, name: typeof x === "object" ? x.name || "" : "", folder: "" };
+    }
+    // Save to: the group's folder for a group's release (the node puts it there), else the download folder.
+    function place() {
+        to.text = grp ? grp.folder || "" : baseDir;
     }
     function trackNo(t) {
         const rel = rels[t.release ? t.release.id : rid] || r;
@@ -154,7 +171,7 @@ Win {
         }, (m) => { w.example = ""; w.exampleError = template.reason(m); });
     }
     function start() {
-        if (busy || picked.length === 0 || to.text.trim() === "") return;
+        if (busy || picked.length === 0 || (to.text.trim() === "" && !grp)) return;
         error = "";
         busy = true;
         const ids = releaseIds.slice();
@@ -168,7 +185,9 @@ Win {
             w.close();
         };
         for (const id of ids) {
-            const b = Object.assign(target(id), { to: to.text.trim(), zip: zip, apply_corrections: corr.visible && corr.checked });
+            const b = Object.assign(target(id), { zip: zip, apply_corrections: corr.visible && corr.checked });
+            // A group's download goes to the group's folder: the node takes no `to` for it.
+            if (!groupOf(rels[id])) b.to = to.text.trim();
             if (!zip) {
                 b.tracks = chosen(id);
                 b.name = template.text.trim();
@@ -241,8 +260,19 @@ Win {
                     objectName: "download-to"
                     Layout.fillWidth: true
                     hint: "Folder"
+                    // A group's release goes to the group's folder: shown, not chosen here.
+                    enabled: !w.grp
                 }
-                PButton { objectName: "download-choose"; text: "Choose…"; onClicked: folderDialog.open() }
+                PButton { objectName: "download-choose"; text: "Choose…"; enabled: !w.grp; onClicked: folderDialog.open() }
+            }
+            Item { visible: groupNote.visible; implicitWidth: 1; implicitHeight: 1 }
+            Row {
+                id: groupNote
+                objectName: "download-group"
+                visible: !!w.grp
+                spacing: 5
+                Icon { anchors.verticalCenter: parent.verticalCenter; name: "group"; size: 14; color: Theme.muted }
+                T { anchors.verticalCenter: parent.verticalCenter; muted: true; text: w.grp ? "Shared with " + w.grp.name + " only" : "" }
             }
 
             T { text: "Name template"; color: w.zip ? Theme.disabledText : Theme.windowText; Layout.alignment: Qt.AlignTop; Layout.topMargin: 6 }
@@ -396,7 +426,7 @@ Win {
                 text: "Download"
                 iconName: "download"
                 highlighted: true
-                enabled: w.picked.length > 0 && to.text.trim() !== "" && !w.busy && !w.loading
+                enabled: w.picked.length > 0 && (to.text.trim() !== "" || !!w.grp) && !w.busy && !w.loading
                 onClicked: w.start()
             }
         }

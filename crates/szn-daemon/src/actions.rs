@@ -7,10 +7,11 @@ use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use szn_model::{
-    Block, EntryBody, EntryId, KeyRole, KeyTarget, Note, NoteKind, Profile, PublicKey, Retract, Trust, fingerprint,
-    follow_link,
+    Block, EntryBody, EntryId, GroupId, KeyRole, KeyTarget, Note, NoteKind, NoteTarget, Profile, PublicKey, Retract,
+    Trust, fingerprint, follow_link,
 };
 
+use szn_model::validity::Register;
 use szn_store::trust::MAX_LIMIT;
 use szn_store::{QuotaLevel, QuotaMeasure, QuotaUse};
 
@@ -234,16 +235,19 @@ pub fn follow(node: &Node, key: &str, limit: Option<&Value>) -> Result<PublicKey
     }
     node.store.follow(&k)?;
     node.store.forget_refused(&k)?;
+    node.drop_unreplicated();
     if let Some(l) = limit {
         set_limit(node, key, l)?;
     }
     Ok(k)
 }
 
-/// Stops following a key.
+/// Stops following a key. Its feed is dropped unless the key stays replicated (SPEC §6), and so are those of the keys
+/// only it trusted.
 pub fn unfollow(node: &Node, key: &str) -> Result<PublicKey> {
     let k = resolve::identity_key(key)?;
     node.store.unfollow(&k)?;
+    node.drop_unreplicated();
     Ok(k)
 }
 
@@ -263,7 +267,9 @@ pub fn order(node: &Node, keys: &[String]) -> Result<()> {
             new.push(k);
         }
     }
-    Ok(node.store.set_follows(&new)?)
+    node.store.set_follows(&new)?;
+    node.drop_unreplicated();
+    Ok(())
 }
 
 /// `szn profile set`.
@@ -339,6 +345,7 @@ pub fn register(node: &Node, what: &str, key: &str, text: Option<String>, as_: O
     };
     let id = node.publish_as(&identity, body)?;
     node.store.forget_refused(&k)?;
+    node.drop_unreplicated();
     Ok(id)
 }
 
@@ -360,14 +367,35 @@ pub struct NoteRequest {
     /// The identity to act as (`--as`); the main one when absent.
     #[serde(default, rename = "as")]
     pub as_: Option<String>,
+    /// The private group to sign the note for (SPEC §13), as the node's identity in it.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
-/// Publishes a note.
-pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
-    let identity = node.signer(req.as_.as_deref())?;
+/// Publishes a note; returns it and its group. A public note may not name an entry of a group.
+pub fn note(node: &Node, req: &NoteRequest) -> Result<(EntryId, Option<GroupId>)> {
+    let group = req
+        .group
+        .as_deref()
+        .filter(|g| !g.trim().is_empty())
+        .map(|g| crate::private_groups::signing_in(node, g, req.as_.as_deref()))
+        .transpose()?;
+    let identity = match &group {
+        Some(g) => g.identity,
+        None => node.signer(req.as_.as_deref())?,
+    };
     let kind = views::note_kind(&req.kind).ok_or_else(|| anyhow!("unknown note kind {}", req.kind))?;
     let target = resolve::note_target(node, &req.target)?;
     let other = req.other.as_deref().map(|o| resolve::note_target(node, o)).transpose()?;
+    for t in std::iter::once(&target).chain(other.as_ref()) {
+        if let NoteTarget::Entry(e) = t
+            && let Some(g) = crate::private_groups::entry_group(node, e)?
+            && group.as_ref().is_none_or(|x| x.id != g)
+        {
+            let name = crate::private_groups::group_ref(node, Some(&g))["name"].as_str().unwrap_or("?").to_owned();
+            bail!("{} is a record of the group {name}: a note about it is signed for that group", e.to_hex());
+        }
+    }
     match kind {
         NoteKind::SameRelease if other.is_none() => bail!("a same_release note needs --other"),
         NoteKind::Metadata if req.fields.is_empty() => bail!("a metadata note needs at least one --field"),
@@ -375,11 +403,14 @@ pub fn note(node: &Node, req: &NoteRequest) -> Result<EntryId> {
     }
     let fields =
         (!req.fields.is_empty()).then(|| req.fields.iter().map(|(k, v)| (k.to_ascii_uppercase(), v.clone())).collect());
-    node.publish_as(&identity, EntryBody::Note(Note { target, kind, text: req.text.clone(), fields, other }))
+    let gid = group.map(|g| g.id);
+    let note = Note { target, kind, text: req.text.clone(), fields, other };
+    Ok((node.publish_in(&identity, EntryBody::Note(note), gid.as_ref())?, gid))
 }
 
-/// Retracts one of the entries of the identity acted as.
-pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<EntryId> {
+/// Retracts one of the entries of the identity acted as, in the entry's own group (SPEC §13); returns the retract and
+/// its group.
+pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<(EntryId, Option<GroupId>)> {
     let identity = node.signer(as_)?;
     let id = resolve::entry(node, entry)?;
     let e = crate::show::valid_entry(node, &id)?.ok_or_else(|| anyhow!("{entry} is not a valid entry"))?;
@@ -392,7 +423,20 @@ pub fn retract(node: &Node, entry: &str, as_: Option<&str>) -> Result<EntryId> {
     if matches!(e.body, EntryBody::Device(_) | EntryBody::Revoke(_) | EntryBody::Retract(_)) {
         bail!("device, revoke and retract entries cannot be retracted");
     }
-    node.publish_as(&identity, EntryBody::Retract(Retract { entry: id }))
+    if matches!(e.body, EntryBody::Group(_) | EntryBody::Member(_) | EntryBody::Unmember(_) | EntryBody::Peer(_)) {
+        bail!("group, member, unmember and peer entries cannot be retracted (szn group remove, szn group leave)");
+    }
+    let group = crate::private_groups::entry_group(node, &id)?;
+    if let Some(g) = &group {
+        crate::private_groups::signing_in(node, &g.to_hex(), None)?;
+    }
+    let register = matches!(Register::of(&e.body), Some(Register::Trust(_) | Register::Block(_)));
+    let id = node.publish_in(&identity, EntryBody::Retract(Retract { entry: id }), group.as_ref())?;
+    if register {
+        // A trust or block taken back.
+        node.drop_unreplicated();
+    }
+    Ok((id, group))
 }
 
 /// An identity's devices: key, fingerprint, label, revoked, this computer.
@@ -495,8 +539,10 @@ pub fn entry(node: &Node, text: &str) -> Result<Value> {
     let info = node.store.entry_info(&id)?.ok_or_else(|| anyhow!("unknown entry"))?;
     let mut v = match node.store.entry(&id)? {
         Some(e) => views::entry_json(&id, &e, Some(&t)),
-        None => json!({ "id": id.to_hex(), "type": info.type_name, "author": author(node, &info.author, &t) }),
+        None => json!({ "id": id.to_hex(), "type": info.type_name }),
     };
+    v["author"] = author(node, &info.author, &t);
+    v["group"] = crate::private_groups::group_ref(node, info.group.as_ref());
     v["status"] = json!(views::status_name(info.status));
     v["reason"] = json!(info.reason);
     v["received"] = json!(info.received);

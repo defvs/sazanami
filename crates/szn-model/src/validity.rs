@@ -82,6 +82,60 @@ pub fn check_stateless(entry: &Entry) -> Result<(), String> {
             Err(format!("{name} key is the author"))
         }
         EntryBody::Release(r) => check_release(r),
+        EntryBody::Group(g) => check_group_name("group.name", &g.name, false),
+        EntryBody::Member(m) if m.key == entry.author => Err("member key is the author".into()),
+        EntryBody::Unmember(k) if k.key == entry.author => Err("unmember key is the author".into()),
+        EntryBody::Member(m) => m.name.as_deref().map_or(Ok(()), |n| check_group_name("member.name", n, true)),
+        EntryBody::Peer(p) => {
+            if p.peer.is_empty() || p.peer.len() > MAX_PEER_ID_BYTES {
+                return Err(format!("peer.peer is {} bytes", p.peer.len()));
+            }
+            if p.addrs.len() > MAX_PEER_ADDRS {
+                return Err(format!("peer.addrs has {} addresses", p.addrs.len()));
+            }
+            if p.addrs.iter().any(|a| a.is_empty() || a.len() > MAX_ADDR_BYTES) {
+                return Err("peer.addrs has an empty or overlong address".into());
+            }
+            p.name.as_deref().map_or(Ok(()), |n| check_group_name("peer.name", n, true))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Longest group, member or peer name, in bytes (SPEC §13).
+pub const MAX_GROUP_NAME: usize = 100;
+/// Most addresses in a `peer` entry.
+pub const MAX_PEER_ADDRS: usize = 16;
+/// Longest peer ID in a `peer` entry, in bytes.
+pub const MAX_PEER_ID_BYTES: usize = 64;
+/// Longest address in a `peer` entry, in bytes.
+pub const MAX_ADDR_BYTES: usize = 256;
+
+/// A group, member or peer name: at most 100 bytes, no control characters, not empty unless `empty_ok`.
+pub fn check_group_name(what: &str, name: &str, empty_ok: bool) -> Result<(), String> {
+    if name.len() > MAX_GROUP_NAME {
+        return Err(format!("{what} is over {MAX_GROUP_NAME} bytes"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("{what} has control characters"));
+    }
+    if !empty_ok && name.trim().is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    Ok(())
+}
+
+/// SPEC §13 validity 2: which types carry a `group` field. A charter carries none; `member`, `unmember` and `peer`
+/// carry one; the public-only types (`device`, `revoke`, `profile`, `trust`, `untrust`, `block`, `unblock`) never do.
+/// Unknown types and other `v` may.
+pub fn check_scope(env: &crate::codec::Envelope) -> Result<(), String> {
+    let Some(t) = env.entry_type() else { return Ok(()) };
+    match (t, env.group.is_some()) {
+        (EntryType::Group, true) => Err("a group charter with a group field".into()),
+        (EntryType::Member | EntryType::Unmember | EntryType::Peer, false) => {
+            Err(format!("{} without a group field", t.name()))
+        }
+        (t, true) if !t.may_carry_group() => Err(format!("{} with a group field", t.name())),
         _ => Ok(()),
     }
 }
@@ -338,7 +392,7 @@ pub fn check_retract_target(author: &PublicKey, target: TargetInfo<'_>) -> Resul
     if target.author != *author {
         return Err("retract of another author's entry".into());
     }
-    if matches!(target.type_name, "device" | "revoke" | "retract") {
+    if matches!(target.type_name, "device" | "revoke" | "retract" | "group" | "member" | "unmember" | "peer") {
         return Err(format!("retract of a {} entry", target.type_name));
     }
     Ok(())

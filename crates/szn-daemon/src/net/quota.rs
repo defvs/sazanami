@@ -8,6 +8,10 @@
 //! take an author far past a limit: entries past the room left are not stored (they read as already known, so the
 //! sync goes on with other authors). The trusted keys charged to one followed author also share the room left in
 //! their budget (SPEC §6). What the node holds is kept; status shows the authors near or at a quota.
+//!
+//! Entries of authors with no room (not replicated at the last refresh) are not taken in a sync: the round did not ask
+//! for them, so their author left the replicated feeds since. `Find` answers go in through [`QuotaEntries::lookups`],
+//! which stores them in the store's unknown-author cache (SPEC §9).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,7 +23,7 @@ use szn_model::{
     SyncItem,
 };
 use szn_store::trust::{MAX_KEY_ENTRIES, MAX_PENDING, MAX_PENDING_BYTES};
-use szn_store::{Arrival, QuotaLevel, QuotaUse, Status, Store, SyncScope};
+use szn_store::{Arrival, QuotaLevel, QuotaUse, Status, Store, SyncScope, Take};
 
 const DAY_MS: u64 = 86_400_000;
 
@@ -243,15 +247,64 @@ impl QuotaEntries {
             .collect()
     }
 
-    /// Whether one more entry fits; counts it if so. Authors not replicated always fit (they go to the store's
-    /// cache, which has its own size); the node's identities have only the pending budget.
-    fn take(&self, a: &Arrival<'_>) -> bool {
+    /// Where one more entry goes: into its author's feed if it fits (counted then; the node's identities have only
+    /// the pending budget). An author with no room is not replicated: its entries go to the store's cache, which has
+    /// its own size, from a lookup, and nowhere from a sync.
+    fn take(&self, a: &Arrival<'_>, lookup: bool) -> Take {
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
         let Rooms { authors, pools } = &mut *room;
-        authors.get_mut(a.author).is_none_or(|r| {
-            let pool = r.pool.and_then(|by| pools.get_mut(&by));
-            r.take(a, pool)
-        })
+        match authors.get_mut(a.author) {
+            Some(r) => {
+                let pool = r.pool.and_then(|by| pools.get_mut(&by));
+                if r.take(a, pool) { Take::Feed } else { Take::No }
+            }
+            None if lookup => Take::Cache,
+            None => Take::No,
+        }
+    }
+
+    /// The store that `Find` answers go into: as this one, but the entries of authors not replicated are stored in
+    /// the unknown-author cache.
+    pub fn lookups(&self) -> Lookups<'_> {
+        Lookups(self)
+    }
+}
+
+/// [`QuotaEntries`] for `Find` answers ([`QuotaEntries::lookups`]).
+pub struct Lookups<'a>(&'a QuotaEntries);
+
+impl EntryStore for Lookups<'_> {
+    fn state(&self, id: &EntryId) -> Result<EntryState> {
+        self.0.state(id)
+    }
+
+    fn get(&self, id: &EntryId) -> Result<Option<SignedEntry>> {
+        self.0.get(id)
+    }
+
+    /// As [`QuotaEntries`] inserts, but an entry of an author not replicated goes to the store's cache.
+    fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
+        self.0.store.insert_if(entry, &mut |a| self.0.take(a, true))
+    }
+
+    fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
+        self.0.sync_items(authors)
+    }
+
+    fn sync_items_typed(&self, authors: &[PublicKey], types: &[String]) -> Result<Vec<SyncItem>> {
+        self.0.sync_items_typed(authors, types)
+    }
+
+    fn bundle(&self, ids: &[EntryId]) -> Result<EntryBundle> {
+        self.0.bundle(ids)
+    }
+
+    fn find(&self, query: &FindQuery) -> Result<FindPage> {
+        self.0.find(query)
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.0.generation()
     }
 }
 
@@ -264,11 +317,11 @@ impl EntryStore for QuotaEntries {
         EntryStore::get(&*self.store, id)
     }
 
-    /// Entries over the author's room are not stored and read as [`InsertOutcome::Known`]. The store checks the
-    /// size, encoding and signature first (a `device` or `revoke` entry not signed by its author is rejected there and
-    /// takes no room), then shows this the status the entry would have.
+    /// Entries over the author's room, or of an author with none, are not stored and read as
+    /// [`InsertOutcome::Known`]. The store checks the size, encoding and signature first (a `device` or `revoke` entry
+    /// not signed by its author is rejected there and takes no room), then shows this the status the entry would have.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.store.insert_if(entry, &mut |a| self.take(a))
+        self.store.insert_if(entry, &mut |a| self.take(a, false))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

@@ -20,6 +20,8 @@ Flickable {
     readonly property string cls: r ? (r.class || "") : ""
     readonly property var signer: r ? (r.signer || null) : null
     readonly property var folder: r ? (r.folder || null) : null
+    // The group the shown record is signed for ({id, name}: "" for everyone).
+    readonly property string groupName: r && r.group ? App.groupNames([r.group])[0] || "a private group" : ""
     readonly property bool narrow: width < 720
     readonly property real margin: narrow ? 10 : 16
     readonly property real coverSize: narrow ? 132 : 200
@@ -38,7 +40,7 @@ Flickable {
     readonly property bool playingThis: !!Player.current && !!Player.current.release && !!r
         && Player.current.release.id === r.id && (Player.playing || Player.buffering)
 
-    onRidChanged: { contentY = 0; tabBar.currentIndex = 0; job = null; load(false); }
+    onRidChanged: { contentY = 0; tabBar.currentIndex = 0; job = null; jobAskedAt = 0; load(false); }
     Component.onCompleted: if (rid !== "") load(false)
 
     function load(again) {
@@ -68,17 +70,30 @@ Flickable {
 
     function jobState(j) { return !j ? "" : j.state || (j.paused ? "paused" : "running"); }
     readonly property bool jobLive: ["running", "paused", "rebuilding"].includes(jobState(job))
+    // The download's progress, asked every second: one request at a time (another goes when one has had no answer for
+    // 10 s, as an answer is dropped when the Library moves), and an answer older than the one shown is dropped.
+    property int jobAsked: 0
+    property int jobShown: 0
+    property real jobAskedAt: 0
     Timer {
-        interval: 1500
+        interval: 1000
         repeat: true
         running: pg.visible && pg.jobLive
-        onTriggered: App.get("/api/downloads/" + encodeURIComponent(pg.job.id), (j) => {
-            if (!pg.job || j.id !== pg.job.id) return;
-            const was = pg.jobState(pg.job);
-            pg.job = j;
-            // Done: the release is here now.
-            if (was !== pg.jobState(j) && !pg.jobLive) pg.load(true);
-        }, () => {})
+        onTriggered: {
+            const now = Date.now();
+            if (pg.jobAskedAt > 0 && now - pg.jobAskedAt < 10000) return;
+            const n = ++pg.jobAsked;
+            pg.jobAskedAt = now;
+            App.get("/api/downloads/" + encodeURIComponent(pg.job.id), (j) => {
+                if (n === pg.jobAsked) pg.jobAskedAt = 0;
+                if (n <= pg.jobShown || !pg.job || j.id !== pg.job.id) return;
+                pg.jobShown = n;
+                const was = pg.jobState(pg.job);
+                pg.job = j;
+                // Done: the release is here now.
+                if (was !== pg.jobState(j) && !pg.jobLive) pg.load(true);
+            }, () => { if (n === pg.jobAsked) pg.jobAskedAt = 0; });
+        }
     }
 
     // Download… with the tracks ticked (all when none are).
@@ -86,9 +101,29 @@ Flickable {
         const t = tracksTable.checkedKeys();
         Nav.downloadRequested(r.id, t);
     }
+    // Shares the folder with everyone (its groups kept), or stops sharing it with anyone.
     function setShared(on) {
-        App.send("/api/library/add", { path: pg.folder.path, shared: on, scan: false }, () => { pg.load(true); Nav.changed(); },
-            (m) => App.fail(m));
+        const b = { path: pg.folder.path, shared: on, scan: false };
+        if (!on && App.hasGroups) b.groups = [];
+        App.send("/api/library/add", b, () => { pg.load(true); Nav.changed(); }, (m) => App.fail(m));
+    }
+    function shareWithGroup(id) {
+        const gs = folderGroups.includes(id) ? folderGroups : folderGroups.concat([id]);
+        App.send("/api/library/add", { path: pg.folder.path, shared: !!pg.folder.shared, groups: gs, scan: false },
+            () => { pg.load(true); Nav.changed(); }, (m) => App.fail(m));
+    }
+    // The IDs of the groups the release's folder is shared with (the page gives them as {id, name}).
+    readonly property var folderGroups: folder ? (folder.groups || []).map((g) => g && g.id ? g.id : g) : []
+    // For your own record, who cannot download the release, no folder holding it here shared with them (`reach`; the
+    // words of the review window), or "".
+    readonly property string unreachable: {
+        if (!r || cls !== "own" || !r.reach) return "";
+        const gs = (r.reach.groups || []).map((g) => g && g.id ? g.id : g);
+        const gid = r.group ? String(r.group.id || r.group) : "";
+        if (gid) return gs.includes(gid) ? ""
+            : "Members of " + groupName + " cannot download this release: its folder is not shared with the group.";
+        return r.reach["public"] ? "" : "Others cannot download this release: its folder is not shared"
+            + (gs.length ? " with everyone." : ".");
     }
 
     contentWidth: width
@@ -191,6 +226,13 @@ Flickable {
                         font.family: pg.signer && !pg.signer.name ? Theme.mono : Theme.font.family
                         onClicked: Nav.open("user", pg.signer.key)
                     }
+                    // A record signed for a group: only its members see it.
+                    T {
+                        objectName: "release-group"
+                        visible: !!pg.signer && pg.groupName !== ""
+                        muted: true
+                        text: " for " + pg.groupName
+                    }
                     T {
                         visible: !!pg.signer
                         muted: true
@@ -207,7 +249,17 @@ Flickable {
                     visible: !!pg.r && !!pg.r.path
                     muted: true
                     elide: Text.ElideMiddle
-                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? "" : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                    text: !pg.r || !pg.r.path ? "" : pg.r.path.replace(/(.)[\\/]+$/, "$1") + (pg.cls === "local" ? ""
+                        : pg.folderGroups.length ? " · Shared with " + App.sharedWith(pg.folder)
+                        : pg.cls === "unshared" || (pg.folder && !pg.folder.shared) ? " · Not shared" : " · Shared")
+                }
+                T {
+                    objectName: "release-unshared"
+                    Layout.fillWidth: true
+                    visible: text !== "" && !!pg.r && !!pg.r.path
+                    text: pg.unreachable
+                    color: Theme.warn
+                    wrapMode: Text.Wrap
                 }
 
                 Flow {
@@ -247,11 +299,37 @@ Flickable {
                         onClicked: Nav.editRelease(pg.r)
                     }
                     PButton {
+                        id: shareB
                         objectName: "release-share"
                         visible: pg.cls === "unshared" && !!pg.folder
-                        text: "Share folder"
+                        text: App.hasGroups ? "Share folder…" : "Share folder"
                         iconName: "upload"
-                        onClicked: Nav.ask("Share " + pg.folder.path + "?", "Share", () => pg.setShared(true), "")
+                        onClicked: {
+                            if (App.hasGroups) shareMenu.popup(shareB, 0, shareB.height);
+                            else Nav.ask("Share " + pg.folder.path + "?", "Share", () => pg.setShared(true), "");
+                        }
+                        // With groups: with everyone, or with a group it is not shared with yet.
+                        Menu {
+                            id: shareMenu
+                            objectName: "release-share-menu"
+                            MItem {
+                                objectName: "release-share-public"
+                                text: "With everyone"
+                                onTriggered: Nav.ask("Share " + pg.folder.path + " with everyone?", "Share", () => pg.setShared(true), "")
+                            }
+                            Instantiator {
+                                model: App.joinedGroups()
+                                delegate: MItem {
+                                    required property var modelData
+                                    objectName: "release-share-group-" + modelData.id
+                                    text: "With " + modelData.name
+                                    enabled: !pg.folderGroups.includes(modelData.id)
+                                    onTriggered: pg.shareWithGroup(modelData.id)
+                                }
+                                onObjectAdded: (i, o) => shareMenu.insertItem(1 + i, o)
+                                onObjectRemoved: (i, o) => shareMenu.removeItem(o)
+                            }
+                        }
                     }
                     PButton {
                         objectName: "release-play"
@@ -306,7 +384,7 @@ Flickable {
                             MItem {
                                 objectName: "menu-stop-sharing"
                                 text: "Stop sharing folder"
-                                enabled: pg.cls === "shared" && !!pg.folder && pg.folder.shared
+                                enabled: !!pg.folder && (pg.cls === "shared" && pg.folder.shared || pg.folderGroups.length > 0)
                                 onTriggered: Nav.ask("Stop sharing " + pg.folder.path + "?", "Stop sharing", () => pg.setShared(false), "")
                             }
                         }
@@ -318,19 +396,24 @@ Flickable {
                     visible: pg.jobLive
                     Layout.fillWidth: true
                     spacing: 8
-                    readonly property real part: pg.job && Number(pg.job.size) > 0 ? Number(pg.job.bytes_done) / Number(pg.job.size) : 0
+                    // What is held of what the download fetches (the decoded audio and the files), never past the end.
+                    readonly property real part: !pg.job ? 0 : pg.jobState(pg.job) === "rebuilding" ? 1
+                        : Number(pg.job.bytes_total) > 0 ? Math.min(1, Math.max(0, Number(pg.job.bytes_done) / Number(pg.job.bytes_total))) : 0
                     ProgressBar {
+                        objectName: "release-job-bar"
                         Layout.preferredWidth: 220
                         value: parent.part
                         indeterminate: pg.jobState(pg.job) === "rebuilding"
                     }
                     T {
+                        objectName: "release-job-text"
                         muted: true
                         Layout.fillWidth: true
-                        readonly property string pct: (parent.part * 100).toFixed(1) + " %"
+                        readonly property string pct: (Math.floor(parent.part * 1000) / 10).toFixed(1) + " %"
+                        readonly property string how: Fmt.waiting(pg.job) || Fmt.speed(Number(pg.job ? pg.job.down_rate : 0) || 0)
                         text: !pg.job ? "" : pg.jobState(pg.job) === "rebuilding" ? "Checking and writing files"
                             : pg.jobState(pg.job) === "paused" ? "Paused · " + pct
-                            : pct + " · " + Fmt.speed(Number(pg.job.down_rate) || 0)
+                            : how ? pct + " · " + how : pct
                     }
                     Link {
                         text: "Downloads"
@@ -377,17 +460,20 @@ Flickable {
                 fitRows: true
                 keyField: "record"
                 model: pg.r ? pg.r.versions || [] : []
+                // With groups, who each record is for.
                 columns: [{ key: "who", kind: "avatar", w: 30, sortable: false },
                     { key: "by", title: "Signed by", kind: "link", w: 200, stretch: true, min: 140 },
-                    { key: "signed", title: "Signed", w: 100 }, { key: "kind", title: "Type", w: 80 },
+                    { key: "signed", title: "Signed", w: 100 }].concat(App.hasGroups ? [{ key: "for", title: "For", w: 120 }] : [],
+                    [{ key: "kind", title: "Type", w: 80 },
                     { key: "log", title: "Log", kind: "num", w: 60 }, { key: "ar", title: "AccurateRip", w: 100 },
-                    { key: "version", title: "Audio", w: 140 }]
+                    { key: "version", title: "Audio", w: 140 }])
                 cell: function (x, key) {
                     if (!x) return "";
                     switch (key) {
                     case "who": return x.signer;
                     case "by": return { text: x.signer ? Fmt.userName(x.signer) : "Not signed", target: x.signer ? x.signer.key : "" };
                     case "signed": return x.signed_ms ? Fmt.day(x.signed_ms) : "";
+                    case "for": return x.group ? App.groupNames([x.group])[0] || "" : x.signer ? "Everyone" : "";
                     case "kind": return Fmt.kind(x.kind);
                     case "log": return x.log && x.log.score !== null && x.log.score !== undefined ? x.log.score + " %" : "";
                     case "ar": return !x.log || x.log.accuraterip === null || x.log.accuraterip === undefined ? ""

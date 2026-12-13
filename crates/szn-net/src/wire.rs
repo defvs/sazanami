@@ -15,6 +15,7 @@
 //! | `/szn/have/1` | `have {version?, pcm_ids, blobs?}` | `have {tracks, blobs, peers}` |
 //! | `/szn/audio/1` | `outboard {id, offset, len}`, `piece_audio {pcm_id, k}`, `piece_blob {hash, k}` | `outboard {size, data}`, `piece_audio {first_frame, flac}`, `piece_blob {data}` |
 //! | `/szn/blob/1` | `get {hash}` | `blob {data}` |
+//! | `/szn/group/1` | `join {group, token, entries}`, `admit {group, entries}` | `joined {entries}`, `admitted {fresh}`, `refused {reason, entries}` |
 //!
 //! Every response may instead be `"busy"` (the peer's inbound, upload or feed session limits are full: try later),
 //! `"not_found"` where something is looked up, or `{"refused": <reason>}`.
@@ -44,6 +45,8 @@ pub const HAVE: StreamProtocol = StreamProtocol::new("/szn/have/1");
 pub const AUDIO: StreamProtocol = StreamProtocol::new("/szn/audio/1");
 /// `/szn/blob/1`.
 pub const BLOB: StreamProtocol = StreamProtocol::new("/szn/blob/1");
+/// `/szn/group/1`: joining a private group and being admitted by its members' group nodes (SPEC §13).
+pub const GROUP: StreamProtocol = StreamProtocol::new("/szn/group/1");
 
 /// A byte string. Decoded segment by segment, never preallocated from a length the peer claims.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
@@ -484,6 +487,109 @@ pub enum BlobResponse {
     Refused(Refusal),
 }
 
+/// How many entries a `/szn/group/1` message carries at most.
+pub const GROUP_ENTRIES_MAX: usize = 256;
+
+/// `/szn/group/1` requests (SPEC §13, Group nodes). They run only on direct connections, and are the only peer
+/// protocol a group node offers a peer it has not admitted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRequest {
+    /// Joins the group with an invite: sent to the founder's group node.
+    Join {
+        /// The group's ID.
+        group: H32,
+        /// The invite's token.
+        token: Fixed<16>,
+        /// The joiner's `peer` entry and its identity's `device` and `revoke` entries.
+        #[serde(deserialize_with = "list::<_, _, GROUP_ENTRIES_MAX>")]
+        entries: Vec<WireEntry>,
+    },
+    /// Presents the sender's credentials: its certificate and `peer` entry, the charter, the founder's `peer` entries
+    /// and the `device` and `revoke` entries they need.
+    Admit {
+        /// The group's ID.
+        group: H32,
+        /// The entries.
+        #[serde(deserialize_with = "list::<_, _, GROUP_ENTRIES_MAX>")]
+        entries: Vec<WireEntry>,
+    },
+}
+
+/// `/szn/group/1` responses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupResponse {
+    /// Joined: the charter, the new certificate, the founder's `peer` entries, and the founder's `device` and `revoke`
+    /// entries.
+    Joined {
+        /// The entries.
+        #[serde(deserialize_with = "list::<_, _, GROUP_ENTRIES_MAX>")]
+        entries: Vec<WireEntry>,
+    },
+    /// Admitted. `fresh`: the connection was opened before the peer was admitted, and runs no group protocol; the
+    /// dialer opens a new one.
+    Admitted {
+        /// Open a new connection.
+        fresh: bool,
+    },
+    /// Refused.
+    Refused {
+        /// Why.
+        reason: GroupRefusal,
+        /// For `removed`, the `unmember` entry (with the `device` and `revoke` entries it needs).
+        #[serde(default, deserialize_with = "list::<_, _, GROUP_ENTRIES_MAX>")]
+        entries: Vec<WireEntry>,
+    },
+    /// Try later.
+    Busy,
+}
+
+/// Why a `/szn/group/1` request was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupRefusal {
+    /// The invite's token is not known.
+    Unknown,
+    /// The invite was used.
+    Used,
+    /// The invite expired.
+    Expired,
+    /// The founder cancelled the invite.
+    Cancelled,
+    /// A `join` sent to a node that is not the founder's.
+    NotFounder,
+    /// The sender's identity holds no certificate.
+    NotMember,
+    /// The sender's identity was removed from the group.
+    Removed,
+    /// The node is not in that group.
+    WrongGroup,
+    /// The entries do not check out.
+    BadEntries,
+    /// A reason this node does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl GroupRefusal {
+    /// The reason's name, as on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Used => "used",
+            Self::Expired => "expired",
+            Self::Cancelled => "cancelled",
+            Self::NotFounder => "not_founder",
+            Self::NotMember => "not_member",
+            Self::Removed => "removed",
+            Self::WrongGroup => "wrong_group",
+            Self::BadEntries => "bad_entries",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// A request or response message of one protocol.
 pub trait Message: Serialize + DeserializeOwned + Send + 'static {}
 
@@ -530,10 +636,16 @@ impl<Req, Resp> Clone for Codec<Req, Resp> {
 }
 
 impl<Req, Resp> Codec<Req, Resp> {
-    /// A codec with the response limit of `protocol`: 4 MiB of data plus framing for `/szn/audio/1`, 10 MiB for
-    /// the others.
+    /// A codec with the response limit of `protocol`: 4 MiB of data plus framing for `/szn/audio/1`, 1 MiB for
+    /// `/szn/group/1`, 10 MiB for the others.
     pub fn for_protocol(protocol: &StreamProtocol) -> Self {
-        let response_max = if *protocol == AUDIO { AUDIO_RESPONSE_MAX } else { RESPONSE_MAX };
+        let response_max = if *protocol == AUDIO {
+            AUDIO_RESPONSE_MAX
+        } else if *protocol == GROUP {
+            REQUEST_MAX
+        } else {
+            RESPONSE_MAX
+        };
         Self { response_max, refused: None, _types: PhantomData }
     }
 

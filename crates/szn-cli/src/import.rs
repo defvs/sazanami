@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::Args;
 use serde_json::{Value, json};
-use szn_daemon::client::Client;
+use szn_daemon::client::{Client, query};
 
 use crate::{Ctx, clean, out, pairs};
 
@@ -50,6 +50,9 @@ pub struct ImportArgs {
     /// Sign as this identity of the node (its key, the start of its fingerprint, or its profile name).
     #[arg(long = "as", value_name = "IDENTITY")]
     as_: Option<String>,
+    /// Sign the record for this private group (its ID or name), as the node's identity in it; members only see it.
+    #[arg(long, value_name = "GROUP", conflicts_with_all = ["share", "no_share"])]
+    group: Option<String>,
     /// When others cannot download the release (its folder is not shared), share that folder before signing.
     #[arg(long, conflicts_with = "no_share")]
     share: bool,
@@ -133,7 +136,7 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         return Ok(());
     }
     if let Some(id) = a.sign {
-        return sign(ctx, &c, id, choice, a.as_.as_deref(), false);
+        return sign(ctx, &c, id, choice, who(&a), false);
     }
     let id = if let Some(id) = a.review {
         let set = fields(&a)?;
@@ -151,7 +154,8 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         ctx.print(&v, |_| {});
         bail!("{}", v["error"].as_str().unwrap_or("the import failed"));
     }
-    ctx.print(&v, |v| out::review(v, a.full));
+    let group = audience(&c, &v, who(&a))?;
+    ctx.print(&v, |v| out::review(v, a.full, &clean::out(&group)));
     let interactive = interactive(ctx);
     if v["blocked"] == true {
         if !ctx.json {
@@ -166,16 +170,46 @@ pub fn run(ctx: &Ctx, a: ImportArgs) -> Result<()> {
         }
     }
     if a.yes {
-        return sign(ctx, &c, id, choice, a.as_.as_deref(), !ctx.json);
+        return sign(ctx, &c, id, choice, who(&a), !ctx.json);
     }
     if !interactive {
         if !ctx.json {
             println!();
-            println!("Not signed. Sign with: szn import --sign {id}   (or discard: szn import --discard {id})");
+            let g = a.group.as_deref().map(|g| format!(" --group {}", shell_word(g))).unwrap_or_default();
+            println!(
+                "{}",
+                clean::out_text(&format!(
+                    "Not signed. Sign with: szn import --sign {id}{g}   (or discard: szn import --discard {id})"
+                ))
+            );
         }
         return Ok(());
     }
-    review_loop(ctx, &c, id, a.full, choice, a.as_.as_deref())
+    review_loop(ctx, &c, id, a.full, choice, who(&a), &group)
+}
+
+/// Who signs: `--as` and `--group`.
+#[derive(Clone, Copy)]
+struct Who<'a> {
+    as_: Option<&'a str>,
+    group: Option<&'a str>,
+}
+
+fn who(a: &ImportArgs) -> Who<'_> {
+    Who { as_: a.as_.as_deref(), group: a.group.as_deref() }
+}
+
+/// The group a record signed from an import would be for (SPEC §13): the one `--group` names, else the group of the
+/// record it supersedes; `{id, name}`, or null for a public record.
+fn audience(c: &Client, view: &Value, who: Who<'_>) -> Result<Value> {
+    if let Some(g) = who.group {
+        let v = c.get(&format!("/api/groups/{}", query(g)))?;
+        return Ok(json!({ "id": v["id"], "name": v["name"] }));
+    }
+    match view["supersedes"].as_str() {
+        Some(e) => Ok(c.get(&format!("/api/entries/{}", query(e)))?["group"].clone()),
+        None => Ok(Value::Null),
+    }
 }
 
 /// Waits for the importer.
@@ -275,10 +309,12 @@ pub(crate) fn ask(q: &str) -> Result<bool> {
 /// Signs an import. When others could not download the release, first shares its folder (`choice` true), or asks at
 /// the terminal (`choice` none), or warns without one; `shown` says whether the review screen, which says so too,
 /// was printed.
-fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, as_: Option<&str>, shown: bool) -> Result<()> {
+fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, who: Who<'_>, shown: bool) -> Result<()> {
     let view = c.get(&format!("/api/import/{id}"))?;
     let sharing = &view["sharing"];
-    let share = match plan(&view, choice, interactive(ctx)) {
+    // A record for a group is for its members: sharing the folder publicly is not offered.
+    let plan = if audience(c, &view, who)?.is_object() { Plan::Sign } else { plan(&view, choice, interactive(ctx)) };
+    let share = match plan {
         Plan::Sign => false,
         Plan::Share => true,
         Plan::Ask => {
@@ -298,21 +334,58 @@ fn sign(ctx: &Ctx, c: &Client, id: u64, choice: Option<bool>, as_: Option<&str>,
         let folder = sharing["folder"].as_str().ok_or_else(|| anyhow::anyhow!("no folder to share"))?;
         let r = c.post("/api/library/add", &json!({ "path": folder, "shared": true, "scan": true }))?;
         if !ctx.json {
-            out::library_added(&clean::out(&r));
+            out::library_added(&clean::out(&r), &Value::Null);
         }
     }
-    let v = c.post(&format!("/api/import/{id}/sign"), &json!({ "as": as_ }))?;
+    let v = c.post(&format!("/api/import/{id}/sign"), &json!({ "as": who.as_, "group": who.group }))?;
     ctx.print(&v, |v| {
         println!("Signed: record {}", v["entry"].as_str().unwrap_or_default());
+        if let Some(g) = v["group"]["name"].as_str() {
+            println!("        for the group {}", clean::out_text(g));
+        }
         println!("        version {}", v["version"].as_str().unwrap_or_default());
         if let Some(s) = v["log_score"].as_u64() {
             println!("        log score {s}{}", if v["accurate_rip"] == true { ", AccurateRip: accurate" } else { "" });
+        }
+        if !shown && let Some(line) = not_shared_with_group(&view, &v["group"]) {
+            println!("{}", clean::out_text(&line));
         }
     });
     Ok(())
 }
 
-fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bool>, as_: Option<&str>) -> Result<()> {
+/// The line saying that the members of the group a record is for (`group`, `{id, name}`) cannot download the release,
+/// from the import view's `shared_with` and `sharing` (`None` when they can, or for a public record).
+pub(crate) fn not_shared_with_group(view: &Value, group: &Value) -> Option<String> {
+    let (id, name) = (group["id"].as_str()?, group["name"].as_str()?);
+    let w = &view["shared_with"];
+    let groups: Vec<&str> = w["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if groups.contains(&id) {
+        return None;
+    }
+    // `--group` sets the folder's groups: the ones it has stay.
+    let (folder, flags) = match w["folder"].as_str() {
+        Some(f) => (f, groups.iter().map(|g| format!(" --group {}", &g[..8.min(g.len())])).collect::<String>()),
+        None => (view["sharing"]["folder"].as_str()?, " --no-share".to_owned()),
+    };
+    Some(format!(
+        "Members of {name} cannot download this release: its folder is not shared with the group. To share it: \
+         szn library add {}{flags} --group {}",
+        shell_word(folder),
+        shell_word(name)
+    ))
+}
+
+fn review_loop(
+    ctx: &Ctx,
+    c: &Client,
+    id: u64,
+    mut full: bool,
+    choice: Option<bool>,
+    who: Who<'_>,
+    group: &Value,
+) -> Result<()> {
+    let group = clean::out(group);
     let stdin = std::io::stdin();
     loop {
         println!();
@@ -328,11 +401,11 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
         let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
         let edit = |body: Value| -> Result<()> {
             let v = c.post(&format!("/api/import/{id}/edit"), &body)?;
-            out::review(&clean::out(&v), full);
+            out::review(&clean::out(&v), full, &group);
             Ok(())
         };
         let r = match cmd {
-            "s" | "sign" => return sign(ctx, c, id, choice, as_, true),
+            "s" | "sign" => return sign(ctx, c, id, choice, who, true),
             "l" | "later" | "q" | "quit" => {
                 println!("Kept for later: szn import --review {id}");
                 return Ok(());
@@ -350,7 +423,7 @@ fn review_loop(ctx: &Ctx, c: &Client, id: u64, mut full: bool, choice: Option<bo
             }
             "f" | "full" => {
                 full = true;
-                c.get(&format!("/api/import/{id}")).map(|v| out::review(&clean::out(&v), true))
+                c.get(&format!("/api/import/{id}")).map(|v| out::review(&clean::out(&v), true, &group))
             }
             _ => {
                 println!("?");

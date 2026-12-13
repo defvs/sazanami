@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use libp2p::{Multiaddr, PeerId};
-use szn_model::ContentId;
+use szn_model::{BlobHash, BlobStore, ContentId};
 use szn_net::dstore::DownloadStore;
 use szn_net::{DownloadError, DownloadId, DownloadState};
 
@@ -197,7 +197,8 @@ async fn resume_scenario(net: Net) {
         for line in lines.by_ref() {
             if let Some(n) = line.unwrap().strip_prefix("DONE ") {
                 let n: u64 = n.parse().unwrap();
-                if n >= 4 {
+                // Four verified pieces at least (the count includes the small file once it is held).
+                if n >= 5 {
                     return (n, lines);
                 }
             }
@@ -314,6 +315,8 @@ async fn pause_scenario(net: Net) {
     assert_eq!(s.node.serve_stats().pieces_served.load(Ordering::Relaxed), n);
     let held = d.node.downloads().await.unwrap().into_iter().find(|i| i.id == id).unwrap().pieces_done;
     assert!(held >= 3, "pieces kept: {held}");
+    // The small file is fetched whole: counted done once held, but not a piece the download resumes from.
+    let whole = u64::from(d.blobs.size(&BlobHash(*blake3::hash(&r.small).as_bytes())).unwrap().is_some());
     // The seeder logs the pieces against the version the downloader asked about.
     let ups = s.node.uploads(Duration::from_secs(60));
     let up = ups.iter().find(|u| u.peer == d.id()).expect("an upload to the downloader");
@@ -329,7 +332,7 @@ async fn pause_scenario(net: Net) {
     assert_eq!(finish(&d, id, Duration::from_secs(120)).await, DownloadState::Complete);
     r.check_complete(&d);
     let st = d.node.download_stats(id).unwrap();
-    assert_eq!(st.resumed_pieces, held);
+    assert_eq!(st.resumed_pieces + whole, held);
     assert!(d.node.resume(id).await.is_err(), "a complete download does not resume");
     assert!(d.node.pause(id).await.is_err(), "nor pause");
     s.stop().await;

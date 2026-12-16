@@ -100,8 +100,14 @@ pub fn load_device(path: &Path) -> Result<SecretKey> {
 
 /// Saves the root key, encrypted when a passphrase is given.
 pub fn save_root(path: &Path, key: &SecretKey, passphrase: Option<&str>) -> Result<()> {
+    write_private(path, &root_file_bytes(key, passphrase)?)
+}
+
+/// The bytes of a root key file, encrypted when a passphrase is given: what [`save_root`] writes, for a file the
+/// caller writes itself (an Android app, to a document the user picked).
+pub fn root_file_bytes(key: &SecretKey, passphrase: Option<&str>) -> Result<Vec<u8>> {
     let plain = encode(ROOT_HEADER, key);
-    let bytes = match passphrase {
+    Ok(match passphrase {
         None => plain.into_bytes(),
         Some(p) => {
             let enc = age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(p.to_owned()));
@@ -111,8 +117,12 @@ pub fn save_root(path: &Path, key: &SecretKey, passphrase: Option<&str>) -> Resu
             w.finish()?;
             out
         }
-    };
-    write_private(path, &bytes)
+    })
+}
+
+/// Whether the bytes of a root key file are passphrase-encrypted.
+pub fn root_bytes_encrypted(bytes: &[u8]) -> bool {
+    bytes.starts_with(AGE_MAGIC)
 }
 
 /// Whether a root key file is passphrase-encrypted.
@@ -128,12 +138,17 @@ pub fn root_is_encrypted(path: &Path) -> Result<bool> {
 
 /// Loads the root key; `passphrase` is asked for only when the file is encrypted.
 pub fn load_root(path: &Path, passphrase: impl FnOnce() -> Result<String>) -> Result<SecretKey> {
-    let bytes = read_private(path)?;
+    root_from_bytes(&read_private(path)?, passphrase)
+}
+
+/// Reads the root key from the bytes of a root key file (one the caller read itself, from a document the user
+/// picked); `passphrase` is asked for only when the file is encrypted.
+pub fn root_from_bytes(bytes: &[u8], passphrase: impl FnOnce() -> Result<String>) -> Result<SecretKey> {
     if !bytes.starts_with(AGE_MAGIC) {
-        return decode(ROOT_HEADER, &bytes);
+        return decode(ROOT_HEADER, bytes);
     }
     let pass = age::secrecy::SecretString::from(passphrase()?);
-    let d = age::Decryptor::new(&bytes[..]).map_err(|e| anyhow!("reading the root key file: {e}"))?;
+    let d = age::Decryptor::new(bytes).map_err(|e| anyhow!("reading the root key file: {e}"))?;
     if !d.is_scrypt() {
         bail!("the root key file is encrypted to a recipient, not a passphrase");
     }

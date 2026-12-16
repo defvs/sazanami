@@ -37,6 +37,18 @@ impl std::fmt::Display for Unreachable {
 
 impl std::error::Error for Unreachable {}
 
+/// An answer as it came: its status, headers (names in lower case) and body, for clients that hand answers on as they
+/// are (the Android app).
+#[derive(Debug)]
+pub struct RawAnswer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The headers, names in lower case, in the order sent.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
 impl Client {
     /// Connects to the daemon running on a data dir.
     pub fn for_data_dir(data: &Path) -> Result<Self> {
@@ -98,7 +110,7 @@ impl Client {
     fn send(
         &self,
         path: &str,
-        body: Option<String>,
+        body: Option<Vec<u8>>,
     ) -> std::result::Result<ureq::http::Response<ureq::Body>, Unreachable> {
         let url = format!("{}{path}", self.base);
         let uri: ureq::http::Uri =
@@ -135,7 +147,7 @@ impl Client {
     /// A request with the HTTP status of the answer: `GET` without a body, `POST` with JSON. Transport failures are
     /// [`Unreachable`] errors.
     pub fn call(&self, path: &str, body: Option<&Value>) -> Result<(u16, Value)> {
-        let mut r = self.send(path, body.map(Value::to_string))?;
+        let mut r = self.send(path, body.map(|b| b.to_string().into_bytes()))?;
         let status = r.status().as_u16();
         let text = r
             .body_mut()
@@ -145,6 +157,25 @@ impl Client {
             .map_err(|e| Unreachable(format!("reading the answer: {e}")))?;
         let v = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
         Ok((status, v))
+    }
+
+    /// A request as given (`GET` without a body, `POST` with JSON bytes), with the answer as it came: status,
+    /// headers and at most `limit` bytes of body. The daemon's proof is checked as for every request.
+    pub fn raw(&self, path: &str, body: Option<Vec<u8>>, limit: u64) -> std::result::Result<RawAnswer, Unreachable> {
+        let mut r = self.send(path, body)?;
+        let status = r.status().as_u16();
+        let headers = r
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str().to_ascii_lowercase(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+            .collect();
+        let body = r
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| Unreachable(format!("reading the answer: {e}")))?;
+        Ok(RawAnswer { status, headers, body })
     }
 
     /// `GET` raw bytes, at most `limit`, with the HTTP status. Transport failures are [`Unreachable`] errors.
@@ -201,7 +232,7 @@ impl Client {
 
     /// `POST` JSON to a route.
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.finish(self.send(path, Some(body.to_string())), path)
+        self.finish(self.send(path, Some(body.to_string().into_bytes())), path)
     }
 }
 

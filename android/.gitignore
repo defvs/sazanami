@@ -1,0 +1,10 @@
+# Gradle and Android Studio output, and the SDK path of this machine.
+.gradle/
+.kotlin/
+build/
+/local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/

@@ -35,7 +35,12 @@ pub struct Daemon {
 
 /// Starts a daemon on an initialised data dir; returns once its API answers.
 fn launch(data: &Path, net: bool) -> (JoinHandle<anyhow::Result<()>>, SocketAddr, String, Client) {
-    let opts = Options { data_dir: data.to_owned(), config: None, listen: Some("127.0.0.1:0".parse().unwrap()) };
+    let opts = Options {
+        data_dir: data.to_owned(),
+        config: None,
+        listen: Some("127.0.0.1:0".parse().unwrap()),
+        embedded: None,
+    };
     let thread = std::thread::Builder::new()
         .name("daemon".into())
         .spawn(move || szn_daemon::run::run(opts, if net { szn_daemon::net::starter() } else { None }))

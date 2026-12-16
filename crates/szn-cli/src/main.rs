@@ -839,7 +839,7 @@ fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(szn_sys::term::stderr_colours())
         .init();
-    let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen };
+    let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen, embedded: None };
     szn_daemon::run::run(opts, szn_daemon::net::starter())
 }
 

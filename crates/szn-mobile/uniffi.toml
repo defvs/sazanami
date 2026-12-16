@@ -1,0 +1,4 @@
+# The Kotlin bindings (generated into the Android build, never committed).
+[bindings.kotlin]
+package_name = "io.github.defvs.sazanami.ffi"
+cdylib_name = "szn_mobile"

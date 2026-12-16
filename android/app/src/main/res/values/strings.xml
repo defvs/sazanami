@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sazanami</string>
+
+    <!-- Tabs -->
+    <string name="tab_library">Library</string>
+    <string name="tab_downloads">Downloads</string>
+    <string name="tab_settings">Settings</string>
+
+    <!-- Library menu (each area fills its own entry) -->
+    <string name="menu_more">More</string>
+    <string name="menu_import">Import…</string>
+    <string name="menu_sync">Sync now</string>
+    <string name="menu_rescan">Rescan library folders</string>
+    <string name="menu_follow">Follow by link…</string>
+    <string name="menu_group_new">New group…</string>
+    <string name="menu_group_join">Join group…</string>
+    <string name="menu_quit">Quit</string>
+
+    <!-- Shell -->
+    <string name="back">Back</string>
+    <string name="node_starting">Starting the node</string>
+    <string name="node_failed">The node stopped</string>
+    <string name="node_retry">Start again</string>
+</resources>

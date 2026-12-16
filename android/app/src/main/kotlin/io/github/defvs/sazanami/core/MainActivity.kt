@@ -54,5 +54,6 @@ class MainActivity : ComponentActivity() {
     /** An intent's route, if any (deep links: settings); debug builds also take test commands (DebugHooks). */
     private fun handle(intent: Intent) {
         DebugHooks.handle(this, services, intent)
+        services.platform.handleIntent(intent)
     }
 }

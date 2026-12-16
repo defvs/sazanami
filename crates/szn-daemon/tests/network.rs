@@ -1,6 +1,8 @@
 //! `GET/POST /api/network` (SPEC §10, Network): a desktop node keeps every switch on; a phone serves only once its
 //! app reported a network, holds downloads on a metered one until the user allows them, and follows `wifi_only`.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::daemon::Daemon;

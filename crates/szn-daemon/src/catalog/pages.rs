@@ -147,6 +147,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
     let thumb = v["thumb"].clone();
     let groups = query::groups_json(c, &rel.groups);
     let short = json!({ "id": rel.id, "title": r.title, "artist": r.artist, "year": year });
+    let mut splitter = c.splitter.lock().unwrap();
     v["discs"] = json!(
         r.discs
             .iter()
@@ -161,6 +162,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
                             "n": tr.n,
                             "title": tr.title,
                             "artist": tr.artist.as_deref().unwrap_or(&r.artist),
+                            "credits": splitter.split(tr.artist.as_deref().unwrap_or(&r.artist)),
                             "seconds": secs(super::seconds(tr.frames, tr.rate)),
                             "size": sizes.get(&(d.n, tr.n, tr.pcm_id)).copied().unwrap_or(0),
                             "held": c.here.contains(&tr.pcm_id),
@@ -175,6 +177,7 @@ pub fn release(node: &Node, c: &Catalog, id: &str, q: &ReleaseQuery, downloads: 
             })
             .collect::<Vec<_>>()
     );
+    drop(splitter);
 
     // Files: the audio files the tracks came from, then the others.
     let mut files: Vec<(String, Value)> = Vec::new();

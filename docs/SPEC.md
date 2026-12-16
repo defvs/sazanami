@@ -1453,8 +1453,8 @@ Rows:
   the newest file's time); `thumb` is the thumbnail blob when held (local: the folder's cover image, when its hash
   is known).
 - Track row: `{pcm_id, disc, n, title, artist, credits, seconds, size, held, class, thumb, release: {id, title,
-  artist, year}}`. `artist` is the release's when the track has none; `credits` as in a release row; `held` means it is in a library folder; `class` and
-  `thumb` are the release's.
+  artist, year}}`. `artist` is the release's when the track has none; `credits` as in a release row; `held` means it
+  is in a library folder; `class` and `thumb` are the release's.
 - User row: `{key, fp, name, avatar, class, priority, records}`. `avatar` when held; `records` counts its visible
   records.
 - Artist row: `{name, releases, appears, tracks, seconds, year, covers}`: counts, the length of its tracks, the year

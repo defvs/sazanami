@@ -188,8 +188,6 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
 
 - A tap on a track row's second line just beside an artist or release link opens that link: Compose gives links a
   larger touch target than their words. The row itself stays tappable on its title and elsewhere.
-- On a tablet in the navigation rail layout, the mini player sits under the taskbar in this branch; the player area
-  pads it for the system bar on its own branch (not yet in `android`).
 - A first follow from a fresh install needs a follow link: the Library menu's Follow by link… opens the settings
   area's screen, still a placeholder in this branch. The Library follows users it already sees through followed
   peers.

@@ -7,6 +7,8 @@
 //! MD5 matches, the format is STREAMINFO's; for the CD rips, crc32 (or crc32_skip_zero) equals the EAC log's Copy
 //! CRC and AccurateRip v1/v2 equal the log's values, with the first and last track taken from the log's TOC.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};

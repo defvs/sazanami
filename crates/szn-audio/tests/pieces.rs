@@ -8,6 +8,8 @@
 //! frames passed through and re-encoded, decodes to its bytes of `S` and passes the outboard; passed-through pieces
 //! are the file's own frame bytes; damaged pieces are refused.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;

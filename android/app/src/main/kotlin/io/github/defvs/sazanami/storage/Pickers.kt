@@ -61,11 +61,18 @@ object Picked {
      * Installs a picked ZIP for the node, read only, for as long as the app runs; returns the path to give the
      * import API (`POST /api/import`). Its name is the document's own, so the import takes the release's name from it.
      */
-    fun zip(context: Context, uri: Uri): String {
+    fun zip(context: Context, uri: Uri): String = file(context, uri, "picked.zip")
+
+    /**
+     * Installs any picked document for the node the same way (read only, while the app runs) and returns its path:
+     * for the API fields that take a file to read, such as a profile picture (`avatar`). [fallback] names it when the
+     * provider gives no name.
+     */
+    fun file(context: Context, uri: Uri, fallback: String = "picked"): String {
         val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
             ?.takeIf { it.isNotBlank() && !it.contains('/') }
-            ?: "picked.zip"
+            ?: fallback
         return SafBridge.nativeMountPicked(uri.toString(), name)
     }
 }

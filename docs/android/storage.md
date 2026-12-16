@@ -62,12 +62,14 @@ again, a folder deleted is `Lost`) and asks for a quick scan (Rescans, below).
 |---|---|---|
 | `Pickers.folder` | `Uri?` where to open (`initialUri`) | `FolderGrants.accept(uri)` |
 | `Pickers.zip` | `Pickers.ZIP_TYPES` | `Picked.zip(context, uri)`: the path for `POST /api/import` |
+| `ActivityResultContracts.OpenDocument()` | MIME types (`image/jpeg`, `image/png` for a picture) | `Picked.file(context, uri)`: the path for an API field that takes a file to read (`avatar`) |
 | `Pickers.keyFile` | MIME types (`arrayOf("*" + "/" + "*")`) | `Picked.open(context, uri, "r")`, the descriptor to the node |
 | `Pickers.saveKeyFile` | the file name | `Picked.open(context, uri, "w")`, the descriptor to the node |
 
 The key file pickers open in shared storage's `Documents/`, not `Download/` (other apps read `Download/`). A ZIP
 picked alone is mounted read only at `/szn-picked/<random>/<its name>` for as long as the app runs: the import reads
-it, but nothing can be written beside it (tag fixes written into the files need its folder granted).
+it, but nothing can be written beside it (tag fixes written into the files need its folder granted). `Picked.file`
+installs any other document picked alone the same way.
 
 ### Flows
 

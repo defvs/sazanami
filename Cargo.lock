@@ -5633,6 +5633,7 @@ dependencies = [
  "szn-daemon",
  "szn-model",
  "szn-net",
+ "szn-sys",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

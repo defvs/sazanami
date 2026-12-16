@@ -22,7 +22,7 @@ rustix = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The SAF provider: calls into the app's storage bridge (Kotlin).
-jni = "=0.22.4"
+jni = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

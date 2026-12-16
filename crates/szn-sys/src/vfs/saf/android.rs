@@ -172,9 +172,8 @@ impl Provider for Android {
     }
 
     fn move_to(&self, id: &str, from: &str, to: &str) -> io::Result<String> {
-        let sig = jni_sig!(
-            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"
-        );
+        let sig =
+            jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
         self.strings(jni_str!("move"), sig, &[id, from, to], &[], |env, r| string(env, r.l()?))?
             .ok_or_else(|| io::Error::other(format!("cannot move {id}")))
     }

@@ -11,6 +11,8 @@
 //! caught at the FFI edge by UniFFI (the call fails with an internal error) and on the node's thread (the state goes
 //! to [`NodeState::Failed`]); both are logged.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
+
 uniffi::setup_scaffolding!();
 
 mod api;
@@ -21,6 +23,8 @@ mod fd;
 mod identity;
 mod log;
 mod node;
+#[cfg(target_os = "android")]
+mod storage;
 
 pub use api::ApiAnswer;
 pub use error::SznError;

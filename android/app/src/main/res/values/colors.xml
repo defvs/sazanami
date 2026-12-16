@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The logo's navy. -->
+    <color name="ic_launcher_background">#1C4A6E</color>
+    <!-- The window behind the first frame, before Compose draws (the fallback scheme's surface). -->
+    <color name="window_background">#F7F9FF</color>
+</resources>

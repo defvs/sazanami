@@ -1,0 +1,17 @@
+[package]
+name = "szn-mobile-bindgen"
+description = "Sazanami: generates the Android app's Kotlin bindings of szn-mobile (UniFFI)"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+uniffi = { workspace = true, features = ["cli", "cargo-metadata"] }

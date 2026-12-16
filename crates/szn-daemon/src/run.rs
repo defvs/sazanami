@@ -1,5 +1,6 @@
 //! `szn daemon`: opens the node, serves the local API, runs the library watcher and the background work, and stops
-//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows).
+//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows). A daemon
+//! run inside an app's process (Android) stops on `POST /api/shutdown` or its [`Stop`] handle.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -24,6 +25,21 @@ pub struct Options {
     pub config: Option<PathBuf>,
     /// The API address, overriding the settings (`--listen`).
     pub listen: Option<SocketAddr>,
+    /// For a daemon run inside an app's process (Android): it stops when told through this handle, and listens for
+    /// no signals (Ctrl-C, SIGTERM), whose handlers would be the whole process's. `None` for `szn daemon`.
+    pub embedded: Option<Stop>,
+}
+
+/// Stops a daemon run in this process ([`Options::embedded`]), as `POST /api/shutdown` does. Told before the daemon
+/// listens, it stops as soon as it does.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<tokio::sync::Notify>);
+
+impl Stop {
+    /// Asks the daemon to stop.
+    pub fn stop(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// What `api.json` in the data dir says about a running daemon (the CLI reads it).
@@ -78,10 +94,16 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
     node.drop_unreplicated();
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
-    rt.block_on(serve(node, listen, token.trim().to_string(), net))
+    rt.block_on(serve(node, listen, token.trim().to_string(), net, opts.embedded))
 }
 
-async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<NetStarter>) -> Result<()> {
+async fn serve(
+    node: Arc<Node>,
+    listen: SocketAddr,
+    token: String,
+    net: Option<NetStarter>,
+    embedded: Option<Stop>,
+) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening for the API on {listen}"))?;
     let addr = listener.local_addr()?;
@@ -111,10 +133,16 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
     let stopper = app.clone();
     let result = axum::serve(listener, api::router(app.clone()))
         .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = stopper.stop.notified() => {}
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm() => {}
+            match embedded {
+                Some(told) => tokio::select! {
+                    _ = stopper.stop.notified() => {}
+                    _ = told.0.notified() => {}
+                },
+                None => tokio::select! {
+                    _ = stopper.stop.notified() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm() => {}
+                },
             }
         })
         .await;

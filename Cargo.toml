@@ -116,6 +116,13 @@ cxx-qt-build = "=0.10.0"
 # The static Linux szn (musl), whose own allocator is slow with many threads
 mimalloc = "=0.1.52"
 
+# The Android app's native library (szn-mobile): Kotlin bindings, the app's JNI context for the system's DNS servers
+# (jni and ndk-context, already in the lock through hickory-resolver), and logcat.
+uniffi = "=0.33.0"
+jni = "=0.22.4"
+ndk-context = "=0.1.1"
+paranoid-android = "=0.2.2"
+
 # Tests
 tempfile = "=3.27.0"
 proptest = "=1.12.0"
@@ -126,3 +133,22 @@ bip39 = { version = "=3.0.0", default-features = false }
 # stay quick to build.
 [profile.dev.package."*"]
 opt-level = 2
+
+# The Android app's native library (szn-mobile, built by the Gradle project through cargo-ndk). Debug builds: no
+# debug info and light optimisation of the workspace's crates (dependencies as in dev), so the library stays small
+# enough to install quickly and the node runs at a usable speed on an emulator; release builds are fat-LTO with one
+# codegen unit (about half the size). Symbol names stay, for panic backtraces in logcat.
+[profile.android-debug]
+inherits = "dev"
+opt-level = 1
+debug = false
+strip = "debuginfo"
+
+[profile.android-debug.package."*"]
+opt-level = 2
+
+[profile.android-release]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "debuginfo"

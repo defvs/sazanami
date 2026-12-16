@@ -1,0 +1,211 @@
+# The Android app
+
+A native Android app (Kotlin, Jetpack Compose, Material 3) with the node inside it. The node is the same
+`szn-daemon` the desktop app and `szn` run; the app's screens talk to it only through the local API (SPEC §10), as
+the desktop app does.
+
+## Architecture
+
+```
+android/app (Kotlin)                               crates/szn-mobile (Rust, libszn_mobile.so)
+  screens (Compose) ─ SznApi ─ NodeTransport ─────► SznNode.request ─ signed HTTP ─► szn-daemon API (loopback)
+  NodeController ─────────── lifecycle calls ─────► SznNode: create/restore identity, start, stop, state
+  NativeContext.init (JNI, once) ─────────────────► ndk-context (system DNS servers for the node)
+```
+
+- **Native library** (`crates/szn-mobile`): a cdylib with Kotlin bindings made by UniFFI (proc-macros, no UDL).
+  `SznNode` is one node data folder: it sets an identity up (new, from recovery words, from a root key file), runs
+  `szn daemon` on a thread of the library (`run::run` with `Options.embedded`), stops and restarts it, and reports
+  its state to a listener. `request` sends one API request, signed with the API token; the token and the root key
+  stay in Rust (the recovery words come out once, to be shown). Panics are caught at the FFI edge (UniFFI) and on the node's thread (state
+  `Failed`); logs go to logcat (tag `szn`) and to `daemon.log` in the data folder.
+- **Bindings** are generated at build time into `app/build/generated/uniffi/<variant>/kotlin`, package
+  `io.github.defvs.sazanami.ffi` (`SznNode`, `NodeState`, `ApiAnswer`, `SznException`, `checkRecoveryWords`, ...).
+  Only the `api` package uses them directly, plus the setup screens for identity calls through `NodeController`.
+- **Kotlin** (`android/app/src/main/kotlin/io/github/defvs/sazanami/`), one package per area:
+
+  | Package | Owner | What |
+  |---|---|---|
+  | `core` | found | `SznApplication` (starts the node), `MainActivity`, `AppServices`, `NativeContext` |
+  | `nav` | found | routes, tabs, `Navigator`, `AppShell`, the Library menu, placeholders, `NavRequests` |
+  | `theme` | found | `SazanamiTheme`, the fallback colour schemes, `ThemePrefs` |
+  | `api` | found | `SznApi`, `ApiResult`, `NodeController`, `NodeStatus`, the image fetcher |
+  | `storage` | vfs | folder grants (SAF) |
+  | `platform` | plat | services, jobs, notifications, permissions, battery |
+  | `player` | player | Media3 service, queue, mini player, player screens |
+  | `library` | ui-lib | the Library tab and release, artist and user pages |
+  | `downloads`, `review` | ui-dl | the Downloads tab, the download page, Import, the review, the text viewer |
+  | `setup`, `settings`, `groups` | ui-set | first start (but Permissions), Settings (but Background), groups |
+
+### The node in the app
+
+- `SznApplication.onCreate` loads the library, makes `AppServices` (one `NodeController` for the process) and starts
+  the node each time the app comes to the foreground (`ProcessLifecycleOwner` onStart). It does not stop the node in
+  the background: whether it keeps running there (a foreground service, jobs) is the platform area's call, through
+  `NodeController.start()`/`stop()`/`restart()`, which a service can call too.
+- The node's data folder is `noBackupFilesDir/node`. Backups and device transfer exclude everything
+  (`allowBackup="false"`, `data_extraction_rules.xml`).
+- `NodeController.state` is a `StateFlow<NodeState>`: `NoNode` (no identity: the app shows setup), `Stopped`,
+  `Starting`, `Running(api)`, `Stopping`, `Failed(message)`.
+- The API has no event stream (SPEC §10), so screens poll the routes they show while they are visible
+  (`LaunchedEffect` + `delay`, or `repeatOnLifecycle(STARTED)`), every few seconds at most.
+
+### Calling the API
+
+```kotlin
+val api = LocalAppServices.current.api            // or AppServices.of(context).api outside Compose
+
+when (val r = api.status()) {                      // ApiResult<NodeStatus>
+    is ApiResult.Ok -> r.value.net?.connected
+    is ApiResult.Refused -> r.status to r.message  // the node answered with an error ({"error": ...})
+    is ApiResult.NotRunning, is ApiResult.Unreachable, is ApiResult.BadAnswer, is ApiResult.BadRequest -> r.message
+}
+api.get<MyAnswer>("/api/releases?q=x")             // GET, JSON decoded with kotlinx.serialization
+api.post<MyAnswer>("/api/sync")                    // POST {}
+api.post<MyAnswer, MyBody>("/api/profile", body)   // POST with a @Serializable body
+api.bytes("/api/blobs/<id>", limit = 1L shl 20)    // raw bytes (non-2xx: Refused)
+api.raw("GET", path)                               // the answer as it came, status and headers included
+```
+
+- Calls are `suspend` and run on `Dispatchers.IO`; they never throw for API failures (`getOrThrow()` does, on
+  purpose). Answer types are `@Serializable` data classes in the caller's package; unknown fields are ignored, so add
+  only the fields you read. Put a type used by several areas in `api`.
+- Pictures: `AsyncImage(model = ApiImage(hash), ...)` (Coil 3). The app's image loader fetches them through the same
+  signed client (JPEG and PNG, at most 64 MB, as `/api/image` serves).
+- Setting an identity up is not an API call: `NodeController.createIdentity(pfd, passphrase)`,
+  `restoreFromWords(words, pfd?, passphrase)`, `restoreFromKeyFile(pfd, passphrase)`, where `pfd` is the
+  `ParcelFileDescriptor` of the document the user picked (`ACTION_CREATE_DOCUMENT` to write the root key file,
+  `ACTION_OPEN_DOCUMENT` to read it). The descriptor is detached and the native library closes it. The recovery
+  words come back once in `NewIdentity.words`: show them, never log them, never put them in a route.
+  `checkRecoveryWords(words)` and `rootKeyFileLocked(fd)` (package `ffi`) check input before that.
+
+### Navigation
+
+Navigation 3, one back stack per tab plus one for first start. The shell (`nav/AppShell.kt`) shows:
+
+- first start (`Route.SetupStart` and the steps after it) while the node has no identity, and until the last setup
+  step calls `navigator.finishSetup()`;
+- else the adaptive navigation suite (`NavigationSuiteScaffold`: a bar on phones, a rail on tablets) with the tabs
+  Library, Downloads and Settings, the current tab's stack, and the mini player under it. Routes marked `fullScreen`
+  (the player, setup) hide the bar and the mini player.
+
+Back leaves the current tab's stack, then goes to Library, then leaves the app. Selecting the current tab again goes
+back to its root.
+
+Routes (`nav/Routes.kt`), each a `@Serializable` class in `Route`, grouped by owner:
+
+| Owner | Routes |
+|---|---|
+| tabs | `Library`, `Downloads`, `Settings` |
+| ui-lib | `Release(id)`, `ReleaseFiles(id)`, `ReleaseVersions(id)`, `ReleaseNotes(id)`, `Artist(name)`, `User(key)` |
+| player | `Player` (full screen) |
+| ui-dl | `DownloadJob(id)`, `DownloadPage(release)`, `Import`, `Review(id)`, `Text(hash, name)`, `SetupRips` |
+| ui-set | `SetupStart`, `SetupNew`, `SetupWords`, `SetupHave`, `SetupNode`, `SetupName`, `SetupFollow`, `SetupMusic`, `SettingsFolders`, `SettingsFollows`, `SettingsIdentity`, `SettingsProfile`, `SettingsAddIdentity`, `SettingsRevoke`, `SettingsNode`, `FollowLink(link)`, `Groups`, `Group(id)`, `GroupNew`, `GroupJoin(link)`, `GroupInvite(id)` |
+| plat | `SetupPermissions`, `SettingsBackground` |
+
+Moving between screens:
+
+```kotlin
+val nav = LocalNavigator.current
+nav.navigate(Route.Release(id))      // push on the current tab (a tab root switches tab instead)
+nav.reveal(Route.DownloadJob(id))    // switch to the route's home tab, then push (from anywhere)
+nav.back(); nav.replace(route); nav.popTo(route); nav.selectTab(Tab.Downloads)
+AppServices.of(context).navRequests.open(route)   // from outside Compose (notifications, intents, services)
+```
+
+A route's `home` is the tab it belongs to (for `reveal`); without one it opens on the current tab.
+
+### Adding a screen
+
+1. If the route is new, add it to `Route` in `nav/Routes.kt`, in your section (append only).
+2. Register its content in your area's `*Entries.kt` (`library/LibraryEntries.kt`, `downloads/DownloadsEntries.kt`,
+   ...): replace the placeholder `entry<Route.X> { PlaceholderScreen(...) }` with your screen. Each area's entries
+   function is already called from `nav/AppEntries.kt`.
+3. The screen is a `@Composable` that takes the route; get the navigator from `LocalNavigator.current`, the API
+   from `LocalAppServices.current.api`, and per-screen state from a `viewModel()` (each entry has its own
+   `ViewModelStore`, cleared when the entry leaves the stack).
+
+Library menu entries (the overflow menu on the Library tab) are in `nav/LibraryMenu.kt`, one line per entry, each
+marked with its owner: Import (ui-dl), Sync now and Rescan (ui-lib), Follow by link, New group and Join group
+(ui-set), Quit (plat).
+
+### Shared files
+
+`nav/Routes.kt`, `nav/AppEntries.kt`, `nav/LibraryMenu.kt`, `res/values/strings.xml`, `AndroidManifest.xml`,
+`app/build.gradle.kts` and `gradle/libs.versions.toml` are shared. Add your lines in your own section; don't
+rename, move or reorder what is there, so that merges stay clean. A new dependency goes into the version catalog
+with its version there. Strings: one `strings.xml` per area is fine (`res/values/strings_<area>.xml`).
+
+## Building
+
+Needs the Android SDK (platform 37.2 to compile against, build-tools, an NDK; r30 is the one used), a JDK 17 or newer, Rust with the
+targets `aarch64-linux-android` and `x86_64-linux-android`, and cargo-ndk (`cargo install cargo-ndk`).
+
+```sh
+export ANDROID_HOME=<sdk> ANDROID_NDK_HOME=$ANDROID_HOME/ndk/<version>
+tools/android/build.sh debug      # x86_64 only (emulator); app/build/outputs/apk/debug/app-debug.apk
+tools/android/build.sh release    # arm64-v8a and x86_64, one APK per ABI, 16 KB alignment checked
+cd android && ./gradlew lint test # lint and JVM unit tests
+```
+
+The Gradle build runs cargo-ndk (`cargoNdk<Variant>`), then the bindings generator (`uniffiBindgen<Variant>`,
+`crates/szn-mobile-bindgen`), then the Kotlin build. Other ABIs: `-PsznAbis=arm64-v8a,x86_64`. Release builds are
+signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set.
+
+## Running
+
+```sh
+tools/android/emulator.sh create myavd                # an API 36 x86_64 AVD (ANDROID_AVD_HOME if set)
+tools/android/emulator.sh start myavd 5560            # headless, waits for boot; or `run` in the foreground
+ANDROID_SERIAL=emulator-5560 SZN_FRESH=1 tools/android/install-launch.sh
+ANDROID_SERIAL=emulator-5560 tools/android/install-launch.sh -- --es szn.newIdentity Name
+tools/android/emulator.sh stop 5560
+```
+
+The debug build (application ID `io.github.defvs.sazanami.debug`, installable next to a release) takes these intent
+extras, for tests and screenshots; release builds ignore them:
+
+| Extra | What |
+|---|---|
+| `szn.newIdentity <name>` | a new identity without a passphrase (root key file in the app's files), node started, name set |
+| `szn.connect <multiaddr>` | connect to a peer (`/ip4/10.0.2.2/udp/<port>/quic-v1/p2p/<id>` reaches a node on the host) |
+| `szn.theme system\|light\|dark`, `szn.dynamic true\|false` | the theme and dynamic colour |
+| `szn.tab library\|downloads\|settings` | open a tab |
+
+Tests: `./gradlew test` (JVM, Robolectric where Android is needed), `./gradlew connectedDebugAndroidTest` (on a
+device: a fresh identity, the node starts, `/api/status` answers), and the Rust tests (`cargo test -p szn-mobile`).
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| The node runs in the app's process, on a thread of the native library | One process to keep alive, no binary to extract and exec (Android forbids exec from app data on 10+), and the app can stop and restart it directly. |
+| UniFFI 0.33 with proc-macros; bindings generated at build time, not committed | The Rust side is the source of truth; no UDL to keep in sync; no generated code in reviews. |
+| JNA (the AAR) | UniFFI's Kotlin bindings call through JNA. The one plain JNI entry is `NativeContext.init`, because JNA calls carry no JNI environment and `ndk-context` needs the app's context and the JVM. |
+| Requests are signed in Rust; Kotlin never sees the token | The token is the API's only key; keeping it in the library means no Kotlin code, log or crash report can leak it. Answers without the daemon's proof are refused, as for the desktop app. |
+| The API listens on an ephemeral loopback port | A release and a debug build (or a `szn` in Termux) never fight over 7740. |
+| Polling instead of events | SPEC §10 has no event stream; adding one is a format change for all clients. Screens poll only while visible. |
+| Node started on each foreground, not stopped in the background | The app shows live data; background policy (service, jobs, battery) belongs to the platform area. |
+| Data in `noBackupFilesDir`, backups off | The node's device key is per device: a backup restored onto another phone would make two devices with one key. |
+| Navigation 3, a back stack per tab | Tabs keep their place, as in the desktop app; Navigation 3 keeps stacks as plain lists the app owns, so `reveal` and setup are simple list operations, and routes are typed `@Serializable` classes. |
+| One `Route` interface with nested classes | One file lists every destination; `fullScreen` and `home` let the shell hide the bar and route `reveal` without a table elsewhere. |
+| `NavigationSuiteScaffold` | Material's adaptive bar/rail choice by window size, no layout code of our own. |
+| Dynamic colour by default on Android 12+, with a switch | Material You; the switch is for people who want the app's own blue. |
+| Fallback scheme: Material tonal spot (2021) from the logo's blue `#5299CC` | Below Android 12 (and with dynamic colour off) the app looks like a Material You app in its own colour, generated, not hand-picked. |
+| Theme choice in `SharedPreferences` | Read synchronously at start, so the first frame has the right theme; one value pair needs no DataStore. |
+| `singleTask` activity | One activity for the whole app; links and share intents reach the running one through `onNewIntent`. |
+| Debug build ID suffix `.debug`, debug hooks only in `src/debug` | Debug and release install side by side; no test hook can be triggered on a release build. |
+| Rust profile `android-debug`: opt-level 1, dependencies 2, debug info stripped | At opt-level 0 the library was 93 MB and the node slow on the emulator; this keeps builds fast and the node usable. |
+| Rust profile `android-release`: fat LTO, one codegen unit, debug info stripped, symbols kept | Smallest library; symbol names stay for panic backtraces in logcat. |
+| ABIs: arm64-v8a and x86_64; one APK per ABI for release | arm64 covers the phones the node can run on; 32-bit-only phones (mostly Android Go, 1-2 GB of memory) are too small for it. x86_64 for emulators and Chromebooks. Split APKs keep downloads small (no Play bundle). |
+| 16 KB page alignment checked on release APKs | Android 15+ devices may use 16 KB pages, and a misaligned library does not load there. |
+| minSdk 26, targetSdk 36, compileSdk 37.2 | As planned: Android 8 covers nearly every phone in use; target 36. Compose, Material 3, core and Coil only compile against 37.1 or later; compiling against a newer API changes nothing at run time. |
+| Release builds minified (R8), with JNA and the bindings kept | Size; JNA works by reflection. |
+| Release signing from the environment, unsigned otherwise | No key in the repository; CI builds stay secret-free. |
+| Version name from the workspace's `Cargo.toml` | One version for the desktop app, `szn` and the Android app. |
+| `ApiResult` instead of exceptions | Every caller has to handle "node not running" and "refused" (with the node's message); a sealed type makes the compiler check it. |
+| kotlinx.serialization, unknown fields ignored | The API adds fields over time; a screen declares only what it reads. |
+| Coil 3 with an API fetcher | Pictures come from the signed API, not a URL Coil could fetch itself. |
+| Lint's dependency-version and target-SDK checks off | They would fail CI each time a library releases; versions move in the catalog on purpose. The target SDK moves by decision (above), not by lint. |
+| System bars follow the app's theme, not the system's | With the theme set to dark on a light system (or the reverse), the bar icons would be drawn for the wrong background: dark icons on a dark app, or light ones on a light app. |
+| Failed node: a retry on the Library screen | A node that stops on its own (a port taken, a full disk) needs a way back without force-stopping the app; the screen that shows the node's state carries it until a settings page does. |

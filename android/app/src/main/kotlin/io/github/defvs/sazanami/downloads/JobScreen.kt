@@ -200,9 +200,9 @@ fun JobScreen(nav: Navigator, id: String) {
                             }
                         }
                         val folder = row.openable
-                        if (folder != null && folder.startsWith(DlStorage.PRIMARY)) {
+                        if (canOpen(services.folders, folder)) {
                             IconButton(onClick = {
-                                if (!openFolder(context, folder)) {
+                                if (folder != null && !openFolder(context, services.folders, folder)) {
                                     scope.launch { snackbar.showSnackbar(failOpen.replace("%s", folder)) }
                                 }
                             }) {
@@ -393,12 +393,11 @@ fun commonTop(paths: List<String>): String {
 @Composable
 fun placeText(path: String): String {
     if (path.isBlank()) return ""
-    if (path.startsWith(DlStorage.PRIMARY)) return DlFormat.place(path)
     if (path.startsWith("/data/")) {
         val rest = path.substringAfter("/node/downloads", "")
         return stringResource(R.string.dl_in_app) + rest
     }
-    return path
+    return DlFormat.place(path)
 }
 
 @Composable

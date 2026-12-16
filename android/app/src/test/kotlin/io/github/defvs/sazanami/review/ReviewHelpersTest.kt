@@ -62,6 +62,17 @@ class ReviewHelpersTest {
     }
 
     @Test
+    fun aZipPickedAloneOffersTheFolderHoldingIt() {
+        val mount = "/szn-picked/0123456789abcdef"
+        val o = shareOffer(ready(Sharing(mount, library = false)), "", "", null)!!
+        assertEquals(ShareOffer.Kind.AddLibrary, o.kind)
+        assertTrue(o.picked)
+        val g = shareOffer(ready(Sharing(mount, library = false)), "g2", "Club", null)!!
+        assertTrue(g.picked)
+        assertFalse(shareOffer(ready(Sharing("/storage/emulated/0/Download/A", library = false)), "", "", null)!!.picked)
+    }
+
+    @Test
     fun findingsRankBlockingFirst() {
         val ranks = listOf("info", "highlight", "warning", "blocking").map { Finding(severity = it).rank }
         assertEquals(listOf(3, 2, 1, 0), ranks)
@@ -70,10 +81,11 @@ class ReviewHelpersTest {
     @Test
     fun placesOfImports() {
         assertEquals("Download/Rips/A", reviewPlace("/storage/emulated/0/Download/Rips/A"))
-        assertEquals("A.zip", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/A/A.zip"))
-        // The folder a ZIP's copy is in, which the share box offers.
-        assertEquals("A", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/A"))
-        assertEquals("One night", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/One night"))
+        // A ZIP picked alone by its name; its mount has none, and the share box names the ZIP instead.
+        assertEquals("A.zip", reviewPlace("/szn-picked/0123456789abcdef/A.zip"))
+        assertEquals("", reviewPlace("/szn-picked/0123456789abcdef"))
+        assertEquals("A.zip", sharePlace("/szn-picked/0123456789abcdef", "/szn-picked/0123456789abcdef/A.zip"))
+        assertEquals("Download/A", sharePlace("/storage/emulated/0/Download/A", "/storage/emulated/0/Download/A"))
         assertEquals("/somewhere/else", reviewPlace("/somewhere/else"))
     }
 }

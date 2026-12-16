@@ -171,7 +171,7 @@ fun DownloadsScreen(nav: Navigator) {
     fun open(list: List<TransferRow>) {
         for (r in list) {
             val folder = r.openable ?: continue
-            if (!openFolder(context, folder)) scope.launch { snackbar.showSnackbar(failMessage.replace("%s", folder)) }
+            if (!openFolder(context, services.folders, folder)) scope.launch { snackbar.showSnackbar(failMessage.replace("%s", folder)) }
         }
     }
 
@@ -220,10 +220,10 @@ fun DownloadsScreen(nav: Navigator) {
                                 val dir = vm.status?.downloadDir
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.dl_open_folder)) },
-                                    enabled = dir != null && dir.startsWith(DlStorage.PRIMARY),
+                                    enabled = canOpen(services.folders, dir),
                                     onClick = {
                                         menu = false
-                                        if (dir != null && !openFolder(context, dir)) {
+                                        if (dir != null && !openFolder(context, services.folders, dir)) {
                                             scope.launch { snackbar.showSnackbar(failMessage.replace("%s", dir)) }
                                         }
                                     },
@@ -510,7 +510,7 @@ private fun SelectionBar(
             BarAction(
                 Icons.Filled.Folder,
                 R.string.dl_open_folder,
-                chosen.any { it.openable?.startsWith(DlStorage.PRIMARY) == true },
+                chosen.any { canOpen(LocalAppServices.current.folders, it.openable) },
                 onOpen,
             )
         },
@@ -548,7 +548,7 @@ private fun RowSheet(
         SheetItem(Icons.Filled.Pause, R.string.dl_pause, row.canPause) { onDismiss(); onPause() }
         SheetItem(Icons.Filled.Stop, R.string.dl_cancel, row.canCancel) { onDismiss(); onCancel() }
         HorizontalDivider()
-        SheetItem(Icons.Filled.Folder, R.string.dl_open_folder, row.openable?.startsWith(DlStorage.PRIMARY) == true) {
+        SheetItem(Icons.Filled.Folder, R.string.dl_open_folder, canOpen(LocalAppServices.current.folders, row.openable)) {
             onDismiss()
             onOpen()
         }

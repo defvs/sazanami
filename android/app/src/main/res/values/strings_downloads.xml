@@ -224,6 +224,10 @@
     <string name="rev_share_add">Add %1$s to the library and share it</string>
     <string name="rev_share_library_group">Share the library folder %1$s with %2$s</string>
     <string name="rev_share_add_group">Add %1$s to the library and share it with %2$s</string>
+    <string name="rev_share_add_zip">Add the folder holding %1$s to the library and share it</string>
+    <string name="rev_share_add_zip_group">Add the folder holding %1$s to the library and share it with %2$s</string>
+    <string name="rev_zip_not_in">%1$s is not in %2$s.</string>
+    <string name="rev_warn_zip_loose">%1$s is loose in %2$s, which cannot be added to the library: others cannot download this release. Put it in a folder of its own to share it.</string>
     <plurals name="rev_share_others">
         <item quantity="one">, with the %d other file or folder in it</item>
         <item quantity="other">, with the %d other files and folders in it</item>

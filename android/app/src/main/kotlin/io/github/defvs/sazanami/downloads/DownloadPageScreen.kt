@@ -77,6 +77,7 @@ import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
+import io.github.defvs.sazanami.storage.Pickers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.launch
@@ -339,7 +340,6 @@ class DownloadPageVm(
 fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.DownloadTracks.Pick>) {
     val services = LocalAppServices.current
     val context = LocalContext.current
-    val storage = remember { dlStorage(context) }
     val vm: DownloadPageVm = viewModel(key = "dl-page:$single:${asked.hashCode()}") {
         DownloadPageVm(services.api, single, asked)
     }
@@ -352,9 +352,10 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
             .collect { vm.askName() }
     }
 
-    val picker = rememberLauncherForActivityResult(DlStorage.folderPicker) { uri: Uri? ->
+    // The download's own folder, granted (docs/android/storage.md): its path goes in the download request.
+    val picker = rememberLauncherForActivityResult(Pickers.folder) { uri: Uri? ->
         if (uri != null) {
-            storage.accept(uri).onSuccess { vm.to = it }.onFailure { vm.error = it.message.orEmpty() }
+            services.folders.accept(uri).onSuccess { vm.to = it.path }.onFailure { vm.error = it.message.orEmpty() }
         }
     }
 
@@ -442,7 +443,7 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
         },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("dl-page")) {
-            item { Form(vm, onChoose = { picker.launch(storage.initialUri(vm.to.ifBlank { DlStorage.PRIMARY + "/Music" })) }) }
+            item { Form(vm, onChoose = { picker.launch(services.folders.initialUri(vm.to.ifBlank { PickedImports.primary(context) + "/Music" })) }) }
             item {
                 val all = when {
                     vm.picked.isEmpty() -> ToggleableState.Off

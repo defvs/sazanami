@@ -2,6 +2,7 @@ package io.github.defvs.sazanami.review
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -77,9 +78,11 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.downloads.Cover
 import io.github.defvs.sazanami.downloads.DlFormat
+import io.github.defvs.sazanami.downloads.PickedImports
 import io.github.defvs.sazanami.downloads.kindText
 import io.github.defvs.sazanami.downloads.roleText
 import io.github.defvs.sazanami.nav.Navigator
+import io.github.defvs.sazanami.storage.Pickers
 import kotlinx.coroutines.launch
 
 /** The review of an import before it is signed: what was found, the release's fields, its files, its tags. */
@@ -102,16 +105,44 @@ fun ReviewScreen(nav: Navigator, id: String) {
     val v = vm.v
     val title = vm.fieldNow("title").ifEmpty { v?.path?.let(::baseName).orEmpty() }.ifEmpty { stringResource(R.string.rev_title) }
     val signedText = signedMessage()
+    val res = LocalResources.current
     val sign: () -> Unit = {
         scope.launch {
+            val path = vm.v?.path
             val s = vm.sign() ?: return@launch
             Toast.makeText(context, signedText(s), Toast.LENGTH_LONG).show()
+            path?.let { PickedImports.ended(services.api, services.folders, it) }
             nav.back()
         }
     }
-    val signAsked: () -> Unit = {
+    val proceed: () -> Unit = {
         if (vm.canSign) {
             if (vm.signFor.isEmpty() && !vm.editing && vm.folderGroups.isNotEmpty() && vm.hasGroups) askEveryone = true else sign()
+        }
+    }
+    // A ZIP picked alone: the folder holding it is picked to be added, opened where the ZIP is when that is known.
+    val holderPicker = rememberLauncherForActivityResult(Pickers.folder) { uri ->
+        val p = vm.v?.path
+        if (uri == null || p == null) return@rememberLauncherForActivityResult
+        PickedImports.holder(context, services.folders, uri, PickedImports.zipPath(context, p)) { folder ->
+            res.getString(R.string.rev_zip_not_in, baseName(p), DlFormat.place(folder))
+        }.onSuccess {
+            vm.shareAt = it
+            proceed()
+        }.onFailure { vm.actError = it.message.orEmpty() }
+    }
+    // Where a picked ZIP really is, when its provider says: loose in Download, its folder cannot be added.
+    LaunchedEffect(v?.path) {
+        val dir = v?.path?.let { PickedImports.zipPath(context, it) }?.substringBeforeLast('/')
+        vm.zipLoose = dir?.takeIf { PickedImports.unpickable(context, it) }
+    }
+    val signAsked: () -> Unit = {
+        val o = vm.offer
+        if (vm.canSign && o != null && o.picked && vm.shareChecked && vm.shareAt == null) {
+            val at = vm.v?.path?.let { PickedImports.zipPath(context, it) }?.substringBeforeLast('/')
+            holderPicker.launch(at?.let { services.folders.initialUri(it) })
+        } else {
+            proceed()
         }
     }
 
@@ -176,7 +207,13 @@ fun ReviewScreen(nav: Navigator, id: String) {
             confirmButton = {
                 TextButton(onClick = {
                     askDiscard = false
-                    scope.launch { if (vm.discard()) nav.back() }
+                    scope.launch {
+                        val path = vm.v?.path
+                        if (vm.discard()) {
+                            path?.let { PickedImports.ended(services.api, services.folders, it) }
+                            nav.back()
+                        }
+                    }
                 }) { Text(stringResource(R.string.rev_discard)) }
             },
             dismissButton = { TextButton(onClick = { askDiscard = false }) { Text(stringResource(R.string.rev_cancel)) } },
@@ -214,12 +251,15 @@ private fun signedMessage(): (ReviewVm.Signed) -> String {
     }
 }
 
-/** A path as the review shows it: shared storage relative; a picked copy (or the folder holding it) by its name. */
+/** A path as the review shows it: shared storage relative; a ZIP picked alone by its name ("" for its mount). */
 fun reviewPlace(path: String): String = when {
-    // TODO(vfs): picked folders and ZIPs are copied into the app's files until the storage layer mounts them.
-    path.contains("/files/imports/") -> path.substringAfter("/files/imports/").substringAfter('/').substringAfterLast('/')
+    PickedImports.isPicked(path) -> path.removePrefix(PickedImports.PICKED).substringAfter('/', "")
     else -> DlFormat.place(path)
 }
+
+/** The folder a share box or warning names: for a ZIP picked alone, the ZIP ([importPath]), as its folder is unknown. */
+fun sharePlace(folder: String, importPath: String?): String =
+    if (PickedImports.isPicked(folder) && importPath != null) baseName(importPath) else reviewPlace(folder)
 
 @Composable
 private fun Head(vm: ReviewVm) {
@@ -487,7 +527,7 @@ private fun SignBar(vm: ReviewVm, onDiscard: () -> Unit, onCancel: () -> Unit, o
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Checkbox(checked = vm.shareChecked, onCheckedChange = { vm.shareChecked = it }, enabled = !vm.signing)
-                    Text(offerText(offer), style = MaterialTheme.typography.bodyMedium)
+                    Text(offerText(offer, vm.v?.path), style = MaterialTheme.typography.bodyMedium)
                 }
             }
             if (vm.actError.isNotEmpty()) {
@@ -549,13 +589,18 @@ private fun unsharedText(vm: ReviewVm): String {
         return stringResource(R.string.rev_warn_group, vm.groupName(vm.signFor))
     }
     val s = v.sharing ?: return ""
+    vm.zipLoose?.let { return stringResource(R.string.rev_warn_zip_loose, baseName(v.path), DlFormat.place(it)) }
     return if (s.library) stringResource(R.string.rev_warn_library, reviewPlace(s.folder))
-    else stringResource(R.string.rev_warn_outside, reviewPlace(s.folder))
+    else stringResource(R.string.rev_warn_outside, sharePlace(s.folder, v.path))
 }
 
 @Composable
-private fun offerText(o: ShareOffer): String {
-    val folder = reviewPlace(o.folder)
+private fun offerText(o: ShareOffer, importPath: String?): String {
+    val folder = sharePlace(o.folder, importPath)
+    if (o.picked) {
+        return if (o.kind == ShareOffer.Kind.AddGroup) stringResource(R.string.rev_share_add_zip_group, folder, o.group)
+        else stringResource(R.string.rev_share_add_zip, folder)
+    }
     val others = if (o.others > 0) pluralStringResource(R.plurals.rev_share_others, o.others, o.others) else ""
     return when (o.kind) {
         ShareOffer.Kind.ShareLibrary -> stringResource(R.string.rev_share_library, folder)

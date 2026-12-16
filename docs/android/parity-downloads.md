@@ -21,7 +21,7 @@ on the way, with their reasons, follow the tables.
 | Toolbar: Resume, Pause, Cancel (selection), Open folder, Clear finished | Contextual bar on a selection: Resume, Pause, Cancel; the top bar's menu: Clear finished | done |
 | Cancel asks first ("Cancel this download?", "Cancel N downloads?") | Same, in an AlertDialog | done |
 | Row menu: Resume, Pause, Cancel, Open folder, Open release | Row's ⋮ opens a bottom sheet with the same lines | done |
-| Open folder: the system file manager on the output | Opens the folder in the Files app when it is on shared storage; a message when no app can open it | partial (folders inside the app's own storage cannot be opened by other apps) |
+| Open folder: the system file manager on the output | Opens the folder in the Files app through the grant that covers it (`FolderGrants.covering`); disabled for a folder no grant covers; a message when no app can open it | partial (folders inside the app's own storage cannot be opened by other apps) |
 | Waiting reasons (no peers, not held, busy, not answering; group variants) | Same words, from `Fmt.waiting`; and "Waiting for Wi-Fi" for a download held on mobile data (`metered`, Android only), in plat's words | done |
 | Empty list | Blank list, as the desktop | done |
 | Status line: peers, down and up rates | The same line under the top bar ("4 peers · ↓ 1.23 MB/s · ↑ 0 B/s", or Offline) | done |
@@ -43,7 +43,7 @@ on the way, with their reasons, follow the tables.
 | Desktop | Android | Status |
 |---|---|---|
 | Heading "Download <title>" with the release's artist, size and track count | Full-screen page: cover, "Download <title>", artist line | done |
-| Save to: folder field and Choose… | Read-only field and Choose…, the system folder picker | done (through the interim storage stand-in, see below) |
+| Save to: folder field and Choose… | Read-only field and Choose…: `Pickers.folder` → `FolderGrants.accept`, the grant's path in the request | done |
 | A group's release: no folder choice, "Shared with <group> only" | Same | done |
 | Name template with placeholder buttons, Original layout hint | Monospace field; placeholder chips insert at the cursor; empty means the original layout | done |
 | Example of the first file's name, error when the template is refused | Same (`POST /api/name`, 250 ms after the last key); the node's reason alone ("Unknown placeholder %foo%"), without the template, which is in the field, or the list of placeholders, which are the chips | done |
@@ -81,7 +81,7 @@ on the way, with their reasons, follow the tables.
 | Tag editor: name/value rows, Add tag, remove, Set on all tracks, unwritable reason, errors | Separate screen with the same parts | done |
 | Blocked import: Sign disabled, the blocking findings shown | Same | done |
 | Signed state (Edit of a signed release: "Sign replacement") | Same | done |
-| Share box: share or add the folder (for everyone or for the group), with the other files count | Same texts and the same `POST /api/library/add` body (`shareOffer`) | done |
+| Share box: share or add the folder (for everyone or for the group), with the other files count | Same texts and the same `POST /api/library/add` body (`shareOffer`); for a ZIP picked alone, "Add the folder holding X.zip to the library and share it" (see Decisions) | done |
 | "Others cannot download this release" warning when the folder is not shared | Same | done |
 | Sign as <identity> for <everyone or a group>; defaults (the folder's single group) | Two drop-downs with the same defaults | done |
 | Signing for everyone a folder shared with groups only asks first | Same question | done |
@@ -115,14 +115,20 @@ on the way, with their reasons, follow the tables.
   review returns to where Import was opened.
 - **The system pickers replace the desktop's folder browser.** Android apps cannot list shared storage freely; the
   Storage Access Framework's pickers are what users know.
-- **Interim storage (`DlStorage`, marked `TODO(vfs)`).** Until vfs's storage package is merged, a picked folder or
-  ZIP is copied into the app's own files and imported from there: a folder to `files/imports/<random>/<name>`, a ZIP
-  into a folder named after it (`files/imports/<random>/<name>/<name>.zip`), which is the folder the share box then
-  offers. Download folders are kept as granted tree URIs mapped to paths on shared storage. The copy is not in the
-  cache, because the review's share box adds the imported folder to the library, and Android may empty a cache at
-  any time. Each Import first sweeps copies older than a day that are not, and do not hold, a library folder.
-  Reviews show copies by their name only. Once vfs lands, the copy goes away and the node reads the picked place
-  directly.
+- **Imports are read where they are (docs/android/storage.md).** A picked folder is granted like a library folder
+  (no grant of its own when one already covers it, such as a folder inside the library); a grant made only for an
+  import is given back when the import is signed or discarded, unless the library then holds the folder (the share
+  box added it). An import left without signing keeps its grant, so that it can still be read. A ZIP picked alone
+  is mounted read only while the app runs (`Picked.zip`).
+- **A ZIP picked alone: the share box offers the folder holding it.** The node offers the ZIP's folder, which for a
+  ZIP picked alone is its mount, gone at the next start; adding that to the library would leave a lost folder. So
+  the box says "Add the folder holding X.zip to the library and share it", and Sign with it ticked first opens the
+  folder picker at the ZIP's own folder (when its provider names it: the device's storage, not the Downloads or
+  Recent views). A folder that does not hold the ZIP is refused ("X.zip is not in Music."), and nothing is signed
+  until a folder is picked. The warning names the ZIP the same way. A ZIP loose in `Download` (or at the top of a
+  volume), whose folder the picker cannot grant, gets no share box but a warning instead: "X.zip is loose in
+  Download, which cannot be added to the library: others cannot download this release. Put it in a folder of its
+  own to share it."
 - **The sign message is a toast.** The app has no shell-wide snackbar host, and the Library's snackbar belongs to
   ui-lib; a toast survives the review screen closing. A shell-level snackbar host would be better (open issue).
 - **The tag editor is its own screen.** On a phone the desktop's side-by-side list and editor do not fit; the
@@ -166,4 +172,7 @@ on the way, with their reasons, follow the tables.
 - The node keeps only unfinished jobs across a restart (SPEC §10, Downloads), as on the desktop; on a phone the node
   restarts whenever Android stops the app or it is updated, so finished downloads leave the list far sooner.
 - `Open folder` cannot open a download folder inside the app's own storage (no other app may read it).
+- A ZIP picked alone from a folder already in the library is still offered as outside it: the import's path is the
+  mount, and only the share box's picker learns where the ZIP is. Signing works either way, and the library's copy
+  is what others download.
 

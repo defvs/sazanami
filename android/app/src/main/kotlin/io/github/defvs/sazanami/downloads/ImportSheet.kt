@@ -47,8 +47,11 @@ import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
 import io.github.defvs.sazanami.review.ImportPost
 import io.github.defvs.sazanami.review.ImportStarted
-import io.github.defvs.sazanami.review.LibraryView
+import io.github.defvs.sazanami.storage.Picked
+import io.github.defvs.sazanami.storage.Pickers
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** A picked document's name, for messages ("Download/Rips/X" for a folder of shared storage, else its name). */
 fun pickedName(context: Context, uri: Uri): String {
@@ -73,7 +76,6 @@ fun pickedName(context: Context, uri: Uri): String {
 fun ImportSheet(nav: Navigator) {
     val services = LocalAppServices.current
     val context = LocalContext.current
-    val storage = remember { dlStorage(context) }
     val scope = rememberCoroutineScope()
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var opening by remember { mutableStateOf<String?>(null) }
@@ -88,15 +90,12 @@ fun ImportSheet(nav: Navigator) {
         }
     }
 
-    fun open(uri: Uri, copy: suspend (Uri) -> Result<String>) {
+    // The picked folder (granted) or ZIP (mounted read only while the app runs) is read where it is.
+    fun open(uri: Uri, mount: (Uri) -> Result<String>) {
         val name = pickedName(context, uri)
         opening = name
         scope.launch {
-            // Old copies go first, never one the library still holds (TODO(vfs): with InterimStorage).
-            (services.api.get<LibraryView>("/api/library") as? ApiResult.Ok)?.value?.folders?.let { f ->
-                storage.sweep(f.map { it.path })
-            }
-            val path = copy(uri).getOrElse {
+            val path = withContext(Dispatchers.IO) { mount(uri) }.getOrElse {
                 opening = null
                 failed = name to it.message.orEmpty()
                 return@launch
@@ -111,8 +110,12 @@ fun ImportSheet(nav: Navigator) {
         }
     }
 
-    val folder = rememberLauncherForActivityResult(DlStorage.folderPicker) { uri -> if (uri != null) open(uri, storage::importFolder) }
-    val zip = rememberLauncherForActivityResult(DlStorage.zipPicker) { uri -> if (uri != null) open(uri, storage::importZip) }
+    val folder = rememberLauncherForActivityResult(Pickers.folder) { uri ->
+        if (uri != null) open(uri) { PickedImports.folder(context, services.folders, it) }
+    }
+    val zip = rememberLauncherForActivityResult(Pickers.zip) { uri ->
+        if (uri != null) open(uri) { doc -> runCatching { Picked.zip(context, doc).also { PickedImports.zip(it, doc) } } }
+    }
 
     val f = failed
     if (f != null) {
@@ -148,14 +151,14 @@ fun ImportSheet(nav: Navigator) {
                     leadingContent = { Icon(Icons.Filled.Folder, contentDescription = null) },
                     headlineContent = { Text(stringResource(R.string.imp_folder)) },
                     supportingContent = { Text(stringResource(R.string.imp_folder_sub)) },
-                    modifier = Modifier.clickable { folder.launch(storage.initialUri(DlStorage.PRIMARY + "/Download")) }.testTag("import-folder"),
+                    modifier = Modifier.clickable { folder.launch(services.folders.initialUri(PickedImports.primary(context) + "/Download")) }.testTag("import-folder"),
                 )
                 ListItem(
                     colors = colors,
                     leadingContent = { Icon(Icons.Filled.FolderZip, contentDescription = null) },
                     headlineContent = { Text(stringResource(R.string.imp_zip)) },
                     supportingContent = { Text(stringResource(R.string.imp_zip_sub)) },
-                    modifier = Modifier.clickable { zip.launch(DlStorage.ZIP_TYPES) }.testTag("import-zip"),
+                    modifier = Modifier.clickable { zip.launch(Pickers.ZIP_TYPES) }.testTag("import-zip"),
                 )
             }
         }

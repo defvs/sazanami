@@ -1,9 +1,5 @@
 package io.github.defvs.sazanami.downloads
 
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.Intent
-import android.provider.DocumentsContract
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -219,25 +215,4 @@ fun kindText(kind: String?): String = when (kind) {
     "cassette" -> stringResource(R.string.dl_kind_cassette)
     "other" -> stringResource(R.string.dl_kind_other)
     else -> kind.orEmpty()
-}
-
-/**
- * Opens a folder of shared storage in the system's file manager; false when it is not in shared storage or
- * nothing opens it.
- */
-fun openFolder(context: Context, path: String): Boolean {
-    if (!path.startsWith(DlStorage.PRIMARY)) return false
-    val rel = path.removePrefix(DlStorage.PRIMARY).trim('/')
-    val uri = DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$rel")
-    val intent = Intent(Intent.ACTION_VIEW)
-        .setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
-        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    return try {
-        context.startActivity(intent)
-        true
-    } catch (_: ActivityNotFoundException) {
-        false
-    } catch (_: SecurityException) {
-        false
-    }
 }

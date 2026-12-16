@@ -30,10 +30,22 @@ fun baseName(p: String): String = p.trimEnd('/').substringAfterLast('/')
 /**
  * What the share box offers before signing: the text's parts and the `POST /api/library/add` body, or null.
  * [signFor]: "" for everyone, else a group's id; [holder]: the deepest library folder holding the import.
+ * [picked]: the import is a ZIP picked alone, mounted only while the app runs: the folder to add is the one holding
+ * it, which the user picks when signing (its path replaces the body's).
  */
-data class ShareOffer(val kind: Kind, val folder: String, val others: Int, val group: String, val body: LibraryAdd) {
+data class ShareOffer(
+    val kind: Kind,
+    val folder: String,
+    val others: Int,
+    val group: String,
+    val body: LibraryAdd,
+    val picked: Boolean = false,
+) {
     enum class Kind { ShareLibrary, AddLibrary, ShareLibraryGroup, AddGroup }
 }
+
+/** Where the storage layer mounts a document picked alone (docs/android/storage.md). */
+private const val PICKED = "/szn-picked/"
 
 fun shareOffer(v: ImportView?, signFor: String, groupName: String, holder: LibFolder?): ShareOffer? {
     if (v == null || !v.ready || v.edit) return null
@@ -42,7 +54,7 @@ fun shareOffer(v: ImportView?, signFor: String, groupName: String, holder: LibFo
         if (s == null) return null
         val body = LibraryAdd(s.folder, shared = true, scan = true)
         return if (s.library) ShareOffer(ShareOffer.Kind.ShareLibrary, s.folder, 0, "", body)
-        else ShareOffer(ShareOffer.Kind.AddLibrary, s.folder, s.others, "", body)
+        else ShareOffer(ShareOffer.Kind.AddLibrary, s.folder, s.others, "", body, picked = s.folder.startsWith(PICKED))
     }
     // For a group: the group needs the folder shared with it to fetch the audio.
     if (v.sharedWith?.groups?.contains(signFor) == true) return null
@@ -51,7 +63,10 @@ fun shareOffer(v: ImportView?, signFor: String, groupName: String, holder: LibFo
         return ShareOffer(ShareOffer.Kind.ShareLibraryGroup, holder.path, 0, groupName, body)
     }
     if (s == null || s.library) return null
-    return ShareOffer(ShareOffer.Kind.AddGroup, s.folder, s.others, groupName, LibraryAdd(s.folder, false, listOf(signFor), true))
+    return ShareOffer(
+        ShareOffer.Kind.AddGroup, s.folder, s.others, groupName, LibraryAdd(s.folder, false, listOf(signFor), true),
+        picked = s.folder.startsWith(PICKED),
+    )
 }
 
 /**
@@ -152,7 +167,13 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
             return libFolders.filter { under(p, it.path) }.maxByOrNull { it.path.length }
         }
 
-    val offer: ShareOffer? get() = shareOffer(v, signFor, groupName(signFor), holder)
+    val offer: ShareOffer? get() = shareOffer(v, signFor, groupName(signFor), holder)?.takeUnless { it.picked && zipLoose != null }
+
+    /** A picked ZIP loose in a folder the picker cannot grant (`Download`): that folder, and no share box. */
+    var zipLoose by mutableStateOf<String?>(null)
+
+    /** The folder the user picked as holding a picked ZIP ([ShareOffer.picked]): the one the share box adds. */
+    var shareAt by mutableStateOf<String?>(null)
 
     /** The groups the import's folder is shared with when it is not shared with everyone. */
     val folderGroups: List<String>
@@ -296,9 +317,14 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
         if (!canSign) return null
         fieldJob?.cancel()
         actError = ""
+        val o = offer?.takeIf { shareChecked }
+        val share = when {
+            o == null -> null
+            o.picked -> o.body.copy(path = shareAt ?: return null)
+            else -> o.body
+        }
         signing = true
         val editing = editing
-        val share = offer?.takeIf { shareChecked }?.body
         // An edit is signed as the author of the record it replaces; a record for a group as the node's identity in it.
         val body = SignPost(
             `as` = if (editing || signAs.isEmpty() || signFor.isNotEmpty()) null else signAs,

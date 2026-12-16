@@ -737,10 +737,16 @@ fn save_listen(dir: &Path, asked: &[Multiaddr], bound: &[Multiaddr]) {
 
 /// The group node's settings: the public node's listen addresses with ports of its own, no external addresses,
 /// bootstrap list, DHT or mDNS, a relay for hole punching.
-fn group_config(node: &Node, dir: &Path, mode: GroupMode, kept: Option<Vec<Multiaddr>>) -> Result<NodeConfig> {
+fn group_config(
+    node: &Node,
+    network: &super::phone::Network,
+    dir: &Path,
+    mode: GroupMode,
+    kept: Option<Vec<Multiaddr>>,
+) -> Result<NodeConfig> {
     let c = &node.config;
     let live = node.settings();
-    let mut cfg = NodeConfig::new(dir);
+    let mut cfg = if c.is_phone() { NodeConfig::phone(dir) } else { NodeConfig::new(dir) };
     if !c.p2p_listen.is_empty() {
         cfg.listen = super::multiaddrs(&c.p2p_listen, "p2p_listen")?.iter().map(zero_port).collect();
     }
@@ -751,7 +757,8 @@ fn group_config(node: &Node, dir: &Path, mode: GroupMode, kept: Option<Vec<Multi
     cfg.bootstrap = Vec::new();
     cfg.mdns = false;
     cfg.upnp = c.upnp;
-    cfg.relay_server = true;
+    // A phone relays for its group only when told to (docs/android/platform.md).
+    cfg.relay_server = !c.is_phone() || c.relay_server;
     cfg.hole_punching = c.hole_punching;
     cfg.assume_reachable = c.assume_reachable;
     cfg.upload_slots = live.upload_slots as usize;
@@ -759,6 +766,7 @@ fn group_config(node: &Node, dir: &Path, mode: GroupMode, kept: Option<Vec<Multi
     cfg.download_dir = None;
     cfg.resume = true;
     cfg.group = Some(mode);
+    cfg.switches = network.switches(&live);
     Ok(cfg)
 }
 
@@ -768,6 +776,8 @@ pub struct GroupNets {
     rt: Handle,
     /// The public node's outboard cache: each group's node uses its files, vouching for what it serves.
     outboards: Arc<OutboardCache>,
+    /// The network the app reports: a group node starts with its switches.
+    network: Arc<super::phone::Network>,
     nets: Mutex<HashMap<GroupId, Arc<GroupNet>>>,
     /// The groups whose node is stopping (out of `nets`, its files still open), and a signal when one stopped.
     stopping: (Mutex<HashSet<GroupId>>, Condvar),
@@ -776,11 +786,17 @@ pub struct GroupNets {
 
 impl GroupNets {
     /// No group node yet.
-    pub fn new(node: Arc<Node>, rt: Handle, outboards: Arc<OutboardCache>) -> Arc<Self> {
+    pub fn new(
+        node: Arc<Node>,
+        rt: Handle,
+        outboards: Arc<OutboardCache>,
+        network: Arc<super::phone::Network>,
+    ) -> Arc<Self> {
         let n = Arc::new(Self {
             node,
             rt,
             outboards,
+            network,
             nets: Mutex::new(HashMap::new()),
             stopping: (Mutex::new(HashSet::new()), Condvar::new()),
             me: std::sync::OnceLock::new(),
@@ -851,13 +867,13 @@ impl GroupNets {
             announces: Arc::new(NoAnnounces),
         };
         let kept = read_listen(&dir);
-        let cfg = group_config(&self.node, &dir, mode.clone(), kept.clone())?;
+        let cfg = group_config(&self.node, &self.network, &dir, mode.clone(), kept.clone())?;
         let asked = cfg.listen.clone();
         let (p2p, asked) = match self.rt.block_on(szn_net::Node::start(cfg, stores.clone())) {
             Ok(p) => (p, asked),
             Err(e) if kept.is_some() => {
                 tracing::info!("group {}: the kept ports are taken ({e}); taking others", g.name);
-                let cfg = group_config(&self.node, &dir, mode, None)?;
+                let cfg = group_config(&self.node, &self.network, &dir, mode, None)?;
                 let asked = cfg.listen.clone();
                 (self.rt.block_on(szn_net::Node::start(cfg, stores)).map_err(|e| anyhow!("{e}"))?, asked)
             }

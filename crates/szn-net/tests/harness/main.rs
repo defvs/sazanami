@@ -10,3 +10,4 @@ mod have;
 mod limits;
 mod relay;
 mod stall;
+mod switches;

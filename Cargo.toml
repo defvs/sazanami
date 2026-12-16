@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/fixtures"]
-# cargo-fuzz targets live in crates/<crate>/fuzz as standalone packages.
-exclude = ["crates/*/fuzz"]
+# cargo-fuzz targets live in crates/<crate>/fuzz as standalone packages; vendor/ holds patched third-party crates.
+exclude = ["crates/*/fuzz", "vendor/*"]
 
 [workspace.package]
 version = "0.3.0"
@@ -126,3 +126,11 @@ bip39 = { version = "=3.0.0", default-features = false }
 # stay quick to build.
 [profile.dev.package."*"]
 opt-level = 2
+
+# Patched third-party crates (docs/android/platform.md, "QUIC"): drop each once upstream carries the fix.
+[patch.crates-io]
+# quinn-udp 0.5.16 with the EIO retry of quinn-udp 0.6.2 (QUIC sent nothing on some Android kernels); quinn 0.11 needs
+# quinn-udp 0.5.
+quinn-udp = { path = "vendor/quinn-udp" }
+# libp2p-quic 0.14.0 with server-side connection migration as a setting.
+libp2p-quic = { path = "vendor/libp2p-quic" }

@@ -14,6 +14,8 @@
 //!
 //! [`Provider`] is what the provider answers; on Android the app's helper class answers it through JNI.
 
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(any(test, feature = "fake-provider"))]
 pub mod fake;
 #[cfg(test)]

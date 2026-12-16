@@ -63,8 +63,6 @@
     </plurals>
     <string name="dl_cancel_download">Cancel download</string>
     <string name="dl_open_failed">Could not open %1$s</string>
-    <string name="dl_downloading">Downloading</string>
-    <string name="dl_uploading">Uploading</string>
 
     <!-- Job details -->
     <string name="dl_tab_general">General</string>
@@ -120,7 +118,6 @@
     </plurals>
     <string name="dl_held">Held</string>
     <string name="dl_arriving">Arriving</string>
-    <string name="dl_no_job">No download %1$s</string>
 
     <!-- Download page -->
     <string name="dl_page_title">Download %1$s</string>
@@ -160,13 +157,12 @@
     <string name="dl_all_tracks">All</string>
     <string name="dl_footer">%1$s · %2$s</string>
     <string name="dl_download">Download</string>
+    <string name="dl_kind_upload">Upload</string>
     <string name="dl_kind_cd">CD</string>
     <string name="dl_kind_digital">Digital</string>
     <string name="dl_kind_vinyl">Vinyl</string>
     <string name="dl_kind_cassette">Cassette</string>
     <string name="dl_kind_other">Other</string>
-    <string name="dl_started">Download started</string>
-    <string name="dl_choose_title">Save to</string>
 
     <!-- Import -->
     <string name="imp_title">Import</string>
@@ -236,7 +232,6 @@
     <string name="rev_cancel">Cancel</string>
     <string name="rev_sign">Sign</string>
     <string name="rev_sign_replacement">Sign replacement</string>
-    <string name="rev_sign_as_name">Sign as %1$s</string>
     <string name="rev_skip">Skip</string>
     <string name="rev_everyone_q">Sign %1$s for everyone?</string>
     <string name="rev_this_release">this release</string>
@@ -257,7 +252,6 @@
     <string name="rev_none">None.</string>
     <string name="rev_edit">Edit</string>
     <string name="rev_save">Save</string>
-    <string name="rev_open_text">Open</string>
 
     <!-- Text viewer -->
     <string name="txt_lossy">Some bytes are not text.</string>
@@ -272,7 +266,6 @@
     <string name="rips_none">No rips in %1$s.</string>
     <string name="rips_cd">CD rip</string>
     <string name="rips_store">Store download</string>
-    <string name="rips_plain">Folder</string>
     <string name="rips_log">log</string>
     <plurals name="rips_logs">
         <item quantity="one">%d log</item>

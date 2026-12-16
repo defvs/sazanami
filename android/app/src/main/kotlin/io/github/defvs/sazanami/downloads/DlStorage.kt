@@ -17,8 +17,10 @@ import kotlinx.coroutines.withContext
  *
  * TODO(vfs): once vfs is merged, call `services.folders.accept/initialUri`, `Pickers.folder/zip` and
  * `Picked.zip` directly and delete [InterimStorage]. Until then the node reads and writes with plain file calls,
- * which reach the app's own folders only: [InterimStorage] copies a picked folder or ZIP into the app's cache to
+ * which reach the app's own folders only: [InterimStorage] copies a picked folder or ZIP into the app's files to
  * import it, and a download folder in shared storage takes its path, which downloads can write only once vfs lands.
+ * A copy stays while it is a library folder (the review's share box adds it), so what was shared stays downloadable;
+ * the others go at the next import after a day.
  */
 interface DlStorage {
     /** Keeps access to a picked folder tree; its path as the node knows it, or a message for the user. */
@@ -32,6 +34,9 @@ interface DlStorage {
 
     /** A picked ZIP made readable by the node: its path for `POST /api/import`. */
     suspend fun importZip(uri: Uri): Result<String>
+
+    /** Removes the import copies older than a day that are not, or do not hold, one of the [libraryFolders]. */
+    suspend fun sweep(libraryFolders: Collection<String>)
 
     companion object {
         /** The volume shared storage is on (`/storage/emulated/0`). */
@@ -91,7 +96,9 @@ class InterimStorage(private val context: Context) : DlStorage {
     override suspend fun importZip(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val name = displayName(uri)?.let(::safe) ?: "picked.zip"
-            val into = File(freshDir(), name)
+            // In a folder named after it: the review's share box offers the ZIP's folder, by its name.
+            val dir = File(freshDir(), safe(name.substringBeforeLast('.').ifEmpty { name })).apply { mkdirs() }
+            val into = File(dir, name)
             context.contentResolver.openInputStream(uri).use { i ->
                 requireNotNull(i) { "This file cannot be read." }
                 into.outputStream().use { o -> i.copyTo(o) }
@@ -100,15 +107,18 @@ class InterimStorage(private val context: Context) : DlStorage {
         }
     }
 
-    /**
-     * A new folder under the cache for one import. Signing reads the files again, so copies stay a day (the
-     * system may clear the cache sooner).
-     */
-    private fun freshDir(): File {
-        val base = File(context.cacheDir, "import")
+    /** Where the import copies go: the app's files, not its cache, as a copy may become a library folder. */
+    private val base: File get() = File(context.filesDir, "imports")
+
+    /** A new folder for one import's copy. */
+    private fun freshDir(): File = File(base, UUID.randomUUID().toString()).apply { mkdirs() }
+
+    override suspend fun sweep(libraryFolders: Collection<String>) = withContext(Dispatchers.IO) {
         val old = System.currentTimeMillis() - 24 * 3600 * 1000L
-        base.listFiles()?.filter { it.lastModified() < old }?.forEach { it.deleteRecursively() }
-        return File(base, UUID.randomUUID().toString()).apply { mkdirs() }
+        base.listFiles()
+            ?.filter { d -> d.lastModified() < old && libraryFolders.none { it == d.path || it.startsWith(d.path + "/") } }
+            ?.forEach { it.deleteRecursively() }
+        Unit
     }
 
     private fun copyTree(tree: Uri, docId: String, into: File) {

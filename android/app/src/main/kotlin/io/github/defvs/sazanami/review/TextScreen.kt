@@ -28,7 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
@@ -135,13 +135,12 @@ class TextVm(private val api: SznApi, private val source: TextSource, private va
 @Composable
 fun TextScreen(nav: Navigator, source: TextSource, title: String, line: Int = 0) {
     val services = LocalAppServices.current
-    val context = LocalContext.current
+    val r = LocalResources.current
     val key = when (source) {
         is TextSource.Import -> "text:import:${source.id}:${source.path}"
         is TextSource.Blob -> "text:${source.hash}:${source.release}:${source.path}"
     }
     val vm: TextVm = viewModel(key = key) {
-        val r = context.resources
         TextVm(services.api, source, TextVm.Words(r.getString(R.string.txt_no_import_file), r.getString(R.string.txt_no_release_file), r.getString(R.string.txt_not_found)))
     }
     Scaffold(

@@ -70,7 +70,10 @@ class ReviewHelpersTest {
     @Test
     fun placesOfImports() {
         assertEquals("Download/Rips/A", reviewPlace("/storage/emulated/0/Download/Rips/A"))
-        assertEquals("A.zip", reviewPlace("/data/user/0/io.github.defvs.sazanami/cache/import/5b1c/A.zip"))
+        assertEquals("A.zip", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/A/A.zip"))
+        // The folder a ZIP's copy is in, which the share box offers.
+        assertEquals("A", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/A"))
+        assertEquals("One night", reviewPlace("/data/user/0/io.github.defvs.sazanami/files/imports/5b1c/One night"))
         assertEquals("/somewhere/else", reviewPlace("/somewhere/else"))
     }
 }

@@ -17,14 +17,14 @@ on the way, with their reasons, follow the tables.
 | Columns: name, size, progress bar and %, state, down and up rates, ETA, peers, added | Two-line row: title, then state or waiting reason, %, rates, ETA; a progress bar; size and peers on the right | done |
 | Click a column to sort, again to reverse | "Sort by" menu (Added, Name, Size, Progress, State, Down, Up) with the direction | done |
 | Rows without a value sort last either way; ties newest first | Same (`Transfers.view`) | done |
-| Selection (click, Ctrl/Shift-click) | Long press starts selecting; taps add or remove; a contextual bar with the count, Select all, Close | done |
+| Selection (click, Ctrl/Shift-click) | Long press starts selecting; taps add or remove; a contextual bar with an All checkbox and Close (no count, as the mockup) | done |
 | Toolbar: Resume, Pause, Cancel (selection), Open folder, Clear finished | Contextual bar on a selection: Resume, Pause, Cancel; the top bar's menu: Clear finished | done |
 | Cancel asks first ("Cancel this download?", "Cancel N downloads?") | Same, in an AlertDialog | done |
 | Row menu: Resume, Pause, Cancel, Open folder, Open release | Row's ⋮ opens a bottom sheet with the same lines | done |
 | Open folder: the system file manager on the output | Opens the folder in the Files app when it is on shared storage; a message when no app can open it | partial (folders inside the app's own storage cannot be opened by other apps) |
 | Waiting reasons (no peers, not held, busy, not answering; group variants) | Same words, from `Fmt.waiting` | done |
 | Empty list | Blank list, as the desktop | done |
-| Node offline | "Not connected" line instead of the list | done |
+| Status line: peers, down and up rates | The same line under the top bar ("4 peers · ↓ 1.23 MB/s · ↑ 0 B/s", or Offline) | done |
 | Double-click a row: details pane | Tap a row: the job screen | done |
 
 ### Job details (the details pane: General, Peers, Files, Pieces)
@@ -32,7 +32,7 @@ on the way, with their reasons, follow the tables.
 | Desktop | Android | Status |
 |---|---|---|
 | General: release, artist, state, size, done, speed, ETA, uploaded, peers, pieces, added, started, completed, saved to, template, extras, cover, ZIP, group, error, missing files (JobFacts) | Same facts in a two-column list; Pause, Resume, Cancel and Open folder buttons on the screen | done |
-| Peers: key or name, address, pieces given, rates | List of peers with name or short key, pieces given and rates | done |
+| Peers: key or name, address, pieces given, rates | List of peers: name or short key (opens the user), address, pieces given, rates | done |
 | Files: path, size, held or missing; the top folder all share dropped | Same; the shared top folder is the list's heading | done |
 | Pieces map: one cell per piece, held/missing colours, count | A Canvas grid of the pieces with the count line, in the theme's primary and surface colours | done |
 | Upload's details: peers | Same (General and Peers) | done |
@@ -46,7 +46,7 @@ on the way, with their reasons, follow the tables.
 | Save to: folder field and Choose… | Read-only field and Choose…, the system folder picker | done (through the interim storage stand-in, see below) |
 | A group's release: no folder choice, "Shared with <group> only" | Same | done |
 | Name template with placeholder buttons, Original layout hint | Monospace field; placeholder chips insert at the cursor; empty means the original layout | done |
-| Example of the first file's name, error when the template is refused | Same (`POST /api/name`, 250 ms after the last key); the node's error without its list of placeholders | done |
+| Example of the first file's name, error when the template is refused | Same (`POST /api/name`, 250 ms after the last key); the node's reason alone ("Unknown placeholder %foo%"), without the template, which is in the field, or the list of placeholders, which are the chips | done |
 | Extras: All, None, Some (with kinds), Auto | Drop-down menu; Some shows filter chips for the kinds | done |
 | Embed cover | Checkbox | done |
 | Apply suggested corrections, with the corrections table | Checkbox and the corrections listed in a card | done |
@@ -68,8 +68,8 @@ on the way, with their reasons, follow the tables.
 
 | Desktop | Android | Status |
 |---|---|---|
-| Reading state while the node reads the files ("Reading the files…") | Same, with a progress line; the import is polled every 700 ms | done |
-| Head: cover, title, artist, facts (kind, tracks, length, format), "Signed by" in Edit, path | Same | done |
+| Reading state while the node reads the files ("Reading the files…") | Same words in the facts line; the import is polled every 700 ms | done |
+| Head: cover, title, artist, facts (kind, tracks, length, format), "Signed by" in Edit, path | Same; a cover not yet served shows the title's first letter | done |
 | Failure text when the import failed | Same | done |
 | Findings: problems first, then "N things to check" (highlights, de-duplicated) with Show/Hide, then notes | Same order and grouping, in a scrolling card | done |
 | A finding's file and line open the text at that line, or the file in the Files tab | Same; texts open full screen with the line marked | done |
@@ -116,9 +116,13 @@ on the way, with their reasons, follow the tables.
 - **The system pickers replace the desktop's folder browser.** Android apps cannot list shared storage freely; the
   Storage Access Framework's pickers are what users know.
 - **Interim storage (`DlStorage`, marked `TODO(vfs)`).** Until vfs's storage package is merged, a picked folder or
-  ZIP is copied into the app's cache and imported from there, and download folders are kept as granted tree URIs
-  mapped to paths on shared storage. Reviews show cache copies by their name only. Once vfs lands, the copy goes
-  away and the node reads the picked place directly.
+  ZIP is copied into the app's own files and imported from there: a folder to `files/imports/<random>/<name>`, a ZIP
+  into a folder named after it (`files/imports/<random>/<name>/<name>.zip`), which is the folder the share box then
+  offers. Download folders are kept as granted tree URIs mapped to paths on shared storage. The copy is not in the
+  cache, because the review's share box adds the imported folder to the library, and Android may empty a cache at
+  any time. Each Import first sweeps copies older than a day that are not, and do not hold, a library folder.
+  Reviews show copies by their name only. Once vfs lands, the copy goes away and the node reads the picked place
+  directly.
 - **The sign message is a toast.** The app has no shell-wide snackbar host, and the Library's snackbar belongs to
   ui-lib; a toast survives the review screen closing. A shell-level snackbar host would be better (open issue).
 - **The tag editor is its own screen.** On a phone the desktop's side-by-side list and editor do not fit; the
@@ -135,6 +139,11 @@ on the way, with their reasons, follow the tables.
 - **No QML logic moved into the daemon.** The review's rules (share offer, default group, sign body, things to check)
   and the transfers list are small and only the UIs use them; they are written again in Kotlin with unit tests
   (`ReviewHelpersTest`, `TransfersTest`, `DlFormatTest`). SPEC §10 is unchanged.
+- **A cover the node does not serve shows the title's first letter**, in the theme's secondary container colour,
+  under the picture: the node serves an import's cover only once it is stored (at signing) and a release's only
+  when a file of it is held here, and the letter keeps rows and heads the same size and tells them apart.
+- **The review's tab row stays under the top bar** when the page scrolls (a sticky header), as the desktop's tabs
+  stay in view: the Files list of a large rip is long.
 - **A job route takes a row key or a bare id** (`d:12`, `o:9`, `u:ab` or `12`), so other areas can link a job by its
   id.
 
@@ -145,3 +154,16 @@ on the way, with their reasons, follow the tables.
 - ui-lib: picked tracks can open `Route.DownloadPage(release, pcmIds)` for one release or `Route.DownloadTracks(picks)`
   for several (the `TODO(ui-dl)` in `LibDownloads`).
 - plat: the notification can poll `GET /api/downloads` and reuse `TransferRow` (pure) for progress and states.
+
+## Open issues
+
+- In one of two runs, after following someone and connecting to them, their records reached the phone only after
+  Library → Sync now; in the other they came by themselves within 40 s.
+- The review's cover is the letter placeholder until signing (see Decisions); the desktop shows no cover there
+  either.
+- Download, Pause and the other actions give no message beyond the list changing, as on the desktop; the sign
+  message is a toast. A shell-level snackbar host would serve both.
+- The node keeps only unfinished jobs across a restart (SPEC §10, Downloads), as on the desktop; on a phone the node
+  restarts whenever Android stops the app or it is updated, so finished downloads leave the list far sooner.
+- `Open folder` cannot open a download folder inside the app's own storage (no other app may read it).
+

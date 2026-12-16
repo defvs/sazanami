@@ -104,7 +104,9 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
         timer?.cancel()
         timer = viewModelScope.launch {
             delay(600)
-            flush()
+            // Past its wait, a flush waits for this send on the queue instead of cancelling it.
+            timer = null
+            send(null)
         }
     }
 
@@ -131,6 +133,11 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
     /** Sends the changes made here (and [all], a tag for every audio file); false when the node refused them. */
     suspend fun flush(all: Tag? = null): Boolean {
         timer?.cancel()
+        timer = null
+        return send(all)
+    }
+
+    private suspend fun send(all: Tag?): Boolean {
         return queue.withLock {
             if (!dirty && all == null) return@withLock true
             val body = TagsPost(files = if (dirty) listOf(TagsPostFile(path, sent())) else emptyList(), all = all)

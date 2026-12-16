@@ -1,5 +1,6 @@
 package io.github.defvs.sazanami.downloads
 
+import io.github.defvs.sazanami.api.ApiJson
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -110,6 +111,22 @@ class TransfersTest {
             "Unknown placeholder %foo%",
             templateReason("download_name: unknown placeholder %foo%; the placeholders are %artist% %title%"),
         )
+        assertEquals(
+            "Unknown placeholder %foo%",
+            templateReason("the name template \"%artist%/%foo%\": unknown placeholder %foo%; the placeholders are %artist%"),
+        )
         assertEquals("", templateReason(null))
+    }
+
+    @Test
+    fun aJobsDetailsCountThePeersThatGavePieces() {
+        val list = ApiJson.decodeFromString(Job.serializer(), """{"id":1,"state":"running","peers":3}""")
+        assertEquals(3, list.peers)
+        // The details list the peers that sent pieces and those fetching from this node (no pieces given).
+        val detail = ApiJson.decodeFromString(
+            Job.serializer(),
+            """{"id":1,"state":"running","peers":[{"peer":"a","pieces":4},{"peer":"b","pieces":0,"up_rate":9},{"peer":"c","pieces":1}]}""",
+        )
+        assertEquals(2, detail.peers)
     }
 }

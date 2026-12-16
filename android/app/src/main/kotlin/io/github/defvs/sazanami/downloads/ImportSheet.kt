@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.graphics.drawable.toDrawable
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.core.LocalAppServices
@@ -46,6 +47,7 @@ import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
 import io.github.defvs.sazanami.review.ImportPost
 import io.github.defvs.sazanami.review.ImportStarted
+import io.github.defvs.sazanami.review.LibraryView
 import kotlinx.coroutines.launch
 
 /** A picked document's name, for messages ("Download/Rips/X" for a folder of shared storage, else its name). */
@@ -82,7 +84,7 @@ fun ImportSheet(nav: Navigator) {
     SideEffect {
         (view.parent as? DialogWindowProvider)?.window?.let {
             it.setDimAmount(0f)
-            it.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+            it.setBackgroundDrawable(android.graphics.Color.TRANSPARENT.toDrawable())
         }
     }
 
@@ -90,6 +92,10 @@ fun ImportSheet(nav: Navigator) {
         val name = pickedName(context, uri)
         opening = name
         scope.launch {
+            // Old copies go first, never one the library still holds (TODO(vfs): with InterimStorage).
+            (services.api.get<LibraryView>("/api/library") as? ApiResult.Ok)?.value?.folders?.let { f ->
+                storage.sweep(f.map { it.path })
+            }
             val path = copy(uri).getOrElse {
                 opening = null
                 failed = name to it.message.orEmpty()

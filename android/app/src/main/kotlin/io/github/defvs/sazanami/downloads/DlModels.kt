@@ -2,11 +2,13 @@ package io.github.defvs.sazanami.downloads
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 // The answers of the transfer routes (SPEC §10: Downloads, Uploads) and of the routes the download page reads, with
 // only the fields the screens read. Every field optional: the daemon omits some and adds others over time.
@@ -65,7 +67,16 @@ data class Job(
     /** The key the list and the details use: the job's id, else `o<download>`. */
     val key: String get() = id?.toString() ?: "o${download ?: 0}"
 
-    val peers: Int get() = (peerCount as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0
+    /**
+     * The peers that gave pieces: the list's count, or in a job's details (where `peers` lists the peers that sent
+     * pieces and those fetching from this node) the listed peers that sent some, which is what the list counts.
+     */
+    val peers: Int
+        get() = when (val p = peerCount) {
+            is JsonPrimitive -> p.contentOrNull?.toIntOrNull() ?: 0
+            is JsonArray -> p.count { ((it as? JsonObject)?.get("pieces") as? JsonPrimitive)?.longOrNull?.let { n -> n > 0 } == true }
+            else -> 0
+        }
 
     val groupName: String? get() = groupNameOf(group)
 }

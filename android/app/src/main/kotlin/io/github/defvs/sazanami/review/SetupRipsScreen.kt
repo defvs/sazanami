@@ -32,6 +32,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -80,7 +81,7 @@ class RipsVm(private val api: SznApi) : ViewModel() {
         private set
     var folders by mutableStateOf<List<String>>(emptyList())
         private set
-    var seen by mutableStateOf(0L)
+    var seen by mutableLongStateOf(0L)
         private set
     var error by mutableStateOf("")
         private set

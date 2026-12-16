@@ -26,6 +26,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
@@ -34,7 +36,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
@@ -98,9 +99,13 @@ val TEMPLATE_NAMES = listOf(
     "%artist%", "%albumartist%", "%album%", "%track%", "%tracknum%", "%disc%", "%label%", "%catalog%", "%date%", "%year%",
 )
 
-/** The node's reason a template is refused, without the list of placeholders (the page shows them). */
+/**
+ * The node's reason a template is refused, without the template itself (it is in the field above) or the list of
+ * placeholders (the page shows them).
+ */
 fun templateReason(m: String?): String {
-    val r = m.orEmpty().removePrefix("download_name: ").replace(Regex("; the placeholders are .*$"), "")
+    val r = m.orEmpty().removePrefix("download_name: ").replace(Regex("^the name template \".*?\": "), "")
+        .replace(Regex("; the placeholders are .*$"), "")
     return r.replaceFirstChar { it.uppercase() }
 }
 
@@ -237,7 +242,7 @@ class DownloadPageVm(
     }
 
     /** A ZIP keeps the original layout: the template is put aside while it is ticked, and every track is ticked. */
-    fun setZip(on: Boolean) {
+    fun chooseZip(on: Boolean) {
         if (on == zip) return
         zip = on
         if (on) {
@@ -633,7 +638,7 @@ private fun Form(vm: DownloadPageVm, onChoose: () -> Unit) {
         }
 
         if (!vm.multi) {
-            CheckRow(stringResource(R.string.dl_zip), vm.zip, tag = "dl-page-zip") { vm.setZip(it) }
+            CheckRow(stringResource(R.string.dl_zip), vm.zip, tag = "dl-page-zip") { vm.chooseZip(it) }
         }
     }
 }

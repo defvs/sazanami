@@ -431,7 +431,7 @@ private fun TransferItem(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         if (row.isUpload) Icons.Filled.Upload else Icons.Filled.Download,
-                        contentDescription = stringResource(if (row.isUpload) R.string.dl_uploading else R.string.dl_downloading),
+                        contentDescription = stringResource(if (row.isUpload) R.string.dl_kind_upload else R.string.dl_download),
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(4.dp))

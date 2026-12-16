@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -158,7 +159,7 @@ fun JobScreen(nav: Navigator, id: String) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
-    var tab by rememberSaveable { mutableStateOf(0) }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     var cancelling by remember { mutableStateOf(false) }
     PollWhileStarted(nodeState, 1_000) { vm.refresh() }
 
@@ -420,7 +421,13 @@ private fun PeersTab(row: TransferRow, detail: JobDetail?, nav: Navigator) {
                 supportingContent = {
                     Column {
                         p.address?.takeIf { it.isNotBlank() }?.let {
-                            Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                it,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         Text(
                             if (p.peer.length > 20) p.peer.take(20) + "…" else p.peer,

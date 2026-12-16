@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -32,6 +33,8 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -39,7 +42,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
@@ -64,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -144,8 +147,10 @@ fun ReviewScreen(nav: Navigator, id: String) {
                 }
             }
             if (vm.ready) {
-                item {
-                    PrimaryTabRow(selectedTabIndex = tab, modifier = Modifier.padding(top = 8.dp)) {
+                item { Spacer(Modifier.height(8.dp)) }
+                // The tabs stay under the top bar while a long Files or Tags list scrolls.
+                stickyHeader(key = "tabs") {
+                    PrimaryTabRow(selectedTabIndex = tab) {
                         listOf(R.string.rev_tab_release, R.string.rev_tab_files, R.string.rev_tab_tags).forEachIndexed { i, r ->
                             Tab(selected = tab == i, onClick = { tab = i }, text = { Text(stringResource(r)) }, modifier = Modifier.testTag("review-tab-$i"))
                         }
@@ -197,9 +202,8 @@ fun ReviewScreen(nav: Navigator, id: String) {
 /** "Signed X." and which files keep their old tags. */
 @Composable
 private fun signedMessage(): (ReviewVm.Signed) -> String {
-    val context = LocalContext.current
+    val r = LocalResources.current
     return { s ->
-        val r = context.resources
         val head = r.getString(if (s.replacement) R.string.rev_signed_replacement else R.string.rev_signed, s.title)
         val kept = when (s.kept.size) {
             0 -> ""
@@ -210,10 +214,10 @@ private fun signedMessage(): (ReviewVm.Signed) -> String {
     }
 }
 
-/** A path as the review shows it: shared storage relative; a picked copy by its name. */
+/** A path as the review shows it: shared storage relative; a picked copy (or the folder holding it) by its name. */
 fun reviewPlace(path: String): String = when {
-    // TODO(vfs): picked folders and ZIPs are copied into the app's cache until the storage layer mounts them.
-    path.contains("/cache/import/") -> path.substringAfter("/cache/import/").substringAfter('/')
+    // TODO(vfs): picked folders and ZIPs are copied into the app's files until the storage layer mounts them.
+    path.contains("/files/imports/") -> path.substringAfter("/files/imports/").substringAfter('/').substringAfterLast('/')
     else -> DlFormat.place(path)
 }
 

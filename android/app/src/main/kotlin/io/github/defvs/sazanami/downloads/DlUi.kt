@@ -52,29 +52,30 @@ fun PollWhileStarted(key: Any?, everyMs: Long, block: suspend () -> Unit) {
     }
 }
 
-/** A release's cover from its thumbnail blob; without one, its first letter on a tinted square. */
+/**
+ * A release's cover from its thumbnail blob, over its first letter or digit on a tinted square (shown without a blob,
+ * while it loads, or when the node cannot send it).
+ */
 @Composable
 fun Cover(thumb: String?, title: String, size: Dp, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(4.dp)
-    if (!thumb.isNullOrBlank()) {
-        AsyncImage(
-            model = ApiImage(thumb),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = modifier.size(size).clip(shape),
+    Box(
+        modifier
+            .size(size)
+            .clip(RoundedCornerShape(4.dp))
+            .background(MaterialTheme.colorScheme.secondaryContainer),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            title.firstOrNull { it.isLetterOrDigit() }?.uppercase() ?: "",
+            style = if (size >= 64.dp) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
         )
-    } else {
-        Box(
-            modifier
-                .size(size)
-                .clip(shape)
-                .background(MaterialTheme.colorScheme.secondaryContainer),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                title.trim().take(1).uppercase(),
-                style = if (size >= 64.dp) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
+        if (!thumb.isNullOrBlank()) {
+            AsyncImage(
+                model = ApiImage(thumb),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.matchParentSize(),
             )
         }
     }

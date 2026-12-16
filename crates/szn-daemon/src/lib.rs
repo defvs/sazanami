@@ -20,6 +20,7 @@ pub mod net;
 pub mod play;
 pub mod private_groups;
 pub mod resolve;
+pub mod rootkey;
 pub mod run;
 pub mod settings;
 pub mod show;

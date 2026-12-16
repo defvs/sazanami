@@ -21,6 +21,7 @@ mod fd;
 mod identity;
 mod log;
 mod node;
+mod roots;
 
 pub use api::ApiAnswer;
 pub use error::SznError;

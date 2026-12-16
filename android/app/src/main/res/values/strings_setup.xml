@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- First start (ui-set). -->
+<resources>
+    <string name="setup_your_identity">Your identity</string>
+    <string name="setup_identity_line">The key that signs your records, your follows and your profile.</string>
+    <string name="setup_new_identity">New identity</string>
+    <string name="setup_have_one">I already have one</string>
+    <string name="setup_back">Back</string>
+    <string name="setup_create">Create</string>
+    <string name="setup_continue">Continue</string>
+    <string name="setup_restore">Restore</string>
+    <string name="setup_skip">Skip</string>
+    <string name="setup_browse">Browse…</string>
+    <string name="setup_root_key_file">Root key file</string>
+    <string name="setup_root_key_file_save">Save the root key file to</string>
+    <string name="setup_not_saved">Not saved</string>
+    <string name="setup_not_chosen">Not chosen</string>
+    <string name="setup_passphrase">Passphrase</string>
+    <string name="setup_passphrase_optional">Passphrase (optional)</string>
+    <string name="setup_again">Again</string>
+    <string name="setup_passphrases_differ">The passphrases differ.</string>
+    <string name="setup_recovery_words">Recovery words</string>
+    <string name="setup_words_count">%1$d of 24 words</string>
+    <string name="setup_words_title">Recovery words</string>
+    <string name="setup_words_line">Write them down and keep them offline. They restore the root key.</string>
+    <string name="setup_words_gone">The words are gone: the app was closed while they were shown. The root key file restores the identity too.</string>
+    <string name="setup_words_keep_file">Keep a copy of the root key file offline: this phone does not need it.</string>
+    <string name="setup_starting">Starting the node</string>
+    <string name="setup_node_no_answer">The node did not start.</string>
+    <string name="setup_try_again">Try again</string>
+    <string name="setup_name_title">Name and download folder</string>
+    <string name="setup_download_folder">Download folder</string>
+    <string name="setup_follow_title">Follow someone</string>
+    <string name="setup_follow_hint">Follow link or szn1… key</string>
+    <string name="setup_follow">Follow</string>
+    <string name="setup_following">Following</string>
+    <string name="setup_music_title">Your music folder</string>
+    <string name="setup_music_folder">Music folder</string>
+    <string name="setup_share_line">Anyone on the network can download the music in a shared folder.</string>
+    <string name="setup_share_question">Share %1$s?</string>
+    <string name="setup_share">Share</string>
+    <string name="setup_dont_share">Don’t share</string>
+</resources>

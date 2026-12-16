@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Private groups and links (ui-set). -->
+<resources>
+    <string name="grp_groups">Groups</string>
+    <string name="grp_none">No groups</string>
+    <string name="grp_none_short">None</string>
+    <plurals name="grp_groups_n">
+        <item quantity="one">%1$d group</item>
+        <item quantity="other">%1$d groups</item>
+    </plurals>
+    <plurals name="grp_members_n">
+        <item quantity="one">%1$s member</item>
+        <item quantity="other">%1$s members</item>
+    </plurals>
+    <string name="grp_new">New group…</string>
+    <string name="grp_join">Join group…</string>
+    <string name="grp_new_title">New group</string>
+    <string name="grp_create">Create</string>
+    <string name="grp_join_title">Join a group</string>
+    <string name="grp_join_hint">sazanami://join/…</string>
+    <string name="grp_join_action">Join</string>
+    <string name="grp_invite">Invite…</string>
+    <string name="grp_invite_title">Invite someone to %1$s</string>
+    <string name="grp_their_name">Their name</string>
+    <string name="grp_make_link">Make link</string>
+    <string name="grp_done">Done</string>
+    <string name="grp_invite_to">Invite to %1$s</string>
+    <string name="grp_invite_note">For %1$s; works once, until %2$s</string>
+    <string name="grp_one_person">one person</string>
+    <string name="grp_cancel_invite">Cancel invite</string>
+    <string name="grp_invites">Invites</string>
+    <string name="grp_made_x">Made %1$s</string>
+    <string name="grp_open_until">Open until %1$s</string>
+    <string name="grp_used_by">Used by %1$s</string>
+    <string name="grp_expired">Expired</string>
+    <string name="grp_cancelled">Cancelled</string>
+    <string name="grp_members">Members</string>
+    <string name="grp_founder">Founder</string>
+    <string name="grp_online">Online</string>
+    <string name="grp_remove">Remove</string>
+    <string name="grp_remove_q">Remove %1$s from %2$s?</string>
+    <string name="grp_folder">Folder</string>
+    <string name="grp_folder_line">Where the group’s downloads go, shared with this group only</string>
+    <string name="grp_change">Change…</string>
+    <string name="grp_leave">Leave group</string>
+    <string name="grp_stop_joining">Stop joining</string>
+    <string name="grp_forget">Forget group</string>
+    <string name="grp_verb_q">%1$s %2$s?</string>
+    <string name="grp_waiting">Waiting for the founder</string>
+    <string name="grp_invite_valid_until">Invite valid until %1$s</string>
+    <string name="grp_refused">Refused</string>
+    <string name="grp_refused_used">The invite was used already</string>
+    <string name="grp_refused_expired">The invite expired</string>
+    <string name="grp_refused_unknown">The founder does not know this invite</string>
+    <string name="grp_refused_cancelled">The founder cancelled the invite</string>
+    <string name="grp_refused_removed">Removed by the founder</string>
+    <string name="grp_removed">Removed</string>
+    <string name="grp_no_link">No Sazanami link in the shared text.</string>
+</resources>

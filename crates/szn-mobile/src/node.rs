@@ -16,7 +16,7 @@ use szn_daemon::run::{self, Options, Stop};
 use szn_daemon::state::Paths;
 
 use crate::identity::{self, Identity, NewIdentity};
-use crate::{ApiAnswer, SznError, api, log};
+use crate::{ApiAnswer, SznError, api, log, roots};
 
 /// How often a starting node is asked whether its API answers.
 const POLL: Duration = Duration::from_millis(100);
@@ -365,15 +365,64 @@ impl SznNode {
         body: Option<String>,
         limit: u64,
     ) -> Result<ApiAnswer, SznError> {
-        let client = self.inner.lock().client.clone();
-        let Some(client) = client else {
-            return Err(SznError::NotRunning("The node is not running.".into()));
-        };
-        api::request(&client, &method, &path, body, limit)
+        api::request(&*self.client()?, &method, &path, body, limit)
+    }
+
+    /// Adds a new identity to the running node (Settings, "Add an identity"): its root key file goes to
+    /// `root_key_fd` (as in `create_identity`), encrypted when `passphrase` is given, and this node's device key
+    /// for it is authorised at once; `label` names this phone in its device list. Returns the recovery words, to
+    /// show once.
+    pub fn add_new_identity(
+        &self,
+        root_key_fd: i32,
+        passphrase: Option<String>,
+        label: Option<String>,
+    ) -> Result<NewIdentity, SznError> {
+        roots::add_new(&*self.client()?, &self.inner.data, root_key_fd, passphrase, label)
+    }
+
+    /// Adds an existing identity to the running node from its 24 recovery words; with `root_key_fd`, its root key
+    /// file is written back there first. Fails with `AlreadySetUp` for an identity the node has.
+    pub fn add_identity_from_words(
+        &self,
+        words: String,
+        root_key_fd: Option<i32>,
+        passphrase: Option<String>,
+        label: Option<String>,
+    ) -> Result<Identity, SznError> {
+        roots::add_words(&*self.client()?, &self.inner.data, &words, root_key_fd, passphrase, label)
+    }
+
+    /// Adds an existing identity to the running node from its root key file (as in `restore_from_key_file`).
+    pub fn add_identity_from_key_file(
+        &self,
+        root_key_fd: i32,
+        passphrase: Option<String>,
+        label: Option<String>,
+    ) -> Result<Identity, SznError> {
+        roots::add_file(&*self.client()?, &self.inner.data, root_key_fd, passphrase, label)
+    }
+
+    /// Revokes `device` (`szd1…`) of `identity` (`szn1…`) with the identity's root key file (a document the user
+    /// picked; this call closes it), keeping every entry the device signed. Fails with `BadKeyFile` when the file
+    /// is another identity's. Returns how many entries were kept.
+    pub fn revoke_device(
+        &self,
+        identity: String,
+        device: String,
+        root_key_fd: i32,
+        passphrase: Option<String>,
+    ) -> Result<u64, SznError> {
+        roots::revoke(&*self.client()?, &identity, &device, root_key_fd, passphrase)
     }
 }
 
 impl SznNode {
+    /// The running node's API client.
+    fn client(&self) -> Result<Arc<Client>, SznError> {
+        self.inner.lock().client.clone().ok_or_else(|| SznError::NotRunning("The node is not running.".into()))
+    }
+
     /// After a setup: the folder holds a node now.
     fn set_up(&self) {
         let mut s = self.inner.lock();
@@ -410,14 +459,14 @@ impl Drop for SznNode {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
 
     use crate::fd::tests::for_writing;
 
     /// A node set up in a temp dir, with a config that keeps it off the internet and the LAN.
-    fn node(tmp: &Path) -> Arc<SznNode> {
+    pub(crate) fn node(tmp: &Path) -> Arc<SznNode> {
         let data = tmp.join("node");
         let n = SznNode::new(data.display().to_string());
         assert_eq!(n.state(), NodeState::NoNode);
@@ -442,6 +491,13 @@ mod tests {
         fn on_state(&self, state: NodeState) {
             self.0.lock().unwrap().push(state);
         }
+    }
+
+    /// A GET that must answer 200, as JSON.
+    pub(crate) fn running(n: &SznNode, path: &str) -> serde_json::Value {
+        let a = n.request("GET".into(), path.into(), None, 0).unwrap();
+        assert_eq!(a.status, 200, "{path}: {}", String::from_utf8_lossy(&a.body));
+        serde_json::from_slice(&a.body).unwrap()
     }
 
     fn status(n: &SznNode) -> serde_json::Value {

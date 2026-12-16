@@ -1137,6 +1137,13 @@ The desktop app (`sazanami`):
   asks at a terminal) and the words on `szn`'s standard input, never on its command line. The app reads `identity`
   (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on failure it shows `szn`'s last line
   on stderr. It refuses a root key file that exists for a new or restored identity.
+- The Android app (docs/ANDROID.md) runs the node in its own process and has no `szn` to call: its native library
+  does the same steps. Add an identity and revoking a device sign with the root key on the phone, through
+  `szn_daemon::rootkey`, which `szn identity join` and `szn device revoke` use too. The root key file comes from the
+  system's document picker as an open file. The passphrase and the words stay in the app's memory. Only signed entries
+  go to the API: the identity with `POST /api/identities`, its `device` entry and the `revoke` with `POST /api/entries`
+  (a revoke keeps every entry of the device; past 6000 entry IDs the keep list goes in a blob, `POST /api/blobs`). The
+  app refuses a root key of another identity than the one shown, and an identity the node has already.
 - Pictures only through `/api/image`; the app decodes only JPEG and PNG (by their first bytes), refuses pictures over
   64 MB, over 12000 pixels on a side or over 400 MB decoded, and treats a 415 as no picture.
 

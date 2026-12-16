@@ -114,6 +114,46 @@ class NodeController(
         catching { node.restoreFromKeyFile(rootKeyFile.detachFd(), passphrase.orNullIfEmpty(), label) }
     }
 
+    // ---- ui-set: identities added to the running node, devices revoked (Settings, Identity) ----------------------
+
+    /** Adds a new identity to the running node; its root key file goes to [rootKeyFile] (opened "w"). */
+    suspend fun addNewIdentity(
+        rootKeyFile: ParcelFileDescriptor,
+        passphrase: String? = null,
+        label: String? = deviceLabel(),
+    ): Result<NewIdentity> = withContext(io) {
+        catching { node.addNewIdentity(rootKeyFile.detachFd(), passphrase.orNullIfEmpty(), label) }
+    }
+
+    /** Adds an existing identity from its recovery words; with [rootKeyFile] (opened "w") its file is saved too. */
+    suspend fun addIdentityFromWords(
+        words: String,
+        rootKeyFile: ParcelFileDescriptor? = null,
+        passphrase: String? = null,
+        label: String? = deviceLabel(),
+    ): Result<Identity> = withContext(io) {
+        catching { node.addIdentityFromWords(words, rootKeyFile?.detachFd(), passphrase.orNullIfEmpty(), label) }
+    }
+
+    /** Adds an existing identity from its root key file ([rootKeyFile] opened "r"). */
+    suspend fun addIdentityFromKeyFile(
+        rootKeyFile: ParcelFileDescriptor,
+        passphrase: String? = null,
+        label: String? = deviceLabel(),
+    ): Result<Identity> = withContext(io) {
+        catching { node.addIdentityFromKeyFile(rootKeyFile.detachFd(), passphrase.orNullIfEmpty(), label) }
+    }
+
+    /** Revokes [device] (`szd1…`) of [identity] (`szn1…`) with the identity's root key file (opened "r"). */
+    suspend fun revokeDevice(
+        identity: String,
+        device: String,
+        rootKeyFile: ParcelFileDescriptor,
+        passphrase: String? = null,
+    ): Result<Long> = withContext(io) {
+        catching { node.revokeDevice(identity, device, rootKeyFile.detachFd(), passphrase.orNullIfEmpty()).toLong() }
+    }
+
     private inline fun <T> catching(f: () -> T): Result<T> = try {
         Result.success(f())
     } catch (e: SznException) {

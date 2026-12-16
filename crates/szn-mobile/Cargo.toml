@@ -32,3 +32,4 @@ paranoid-android = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+hex = { workspace = true }

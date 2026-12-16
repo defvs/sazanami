@@ -1,5 +1,10 @@
 package io.github.defvs.sazanami.settings
 
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Folder
@@ -9,53 +14,99 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
+import io.github.defvs.sazanami.R
+import io.github.defvs.sazanami.core.LocalAppServices
+import io.github.defvs.sazanami.groups.GroupsAnswer
 import io.github.defvs.sazanami.nav.Navigator
-import io.github.defvs.sazanami.nav.PlaceholderLink
-import io.github.defvs.sazanami.nav.PlaceholderScreen
 import io.github.defvs.sazanami.nav.Route
 
 /** The settings' screens (ui-set; Background and battery: platform). */
 fun EntryProviderScope<NavKey>.settingsEntries(nav: Navigator) {
     entry<Route.Settings> { SettingsIndex(nav) }
-    entry<Route.SettingsFolders> { PlaceholderScreen("Library folders", nav) }
-    entry<Route.SettingsFollows> { PlaceholderScreen("Following and trusts", nav) }
-    entry<Route.SettingsIdentity> {
-        PlaceholderScreen("Identity", nav) {
-            PlaceholderLink("Profile") { nav.navigate(Route.SettingsProfile) }
-            PlaceholderLink("Add an identity") { nav.navigate(Route.SettingsAddIdentity) }
-            PlaceholderLink("Revoke a device") { nav.navigate(Route.SettingsRevoke) }
-        }
+    entry<Route.SettingsFolders> { FoldersPane(nav) }
+    entry<Route.SettingsFollows> { FollowsPane(nav) }
+    entry<Route.SettingsIdentity> { IdentityPane(nav) }
+    entry<Route.SettingsProfile> { ProfilePage(nav, null) }
+    entry<ProfileOf> { r -> ProfilePage(nav, r.key) }
+    entry<Route.SettingsAddIdentity> {
+        // The steps are full screen (their own route); this one only leads there.
+        LaunchedEffect(Unit) { nav.replace(AddIdentitySteps) }
     }
-    entry<Route.SettingsProfile> { PlaceholderScreen("Profile", nav) }
-    entry<Route.SettingsAddIdentity> { PlaceholderScreen("Add an identity", nav) }
-    entry<Route.SettingsRevoke> { PlaceholderScreen("Revoke a device", nav) }
-    entry<Route.SettingsNode> { PlaceholderScreen("Node and app", nav) }
-    entry<Route.FollowLink> { r ->
-        PlaceholderScreen("Follow by link", nav, listOfNotNull(r.link.ifEmpty { null }?.let { "link" to it }))
-    }
+    entry<AddIdentitySteps> { AddIdentityFlow(nav) }
+    // A device is revoked from its row in the identity pane.
+    entry<Route.SettingsRevoke> { IdentityPane(nav) }
+    entry<Route.SettingsNode> { NodePane(nav) }
+    entry<Route.FollowLink> { r -> FollowsPane(nav, prefill = r.link, focus = true) }
 }
 
-/** The Settings tab: its panes (placeholder rows, no summaries yet). */
+/** The Settings tab: its panes, each with a line of what it holds. */
 @Composable
 private fun SettingsIndex(nav: Navigator) {
-    PlaceholderScreen("Settings", nav) {
-        SettingsRow(Icons.Outlined.Folder, "Library folders") { nav.navigate(Route.SettingsFolders) }
-        SettingsRow(Icons.Outlined.VerifiedUser, "Following and trusts") { nav.navigate(Route.SettingsFollows) }
-        SettingsRow(Icons.Outlined.Groups, "Groups") { nav.navigate(Route.Groups) }
-        SettingsRow(Icons.Outlined.Key, "Identity") { nav.navigate(Route.SettingsIdentity) }
-        SettingsRow(Icons.Outlined.Settings, "Node and app") { nav.navigate(Route.SettingsNode) }
-        SettingsRow(Icons.Outlined.BatteryChargingFull, "Background and battery") {
-            nav.navigate(Route.SettingsBackground)
+    val api = LocalAppServices.current.api
+    val res = LocalContext.current.resources
+    val library = rememberPolled(everyMs = 0) { api.get<LibraryAnswer>("/api/library") }
+    val follows = rememberPolled(everyMs = 0) { Follows.list(api) }
+    val groups = rememberPolled(everyMs = 0) { api.get<GroupsAnswer>("/api/groups") }
+    val ids = rememberPolled(everyMs = 0) { api.get<IdentitiesAnswer>("/api/identities") }
+    Scaffold(topBar = { SznTopBar(stringResource(R.string.set_settings), nav) }) { padding ->
+        Column(
+            Modifier
+                .padding(padding)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            val folders = library.value?.folders?.size
+            SettingsRow(
+                Icons.Outlined.Folder,
+                stringResource(R.string.set_folders),
+                folders?.let { res.getQuantityString(R.plurals.set_folders_n, it, it) },
+            ) { nav.navigate(Route.SettingsFolders) }
+            val f = follows.value
+            SettingsRow(
+                Icons.Outlined.VerifiedUser,
+                stringResource(R.string.set_follows),
+                f?.let { stringResource(R.string.set_follows_line, Fmt.count(it.following.size.toLong()), Fmt.count(it.own.trusts.size.toLong())) },
+            ) { nav.navigate(Route.SettingsFollows) }
+            val g = groups.value?.groups?.size
+            SettingsRow(
+                Icons.Outlined.Groups,
+                stringResource(R.string.grp_groups),
+                g?.let { if (it == 0) stringResource(R.string.grp_none_short) else res.getQuantityString(R.plurals.grp_groups_n, it, it) },
+            ) { nav.navigate(Route.Groups) }
+            val main = ids.value?.identities?.firstOrNull { it.main }
+            val n = ids.value?.identities?.count { it.state != "revoked" } ?: 0
+            SettingsRow(
+                Icons.Outlined.Key,
+                stringResource(R.string.set_identity),
+                main?.let { if (n > 1) stringResource(R.string.set_identity_line_more, it.display, n - 1) else it.display },
+            ) { nav.navigate(Route.SettingsIdentity) }
+            SettingsRow(Icons.Outlined.Settings, stringResource(R.string.set_node), stringResource(R.string.set_node_line)) {
+                nav.navigate(Route.SettingsNode)
+            }
+            SettingsRow(
+                Icons.Outlined.BatteryChargingFull,
+                stringResource(R.string.set_background),
+                stringResource(R.string.set_background_line),
+            ) { nav.navigate(Route.SettingsBackground) }
         }
     }
 }
 
 @Composable
-private fun SettingsRow(icon: ImageVector, label: String, onClick: () -> Unit) {
-    ListItem(onClick = onClick, leadingContent = { Icon(icon, contentDescription = null) }) { Text(label) }
+private fun SettingsRow(icon: ImageVector, label: String, line: String?, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(label) },
+        supportingContent = line?.let { { Text(it) } },
+        leadingContent = { Icon(icon, contentDescription = null) },
+        modifier = Modifier.clickable(onClick = onClick),
+    )
 }

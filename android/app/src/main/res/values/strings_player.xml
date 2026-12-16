@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The player's strings (player). -->
+<resources>
+    <!-- The media notification's channel, as the system's settings list it. -->
+    <string name="player_channel">Playback</string>
+
+    <string name="player_no_tracks">No tracks.</string>
+    <string name="player_buffering">Buffering</string>
+    <string name="player_error">This track cannot be played.</string>
+    <string name="player_error_format">This track\'s audio cannot be read.</string>
+    <string name="player_error_output">No sound output.</string>
+
+    <!-- Buttons (spoken by screen readers) -->
+    <string name="player_play">Play</string>
+    <string name="player_pause">Pause</string>
+    <string name="player_next">Next track</string>
+    <string name="player_previous">Previous track</string>
+    <string name="player_shuffle">Shuffle</string>
+    <string name="player_repeat_off">Repeat off</string>
+    <string name="player_repeat_all">Repeat all</string>
+    <string name="player_repeat_one">Repeat one</string>
+    <string name="player_close">Close the player</string>
+    <string name="player_more">More</string>
+    <string name="player_queue">Queue</string>
+    <string name="player_remove">Remove from the queue</string>
+    <string name="player_drag">Move</string>
+    <string name="player_open">Open the player</string>
+    <string name="player_seek">Position</string>
+
+    <!-- The player's menu -->
+    <string name="player_open_release">Open release</string>
+    <string name="player_open_artist">Open artist</string>
+    <string name="player_download_track">Download track…</string>
+    <string name="player_clear_queue">Clear queue</string>
+
+    <!-- The queue -->
+    <string name="player_now_playing">Now playing</string>
+    <string name="player_up_next">Next</string>
+    <string name="player_played">Played</string>
+</resources>

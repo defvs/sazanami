@@ -157,6 +157,12 @@ dependencies {
     androidTestImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(libs.uiautomator)
     androidTestImplementation(libs.compose.ui.test.junit4)
+
+    // player: Media3 (ExoPlayer, the media session and its notification), and awaiting its futures.
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.session)
+    implementation(libs.media3.common)
+    implementation(libs.kotlinx.coroutines.guava)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

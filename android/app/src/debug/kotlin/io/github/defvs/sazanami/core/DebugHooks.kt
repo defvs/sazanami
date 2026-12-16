@@ -73,5 +73,7 @@ internal object DebugHooks {
                 }
             }
         }
+        // player: szn.play, szn.playNext, szn.addToQueue, szn.player, szn.follow (see player.PlayerDebugHooks).
+        io.github.defvs.sazanami.player.PlayerDebugHooks.handle(activity, services, intent)
     }
 }

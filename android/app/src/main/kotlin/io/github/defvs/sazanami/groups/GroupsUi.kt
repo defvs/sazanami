@@ -142,11 +142,10 @@ fun GroupsPane(nav: Navigator) {
                     state.ifEmpty { null },
                 ).joinToString(" · ")
                 ListItem(
-                    headlineContent = { Text(g.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text(line) },
                     leadingContent = { GroupIcon() },
                     modifier = Modifier.clickable { nav.navigate(Route.Group(g.id)) },
-                )
+                ) { Text(g.name, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
     }
@@ -199,9 +198,15 @@ fun GroupPage(nav: Navigator, id: String) {
         "joined" -> stringResource(R.string.grp_leave)
         else -> stringResource(R.string.grp_forget)
     }
+    // The question's verb, as the desktop words it: "Leave <group>?", "Forget <group>?".
+    val askVerb = when (g?.state) {
+        "joining" -> stringResource(R.string.grp_stop_joining)
+        "joined" -> stringResource(R.string.grp_leave_verb)
+        else -> stringResource(R.string.grp_forget_verb)
+    }
     Scaffold(topBar = {
         SznTopBar(g?.name ?: "", nav, subtitle = g?.let { stateText(it.state, it.role, it.error) }) {
-            if (g != null && !g.isFounder) {
+            if (g != null && !g.isFounder && g.state == "joined") {
                 Box {
                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.set_more)) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -248,10 +253,10 @@ fun GroupPage(nav: Navigator, id: String) {
                         stringResource(R.string.grp_online).takeIf { m.online && !m.you },
                     )
                     ListItem(
-                        headlineContent = { Text(m.display, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         supportingContent = {
                             Column {
-                                MonoText(Fmt.groups(m.fp), maxLines = 1)
+                                // Unnamed members already show the fingerprint as their title.
+                                if (!m.name.isNullOrBlank()) MonoText(Fmt.groups(m.fp), maxLines = 1)
                                 if (tags.isNotEmpty()) Text(tags.joinToString(" · "))
                             }
                         },
@@ -278,15 +283,14 @@ fun GroupPage(nav: Navigator, id: String) {
                             null
                         },
                         modifier = Modifier.clickable(enabled = !m.you) { nav.navigate(Route.User(m.key)) },
-                    )
+                    ) { Text(m.display, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
                 if (g.folder != null) {
                     SectionHeader(stringResource(R.string.grp_folder))
                     ListItem(
-                        headlineContent = { Text(shownPath(g.folder), maxLines = 2, overflow = TextOverflow.MiddleEllipsis) },
                         supportingContent = { Text(stringResource(R.string.grp_folder_line)) },
                         trailingContent = { TextButton(onClick = { pickFolder(g.folder) }) { Text(stringResource(R.string.grp_change)) } },
-                    )
+                    ) { Text(shownPath(g.folder), maxLines = 2, overflow = TextOverflow.MiddleEllipsis) }
                 }
             }
 
@@ -294,12 +298,11 @@ fun GroupPage(nav: Navigator, id: String) {
                 SectionHeader(stringResource(R.string.grp_invites))
                 g.invites.sortedByDescending { it.createdMs ?: 0 }.forEach { x ->
                     ListItem(
-                        headlineContent = { Text(x.name?.ifBlank { null } ?: stringResource(R.string.grp_one_person)) },
                         supportingContent = {
                             Text(listOf(stringResource(R.string.grp_made_x, Fmt.stamp(x.createdMs)), inviteState(x)).joinToString(" · "))
                         },
                         modifier = Modifier.clickable(enabled = x.state == "open") { inviteSheet = x.id },
-                    )
+                    ) { Text(x.name?.ifBlank { null } ?: stringResource(R.string.grp_one_person)) }
                 }
             }
         }
@@ -334,8 +337,8 @@ fun GroupPage(nav: Navigator, id: String) {
     }
     if (leaving && g != null) {
         ConfirmDialog(
-            title = stringResource(R.string.grp_verb_q, verb, g.name),
-            confirm = verb,
+            title = stringResource(R.string.grp_verb_q, askVerb, g.name),
+            confirm = askVerb,
             onDismiss = { leaving = false },
             onConfirm = {
                 scope.launch {
@@ -461,7 +464,13 @@ private fun PromptDialog(
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        try {
+            focus.requestFocus()
+        } catch (_: IllegalStateException) {
+            // The field is not on screen yet.
+        }
+    }
     val go: () -> Unit = {
         if (text.isNotBlank() && !busy) {
             busy = true

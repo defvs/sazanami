@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
+import io.github.defvs.sazanami.platform.RestartNote
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -46,8 +47,8 @@ import kotlin.math.roundToLong
 
 /**
  * The node's settings (`GET /api/settings`), one key sent at a time (`POST /api/settings {key: value}`), as rows: a
- * switch, a number, a text, a list, a choice. A key the node runs with an older value of shows [PendingRestart]; a
- * refusal shows under its row (the node's message starts with the key).
+ * switch, a number, a text, a list, a choice. A key the node runs with an older value of shows the platform's
+ * [RestartNote]; a refusal shows under its row (the node's message starts with the key).
  */
 @Stable
 class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsAnswer>) {
@@ -80,7 +81,7 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
     @Composable
     private fun Under(key: String) {
         Column {
-            if (pending(key)) PendingRestart(onRestarted = { polled.reload() })
+            if (pending(key)) RestartNote(onRestarted = { polled.reload() })
             val r = refusal
             if (r != null && r.first == key) ErrorLine(r.second)
         }
@@ -92,7 +93,6 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
         val scope = rememberCoroutineScope()
         val v = value(key)?.jsonPrimitive?.booleanOrNull
         ListItem(
-            headlineContent = { Text(label) },
             supportingContent = if (pending(key) || refusal?.first == key) {
                 { Under(key) }
             } else {
@@ -102,7 +102,7 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
             modifier = Modifier.toggleable(value = v == true, enabled = v != null, role = Role.Switch) { on ->
                 scope.launch { set(key, JsonPrimitive(on)) }
             },
-        )
+        ) { Text(label) }
     }
 
     /**
@@ -131,7 +131,6 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
             else -> format(n, decimals) + if (unit.isNotEmpty()) " $unit" else ""
         }
         ListItem(
-            headlineContent = { Text(label) },
             supportingContent = {
                 Column {
                     Text(shown)
@@ -139,7 +138,7 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
                 }
             },
             modifier = Modifier.clickable(enabled = n != null) { editing = true },
-        )
+        ) { Text(label) }
         if (editing && n != null) {
             var text by remember { mutableStateOf(format(n, decimals)) }
             var bad by remember { mutableStateOf(false) }
@@ -199,7 +198,6 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
         val text = textOf(raw)
         var editing by remember { mutableStateOf(false) }
         ListItem(
-            headlineContent = { Text(label) },
             supportingContent = {
                 Column {
                     if (text.isEmpty()) {
@@ -211,7 +209,7 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
                 }
             },
             modifier = Modifier.clickable(enabled = raw != null) { editing = true },
-        )
+        ) { Text(label) }
         if (editing) {
             var t by remember { mutableStateOf(text) }
             AlertDialog(
@@ -259,7 +257,6 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
         val shown = options.firstOrNull { it.first == current }?.second ?: raw?.let(other) ?: ""
         var choosing by remember { mutableStateOf(false) }
         ListItem(
-            headlineContent = { Text(label) },
             supportingContent = {
                 Column {
                     Text(shown)
@@ -267,7 +264,7 @@ class NodeSettings(private val api: SznApi, private val polled: Polled<SettingsA
                 }
             },
             modifier = Modifier.clickable(enabled = raw != null) { choosing = true },
-        )
+        ) { Text(label) }
         if (choosing) {
             ChoiceDialog(label, options, current, onDismiss = { choosing = false }) { v ->
                 choosing = false

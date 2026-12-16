@@ -144,24 +144,24 @@ fun IdentityPane(nav: Navigator) {
                 }
                 val selected = i.key == uid && list.size > 1
                 ListItem(
-                    headlineContent = { Text(i.display, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = {
                         Column {
-                            MonoText(Fmt.groups(i.fp), maxLines = 1)
+                            // Unnamed rows already show the fingerprint as their title.
+                            if (!i.name.isNullOrBlank()) MonoText(Fmt.groups(i.fp), maxLines = 1)
                             Text(
                                 listOfNotNull(role, info?.let { stringResource(R.string.set_records_n, Fmt.count(it.records)) })
                                     .joinToString(" · "),
                             )
                         }
                     },
-                    leadingContent = { Avatar(info?.avatar, i.name.orEmpty(), i.key) },
+                    leadingContent = { Avatar(info?.avatar, i.name.orEmpty(), i.key, selected = selected) },
                     colors = if (selected) {
                         ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
                     } else {
                         ListItemDefaults.colors()
                     },
                     modifier = Modifier.clickable { picked = i.key },
-                )
+                ) { Text(i.display, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
 
             if (me == null) return@Column
@@ -192,18 +192,16 @@ fun IdentityPane(nav: Navigator) {
 
             SectionHeader(stringResource(R.string.set_profile))
             ListItem(
-                headlineContent = { Text(me.display) },
                 supportingContent = { Text(stringResource(R.string.set_profile_line)) },
                 leadingContent = { Avatar(known[me.key]?.avatar, me.name.orEmpty(), me.key) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
                 modifier = Modifier.clickable { nav.navigate(ProfileOf(me.key)) },
-            )
+            ) { Text(me.display) }
 
             SectionHeader(stringResource(R.string.set_devices))
             ErrorLine(devices.failure?.message, Modifier.padding(horizontal = 16.dp))
             devices.value?.devices.orEmpty().forEach { d ->
                 ListItem(
-                    headlineContent = { Text(deviceName(d)) },
                     supportingContent = {
                         Column {
                             MonoText(Fmt.groups(d.fp), maxLines = 1)
@@ -219,7 +217,7 @@ fun IdentityPane(nav: Navigator) {
                     } else {
                         null
                     },
-                )
+                ) { Text(deviceName(d)) }
             }
         }
     }

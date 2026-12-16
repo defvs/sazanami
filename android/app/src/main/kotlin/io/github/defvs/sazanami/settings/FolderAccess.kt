@@ -79,11 +79,13 @@ private class TreeFolderAccess(private val context: Context) : FolderAccess {
         cr.persistedUriPermissions
             .filter { it.uri.authority == EXTERNAL && pathOf(DocumentsContract.getTreeDocumentId(it.uri)) == path }
             .forEach {
-                runCatching {
+                try {
                     cr.releasePersistableUriPermission(
                         it.uri,
                         Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                     )
+                } catch (_: SecurityException) {
+                    // Already released.
                 }
             }
     }

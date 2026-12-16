@@ -15,6 +15,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.TrendingDown
+import androidx.compose.material.icons.automirrored.filled.TrendingUp
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Block
@@ -23,8 +25,6 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonRemove
 import androidx.compose.material.icons.filled.RemoveModerator
-import androidx.compose.material.icons.filled.TrendingDown
-import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -33,6 +33,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -95,7 +96,15 @@ fun FollowsPane(nav: Navigator, prefill: String = "", focus: Boolean = false) {
     var blocking by rememberOpen<String>()
     var asMenu by remember { mutableStateOf(false) }
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(focus) { if (focus) runCatching { focusRequester.requestFocus() } }
+    LaunchedEffect(focus) {
+        if (focus) {
+            try {
+                focusRequester.requestFocus()
+            } catch (_: IllegalStateException) {
+                // The field is not on screen yet.
+            }
+        }
+    }
 
     val f = follows.value
     val own = f?.own
@@ -270,11 +279,11 @@ fun FollowsPane(nav: Navigator, prefill: String = "", focus: Boolean = false) {
                     close()
                     scope.launch { order(keys.toMutableList().apply { add(i + 1, removeAt(i)) }) }
                 }
-                SheetItem(Icons.Filled.TrendingUp, stringResource(R.string.set_raise_limit)) {
+                SheetItem(Icons.AutoMirrored.Filled.TrendingUp, stringResource(R.string.set_raise_limit)) {
                     close()
                     scope.launch { limit(u.key, "double") }
                 }
-                SheetItem(Icons.Filled.TrendingDown, stringResource(R.string.set_default_limit), enabled = u.quota?.custom == true) {
+                SheetItem(Icons.AutoMirrored.Filled.TrendingDown, stringResource(R.string.set_default_limit), enabled = u.quota?.custom == true) {
                     close()
                     scope.launch { limit(u.key, "default") }
                 }
@@ -324,11 +333,10 @@ fun FollowsPane(nav: Navigator, prefill: String = "", focus: Boolean = false) {
 @Composable
 private fun SheetItem(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     ListItem(
-        headlineContent = { Text(label) },
         leadingContent = { Icon(icon, null) },
         colors = sheetItemColors(enabled),
         modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
-    )
+    ) { Text(label) }
 }
 
 /** A user in a list: picture, name, a supporting line, and a menu. */
@@ -341,14 +349,13 @@ private fun UserListItem(
     trailing: (@Composable () -> Unit)? = null,
 ) {
     ListItem(
-        headlineContent = { Text(u.display, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = { Text(supporting) },
         leadingContent = { Avatar(u.avatar, u.name.orEmpty(), u.key) },
         trailingContent = trailing ?: onMenu?.let {
             { IconButton(onClick = it) { Icon(Icons.Filled.MoreVert, stringResource(R.string.set_more)) } }
         },
         modifier = Modifier.clickable(onClick = onOpen),
-    )
+    ) { Text(u.display, maxLines = 1, overflow = TextOverflow.Ellipsis) }
 }
 
 /**
@@ -383,7 +390,6 @@ private fun ReorderableFollowed(
                     ).joinToString(" · ")
                 }
                 ListItem(
-                    headlineContent = { Text(u.display, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = {
                         if (facts == null) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -443,14 +449,13 @@ private fun ReorderableFollowed(
                         }
                     },
                     trailingContent = { IconButton(onClick = { onMenu(u) }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.set_more)) } },
-                    tonalElevation = if (isDragged) 4.dp else 0.dp,
-                    shadowElevation = if (isDragged) 4.dp else 0.dp,
+                    elevation = ListItemDefaults.elevation(if (isDragged) 4.dp else 0.dp),
                     modifier = Modifier
                         .onSizeChanged { if (it.height > 0) rowHeight = it.height }
                         .zIndex(if (isDragged) 1f else 0f)
                         .graphicsLayer { translationY = if (isDragged) offset else 0f }
                         .clickable { onOpen(u) },
-                )
+                ) { Text(u.display, maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
     }

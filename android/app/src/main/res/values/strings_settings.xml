@@ -16,9 +16,6 @@
     <string name="set_you">You</string>
     <string name="set_as_x">As %1$s</string>
     <string name="set_act_as">Act as</string>
-    <string name="set_restart_note">Takes effect after a restart.</string>
-    <string name="set_restart">Restart</string>
-    <string name="set_restarting">Restarting…</string>
     <string name="set_zero_is">0: %1$s</string>
     <string name="set_comma_list">Separated by commas</string>
     <string name="set_records_n">%1$s records</string>

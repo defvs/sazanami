@@ -5,6 +5,7 @@ pub mod auth;
 mod groups;
 mod headers;
 mod library;
+pub mod network;
 pub mod play;
 pub mod prefs;
 mod review;
@@ -39,7 +40,7 @@ pub struct App {
 }
 
 /// What the API asks of the network layer.
-pub trait NetApi: Send + Sync + transfers::NetTransfers {
+pub trait NetApi: Send + Sync + transfers::NetTransfers + network::NetNetwork {
     /// Network status (peer ID, addresses, peers, announces, serving).
     fn status(&self) -> Value;
     /// The followed or replicated authors whose feed holders answer only through a relay (SPEC §8).
@@ -203,6 +204,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(prefs::routes())
         .merge(transfers::routes())
         .merge(play::routes())
+        .merge(network::routes())
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
         .layer(axum::middleware::from_fn(headers::headers))

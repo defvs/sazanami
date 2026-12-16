@@ -114,7 +114,7 @@ fun SectionHeader(text: String, modifier: Modifier = Modifier) {
 fun ErrorLine(text: String?, modifier: Modifier = Modifier) {
     if (text.isNullOrEmpty()) return
     Text(
-        text,
+        text.replaceFirstChar { it.uppercase() },
         color = MaterialTheme.colorScheme.error,
         style = MaterialTheme.typography.bodyMedium,
         modifier = modifier,
@@ -145,9 +145,12 @@ fun MonoText(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.MA
     )
 }
 
-/** A user's picture (an image hash of the node), or their initials in a circle. */
+/**
+ * A user's picture (an image hash of the node), or their initials in a circle. [selected] swaps the
+ * circle to primary colours so it stays visible on a selected (secondaryContainer) row.
+ */
 @Composable
-fun Avatar(hash: String?, name: String, key: String = "", size: Dp = 40.dp) {
+fun Avatar(hash: String?, name: String, key: String = "", size: Dp = 40.dp, selected: Boolean = false) {
     val shape = CircleShape
     if (!hash.isNullOrEmpty()) {
         AsyncImage(
@@ -164,12 +167,12 @@ fun Avatar(hash: String?, name: String, key: String = "", size: Dp = 40.dp) {
             Modifier
                 .size(size)
                 .clip(shape)
-                .background(MaterialTheme.colorScheme.secondaryContainer),
+                .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondaryContainer),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 Fmt.initials(name, key),
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSecondaryContainer,
                 style = if (size < 36.dp) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelLarge,
             )
         }

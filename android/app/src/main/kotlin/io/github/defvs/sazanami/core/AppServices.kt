@@ -6,6 +6,9 @@ import io.github.defvs.sazanami.api.NodeController
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.ffi.SznNode
 import io.github.defvs.sazanami.nav.NavRequests
+import io.github.defvs.sazanami.player.PlayerController
+import io.github.defvs.sazanami.player.SessionPlayerController
+import io.github.defvs.sazanami.platform.Platform
 import io.github.defvs.sazanami.theme.ThemePrefs
 import java.io.File
 
@@ -27,6 +30,11 @@ class AppServices(context: Context) {
 
     /** Routes asked for from outside the shell. */
     val navRequests: NavRequests = NavRequests()
+
+    /** The player (player): play tracks, the queue, what plays. Made on first use, on the main thread. */
+    val player: PlayerController by lazy { SessionPlayerController(app) { api } }
+    /** The platform layer: services, jobs, notifications, permissions, Quit, Restart (plat). */
+    val platform: Platform = Platform(app, node, navRequests)
 
     companion object {
         /** The app's services, from any Context of the app. */

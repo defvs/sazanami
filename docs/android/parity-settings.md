@@ -92,7 +92,7 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 | Import: Write tag fixes into my files | same | done |
 | Import: ffmpeg, ffprobe | (none) | n/a: the phone's node has no external tools |
 | Appearance: Colours System / Light / Dark | same, and "Colours from the wallpaper" (dynamic colour, Android 12+) | done |
-| "Takes effect after a restart." beside a changed key | the same line under the row with a Restart button | done (button: placeholder until platform's restart is merged) |
+| "Takes effect after a restart." beside a changed key | the same line under the row with a Restart button (the platform's `RestartNote`) | done |
 | Closing the window: Keep sharing or Quit | the platform's Background and battery page | n/a here |
 
 ## Decisions
@@ -124,7 +124,25 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 - **Name step's fingerprint** is shown grouped, as everywhere else on the phone (the desktop shows it ungrouped
   there only).
 - **ffmpeg and ffprobe** are not shown: the phone's node has no external tools.
-- **Restart.** "Takes effect after a restart." has a Restart button beside it. Until the platform's restart is
-  merged, it restarts the node through `NodeController.restart()` (TODO(plat)).
+- **Restart.** "Takes effect after a restart." has a Restart button beside it: the platform's `RestartNote`, which
+  restarts the node in place and keeps background sharing and downloads going.
+- **Paths as the phone shows them.** The desktop shows full paths. On the phone, a path in the app's own storage
+  shows as "App storage" and a path on shared storage shows from its top (`Music/Sazanami`, not
+  `/storage/emulated/0/Music/Sazanami`): the full forms are long and mean nothing to a phone user. The node still
+  gets the full path.
+- **Name step's folder** shows the folder the node downloads to now, so the user sees where downloads go before
+  choosing another; the node is only told when the choice differs.
+- **Initials** come from the name, else from the key, as the desktop's `Fmt.initials` (not from the grouped
+  fingerprint, which gave letters such as "8G").
+- **Unnamed rows show the fingerprint once.** The desktop leaves an unnamed identity's name cell empty beside its
+  Fingerprint column; a phone row has no columns, so an unnamed identity (or group member) takes the grouped
+  fingerprint as its title and drops the second fingerprint line.
+- **Selected identity's avatar** switches to primary colours: the default initials circle is the same colour as the
+  selected row and vanished on it.
+- **A restored identity's lost devices.** The Devices list comes from the device and revoke entries the node holds; an
+  identity restored on a cleared phone knows only this device until the old ones arrive from a follower's copy of
+  its feed, so a lost device cannot be revoked before then. The desktop behaves the same.
+- **Follow step before the profile syncs.** A user followed during the first start shows their fingerprint until
+  their profile arrives, as on the desktop.
 - **Folder grants.** Picked folders are taken as persistable tree grants and mapped to file paths for the node
   (TODO(vfs): replaced by the storage package's grants once merged).

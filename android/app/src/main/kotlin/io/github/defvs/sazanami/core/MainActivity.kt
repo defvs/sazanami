@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.defvs.sazanami.groups.AppLinks
 import io.github.defvs.sazanami.nav.AppShell
+import io.github.defvs.sazanami.player.PlayerIntents
 import io.github.defvs.sazanami.theme.SazanamiTheme
 import io.github.defvs.sazanami.theme.isDark
 
@@ -55,6 +56,8 @@ class MainActivity : ComponentActivity() {
     /** An intent's route, if any (deep links: settings); debug builds also take test commands (DebugHooks). */
     private fun handle(intent: Intent) {
         DebugHooks.handle(this, services, intent)
+        PlayerIntents.handle(services, intent)
+        services.platform.handleIntent(intent)
         // Links and shared texts (ui-set).
         AppLinks.of(this, intent)?.let { services.navRequests.open(it) }
     }

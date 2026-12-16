@@ -104,9 +104,8 @@ private fun SettingsIndex(nav: Navigator) {
 @Composable
 private fun SettingsRow(icon: ImageVector, label: String, line: String?, onClick: () -> Unit) {
     ListItem(
-        headlineContent = { Text(label) },
         supportingContent = line?.let { { Text(it) } },
         leadingContent = { Icon(icon, contentDescription = null) },
         modifier = Modifier.clickable(onClick = onClick),
-    )
+    ) { Text(label) }
 }

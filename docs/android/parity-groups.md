@@ -51,4 +51,10 @@ The desktop's private groups (`GroupsPane.qml`, the New group, Join a group and 
 - **Links while in the first start** are dropped (the navigator's `reveal`); the user opens them again after.
 - **Act as** for New group and Join a group: an "As <name>" choice in the dialog when the node has more than one
   active identity (the desktop uses the app-wide identity).
-- **Refusals** are shown as the node words them, as the desktop does.
+- **Refusals** are shown as the node words them, as the desktop does, with a capital first letter as error lines
+  have on Android.
+- **Share-in without a link** says so in a toast posted through the application, since the activity that got the
+  shared text may already be gone.
+- **Group nodes behind an emulator.** A phone-founded group's invite lists the phone's own addresses; an emulator's
+  are not reachable from its host, so the desktop test joined through `adb emu redir` and a loopback address added to
+  the link by hand (a test-only step: on a real phone the listed LAN addresses are reachable from the same network).

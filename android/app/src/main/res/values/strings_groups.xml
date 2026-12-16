@@ -56,4 +56,6 @@
     <string name="grp_refused_removed">Removed by the founder</string>
     <string name="grp_removed">Removed</string>
     <string name="grp_no_link">No Sazanami link in the shared text.</string>
+    <string name="grp_leave_verb">Leave</string>
+    <string name="grp_forget_verb">Forget</string>
 </resources>

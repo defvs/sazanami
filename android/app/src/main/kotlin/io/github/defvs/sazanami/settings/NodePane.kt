@@ -110,10 +110,9 @@ fun NodePane(nav: Navigator) {
                 factor = 1000.0,
             )
             ListItem(
-                headlineContent = { Text(stringResource(R.string.set_background)) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
                 modifier = Modifier.clickable { nav.navigate(Route.SettingsBackground) },
-            )
+            ) { Text(stringResource(R.string.set_background)) }
             s.TextRow("api_listen", stringResource(R.string.set_api_address), mono = true)
 
             SectionHeader(stringResource(R.string.set_sec_feeds))
@@ -177,7 +176,6 @@ private fun DownloadFolderRow(s: NodeSettings, polled: Polled<SettingsAnswer>) {
         }.onFailure { error = it.message }
     }
     ListItem(
-        headlineContent = { Text(stringResource(R.string.set_folder)) },
         supportingContent = {
             Column {
                 Text(shownPath(dir))
@@ -187,7 +185,7 @@ private fun DownloadFolderRow(s: NodeSettings, polled: Polled<SettingsAnswer>) {
         trailingContent = {
             TextButton(onClick = { pick(dir.ifEmpty { defaultDownloadPath() }) }) { Text(stringResource(R.string.set_choose)) }
         },
-    )
+    ) { Text(stringResource(R.string.set_folder)) }
 }
 
 /** The name template, edited with its placeholders as chips that insert at the cursor. */
@@ -200,7 +198,6 @@ private fun NameTemplateRow(s: NodeSettings) {
     var editing by remember { mutableStateOf(false) }
     val refusal = s.refusal?.takeIf { it.first == key }?.second?.substringBefore(" (")
     ListItem(
-        headlineContent = { Text(stringResource(R.string.set_name_template)) },
         supportingContent = {
             Column {
                 Text(text.ifEmpty { stringResource(R.string.set_original_layout) })
@@ -208,7 +205,7 @@ private fun NameTemplateRow(s: NodeSettings) {
             }
         },
         modifier = Modifier.clickable(enabled = s.value(key) != null) { editing = true },
-    )
+    ) { Text(stringResource(R.string.set_name_template)) }
     if (editing) {
         var v by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
         AlertDialog(
@@ -256,16 +253,14 @@ private fun AppearanceRows(theme: ThemePrefs) {
         ThemeMode.Dark.name to stringResource(R.string.set_colours_dark),
     )
     ListItem(
-        headlineContent = { Text(stringResource(R.string.set_colours)) },
         supportingContent = { Text(options.first { it.first == choice.mode.name }.second) },
         modifier = Modifier.clickable { choosing = true },
-    )
+    ) { Text(stringResource(R.string.set_colours)) }
     if (ThemePrefs.dynamicAvailable) {
         ListItem(
-            headlineContent = { Text(stringResource(R.string.set_dynamic_colour)) },
             trailingContent = { Switch(checked = choice.dynamic, onCheckedChange = null) },
             modifier = Modifier.toggleable(value = choice.dynamic, role = Role.Switch) { theme.setDynamic(it) },
-        )
+        ) { Text(stringResource(R.string.set_dynamic_colour)) }
     }
     if (choosing) {
         ChoiceDialog(stringResource(R.string.set_colours), options, choice.mode.name, onDismiss = { choosing = false }) {

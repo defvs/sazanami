@@ -104,10 +104,9 @@ fun FoldersPane(nav: Navigator) {
         LazyColumn(Modifier.padding(padding)) {
             item {
                 ListItem(
-                    headlineContent = { Text(stringResource(R.string.set_add_folder)) },
                     leadingContent = { Icon(Icons.Filled.Add, null) },
                     modifier = Modifier.clickable { adding = true },
-                )
+                ) { Text(stringResource(R.string.set_add_folder)) }
                 ErrorLine(error, Modifier.padding(horizontal = 16.dp))
                 ErrorLine(library.failure?.message, Modifier.padding(horizontal = 16.dp))
             }
@@ -156,7 +155,6 @@ fun FoldersPane(nav: Navigator) {
             }
             HorizontalDivider()
             ListItem(
-                headlineContent = { Text(stringResource(R.string.set_rescan)) },
                 leadingContent = { Icon(Icons.Filled.Refresh, null) },
                 colors = sheetItemColors(current.scanning == null),
                 modifier = Modifier.clickable(enabled = current.scanning == null) {
@@ -167,9 +165,8 @@ fun FoldersPane(nav: Navigator) {
                         library.reload()
                     }
                 },
-            )
+            ) { Text(stringResource(R.string.set_rescan)) }
             ListItem(
-                headlineContent = { Text(stringResource(R.string.set_remove)) },
                 leadingContent = { Icon(Icons.Filled.Delete, null) },
                 colors = sheetItemColors(),
                 modifier = Modifier
@@ -178,7 +175,7 @@ fun FoldersPane(nav: Navigator) {
                         removing = current
                     }
                     .padding(bottom = 16.dp),
-            )
+            ) { Text(stringResource(R.string.set_remove)) }
         }
     }
 
@@ -228,13 +225,6 @@ fun FoldersPane(nav: Navigator) {
 private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, onMenu: () -> Unit) {
     val nobody = stringResource(R.string.set_nobody)
     ListItem(
-        headlineContent = {
-            Text(
-                shownPath(f.path) + if (isDownloads) " " + stringResource(R.string.set_downloads_mark) else "",
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        },
         leadingContent = { Icon(Icons.Filled.Folder, null) },
         supportingContent = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -277,17 +267,22 @@ private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, on
             }
         },
         modifier = Modifier.clickable(onClick = onMenu),
-    )
+    ) {
+        Text(
+            shownPath(f.path) + if (isDownloads) " " + stringResource(R.string.set_downloads_mark) else "",
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
 }
 
 @Composable
 private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     ListItem(
-        headlineContent = { Text(label) },
         leadingContent = { Checkbox(checked = checked, onCheckedChange = null) },
         colors = sheetItemColors(),
         modifier = Modifier.toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange),
-    )
+    ) { Text(label) }
 }
 
 /** "Add a library folder": the folder, picked, and whom it is shared with. */

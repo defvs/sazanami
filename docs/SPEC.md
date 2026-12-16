@@ -552,6 +552,14 @@ reachable nodes:
   addresses go out with identify and in its provider records. A circuit address is made of a public address of the
   relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
   relay is on the LAN: peers outside that network could not use a LAN one.
+- QUIC: a node accepts connection migration (a peer whose address changes, by NAT rebinding or a phone moving between
+  networks, keeps its connection; the connection still reports the address it opened from). Keep-alive 5 s and idle
+  timeout 10 s; with the `phone` profile (`net_profile`, §10) keep-alive 25 s and idle timeout 60 s (the idle timeout
+  in use is the lower of the two ends').
+- The `phone` profile: a DHT client always, no AutoNAT server, ping every 2 min, identify every 30 min (and pushed when
+  the listen addresses change), a Kademlia bootstrap every 30 min and after a network change, an AutoNAT probe a
+  minute; desktop nodes: ping every 15 s, identify and Kademlia bootstrap every 5 min, a probe every 5 s. What it
+  serves, relays and LAN discovery follow the network the app reports (§10, Network).
 - DCUtR (`hole_punching`, on by default) turns a relayed connection into a direct one when the NATs allow it. A
   hole punch offers the addresses peers saw this node at and its confirmed ones (a node confirmed from the start, by
   `p2p_external` or `assume_reachable`, has no address that a peer reported). Once a
@@ -811,10 +819,12 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `p2p_listen` | every interface, TCP and QUIC, any port | multiaddrs |
 | `p2p_external` | none | addresses peers reach this node at that it cannot find out (a port forwarded by hand, or mapped to another port by a host): confirmed and tested (§8) |
 | `bootstrap` | the built-in list | multiaddrs with `/p2p/<peer id>`; `[]` for none |
-| `mdns`, `upnp`, `relay_server` | on | LAN discovery, router port mapping, relay server when reachable |
+| `net_profile` | `desktop`; `phone` in the Android app | the network profile (§8, Reachability): timers and DHT mode |
+| `wifi_only` | on | on a metered network (as the Android app reports it: Network, below), serve nothing and hold downloads until the user allows them there |
+| `mdns`, `upnp`, `relay_server` | on; off in the Android app | LAN discovery, router port mapping, relay server when reachable |
 | `hole_punching` | on | turn relayed connections into direct ones (DCUtR) |
 | `assume_reachable` | off | act as a DHT server before AutoNAT confirms (LAN, tests) |
-| `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
+| `announce_per_hour`, `announce_tick_secs` | 300, 60 (300 in the Android app) | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
 | `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
@@ -822,7 +832,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
 | `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
-| `sync_interval_secs` | 300 | feed sync with connected peers and feed providers |
+| `sync_interval_secs`, `metered_sync_interval_secs` | 300, 900 | feed sync with connected peers and feed providers; the second on a metered network |
 | `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
 | `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes (an eighth of `track_cache_bytes` holds inflated ZIP members; a member larger than that is read in place) |
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
@@ -831,7 +841,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
 
 These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
-`bootstrap`, `mdns`, `upnp`, `relay_server`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
+`bootstrap`, `net_profile`, `mdns`, `upnp`, `relay_server`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
 `announce_tick_secs`, `record_budget`, `rescan_minutes`, `watch`, `track_cache_bytes`, `outboard_cache_bytes`,
 `accuraterip`, `ffmpeg` and `ffprobe`. The others, changed with `POST /api/settings` (Local API, below), are used at
 once.
@@ -1180,6 +1190,7 @@ The desktop app (`sazanami`):
 | `POST /api/retract` | `{entry, as}` | `retract` |
 | `POST /api/mirror` | `{on}` | `mirror on\|off` |
 | `GET /api/settings`, `POST /api/settings` | `{<key>: <value>, …}` | `download-dir [<folder>]` |
+| `GET /api/network`, `POST /api/network` | `{kind, metered, data_saver, lan_permission, network, metered_downloads}` | (Android app) |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
 | `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | |
@@ -1226,8 +1237,30 @@ written to the settings file the daemon was started with (made if missing; the f
 included, are kept as they are; a value of several lines is replaced whole; nothing is written unless the file then
 reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`
 (below), `download_dir_shared` (the download folder's sharing changes), `upload_slots` and `upload_rate` (pieces
-already being served finish), `sync_interval_secs` (from the next round), `entry_cache_bytes`, `download_*` and
-`write_tag_fixes` (from the next download or signing). It answers as `GET`.
+already being served finish), `sync_interval_secs` and `metered_sync_interval_secs` (from the next round), `wifi_only`
+(Network, below), `entry_cache_bytes`, `download_*` and `write_tag_fixes` (from the next download or signing). It
+answers as `GET`.
+
+Network (the Android app; docs/android/platform.md): the app reports the device's default network with `POST
+/api/network`, each field optional: `kind` (`unknown`, `wifi`, `ethernet`, `cellular`, `vpn`, `other`, `none`),
+`metered`, `data_saver` (Data Saver on for the app), `lan_permission` (the local network permission of Android 17; true
+below), `network` (an opaque name of the network: a new name means the device moved, and every node of the daemon
+drops its external addresses, reachability, relay reservations, TCP and relayed connections, restarts mDNS and UPnP,
+dials the bootstrap list again and runs a Kademlia bootstrap; QUIC connections stay) and `metered_downloads` (the
+user allowed downloads on metered networks, until the daemon stops). An unknown `kind` is refused (400). From the
+report and the settings follow three switches, applied at once to the public node and the group nodes:
+- `serving`: answer `Have`, `/szn/audio/1` and `/szn/blob/1` (else `busy`), announce, and listen through relays. Off
+  with `kind` `none`, with Data Saver, and on a metered network while `wifi_only` is on; with the `phone` profile,
+  also off until the first report.
+- `downloads_held`: on a metered network while `wifi_only` is on, unless `metered_downloads`. A held download asks
+  nothing of peers (requests in flight finish) and its `waiting` is `metered`.
+- `lan`: mDNS and UPnP run (when their settings are on) and LAN addresses (private IPv4, link-local, IPv6
+  unique-local, `.local` names) are dialled; off without `lan_permission` and on `cellular` or `none`.
+
+`GET /api/network` (and `network` in `GET /api/status`) answers `{profile, wifi_only, reported, kind, metered,
+data_saver, lan_permission, network, metered_downloads, serving, downloads_held, lan, sync_interval_secs,
+network_changes}`: the report so far (`metered` `null` before one), the switches, the sync interval in use and how
+many network moves were seen. A desktop node gets no report: everything stays on.
 
 A new `download_dir` (an absolute path) is made if missing; it may not hold the data folder or be inside it
 (`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
@@ -1245,8 +1278,9 @@ For the desktop app:
   already; it is at most `bytes_total`, and equal to it once the job is `rebuilding` or `done`. `waiting` says why a
   running job fetches nothing when no request has been out for 10 s: `no_peers` (no peer answered `Have`: none found
   or none reached; for a group's job, no member connected), `not_held` (the peers that answered hold none of what is
-  missing; for a group's job, no member shares it with the group), `busy` (the peers holding it answer busy) or
-  `not_answering` (they time out, are dropped for timeouts, or went away); else `null`. The job goes on by itself when
+  missing; for a group's job, no member shares it with the group), `busy` (the peers holding it answer busy),
+  `not_answering` (they time out, are dropped for timeouts, or went away) or `metered` (downloads are held on a
+  metered network: Network, above; at once, not after 10 s); else `null`. The job goes on by itself when
   that changes: a download asks `Have` again every 5 s of each peer that lacks some of what is missing. Rates are
   bytes on the wire over the last 5 seconds: piece payloads (the FLAC streams of track pieces, blob bytes), not the
   bytes of `S` they decode to. `eta_secs` is the `S` and blob bytes left, scaled by the ratio of wire bytes to bytes

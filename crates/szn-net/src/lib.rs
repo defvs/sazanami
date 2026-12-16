@@ -18,6 +18,7 @@ pub mod group;
 pub mod keys;
 pub mod limits;
 pub mod meter;
+pub mod mobile;
 pub mod node;
 pub mod origin;
 pub mod outboard;
@@ -34,6 +35,7 @@ pub use download::{ContentProgress, DownloadError, DownloadStats, PeerStats, Wai
 pub use dstore::{BlobSpec, DownloadId, DownloadInfo, DownloadSpec, DownloadState, TrackSpec};
 pub use group::{Gate, GroupHandler, GroupMode};
 pub use keys::DhtKey;
+pub use mobile::{SwitchState, Timers};
 pub use node::{
     AnnounceStatus, AutonatTest, FindError, Found, NetStatus, Node, NodeConfig, NodeError, PeerInfo, RelayListen,
     RequestError, Requester, Traffic, load_keypair,

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The platform's texts (plat): notifications, the Permissions step, Background and battery, Quit, Restart. -->
+<resources>
+    <!-- Notification channels -->
+    <string name="plat_channel_node">Sharing</string>
+    <string name="plat_channel_node_text">The node running in the background: peers and rates</string>
+    <string name="plat_channel_downloads">Downloads</string>
+    <string name="plat_channel_downloads_text">Downloads in progress</string>
+    <string name="plat_channel_done">Finished downloads</string>
+    <string name="plat_channel_done_text">A download is done or failed</string>
+
+    <!-- The node's notification -->
+    <string name="plat_node_title">Node running</string>
+    <plurals name="plat_node_rates">
+        <item quantity="one">%1$d peer · ↓ %2$s · ↑ %3$s</item>
+        <item quantity="other">%1$d peers · ↓ %2$s · ↑ %3$s</item>
+    </plurals>
+    <string name="plat_node_starting">Starting</string>
+    <string name="plat_node_stopped">Stopped</string>
+    <string name="plat_node_failed">The node stopped: %1$s</string>
+    <string name="plat_node_no_network">No network</string>
+    <string name="plat_node_data_saver">Not sharing while Data Saver is on</string>
+    <string name="plat_node_metered">Not sharing on mobile data</string>
+    <string name="plat_node_not_serving">Not sharing</string>
+    <string name="plat_quit">Quit</string>
+
+    <!-- Download notifications -->
+    <string name="plat_downloads_title">Downloads</string>
+    <plurals name="plat_downloads_count">
+        <item quantity="one">%1$d download</item>
+        <item quantity="other">%1$d downloads</item>
+    </plurals>
+    <string name="plat_dl_paused">Paused · %1$s</string>
+    <string name="plat_dl_rebuilding">Writing the files</string>
+    <string name="plat_dl_done">Done · %1$s</string>
+    <string name="plat_dl_failed">Failed: %1$s</string>
+    <string name="plat_wait_no_peers">No peer online</string>
+    <string name="plat_wait_not_held">No peer has it</string>
+    <string name="plat_wait_busy">Peers busy</string>
+    <string name="plat_wait_not_answering">Peers not answering</string>
+    <string name="plat_wait_metered">Waiting for Wi-Fi</string>
+    <string name="plat_wait_other">Waiting</string>
+    <string name="plat_pause">Pause</string>
+    <string name="plat_resume">Resume</string>
+    <string name="plat_cancel">Cancel</string>
+    <string name="plat_cancel_title">Cancel the download of %1$s?</string>
+    <string name="plat_cancel_download">Cancel download</string>
+    <string name="plat_metered_title">Download on mobile data?</string>
+    <string name="plat_metered_wait">Wait for Wi-Fi</string>
+    <string name="plat_metered_download">Download</string>
+
+    <!-- Permissions step, Background and battery -->
+    <string name="plat_permissions">Permissions</string>
+    <string name="plat_skip">Skip</string>
+    <string name="plat_continue">Continue</string>
+    <string name="plat_notifications">Notifications</string>
+    <string name="plat_local_network">Local network</string>
+    <string name="plat_allowed">Allowed</string>
+    <string name="plat_not_allowed">Not allowed</string>
+    <string name="plat_lan_not_allowed">Not allowed · peers on this network are not found</string>
+    <string name="plat_allow">Allow</string>
+    <string name="plat_keep_sharing">Keep sharing in the background</string>
+    <string name="plat_keep_sharing_short">Keep sharing</string>
+    <string name="plat_battery">Battery optimization</string>
+    <string name="plat_on">On</string>
+    <string name="plat_off">Off</string>
+    <string name="plat_battery_on_warn">On · Android may stop sharing in the background</string>
+    <string name="plat_turn_off">Turn off</string>
+    <string name="plat_background_title">Background and battery</string>
+    <string name="plat_wifi_only">Share and download on Wi-Fi only</string>
+    <string name="plat_leave_title">Keep sharing in the background?</string>
+
+    <!-- Restart -->
+    <string name="plat_restart">Restart</string>
+    <string name="plat_restarting">Restarting</string>
+    <string name="plat_restart_note">Takes effect after a restart.</string>
+</resources>

@@ -453,9 +453,12 @@ impl NetTransfers for Net {
                 p2p.set_upload_limits(new.upload_slots as usize, (new.upload_rate > 0).then_some(new.upload_rate));
             }
         }
-        if old.sync_interval_secs != new.sync_interval_secs {
+        if (old.sync_interval_secs, old.metered_sync_interval_secs)
+            != (new.sync_interval_secs, new.metered_sync_interval_secs)
+        {
             self.wake.notify_one();
         }
+        super::phone::settings_changed(self, old, new);
     }
 
     fn preview(&self, req: PreviewRequest) -> Result<Value> {

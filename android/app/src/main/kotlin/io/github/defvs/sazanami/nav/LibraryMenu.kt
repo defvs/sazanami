@@ -55,10 +55,7 @@ object LibraryMenu {
         MenuEntry(R.string.menu_group_join) { nav.navigate(Route.GroupJoin()) },
         // platform (plat)
         MenuEntry(R.string.menu_quit) {
-            scope.launch {
-                services.node.stop()
-                activity.finishAndRemoveTask()
-            }
+            scope.launch { services.platform.quit() }
         },
     )
 }

@@ -19,6 +19,7 @@ pub const RESTART: &[&str] = &[
     "p2p_port",
     "p2p_external",
     "bootstrap",
+    "net_profile",
     "mdns",
     "upnp",
     "relay_server",

@@ -29,6 +29,7 @@ import io.github.defvs.sazanami.core.AppServices
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.ffi.NodeState
 import io.github.defvs.sazanami.library.rememberLibraryScenes
+import io.github.defvs.sazanami.platform.PlatformOverlays
 import io.github.defvs.sazanami.player.MiniPlayer
 
 /**
@@ -103,6 +104,7 @@ fun AppShell(services: AppServices, navigator: Navigator = rememberNavigator()) 
                 if (!fullScreen) MiniPlayer(navigator)
             }
         }
+        PlatformOverlays(navigator)
     }
 }
 

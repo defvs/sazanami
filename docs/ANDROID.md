@@ -256,3 +256,6 @@ Debug extras (debug builds, as the table above):
 | Open release / Open artist close the player first | The player is full screen; the page opens in the tab below it, and Back from it goes where it would without the player. |
 | The artist link opens the first credited name ("A feat. B": A) | As the desktop menus do; the credit line splits the same way (`credits()`). |
 | Download track… opens the release's download page | `Route.DownloadPage` takes a release only; the track is chosen there until the route takes one. |
+| The full player and the notification show the full-size cover; while it is not on the node, the release's thumbnail, and the cover is fetched (`POST /api/files/fetch`, the cover row only) | `/api/image` serves held pictures only, and a browsed release usually has only its thumbnail on the node: at 256 px it is blurry across a phone's width. The fetch is one small file, asked once per release per run. |
+| Shuffle and repeat are toggle buttons with a tonal circle when on; repeat one shows its own icon | The Material 3 way to show a mode that is on, read by TalkBack as on or off. |
+| On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. |

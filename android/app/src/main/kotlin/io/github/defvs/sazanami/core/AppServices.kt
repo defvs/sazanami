@@ -6,6 +6,7 @@ import io.github.defvs.sazanami.api.NodeController
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.ffi.SznNode
 import io.github.defvs.sazanami.nav.NavRequests
+import io.github.defvs.sazanami.storage.FolderGrants
 import io.github.defvs.sazanami.theme.ThemePrefs
 import java.io.File
 
@@ -27,6 +28,9 @@ class AppServices(context: Context) {
 
     /** Routes asked for from outside the shell. */
     val navRequests: NavRequests = NavRequests()
+
+    /** The folders the user granted (docs/android/storage.md). */
+    val folders: FolderGrants = FolderGrants(app, node.dataDir)
 
     companion object {
         /** The app's services, from any Context of the app. */

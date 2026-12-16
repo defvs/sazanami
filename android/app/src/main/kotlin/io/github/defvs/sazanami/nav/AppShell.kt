@@ -2,7 +2,12 @@ package io.github.defvs.sazanami.nav
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.adaptive.navigationsuite.NavigationSuiteItem
@@ -74,6 +79,10 @@ fun AppShell(services: AppServices, navigator: Navigator = rememberNavigator()) 
 
         val shown = if (navigator.currentTab == Tab.Start) start else start + tabs.getValue(navigator.currentTab)
         val fullScreen = (navigator.top as? Route)?.fullScreen == true
+        val playing by services.player.state.collectAsStateWithLifecycle()
+        // While the mini player shows it takes the bottom inset (the taskbar on tablets), so the screens above it
+        // must not pad for it again.
+        val miniPlayer = !fullScreen && playing.active
         val suite = rememberNavigationSuiteScaffoldState()
         LaunchedEffect(fullScreen) {
             if (fullScreen) suite.hide() else suite.show()
@@ -93,7 +102,12 @@ fun AppShell(services: AppServices, navigator: Navigator = rememberNavigator()) 
             state = suite,
         ) {
             Column(Modifier.fillMaxSize()) {
-                Box(Modifier.weight(1f)) {
+                val above = if (miniPlayer) {
+                    Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                } else {
+                    Modifier
+                }
+                Box(Modifier.weight(1f).then(above)) {
                     NavDisplay(
                         entries = shown,
                         modifier = Modifier.fillMaxSize(),

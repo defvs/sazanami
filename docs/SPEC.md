@@ -847,7 +847,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install; on Android none: the app asks for one at first start, suggesting `Music/Sazanami`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install; on Android `<data dir>/downloads`, inside the app and out of the user's sight, until the user picks one: the app asks at first start, suggesting `Music/Sazanami`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |

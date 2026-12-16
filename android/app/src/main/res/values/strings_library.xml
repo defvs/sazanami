@@ -128,6 +128,8 @@
     <string name="lib_play">Play</string>
     <string name="lib_pause">Pause</string>
     <string name="lib_play_release">Play release</string>
+    <string name="lib_play_next">Play next</string>
+    <string name="lib_add_to_queue">Add to queue</string>
     <string name="lib_sign">Sign…</string>
     <string name="lib_edit">Edit…</string>
     <string name="lib_download">Download…</string>

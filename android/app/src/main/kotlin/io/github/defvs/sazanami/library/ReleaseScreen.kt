@@ -243,7 +243,7 @@ fun ReleaseScreen(nav: Navigator, id: String, initial: ReleaseTab) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val status by LibState.status.collectAsStateWithLifecycle()
-    val now by LibPlayer.current.nowPlaying.collectAsStateWithLifecycle()
+    val now by nowPlaying()
     var ask by remember { mutableStateOf<Ask?>(null) }
     var shareSheet by remember { mutableStateOf(false) }
     var trackMenu by remember { mutableStateOf<LibMenu?>(null) }
@@ -358,7 +358,7 @@ fun ReleaseScreen(nav: Navigator, id: String, initial: ReleaseTab) {
                     }
                     item(key = "tabs") { ReleaseTabs(model, p) }
                     when (model.tab) {
-                        ReleaseTab.Tracks -> trackItems(p, tracks, model, actions, now) { t -> trackMenu = LibMenu.ForTrack(t, tracks) }
+                        ReleaseTab.Tracks -> trackItems(p, tracks, model, actions, now) { t -> trackMenu = LibMenu.ForTrack(t, tracks, p) }
                         ReleaseTab.Versions -> versionItems(p, hasGroups || p.group != null, actions)
                         ReleaseTab.Files -> fileItems(p, nav)
                         ReleaseTab.Notes -> noteItems(p, actions) { retracting = it }
@@ -570,7 +570,7 @@ private fun ReleaseButtons(
     val live = job?.live == true
     val thisOne = now != null && now.releaseId == p.id
     val playing = thisOne && now.playing
-    val play: () -> Unit = { if (thisOne) LibPlayer.current.toggle() else actions.play(tracks, 0) }
+    val play: () -> Unit = { if (thisOne) actions.toggle() else actions.play(tracks, 0, p) }
     val playLabel = stringResource(if (playing) R.string.lib_pause else R.string.lib_play)
     val playIcon = if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow
     FlowRow(
@@ -725,7 +725,7 @@ private fun PickTracksBar(model: ReleaseModel, p: ReleasePage, actions: LibActio
         pickable = tracks.count { !it.held },
         onAll = { picks.all(tracks, it) },
         onCancel = { picks.end() },
-        onPlay = { actions.play(picks.inOrder(tracks), 0) },
+        onPlay = { actions.play(picks.inOrder(tracks), 0, p) },
         onDownload = {
             actions.downloadTracks(picks.inOrder(tracks))
             picks.end()
@@ -800,7 +800,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.trackItems(
             val picks = model.picks
             TrackItem(
                 t,
-                onClick = { if (picks.on) picks.toggle(t) else actions.play(tracks, start + i) },
+                onClick = { if (picks.on) picks.toggle(t) else actions.play(tracks, start + i, p) },
                 onLongClick = {
                     when {
                         picks.on -> picks.toggle(t)

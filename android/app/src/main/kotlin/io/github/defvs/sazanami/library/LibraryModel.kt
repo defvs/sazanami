@@ -1,6 +1,7 @@
 package io.github.defvs.sazanami.library
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -59,7 +60,7 @@ class Pager<T>(
     private val onPage: (BrowsePage<T>) -> Unit,
 ) {
     val items = mutableStateListOf<T>()
-    var total by mutableStateOf(0)
+    var total by mutableIntStateOf(0)
         private set
     var loading by mutableStateOf(false)
         private set

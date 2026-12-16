@@ -6,12 +6,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QueuePlayNext
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -36,7 +38,7 @@ import kotlinx.coroutines.launch
 /** What a menu shows: a release (long press on a tile) or a track (long press on a row, with its list). */
 sealed interface LibMenu {
     data class ForRelease(val r: ReleaseRow) : LibMenu
-    data class ForTrack(val t: TrackRow, val list: List<TrackRow>) : LibMenu
+    data class ForTrack(val t: TrackRow, val list: List<TrackRow>, val page: ReleasePage? = null) : LibMenu
 }
 
 /** A menu's entry. */
@@ -60,6 +62,10 @@ fun LibMenuSheet(menu: LibMenu, actions: LibActions, onDismiss: () -> Unit) {
             val r = menu.r
             entries += Entry(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.lib_open)) { actions.openRelease(r.id) }
             entries += Entry(Icons.Filled.PlayArrow, stringResource(R.string.lib_play)) { actions.playRelease(r.id) }
+            entries += Entry(Icons.Filled.QueuePlayNext, stringResource(R.string.lib_play_next)) { actions.queueRelease(r.id, next = true) }
+            entries += Entry(Icons.AutoMirrored.Filled.PlaylistAdd, stringResource(R.string.lib_add_to_queue)) {
+                actions.queueRelease(r.id, next = false)
+            }
             entries += null
             when (r.cls) {
                 "local" -> entries += Entry(Icons.Filled.Draw, stringResource(R.string.lib_sign), r.path != null) {
@@ -72,7 +78,7 @@ fun LibMenuSheet(menu: LibMenu, actions: LibActions, onDismiss: () -> Unit) {
                     actions.download(r.id)
                 }
             }
-            artistEntries(r.credits.ifEmpty { listOf(r.artist).filter { it.isNotBlank() } }, actions, entries)
+            ArtistEntries(r.credits.ifEmpty { listOf(r.artist).filter { it.isNotBlank() } }, actions, entries)
             r.signer?.let { s ->
                 entries += Entry(Icons.Filled.VerifiedUser, stringResource(R.string.lib_open_signer)) { actions.openUser(s.key) }
             }
@@ -80,10 +86,20 @@ fun LibMenuSheet(menu: LibMenu, actions: LibActions, onDismiss: () -> Unit) {
         is LibMenu.ForTrack -> {
             val t = menu.t
             entries += Entry(Icons.Filled.PlayArrow, stringResource(R.string.lib_play)) {
-                actions.play(menu.list, menu.list.indexOfFirst { it.key == t.key }.coerceAtLeast(0))
+                actions.play(menu.list, menu.list.indexOfFirst { it.key == t.key }.coerceAtLeast(0), menu.page)
             }
             entries += Entry(Icons.AutoMirrored.Filled.PlaylistPlay, stringResource(R.string.lib_play_release), t.release.id.isNotEmpty()) {
-                actions.playRelease(t.release.id, t.pcmId)
+                val page = menu.page
+                if (page == null) {
+                    actions.playRelease(t.release.id, t.pcmId)
+                } else {
+                    val all = page.allTracks
+                    actions.play(all, all.indexOfFirst { it.pcmId == t.pcmId }.coerceAtLeast(0), page)
+                }
+            }
+            entries += Entry(Icons.Filled.QueuePlayNext, stringResource(R.string.lib_play_next)) { actions.queue(listOf(t), next = true, menu.page) }
+            entries += Entry(Icons.AutoMirrored.Filled.PlaylistAdd, stringResource(R.string.lib_add_to_queue)) {
+                actions.queue(listOf(t), next = false, menu.page)
             }
             entries += null
             entries += Entry(Icons.Filled.Download, stringResource(R.string.lib_download_track), !t.held && t.release.id.isNotEmpty()) {
@@ -92,7 +108,7 @@ fun LibMenuSheet(menu: LibMenu, actions: LibActions, onDismiss: () -> Unit) {
             entries += Entry(Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.lib_open_release), t.release.id.isNotEmpty()) {
                 actions.openRelease(t.release.id)
             }
-            artistEntries(t.credits.ifEmpty { listOf(t.artist).filter { it.isNotBlank() } }, actions, entries)
+            ArtistEntries(t.credits.ifEmpty { listOf(t.artist).filter { it.isNotBlank() } }, actions, entries)
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state) {
@@ -148,7 +164,7 @@ fun LibMenuSheet(menu: LibMenu, actions: LibActions, onDismiss: () -> Unit) {
 
 /** "Open artist" for one credited artist; "Open <name>" for each of several. */
 @Composable
-private fun artistEntries(names: List<String>, actions: LibActions, into: MutableList<Entry?>) {
+private fun ArtistEntries(names: List<String>, actions: LibActions, into: MutableList<Entry?>) {
     if (names.size <= 1) {
         into += Entry(Icons.Filled.Person, stringResource(R.string.lib_open_artist), names.isNotEmpty()) {
             names.firstOrNull()?.let { actions.openArtist(it) }

@@ -2,6 +2,7 @@ package io.github.defvs.sazanami.library
 
 import android.content.Context
 import androidx.compose.runtime.Immutable
+import androidx.core.content.edit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.net.URLEncoder
@@ -87,7 +88,7 @@ fun withQuery(path: String, params: List<Pair<String, String>>): String =
     if (params.isEmpty()) path else path + (if ('?' in path) "&" else "?") + params.joinToString("&") { (k, v) -> "$k=${enc(v)}" }
 
 /** A query value or path segment escaped (spaces as `%20`). */
-fun enc(s: String): String = URLEncoder.encode(s, Charsets.UTF_8).replace("+", "%20")
+fun enc(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
 
 /** The formats a filter pane offers: those found and those left out (so they can be ticked again), by bits then rate. */
 fun offeredFormats(found: List<String>, off: Set<String>): List<String> =
@@ -104,7 +105,7 @@ class LibPrefs(context: Context) {
     }
 
     fun save(f: LibFilters) {
-        prefs.edit().putString(KEY, Json.encodeToString(LibFilters.serializer(), f.kept())).apply()
+        prefs.edit { putString(KEY, Json.encodeToString(LibFilters.serializer(), f.kept())) }
     }
 
     private companion object {

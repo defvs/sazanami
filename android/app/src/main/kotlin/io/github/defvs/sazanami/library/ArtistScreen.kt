@@ -53,7 +53,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.defvs.sazanami.R
@@ -111,7 +110,7 @@ fun ArtistScreen(nav: Navigator, name: String) {
     val model = viewModel(key = "artist:$name") { ArtistModel(services.api, name) }
     val snackbar = remember { SnackbarHostState() }
     val actions = rememberLibActions(nav, snackbar)
-    val now by LibPlayer.current.nowPlaying.collectAsStateWithLifecycle()
+    val now by nowPlaying()
     var menu by remember { mutableStateOf<LibMenu?>(null) }
     val grid = rememberLazyGridState()
     val scrolled by remember { derivedStateOf { grid.firstVisibleItemIndex > 0 } }

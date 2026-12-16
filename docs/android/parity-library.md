@@ -58,6 +58,7 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
 | Desktop | Android | Status |
 |---|---|---|
 | Release menu: Open, Play, Sign…/Edit…/Download… by class, Open artist, Open signer | Bottom sheet with the release at its top, same entries; several credited artists get one "Open <name>" each | done |
+| — | Play next and Add to queue in the release and track menus | done (Android addition) |
 | Track menu: Play, Play release, Download track…, Open release, Open artist | Same | done |
 | "Could not open <title>" for Sign/Edit | Snackbar with the reason | done |
 
@@ -73,7 +74,7 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
 | Download… (net), disabled while a download is live | Opens ui-dl's `Route.DownloadPage` | done |
 | Edit… (own) | `/api/import {record}` then `Route.Review` | done |
 | Share folder (no groups) / Share folder… (groups: With everyone, With <group>) | Button; with groups a bottom sheet "Share <folder>" with With everyone and each joined group; confirm dialogs | done |
-| Play / Pause | Same, through the player interface | partial (placeholder until the player lands, `TODO(player)`) |
+| Play / Pause | Same, through the player (`LocalAppServices.current.player`); Pause while this release is loaded and playing | done |
 | Open folder | — | n/a (node paths are not mapped to a file manager on Android) |
 | More: Copy record ID, Add a note…, Show in Downloads, Stop sharing folder | Same, in the top bar's overflow menu | done |
 | Download bar: bar, "Checking and writing files", "Paused · 42.0 %", "42.0 % · 1.23 MB/s" / waiting reason, Downloads link; reload when it ends | Same; polled every second while the page is visible | done |
@@ -135,10 +136,14 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
   step. SPEC §10 says so; the desktop is unchanged.
 - **Tablet layout**: a list-detail layout (Material 3 adaptive, Navigation 3 scene strategy) only when the Library
   list itself is under the pages; library pages opened over another tab stay full screen there. A page opened from
-  the list replaces the page beside it instead of stacking, so Back from the pair returns to the list. The empty
+  the list replaces the page beside it instead of stacking, so Back from the pair returns to the list. Back pops
+  one page, as on a phone (`BackNavigationBehavior.PopLatest`): the adaptive default pops until the panes change,
+  and the list beside a page and the list beside its empty pane look the same to it, so Back left the app. The empty
   detail pane shows a quiet library icon, no words.
-- **Filters**: a bottom sheet on phones, a permanent 260 dp column beside the list once the list pane is at least
-  720 dp wide (the desktop's side pane), with a badge on the filter icon while filtering on phones.
+- **Filters**: a bottom sheet on phones and beside a page, a permanent 260 dp column beside the list once the list
+  is at least 600 dp wide (the desktop's side pane), with a badge on the filter icon while filtering in the sheet.
+  The list is that wide in one-pane windows from about 700 dp (a tablet held upright); with a page beside it the
+  list pane is about 400 dp, too narrow for both.
 - **Long press**: picks tracks where the desktop has ticks (the Tracks chip, releases on the network, the artist's
   tracks), opens the menu elsewhere. Picking is how Android lists select; a row's artist and release stay links.
 - **Held tracks** cannot be picked, as the desktop hides their ticks.
@@ -168,7 +173,23 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
   to the Settings tab.
 - **Download of picked tracks** opens the release's download page until ui-dl's page takes a list of tracks
   (`TODO(ui-dl)` in `LibDownloads`).
-- **Player** calls go through `LibPlayer.current`, a placeholder until the player area's controller lands
-  (`TODO(player)`).
+- **Player**: every Play goes to the player's controller (`LocalAppServices.current.player`). Track rows become
+  `PlayerTrack`s in `LibPlayer.kt`; tracks played from a release page carry that page's record (a version opened by
+  `?record=`) and its held cover, so the node fetches the version shown and the player shows the large picture.
+  Rows and the release page's Play read what is loaded from the player's state, changing only when the loaded track
+  or play/pause changes.
+- **Play next / Add to queue** in the release and track menus: the player offers them and the brief asks for
+  enqueueing; the desktop has no queue actions in its menus. No snackbar after them: the queue in the player shows
+  what was added, and a message for every tap would be noise.
 - **Open folder** is not offered: the node's folder paths are not openable in an Android file manager.
 - **Act-as** (the desktop's acting identity) is not offered: the app acts as its main identity everywhere.
+
+## Open
+
+- A tap on a track row's second line just beside an artist or release link opens that link: Compose gives links a
+  larger touch target than their words. The row itself stays tappable on its title and elsewhere.
+- On a tablet in the navigation rail layout, the mini player sits under the taskbar in this branch; the player area
+  pads it for the system bar on its own branch (not yet in `android`).
+- A first follow from a fresh install needs a follow link: the Library menu's Follow by link… opens the settings
+  area's screen, still a placeholder in this branch. The Library follows users it already sees through followed
+  peers.

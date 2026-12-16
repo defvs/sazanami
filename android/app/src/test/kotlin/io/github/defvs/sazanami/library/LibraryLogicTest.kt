@@ -159,6 +159,31 @@ class LibraryLogicTest {
     }
 
     @Test
+    fun tracksForThePlayerCarryTheVersionShownAndItsCover() {
+        val text = """
+            {"id":"r1","record":"e2","title":"Tidewater","artist":"Kumo Sound Lab","year":2019,"thumb":"t1",
+             "discs":[{"n":1,"tracks":[{"pcm_id":"p1","n":1,"title":"Ferry Bell","seconds":201.5}]}],
+             "files":[{"path":"scan.jpg","role":"scan","blob":"b0","held":true},
+                      {"path":"cover.jpg","role":"cover","blob":"b1","held":true}]}
+        """.trimIndent()
+        val p = ApiJson.decodeFromString(ReleasePage.serializer(), text)
+        val t = p.allTracks.single().toPlayer(p)
+        assertEquals("p1", t.pcmId)
+        assertEquals("Ferry Bell", t.title)
+        assertEquals("b1", t.cover)
+        assertEquals("t1", t.thumb)
+        assertEquals("r1", t.release?.id)
+        assertEquals("e2", t.release?.record)
+        assertEquals(2019, t.release?.year)
+        // A row from a list: no page, no record or cover; an unknown length stays unknown.
+        val row = TrackRow(pcmId = "p2", title = "Gull", release = ShortRelease(id = "r2", title = "Coast")).toPlayer()
+        assertEquals(null, row.cover)
+        assertEquals(null, row.release?.record)
+        assertEquals(null, row.seconds)
+        assertEquals("Coast", row.release?.title)
+    }
+
+    @Test
     fun jobPhases() {
         assertEquals("running", Job(id = "j").phase)
         assertEquals("paused", Job(id = "j", paused = true).phase)

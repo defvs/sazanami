@@ -9,6 +9,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
+import androidx.compose.material3.adaptive.navigation.BackNavigationBehavior
 import androidx.compose.material3.adaptive.navigation3.ListDetailSceneStrategy
 import androidx.compose.material3.adaptive.navigation3.rememberListDetailSceneStrategy
 import androidx.compose.runtime.Composable
@@ -64,10 +65,14 @@ private class LibraryScenes(private val inner: SceneStrategy<NavKey>) : SceneStr
     }
 }
 
-/** The library's scene strategy for the app shell (before the dialogs). */
+/**
+ * The library's scene strategy for the app shell (before the dialogs). Back pops one page, as on a phone: the default
+ * (pop until the panes change) found no change between the list beside a page and the list beside its empty pane, so
+ * Back left the app.
+ */
 @OptIn(ExperimentalMaterial3AdaptiveApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun rememberLibraryScenes(): SceneStrategy<NavKey> {
-    val inner = rememberListDetailSceneStrategy<NavKey>()
+    val inner = rememberListDetailSceneStrategy<NavKey>(backNavigationBehavior = BackNavigationBehavior.PopLatest)
     return remember(inner) { LibraryScenes(inner) }
 }

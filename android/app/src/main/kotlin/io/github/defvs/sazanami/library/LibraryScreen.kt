@@ -119,7 +119,7 @@ import kotlinx.serialization.json.jsonPrimitive
 internal val TILE = 108.dp
 
 /** The list wide enough to keep the filters beside the results. */
-private val FILTERS_BESIDE = 720.dp
+private val FILTERS_BESIDE = 600.dp
 
 /**
  * The Library tab: a search, the chips (users, releases, tracks, artists), the filters and sort; the start's
@@ -606,7 +606,7 @@ private fun Empty(model: LibraryModel, nothing: Boolean, loading: Boolean, error
 private fun TrackResults(model: LibraryModel, actions: LibActions, onMenu: (LibMenu) -> Unit) {
     val p = model.tracks
     val state = rememberLazyGridState()
-    val now by LibPlayer.current.nowPlaying.collectAsStateWithLifecycle()
+    val now by nowPlaying()
     LoadOnScroll(state, 40, model.category) { model.more() }
     Box(Modifier.fillMaxSize()) {
         LazyVerticalGrid(columns = GridCells.Fixed(1), state = state, modifier = Modifier.fillMaxSize()) {
@@ -654,7 +654,7 @@ private fun AllResults(
     phone: Boolean,
 ) {
     val a = model.all
-    val now by LibPlayer.current.nowPlaying.collectAsStateWithLifecycle()
+    val now by nowPlaying()
     val best = remember(a) { a?.best.orEmpty().mapNotNull(::bestRow) }
     val bestTiles = best.filter { it !is TrackRow }
     val bestTracks = best.filterIsInstance<TrackRow>()

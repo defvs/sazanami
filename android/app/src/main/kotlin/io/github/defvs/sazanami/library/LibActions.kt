@@ -18,6 +18,7 @@ import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
+import io.github.defvs.sazanami.player.PlayerController
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -91,6 +92,7 @@ object LibDownloads {
 class LibActions(
     val nav: Navigator,
     val api: SznApi,
+    private val player: PlayerController,
     val scope: CoroutineScope,
     val snackbar: SnackbarHostState,
     val context: Context,
@@ -113,23 +115,42 @@ class LibActions(
         scope.launch { snackbar.showSnackbar(text) }
     }
 
-    fun play(tracks: List<TrackRow>, start: Int) {
+    /** Plays [tracks] from [start]; [page]: the release page they are listed on (its record and cover). */
+    fun play(tracks: List<TrackRow>, start: Int, page: ReleasePage? = null) {
         if (tracks.isEmpty()) {
             say(context.getString(R.string.lib_no_tracks))
             return
         }
-        LibPlayer.current.play(tracks, start.coerceIn(0, tracks.lastIndex))
+        player.play(tracks.map { it.toPlayer(page) }, start.coerceIn(0, tracks.lastIndex))
+    }
+
+    /** Play or pause what the player has loaded (the release page's Play/Pause while its release is loaded). */
+    fun toggle() = player.toggle()
+
+    /** Puts [tracks] after the one playing ([next]) or at the end of the queue. */
+    fun queue(tracks: List<TrackRow>, next: Boolean, page: ReleasePage? = null) {
+        if (tracks.isEmpty()) {
+            say(context.getString(R.string.lib_no_tracks))
+            return
+        }
+        val list = tracks.map { it.toPlayer(page) }
+        if (next) player.playNext(list) else player.addToQueue(list)
     }
 
     /** Plays a release from its first track, or from [pcmId]. */
-    fun playRelease(id: String, pcmId: String? = null) {
+    fun playRelease(id: String, pcmId: String? = null) = withRelease(id) { p ->
+        val list = p.allTracks
+        play(list, list.indexOfFirst { it.pcmId == pcmId }.coerceAtLeast(0), p)
+    }
+
+    /** A release's tracks after the one playing ([next]) or at the end of the queue. */
+    fun queueRelease(id: String, next: Boolean) = withRelease(id) { p -> queue(p.allTracks, next, p) }
+
+    private fun withRelease(id: String, then: (ReleasePage) -> Unit) {
         scope.launch {
             when (val r = api.get<ReleasePage>("/api/release/" + releasePath(id))) {
                 is ApiResult.Failure -> say(r.message)
-                is ApiResult.Ok -> {
-                    val list = r.value.allTracks
-                    play(list, list.indexOfFirst { it.pcmId == pcmId }.coerceAtLeast(0))
-                }
+                is ApiResult.Ok -> then(r.value)
             }
         }
     }
@@ -176,7 +197,7 @@ fun rememberLibActions(nav: Navigator, snackbar: SnackbarHostState, fromList: Bo
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     return remember(nav, snackbar, scope, context, fromList) {
-        LibActions(nav, services.api, scope, snackbar, context, fromList)
+        LibActions(nav, services.api, services.player, scope, snackbar, context, fromList)
     }
 }
 

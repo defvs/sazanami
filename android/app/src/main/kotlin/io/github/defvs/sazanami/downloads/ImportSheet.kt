@@ -54,18 +54,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** A picked document's name, for messages ("Download/Rips/X" for a folder of shared storage, else its name). */
-fun pickedName(context: Context, uri: Uri): String {
-    runCatching {
-        if (DocumentsContract.isTreeUri(uri)) {
-            val doc = DocumentsContract.getTreeDocumentId(uri)
-            return doc.substringAfter(':').ifEmpty { doc }
-        }
+fun pickedName(context: Context, uri: Uri): String = runCatching {
+    if (DocumentsContract.isTreeUri(uri)) {
+        val doc = DocumentsContract.getTreeDocumentId(uri)
+        doc.substringAfter(':').ifEmpty { doc }
+    } else {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getString(0)?.let { return it }
+            if (c.moveToFirst()) c.getString(0) else null
         }
     }
-    return uri.lastPathSegment.orEmpty()
-}
+}.getOrNull() ?: uri.lastPathSegment.orEmpty()
 
 /**
  * Import: a folder or a ZIP, picked with the system's pickers, opened as an import (`POST /api/import`) whose review
@@ -80,6 +78,8 @@ fun ImportSheet(nav: Navigator) {
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var opening by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // Kept running over the system pickers, for the import that follows.
+    HoldNode("import-sheet")
 
     // The dialog this entry is shown in: no dim of its own (the sheet has its scrim).
     val view = LocalView.current

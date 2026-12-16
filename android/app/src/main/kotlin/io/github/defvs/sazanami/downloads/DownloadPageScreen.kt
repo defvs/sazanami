@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -353,7 +354,11 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
     }
 
     // The download's own folder, granted (docs/android/storage.md): its path goes in the download request.
+    // The node is kept running while the picker is open: back from it, Download needs it at once.
+    var choosing by rememberSaveable { mutableStateOf(false) }
+    if (choosing) HoldNode("choose-folder")
     val picker = rememberLauncherForActivityResult(Pickers.folder) { uri: Uri? ->
+        choosing = false
         if (uri != null) {
             services.folders.accept(uri).onSuccess { vm.to = it.path }.onFailure { vm.error = it.message.orEmpty() }
         }
@@ -443,7 +448,12 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
         },
     ) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding).testTag("dl-page")) {
-            item { Form(vm, onChoose = { picker.launch(services.folders.initialUri(vm.to.ifBlank { PickedImports.primary(context) + "/Music" })) }) }
+            item {
+                Form(vm, onChoose = {
+                    choosing = true
+                    picker.launch(services.folders.initialUri(vm.to.ifBlank { PickedImports.primary(context) + "/Music" }))
+                })
+            }
             item {
                 val all = when {
                     vm.picked.isEmpty() -> ToggleableState.Off

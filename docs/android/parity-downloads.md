@@ -152,6 +152,13 @@ on the way, with their reasons, follow the tables.
   stay in view: the Files list of a large rip is long.
 - **A job route takes a row key or a bare id** (`d:12`, `o:9`, `u:ab` or `12`), so other areas can link a job by its
   id.
+- **The node is kept running while an import is open.** An import lives on the node and is gone when the node
+  stops, and the keeper stops it five seconds after the app leaves the screen, a system picker opened over it
+  included: a review left for another app, or the share box's folder picker, ended on "no import 1" at Sign. The
+  import sheet, the review, the tag editor, an import's text and the setup's review each hold the node while shown
+  (the keeper's holds `import-sheet`, `review:<id>`, `tags:<id>`, `text:import:…`, `setup-review:<path>`), and the
+  download page holds it while Choose… is open, so that Download works at once back from the picker. The desktop's
+  node runs on while its windows are open, so this keeps the same behaviour.
 
 ## Notes for other areas
 
@@ -160,6 +167,10 @@ on the way, with their reasons, follow the tables.
 - ui-lib: picked tracks can open `Route.DownloadPage(release, pcmIds)` for one release or `Route.DownloadTracks(picks)`
   for several (the `TODO(ui-dl)` in `LibDownloads`).
 - plat: the notification can poll `GET /api/downloads` and reuse `TransferRow` (pure) for progress and states.
+- plat: the keeper stops the node five seconds after any system picker opens (the app is stopped). This area holds
+  the node with its own reasons (see Decisions); other areas that call the node right after a picker or a settings
+  screen returns (the setup's key file, settings) meet the node still starting. A hold while an activity result is
+  awaited, or `Hold` constants for these reasons, may belong in the platform layer.
 
 ## Open issues
 
@@ -175,4 +186,6 @@ on the way, with their reasons, follow the tables.
 - A ZIP picked alone from a folder already in the library is still offered as outside it: the import's path is the
   mount, and only the share box's picker learns where the ZIP is. Signing works either way, and the library's copy
   is what others download.
-
+- An import left by Cancel stays on the node, as on the desktop, but is gone once the node stops (the app left for
+  more than five seconds with no screen of the import open, or Quit). The desktop loses it only when its node is
+  stopped.

@@ -78,6 +78,7 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.downloads.Cover
 import io.github.defvs.sazanami.downloads.DlFormat
+import io.github.defvs.sazanami.downloads.HoldNode
 import io.github.defvs.sazanami.downloads.PickedImports
 import io.github.defvs.sazanami.downloads.kindText
 import io.github.defvs.sazanami.downloads.roleText
@@ -91,6 +92,8 @@ import kotlinx.coroutines.launch
 fun ReviewScreen(nav: Navigator, id: String) {
     val services = LocalAppServices.current
     val vm: ReviewVm = viewModel(key = "review:$id") { ReviewVm(services.api, id) }
+    // The import is on the node: kept running while the review is open, a picker over it included.
+    HoldNode("review:$id")
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }

@@ -47,6 +47,7 @@ import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.downloads.FetchAnswer
 import io.github.defvs.sazanami.downloads.FetchAsk
+import io.github.defvs.sazanami.downloads.HoldNode
 import io.github.defvs.sazanami.downloads.ReleaseAnswer
 import io.github.defvs.sazanami.downloads.TextAnswer
 import io.github.defvs.sazanami.nav.Navigator
@@ -143,6 +144,7 @@ fun TextScreen(nav: Navigator, source: TextSource, title: String, line: Int = 0)
     val vm: TextVm = viewModel(key = key) {
         TextVm(services.api, source, TextVm.Words(r.getString(R.string.txt_no_import_file), r.getString(R.string.txt_no_release_file), r.getString(R.string.txt_not_found)))
     }
+    if (source is TextSource.Import) HoldNode(key)
     Scaffold(
         topBar = {
             TopAppBar(

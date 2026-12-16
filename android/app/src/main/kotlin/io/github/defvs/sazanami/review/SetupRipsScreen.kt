@@ -56,6 +56,7 @@ import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.downloads.DlFormat
+import io.github.defvs.sazanami.downloads.HoldNode
 import io.github.defvs.sazanami.downloads.kindText
 import io.github.defvs.sazanami.downloads.roleText
 import io.github.defvs.sazanami.nav.Navigator
@@ -274,6 +275,7 @@ fun SetupReviewScreen(nav: Navigator, paths: List<String>) {
         return
     }
     val start: StartVm = viewModel(key = "setup-start:$path") { StartVm(services.api, path) }
+    HoldNode("setup-review:$path")
     val next: () -> Unit = { if (paths.size > 1) nav.replace(SetupReview(paths.drop(1))) else nav.finishSetup() }
     if (start.id.isEmpty()) {
         SetupPage(buttons = {

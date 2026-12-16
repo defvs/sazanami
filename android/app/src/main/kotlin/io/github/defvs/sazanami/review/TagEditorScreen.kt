@@ -52,6 +52,7 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
+import io.github.defvs.sazanami.downloads.HoldNode
 import io.github.defvs.sazanami.nav.Navigator
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -171,6 +172,7 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
 fun TagEditorScreen(nav: Navigator, id: String, path: String) {
     val services = LocalAppServices.current
     val vm: TagEditVm = viewModel(key = "tags:$id:$path") { TagEditVm(services.api, id, path) }
+    HoldNode("tags:$id")
     val scope = rememberCoroutineScope()
     var focused by remember { mutableIntStateOf(-1) }
     // What was typed reaches the node before the review reads it again.

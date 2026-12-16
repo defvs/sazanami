@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
@@ -31,7 +32,22 @@ import androidx.lifecycle.repeatOnLifecycle
 import coil3.compose.AsyncImage
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiImage
+import io.github.defvs.sazanami.core.LocalAppServices
 import kotlinx.coroutines.delay
+
+/**
+ * Keeps the node running while this is composed, the app in the background included ([reason]: a hold of the
+ * platform's keeper, one per screen). An import lives on the node and is gone when the node stops, which the keeper
+ * does a few seconds after the app leaves the screen, a system picker opened over it included.
+ */
+@Composable
+fun HoldNode(reason: String) {
+    val keeper = LocalAppServices.current.platform.keeper
+    DisposableEffect(keeper, reason) {
+        keeper.hold(reason)
+        onDispose { keeper.release(reason) }
+    }
+}
 
 /** Runs [block] every [everyMs] while the screen is started (on screen, app in front); restarts when [key] changes. */
 @Composable

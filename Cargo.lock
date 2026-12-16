@@ -5477,6 +5477,7 @@ dependencies = [
  "ciborium",
  "either",
  "futures",
+ "hickory-resolver",
  "libp2p",
  "negentropy",
  "rand 0.10.4",

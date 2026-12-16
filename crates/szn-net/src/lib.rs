@@ -6,6 +6,8 @@
 
 #![warn(missing_docs)]
 
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod announce;
 mod autonat;
 mod direct;

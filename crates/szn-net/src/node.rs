@@ -2041,7 +2041,7 @@ fn build_swarm(
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.kad_server, cfg.hole_punching);
     let audio_timeout = cfg.audio_timeout;
     let gate = cfg.group.as_ref().map(|g| g.gate.clone());
-    let swarm = SwarmBuilder::with_existing_identity(key)
+    let builder = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
         .with_quic()
         .with_other_transport(|key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
@@ -2050,9 +2050,15 @@ fn build_swarm(
                 .authenticate(noise::Config::new(key)?)
                 .multiplex(yamux::Config::default()))
         })
-        .map_err(|e| err(&e))?
-        .with_dns()
-        .map_err(|e| err(&e))?
+        .map_err(|e| err(&e))?;
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.with_dns().map_err(|e| err(&e))?;
+    #[cfg(target_os = "android")]
+    let builder = {
+        let (dns, opts) = crate::android::dns_config();
+        builder.with_dns_config(dns, opts)
+    };
+    let swarm = builder
         .with_relay_client(noise::Config::new, yamux::Config::default)
         .map_err(|e| err(&e))?
         .with_behaviour(|key, relay_client| {

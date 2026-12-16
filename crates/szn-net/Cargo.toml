@@ -27,6 +27,10 @@ szn-sys = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# The system's DNS servers on Android (`android.rs`). Already in the lock through libp2p-dns.
+hickory-resolver = { workspace = true }
+
 [dev-dependencies]
 szn-model = { workspace = true, features = ["test-util"] }
 szn-vectors = { path = "../szn-vectors" }

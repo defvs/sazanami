@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use szn_model::{FileRef, OrigFile, Result};
+use szn_sys::vfs;
 
 use crate::config::AudioConfig;
 use crate::unsupported;
@@ -86,7 +87,7 @@ fn zip_err(e: zip::result::ZipError) -> szn_model::Error {
 
 /// Opens a ZIP file and finds the member named `raw_name` (bytes as stored in the central directory).
 pub fn find_member(zip: &Path, raw_name: &[u8]) -> Result<(zip::ZipArchive<File>, Member)> {
-    let mut archive = zip::ZipArchive::new(File::open(zip)?).map_err(zip_err)?;
+    let mut archive = zip::ZipArchive::new(vfs::open(zip)?).map_err(zip_err)?;
     for index in 0..archive.len() {
         let f = archive.by_index_raw(index).map_err(zip_err)?;
         if f.name_raw() != raw_name {
@@ -134,14 +135,14 @@ pub struct Opened {
 pub fn open(cfg: &AudioConfig, file: &FileRef) -> Result<Opened> {
     match file {
         FileRef::Path(p) => {
-            let f = File::open(p)?;
+            let f = vfs::open(p)?;
             let len = f.metadata()?.len();
-            Ok(Opened { reader: Box::new(f), len, orig: None, path: Some(p.clone()), _temp: None })
+            Ok(Opened { reader: Box::new(f), len, orig: None, path: vfs::local_path(p), _temp: None })
         }
         FileRef::ZipMember { zip, raw_name } => {
             let (_, m) = find_member(zip, raw_name)?;
             if m.stored {
-                let f = File::open(zip)?;
+                let f = vfs::open(zip)?;
                 let reader = RangeReader::new(f, m.data_start, m.size);
                 Ok(Opened { reader: Box::new(reader), len: m.size, orig: None, path: None, _temp: None })
             } else {
@@ -151,11 +152,12 @@ pub fn open(cfg: &AudioConfig, file: &FileRef) -> Result<Opened> {
     }
 }
 
-/// Opens `file` as a local path (for ffmpeg): plain files as they are, ZIP members unpacked to a temporary file.
+/// Opens `file` as a local path (for ffmpeg): plain files as they are, ZIP members and files other programs cannot
+/// open by path (in a folder granted through Android's document providers) copied to a temporary file.
 pub fn open_local(cfg: &AudioConfig, file: &FileRef) -> Result<Opened> {
     match file {
-        FileRef::Path(_) => open(cfg, file),
-        FileRef::ZipMember { .. } => unpack(cfg, file),
+        FileRef::Path(p) if vfs::local_path(p).is_some() => open(cfg, file),
+        _ => unpack(cfg, file),
     }
 }
 
@@ -168,6 +170,8 @@ fn unpack(cfg: &AudioConfig, file: &FileRef) -> Result<Opened> {
     })?;
     tmp.as_file_mut().flush()?;
     let path = tmp.into_temp_path();
+    // The temporary file is in `cfg.temp_dir`, the node's own folder.
+    #[allow(clippy::disallowed_methods)]
     let f = File::open(&path)?;
     Ok(Opened {
         reader: Box::new(f),
@@ -230,7 +234,7 @@ pub fn stream<R>(file: &FileRef, consume: impl FnOnce(&mut ChannelReader) -> Res
 
 fn produce(file: &FileRef, tx: SyncSender<io::Result<Vec<u8>>>) -> Result<OrigFile> {
     let result = match file {
-        FileRef::Path(p) => File::open(p).map_err(Into::into).and_then(|f| pump(f, &tx)),
+        FileRef::Path(p) => vfs::open(p).map_err(Into::into).and_then(|f| pump(f, &tx)),
         FileRef::ZipMember { zip, raw_name } => find_member(zip, raw_name).and_then(|(mut archive, m)| {
             let f = archive.by_index(m.index).map_err(zip_err)?;
             pump(f, &tx)
@@ -280,7 +284,7 @@ pub fn hash_file(file: &FileRef) -> Result<OrigFile> {
 /// it is read, not unpacked).
 pub fn read_with<R>(file: &FileRef, f: impl FnOnce(&mut dyn Read) -> Result<R>) -> Result<R> {
     match file {
-        FileRef::Path(p) => f(&mut io::BufReader::with_capacity(CHUNK, File::open(p)?)),
+        FileRef::Path(p) => f(&mut io::BufReader::with_capacity(CHUNK, vfs::open(p)?)),
         FileRef::ZipMember { zip, raw_name } => {
             let (mut archive, m) = find_member(zip, raw_name)?;
             let member = archive.by_index(m.index).map_err(zip_err)?;
@@ -303,7 +307,7 @@ pub fn head(file: &FileRef, n: usize) -> Result<Vec<u8>> {
 pub fn open_seekable(file: &FileRef) -> Result<Option<(Box<dyn ReadSeek>, u64)>> {
     match file {
         FileRef::Path(p) => {
-            let f = File::open(p)?;
+            let f = vfs::open(p)?;
             let len = f.metadata()?.len();
             Ok(Some((Box::new(f), len)))
         }
@@ -312,7 +316,7 @@ pub fn open_seekable(file: &FileRef) -> Result<Option<(Box<dyn ReadSeek>, u64)>>
             if !m.stored {
                 return Ok(None);
             }
-            Ok(Some((Box::new(RangeReader::new(File::open(zip)?, m.data_start, m.size)), m.size)))
+            Ok(Some((Box::new(RangeReader::new(vfs::open(zip)?, m.data_start, m.size)), m.size)))
         }
     }
 }
@@ -324,6 +328,6 @@ pub fn stamp(file: &FileRef) -> Result<(u64, Option<std::time::SystemTime>)> {
         FileRef::Path(p) => p,
         FileRef::ZipMember { zip, .. } => zip,
     };
-    let m = std::fs::metadata(path)?;
+    let m = vfs::metadata(path)?;
     Ok((m.len(), m.modified().ok()))
 }

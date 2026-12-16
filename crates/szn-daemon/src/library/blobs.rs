@@ -9,6 +9,7 @@ use szn_audio::dircache::DirCache;
 use szn_audio::source::{find_member, open_seekable, read_with};
 use szn_model::{BlobHash, BlobStore, FileRef, Result};
 use szn_store::{LibraryFile, Shares, Store};
+use szn_sys::vfs;
 
 use super::walk;
 
@@ -50,11 +51,9 @@ fn read_range(file: &FileRef, offset: u64, len: u64) -> Result<Vec<u8>> {
 /// time, else by its size and CRC-32 in the central directory.
 fn fresh(file: &FileRef, row: &LibraryFile) -> bool {
     match file {
-        FileRef::Path(p) => {
-            std::fs::metadata(p).is_ok_and(|m| (m.len(), walk::mtime_ms(&m)) == (row.size, row.mtime_ms))
-        }
+        FileRef::Path(p) => vfs::metadata(p).is_ok_and(|m| (m.len(), walk::mtime_ms(&m)) == (row.size, row.mtime_ms)),
         FileRef::ZipMember { zip, raw_name } => {
-            std::fs::metadata(zip).is_ok_and(|m| walk::mtime_ms(&m) == row.mtime_ms)
+            vfs::metadata(zip).is_ok_and(|m| walk::mtime_ms(&m) == row.mtime_ms)
                 || find_member(zip, raw_name).is_ok_and(|(_, m)| (m.size, Some(m.crc32)) == (row.size, row.crc32))
         }
     }

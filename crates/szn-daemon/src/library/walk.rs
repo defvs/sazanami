@@ -1,11 +1,11 @@
 //! Listing library folders and ZIP files: what is there, with sizes and modification times, without reading files.
 
-use std::fs::{self, File};
+use std::collections::HashMap;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use szn_rip::zipname::{self, RawName};
+use szn_sys::vfs::{self, Kind};
 
 /// What part of a library folder a scan covers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -57,8 +57,8 @@ pub(crate) struct Found {
 }
 
 /// Modification time in Unix ms (0 when the file system has none).
-pub(crate) fn mtime_ms(m: &fs::Metadata) -> u64 {
-    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+pub(crate) fn mtime_ms(m: &vfs::Metadata) -> u64 {
+    m.mtime_ms()
 }
 
 /// Whether a name is hidden (starts with `.`): such files and folders are left out (the rebuild writer works in
@@ -77,33 +77,52 @@ pub(crate) fn is_zip(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
+/// The folders a walk listed (relative), each with its modification time (Unix ms) and whether it held another
+/// folder: what a quick scan compares with.
+pub(crate) type Dirs = HashMap<PathBuf, (u64, bool)>;
+
 /// What a walk gives.
 #[derive(Default)]
 pub(crate) struct Walk {
     pub files: Vec<Found>,
     /// Folders (relative) that could not be listed: what the index has below them is kept.
     pub unreadable: Vec<PathBuf>,
+    /// Folders (relative) a quick walk did not list again: unchanged, their index is kept.
+    pub kept: Vec<PathBuf>,
+    /// The folders listed, and those kept.
+    pub dirs: Dirs,
     /// Messages, with the relative path.
     pub errors: Vec<(PathBuf, String)>,
     /// The scope's folder does not exist.
     pub missing: bool,
 }
 
+/// How a walk goes.
+pub(crate) struct WalkOpts<'a> {
+    /// Folders not to enter (other library folders inside this one, absolute paths).
+    pub skip: &'a [PathBuf],
+    /// A quick walk: the folders of the last walk. One that held no folder and whose modification time is the same
+    /// is not listed again (where nothing tells of changes, on Android; SPEC §10, User folders).
+    pub quick: Option<&'a Dirs>,
+    /// Called with each file found (relative), for the progress.
+    pub seen: &'a dyn Fn(&Path),
+}
+
 /// Lists the files of a scope: regular files and symbolic links to files, not following links to folders, leaving
-/// out hidden names and the folders in `skip` (other library folders inside this one, absolute paths).
-pub(crate) fn walk(root: &Path, scope: &Scope, skip: &[PathBuf], out: &mut Walk, seen: &dyn Fn(&Path)) {
+/// out hidden names and the folders in `opts.skip`.
+pub(crate) fn walk(root: &Path, scope: &Scope, opts: &WalkOpts, out: &mut Walk) {
     let start = root.join(&scope.dir);
-    match fs::symlink_metadata(&start) {
+    match vfs::symlink_metadata(&start) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => out.missing = true,
         Err(e) => {
             out.unreadable.push(scope.dir.clone());
             out.errors.push((scope.dir.clone(), e.to_string()));
         }
-        Ok(m) if m.is_dir() => walk_dir(&start, &scope.dir, scope.recursive, skip, out, seen),
+        Ok(m) if m.is_dir() => walk_dir(&start, &scope.dir, mtime_ms(&m), scope.recursive, opts, out),
         Ok(_) => {
             // A file where a folder was (a scope made from an event): the file itself.
             if let Some(f) = found(&start, &scope.dir) {
-                seen(&f.rel);
+                (opts.seen)(&f.rel);
                 out.files.push(f);
             }
         }
@@ -111,13 +130,14 @@ pub(crate) fn walk(root: &Path, scope: &Scope, skip: &[PathBuf], out: &mut Walk,
 }
 
 fn found(abs: &Path, rel: &Path) -> Option<Found> {
-    let m = fs::metadata(abs).ok()?;
+    let m = vfs::metadata(abs).ok()?;
     m.is_file().then(|| Found { rel: rel.to_path_buf(), size: m.len(), mtime_ms: mtime_ms(&m) })
 }
 
-fn walk_dir(abs: &Path, rel: &Path, recursive: bool, skip: &[PathBuf], out: &mut Walk, seen: &dyn Fn(&Path)) {
-    let rd = match fs::read_dir(abs) {
-        Ok(rd) => rd,
+fn walk_dir(abs: &Path, rel: &Path, mtime: u64, recursive: bool, opts: &WalkOpts, out: &mut Walk) {
+    // One listing gives each name's kind, size and modification time (one query per folder on Android).
+    let list = match vfs::list(abs) {
+        Ok(list) => list,
         Err(e) => {
             out.unreadable.push(rel.to_path_buf());
             out.errors.push((rel.to_path_buf(), format!("cannot list the folder: {e}")));
@@ -125,35 +145,41 @@ fn walk_dir(abs: &Path, rel: &Path, recursive: bool, skip: &[PathBuf], out: &mut
         }
     };
     let mut dirs = Vec::new();
-    for e in rd {
-        let e = match e {
-            Ok(e) => e,
-            Err(err) => {
-                out.unreadable.push(rel.to_path_buf());
-                out.errors.push((rel.to_path_buf(), format!("cannot list the folder: {err}")));
-                continue;
-            }
-        };
-        let name = e.file_name();
-        if hidden(&name) {
+    let mut held_dirs = false;
+    for e in list {
+        if hidden(&e.name) {
             continue;
         }
-        let (a, r) = (e.path(), rel.join(&name));
-        let Ok(t) = e.file_type() else { continue };
-        if t.is_dir() {
-            if recursive && !skip.contains(&a) {
-                dirs.push((a, r));
+        let (a, r) = (abs.join(&e.name), rel.join(&e.name));
+        match e.kind {
+            Kind::Dir => {
+                if !opts.skip.contains(&a) {
+                    held_dirs = true;
+                    if recursive {
+                        dirs.push((a, r, e.meta.as_ref().map_or(0, mtime_ms)));
+                    }
+                }
             }
-        } else if (t.is_file() || t.is_symlink())
-            && let Some(f) = found(&a, &r)
-        {
             // A link to a folder is not followed; a link to a file is read as the file.
-            seen(&f.rel);
-            out.files.push(f);
+            Kind::File | Kind::Symlink => {
+                if let Some(m) = e.meta.filter(|m| m.is_file()) {
+                    let f = Found { rel: r, size: m.len(), mtime_ms: mtime_ms(&m) };
+                    (opts.seen)(&f.rel);
+                    out.files.push(f);
+                }
+            }
+            Kind::Other => {}
         }
     }
-    for (a, r) in dirs {
-        walk_dir(&a, &r, recursive, skip, out, seen);
+    out.dirs.insert(rel.to_path_buf(), (mtime, held_dirs));
+    for (a, r, m) in dirs {
+        // Unchanged since the last walk, and nothing below it but files: not listed again. A time of 0 is unknown.
+        if m != 0 && opts.quick.and_then(|q| q.get(&r)) == Some(&(m, false)) {
+            out.dirs.insert(r.clone(), (m, false));
+            out.kept.push(r);
+            continue;
+        }
+        walk_dir(&a, &r, m, recursive, opts, out);
     }
 }
 
@@ -181,7 +207,7 @@ pub(crate) type LeftOut = (String, String);
 /// reason: names refused by SPEC §10 (absolute, `..`), encrypted members, symbolic links, repeated names. Folders,
 /// hidden names and `__MACOSX` are left out silently.
 pub(crate) fn list_zip(path: &Path) -> io::Result<(Vec<Member>, Vec<LeftOut>)> {
-    let mut za = zip::ZipArchive::new(BufReader::new(File::open(path)?)).map_err(io::Error::other)?;
+    let mut za = zip::ZipArchive::new(BufReader::new(vfs::open(path)?)).map_err(io::Error::other)?;
     struct Raw {
         raw: Vec<u8>,
         utf8: bool,

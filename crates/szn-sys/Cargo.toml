@@ -9,12 +9,20 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `vfs::saf::fake::DirProvider`: a document provider over a plain folder, for other crates' tests.
+fake-provider = []
+
 [dependencies]
 dunce = { workspace = true }
 getrandom = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The SAF provider: calls into the app's storage bridge (Kotlin).
+jni = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

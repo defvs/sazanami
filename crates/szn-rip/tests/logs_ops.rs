@@ -1,6 +1,8 @@
 //! The public OPS Logchecker fixtures (`tests/fixtures/logs/ops`): every log parses; ripper, version, language and
 //! "combined" match `details/`; score and details are compared, with every difference listed here with its reason.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::path::{Path, PathBuf};
 
 use szn_rip::log::{self, score};

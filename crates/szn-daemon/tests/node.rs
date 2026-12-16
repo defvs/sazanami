@@ -2,6 +2,8 @@
 //! playing library tracks as WAV byte ranges, and the transfer fields of `/api/status`. A daemon run in this process
 //! on a new node in a temp dir, on synthetic rips written by this workspace's FLAC encoder or as WAV (no tool needed).
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;

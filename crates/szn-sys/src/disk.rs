@@ -4,8 +4,14 @@
 use std::io;
 use std::path::Path;
 
-/// Free bytes for unprivileged users on the file system holding `path`, which must exist.
+/// Free bytes for unprivileged users on the volume holding `path`, which must exist: a user folder through
+/// [`crate::vfs::free_space`].
 pub fn free_space(path: &Path) -> io::Result<u64> {
+    crate::vfs::free_space(path)
+}
+
+/// Free bytes for unprivileged users on the local file system holding `path`, which must exist.
+pub(crate) fn local_free_space(path: &Path) -> io::Result<u64> {
     #[cfg(unix)]
     {
         let st = rustix::fs::statvfs(path)?;
@@ -92,6 +98,7 @@ mod linux {
 
     /// The file system type of the mount holding `path`, from `/proc/mounts` (the longest mount point that is a
     /// prefix of the path). `None` when it cannot be told (no `/proc`, a path that does not exist).
+    #[allow(clippy::disallowed_methods, reason = "the data folder and key files, and /proc")]
     pub fn fs_type(path: &Path) -> Option<String> {
         let path = path.canonicalize().ok()?;
         let mounts = std::fs::read_to_string("/proc/mounts").ok()?;

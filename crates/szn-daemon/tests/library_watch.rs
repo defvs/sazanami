@@ -1,6 +1,8 @@
 //! The watcher: changes are picked up within seconds when watching, by the periodic rescan when not; folders added
 //! later are scanned. Needs the `flac` tool (skips without it).
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::time::Duration;

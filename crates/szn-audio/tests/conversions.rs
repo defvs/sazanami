@@ -5,6 +5,8 @@
 //!
 //! `cargo test --release -p szn-audio --test conversions -- --nocapture`
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;

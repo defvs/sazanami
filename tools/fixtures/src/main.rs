@@ -5,6 +5,8 @@
 //! `szn-fixtures <out dir> --album <name> <seed> <tracks> <seconds>`: writes a larger rip of noise tracks into
 //! `<out dir>/<name>/` (no ZIP), for transfer tests; each seed gives other audio.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

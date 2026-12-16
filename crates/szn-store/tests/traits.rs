@@ -1,6 +1,8 @@
 //! The SQLite store against the shared trait tests of `szn_model::conformance`, the same ones the in-memory doubles
 //! pass, and the vectors through `EntryStore::insert`.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

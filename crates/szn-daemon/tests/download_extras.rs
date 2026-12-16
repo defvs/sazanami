@@ -1,6 +1,8 @@
 //! The files a download writes besides the release's tracks (SPEC §10, "Downloads"): the library indexes them as
 //! non-audio files, hashed only.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::io::Write;

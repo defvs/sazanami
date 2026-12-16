@@ -19,17 +19,9 @@ pub fn random_name(prefix: &str, suffix: &str) -> io::Result<String> {
 }
 
 /// Makes the folder `path`, only its owner can open on Unix (mode 0700); fails when the name exists (a folder, a
-/// file or a link).
+/// file or a link). In a user folder ([`crate::vfs::create_private_dir`]).
 pub fn create_dir(path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(path)
-    }
-    #[cfg(windows)]
-    {
-        std::fs::create_dir(path)
-    }
+    crate::vfs::create_private_dir(path)
 }
 
 /// Makes a new folder with a random hidden name (`.szn-<32 hex digits>`) in `parent` ([`create_dir`]).
@@ -40,16 +32,9 @@ pub fn new_dir(parent: &Path) -> io::Result<PathBuf> {
 }
 
 /// Creates a new file for writing; fails when the name exists, a link included (never followed: Unix `O_EXCL` and
-/// `O_NOFOLLOW`, Windows `CREATE_NEW`).
+/// `O_NOFOLLOW`, Windows `CREATE_NEW`). In a user folder ([`crate::vfs::create_new`]).
 pub fn create_new(path: &Path) -> io::Result<File> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    }
-    o.open(path)
+    crate::vfs::create_new(path)
 }
 
 #[cfg(test)]

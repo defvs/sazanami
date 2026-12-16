@@ -1,5 +1,7 @@
 //! The limits on tags snapshot blobs (SPEC §5): their size and their number of CBOR items.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use szn_model::{TAGS_SNAPSHOT_ITEMS, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot};
 
 fn file(comments: Vec<Vec<u8>>) -> TagsFile {

@@ -2,6 +2,7 @@
 //! `Have` peers and the provider record store, on local nodes. Some need more loopback addresses than 127.0.0.1
 //! (Linux has all of 127.0.0.0/8); they are skipped where the system has only that one.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 #![allow(dead_code, unused_imports, unused_macros)]
 
 #[path = "harness/common.rs"]

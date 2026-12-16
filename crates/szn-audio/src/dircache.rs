@@ -1,6 +1,8 @@
 //! A folder of files named by a 32-byte key, capped in total size, least recently used out first: the base of the
 //! materialised track cache and the outboard cache. The folder must be on a local disk (the data dir, SPEC §10).
 
+#![allow(clippy::disallowed_methods, reason = "caches in the data folder")]
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};

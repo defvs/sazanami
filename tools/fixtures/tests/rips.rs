@@ -3,6 +3,8 @@
 //! layout rebuilt from the track rip has the range CRC of the image rip's log. Skipped with a message when the
 //! `flac` or `wavpack` tool is missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;

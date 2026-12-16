@@ -9,6 +9,7 @@ import androidx.lifecycle.lifecycleScope
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.nav.Route
 import io.github.defvs.sazanami.nav.Tab
+import io.github.defvs.sazanami.storage.StorageDebugHooks
 import io.github.defvs.sazanami.theme.ThemeMode
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
@@ -23,7 +24,9 @@ import java.io.File
  * - `szn.newIdentity` `<name>`: sets the node up with a new identity, no passphrase, its root key file in the
  *   app's files (`debug/root.key`), its words not kept; then starts the node and leaves the setup flow;
  * - `szn.connect` `<multiaddr>`: asks the node to connect to a peer (`POST /api/peers/connect`);
- * - `szn.tab` `library|downloads|settings`: shows that tab.
+ * - `szn.tab` `library|downloads|settings`: shows that tab;
+ * - the storage commands of [StorageDebugHooks] (`szn.pickFolder`, `szn.accept`, `szn.pickZip`, `szn.grants`,
+ *   `szn.scan`) and its API requests (`szn.get`, `szn.post`).
  *
  * Outcomes go to logcat, tag `szn-debug`.
  */
@@ -35,6 +38,7 @@ internal object DebugHooks {
 
     fun handle(activity: Activity, services: AppServices, intent: Intent) {
         val scope = (activity as ComponentActivity).lifecycleScope
+        StorageDebugHooks.handle(activity, services, intent)
         intent.getStringExtra("szn.theme")?.let { m ->
             ThemeMode.entries.firstOrNull { it.name.equals(m, ignoreCase = true) }?.let(services.theme::setMode)
         }

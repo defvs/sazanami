@@ -260,3 +260,14 @@ Debug extras (debug builds, as the table above):
 | The full player and the notification show the full-size cover; while it is not on the node, the release's thumbnail, and the cover is fetched (`POST /api/files/fetch`, the cover row only) | `/api/image` serves held pictures only, and a browsed release usually has only its thumbnail on the node: at 256 px it is blurry across a phone's width. The fetch is one small file, asked once per release per run. |
 | Shuffle and repeat are toggle buttons with a tonal circle when on; repeat one shows its own icon | The Material 3 way to show a mode that is on, read by TalkBack as on or off. |
 | On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. |
+
+## Storage
+
+`storage/`: the user's folders through the Storage Access Framework, never all-files access. The user picks a folder
+(`Pickers.folder`), `AppServices.folders` (`FolderGrants`) checks it, keeps the grant and mounts it in the node's
+`szn_sys::vfs`, and the screens send the grant's `path` to the API as on the desktop; a ZIP, a key file or a picture
+picked alone goes through `Picked`. At start the app mounts every kept grant before the node starts, and it asks for
+a quick rescan each time it comes to the foreground (nothing can watch below a grant). The API, the flows, the debug
+extras (`szn.pickFolder`, `szn.accept`, `szn.pickZip`, `szn.grants`, `szn.scan`, `szn.get`, `szn.post`) and the
+decisions: [android/storage.md](android/storage.md); the desktop features and how each stands here:
+[android/parity-storage.md](android/parity-storage.md).

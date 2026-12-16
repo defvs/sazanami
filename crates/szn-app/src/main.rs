@@ -1,5 +1,6 @@
 //! `sazanami`: the native desktop app, a client of the daemon's local API.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
 // On Windows, a window program: no console window opens with it.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 

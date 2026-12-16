@@ -12,6 +12,7 @@
 //! - TAK, APE, WavPack, TTA: the user's own files only, through ffmpeg, after the header checks of SPEC §12
 //!   ([`headers`]).
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
 #![warn(missing_docs)]
 
 pub mod analyzer;

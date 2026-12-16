@@ -695,6 +695,7 @@ fn with_port(a: &Multiaddr, n: u16) -> Multiaddr {
 }
 
 /// The kept listen addresses; `None` when there are none (blank lines are skipped).
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn read_listen(dir: &Path) -> Option<Vec<Multiaddr>> {
     let text = std::fs::read_to_string(dir.join(LISTEN_FILE)).ok()?;
     let list: Vec<Multiaddr> = text
@@ -709,6 +710,7 @@ fn read_listen(dir: &Path) -> Option<Vec<Multiaddr>> {
 
 /// Keeps the ports the node took, for its next start: each asked address with the port bound for its transport (an
 /// asked address not bound yet stays at port 0). Writes only when that changes something, and never an empty list.
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn save_listen(dir: &Path, asked: &[Multiaddr], bound: &[Multiaddr]) {
     let bound: Vec<&Multiaddr> = bound.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2pCircuit)).collect();
     let mut lines = Vec::new();

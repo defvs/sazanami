@@ -69,6 +69,7 @@ pub(crate) fn init() {
 }
 
 /// Sends the logs to `daemon.log` in a data folder from now on (moving a large one aside first).
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 pub(crate) fn to_data_dir(data: &Path) {
     let path = data.join("daemon.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_ROTATE) {

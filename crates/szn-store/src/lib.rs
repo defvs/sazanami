@@ -11,6 +11,7 @@
 //! use `spawn_blocking`. Writes take the one writer connection under a lock; calls that only read take one of a few
 //! read-only connections and never wait for a write (see `conns`).
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
 #![warn(missing_docs)]
 
 mod announce;

@@ -3,6 +3,8 @@
 //! time, `Get` batches, response size) in force. A second round has nothing to do. It takes minutes, so it runs only
 //! when asked (`--ignored`).
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::sync::Arc;
 use std::time::Instant;
 

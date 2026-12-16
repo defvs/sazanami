@@ -7,7 +7,6 @@
 //! TDRC lofty makes of them.
 
 use std::borrow::Cow;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -95,6 +94,8 @@ fn fill<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 pub(super) fn trial(kind: Kind, tags: &[Vec<u8>]) -> Result<Vec<String>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join(if kind == Kind::Wav { "trial.wav" } else { "trial.aiff" });
+    // In the system's temporary folder (the node's own on Android, `TMPDIR`).
+    #[allow(clippy::disallowed_methods)]
     std::fs::write(&path, small(kind, tags))?;
     super::native::write(kind, &path, &[])?;
     Ok(lost(tags, &tags_at(kind, &path)?, &[]))
@@ -108,7 +109,7 @@ pub(super) fn keeps(kind: Kind, tags: &[Vec<u8>]) -> bool {
 
 /// [`tags_of`] for a local file.
 pub(super) fn tags_at(kind: Kind, path: &Path) -> Result<Vec<Vec<u8>>> {
-    let mut f = File::open(path)?;
+    let mut f = szn_sys::vfs::open(path)?;
     Ok(walk(kind, &mut f, |f, n| f.seek(SeekFrom::Current(n)).map(drop))?)
 }
 

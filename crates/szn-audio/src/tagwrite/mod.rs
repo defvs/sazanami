@@ -13,11 +13,12 @@ mod flac;
 mod id3keep;
 mod native;
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 
 use szn_model::{FileRef, Result};
+use szn_sys::vfs;
 
 use crate::analyzer::{self, Analyzer};
 use crate::comments;
@@ -81,7 +82,7 @@ pub fn write(analyzer: &Analyzer, src: &Path, dst: &Path, new: &[Vec<u8>]) -> Re
     let file = FileRef::Path(src.to_path_buf());
     let kind = analyzer::detect(&file)?.ok_or_else(|| unsupported("not an audio file"))?;
     {
-        let mut f = File::open(src)?;
+        let mut f = vfs::open(src)?;
         let len = f.metadata()?.len();
         check(kind, &mut f, len).map_err(unsupported)?;
     }
@@ -126,7 +127,7 @@ pub fn write(analyzer: &Analyzer, src: &Path, dst: &Path, new: &[Vec<u8>]) -> Re
         Ok(Written::Copy)
     })();
     if !matches!(result, Ok(Written::Copy)) {
-        let _ = std::fs::remove_file(dst);
+        let _ = vfs::remove_file(dst);
     }
     result
 }
@@ -148,7 +149,7 @@ fn set_of(changed: &[String], new: &[Vec<u8>]) -> Vec<(String, Vec<Vec<u8>>)> {
 
 /// Creates `dst` (which must not exist) for writing.
 fn create(dst: &Path) -> Result<BufWriter<File>> {
-    Ok(BufWriter::with_capacity(1 << 20, OpenOptions::new().write(true).create_new(true).open(dst)?))
+    Ok(BufWriter::with_capacity(1 << 20, vfs::create_new(dst)?))
 }
 
 /// Flushes a written copy to disk.
@@ -161,7 +162,7 @@ fn finish(out: BufWriter<File>) -> Result<()> {
 /// Copies `src` to a new file `dst`.
 fn copy_new(src: &Path, dst: &Path) -> Result<()> {
     let mut out = create(dst)?;
-    std::io::copy(&mut File::open(src)?, &mut out)?;
+    std::io::copy(&mut vfs::open(src)?, &mut out)?;
     out.flush()?;
     finish(out)
 }

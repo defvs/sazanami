@@ -180,7 +180,7 @@ private fun DownloadFolderRow(s: NodeSettings, polled: Polled<SettingsAnswer>) {
         headlineContent = { Text(stringResource(R.string.set_folder)) },
         supportingContent = {
             Column {
-                Text(dir)
+                Text(shownPath(dir))
                 ErrorLine(error)
             }
         },

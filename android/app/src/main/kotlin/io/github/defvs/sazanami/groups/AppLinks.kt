@@ -2,6 +2,8 @@ package io.github.defvs.sazanami.groups
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.nav.Route
@@ -27,7 +29,12 @@ object AppLinks {
     fun of(context: Context, intent: Intent?): Route? = when (intent?.action) {
         Intent.ACTION_VIEW -> route(intent.dataString)
         Intent.ACTION_SEND -> route(intent.getStringExtra(Intent.EXTRA_TEXT)).also {
-            if (it == null) Toast.makeText(context, R.string.grp_no_link, Toast.LENGTH_LONG).show()
+            // Posted, with the app's context: the activity is paused while a new intent is handed over, and a toast
+            // made then is dropped.
+            if (it == null) {
+                val app = context.applicationContext
+                Handler(Looper.getMainLooper()).post { Toast.makeText(app, R.string.grp_no_link, Toast.LENGTH_LONG).show() }
+            }
         }
         else -> null
     }

@@ -158,4 +158,5 @@
     <string name="set_colours_light">Light</string>
     <string name="set_colours_dark">Dark</string>
     <string name="set_dynamic_colour">Colours from the wallpaper</string>
+    <string name="set_in_app_storage">App storage</string>
 </resources>

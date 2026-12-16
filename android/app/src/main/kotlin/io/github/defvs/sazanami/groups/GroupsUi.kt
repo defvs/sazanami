@@ -78,6 +78,7 @@ import io.github.defvs.sazanami.settings.rememberFolderPicker
 import io.github.defvs.sazanami.settings.rememberOpen
 import io.github.defvs.sazanami.settings.rememberPolled
 import io.github.defvs.sazanami.settings.shareText
+import io.github.defvs.sazanami.settings.shownPath
 import kotlinx.coroutines.launch
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -256,7 +257,7 @@ fun GroupPage(nav: Navigator, id: String) {
                         },
                         leadingContent = {
                             Box {
-                                Avatar(null, m.display, m.key)
+                                Avatar(null, m.name.orEmpty(), m.key)
                                 if (m.online && !m.you) {
                                     Box(
                                         Modifier
@@ -282,7 +283,7 @@ fun GroupPage(nav: Navigator, id: String) {
                 if (g.folder != null) {
                     SectionHeader(stringResource(R.string.grp_folder))
                     ListItem(
-                        headlineContent = { Text(g.folder, maxLines = 2, overflow = TextOverflow.MiddleEllipsis) },
+                        headlineContent = { Text(shownPath(g.folder), maxLines = 2, overflow = TextOverflow.MiddleEllipsis) },
                         supportingContent = { Text(stringResource(R.string.grp_folder_line)) },
                         trailingContent = { TextButton(onClick = { pickFolder(g.folder) }) { Text(stringResource(R.string.grp_change)) } },
                     )

@@ -20,6 +20,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItemColors
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -36,7 +38,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -322,4 +326,38 @@ object Fmt {
     }
 
     private fun firstChar(s: String): String = String(Character.toChars(s.codePointAt(0)))
+}
+
+/**
+ * A folder's path as shown: under the phone's shared storage, the path from there (`Music/Sazanami`, as the Files
+ * app shows it); a folder in the app's own storage by name, since its path means nothing to the user.
+ */
+@Composable
+fun shownPath(path: String): String {
+    val context = LocalContext.current
+    val own = remember(context) {
+        listOf(context.dataDir.absolutePath, "/data/data/${context.packageName}", "/data/user/0/${context.packageName}")
+    }
+    val shared = remember { android.os.Environment.getExternalStorageDirectory().absolutePath.trimEnd('/') + "/" }
+    val inApp = stringResource(R.string.set_in_app_storage)
+    return when {
+        own.any { path == it || path.startsWith("$it/") } -> inApp
+        path.startsWith(shared) && path.length > shared.length -> path.removePrefix(shared)
+        else -> path
+    }
+}
+
+/** A row's colours in a sheet or dialog: no fill of its own, so it sits on the sheet's colour; greyed when off. */
+@Composable
+fun sheetItemColors(enabled: Boolean = true): ListItemColors {
+    val off = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    return if (enabled) {
+        ListItemDefaults.colors(containerColor = Color.Transparent)
+    } else {
+        ListItemDefaults.colors(
+            containerColor = Color.Transparent,
+            headlineColor = off,
+            leadingIconColor = off,
+        )
+    }
 }

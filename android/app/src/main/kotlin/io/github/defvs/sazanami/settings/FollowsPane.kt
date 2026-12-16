@@ -33,7 +33,6 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -327,10 +326,7 @@ private fun SheetItem(icon: androidx.compose.ui.graphics.vector.ImageVector, lab
     ListItem(
         headlineContent = { Text(label) },
         leadingContent = { Icon(icon, null) },
-        colors = if (enabled) ListItemDefaults.colors() else ListItemDefaults.colors(
-            headlineColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-            leadingIconColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f),
-        ),
+        colors = sheetItemColors(enabled),
         modifier = Modifier.clickable(enabled = enabled, onClick = onClick),
     )
 }
@@ -347,7 +343,7 @@ private fun UserListItem(
     ListItem(
         headlineContent = { Text(u.display, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = { Text(supporting) },
-        leadingContent = { Avatar(u.avatar, u.display, u.key) },
+        leadingContent = { Avatar(u.avatar, u.name.orEmpty(), u.key) },
         trailingContent = trailing ?: onMenu?.let {
             { IconButton(onClick = it) { Icon(Icons.Filled.MoreVert, stringResource(R.string.set_more)) } }
         },
@@ -443,7 +439,7 @@ private fun ReorderableFollowed(
                                     .padding(horizontal = 8.dp)
                                     .width(20.dp),
                             )
-                            Avatar(u.avatar, u.display, u.key)
+                            Avatar(u.avatar, u.name.orEmpty(), u.key)
                         }
                     },
                     trailingContent = { IconButton(onClick = { onMenu(u) }) { Icon(Icons.Filled.MoreVert, stringResource(R.string.set_more)) } },

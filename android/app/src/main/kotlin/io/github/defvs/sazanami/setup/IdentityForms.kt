@@ -217,7 +217,7 @@ fun PickedField(label: String, value: String, button: String, onPick: () -> Unit
             value = value,
             onValueChange = {},
             readOnly = true,
-            singleLine = true,
+            maxLines = 3,
             label = { Text(label) },
             placeholder = placeholder?.let { { Text(it) } },
             modifier = Modifier.weight(1f),

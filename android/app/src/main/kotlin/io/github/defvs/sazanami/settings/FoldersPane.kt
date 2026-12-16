@@ -126,7 +126,7 @@ fun FoldersPane(nav: Navigator) {
     sheet?.let { f ->
         ModalBottomSheet(onDismissRequest = { sheet = null }) {
             Text(
-                f.path,
+                shownPath(f.path),
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(horizontal = 24.dp),
                 maxLines = 2,
@@ -158,6 +158,7 @@ fun FoldersPane(nav: Navigator) {
             ListItem(
                 headlineContent = { Text(stringResource(R.string.set_rescan)) },
                 leadingContent = { Icon(Icons.Filled.Refresh, null) },
+                colors = sheetItemColors(current.scanning == null),
                 modifier = Modifier.clickable(enabled = current.scanning == null) {
                     sheet = null
                     scope.launch {
@@ -170,6 +171,7 @@ fun FoldersPane(nav: Navigator) {
             ListItem(
                 headlineContent = { Text(stringResource(R.string.set_remove)) },
                 leadingContent = { Icon(Icons.Filled.Delete, null) },
+                colors = sheetItemColors(),
                 modifier = Modifier
                     .clickable {
                         sheet = null
@@ -182,7 +184,7 @@ fun FoldersPane(nav: Navigator) {
 
     removing?.let { f ->
         ConfirmDialog(
-            title = stringResource(R.string.set_remove_folder_q, f.path),
+            title = stringResource(R.string.set_remove_folder_q, shownPath(f.path)),
             confirm = stringResource(R.string.set_remove),
             onDismiss = { removing = null },
             onConfirm = {
@@ -228,7 +230,7 @@ private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, on
     ListItem(
         headlineContent = {
             Text(
-                f.path + if (isDownloads) " " + stringResource(R.string.set_downloads_mark) else "",
+                shownPath(f.path) + if (isDownloads) " " + stringResource(R.string.set_downloads_mark) else "",
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -283,6 +285,7 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
     ListItem(
         headlineContent = { Text(label) },
         leadingContent = { Checkbox(checked = checked, onCheckedChange = null) },
+        colors = sheetItemColors(),
         modifier = Modifier.toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange),
     )
 }
@@ -304,7 +307,7 @@ private fun AddFolderDialog(api: SznApi, groups: List<GroupSummary>, onDismiss: 
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
-                    value = path,
+                    value = if (path.isEmpty()) "" else shownPath(path),
                     onValueChange = {},
                     readOnly = true,
                     label = { Text(stringResource(R.string.set_folder)) },

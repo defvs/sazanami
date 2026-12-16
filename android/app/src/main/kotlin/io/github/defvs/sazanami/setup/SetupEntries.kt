@@ -56,6 +56,7 @@ import io.github.defvs.sazanami.settings.ProfileEditor
 import io.github.defvs.sazanami.settings.defaultDownloadPath
 import io.github.defvs.sazanami.settings.rememberFolderPicker
 import io.github.defvs.sazanami.settings.SettingsAnswer
+import io.github.defvs.sazanami.settings.shownPath
 import io.github.defvs.sazanami.settings.setDownloadDir
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -243,7 +244,7 @@ private fun NameStep(nav: Navigator) {
 private fun PickedFolder(label: String, path: String?, onPick: () -> Unit) {
     PickedField(
         label = label,
-        value = path.orEmpty(),
+        value = path?.let { shownPath(it) }.orEmpty(),
         button = stringResource(R.string.setup_browse),
         onPick = onPick,
         placeholder = stringResource(R.string.setup_not_chosen),
@@ -336,7 +337,7 @@ private fun MusicStep(nav: Navigator) {
         StepHeading(stringResource(R.string.setup_music_title))
         PickedField(
             label = stringResource(R.string.setup_music_folder),
-            value = folder.orEmpty(),
+            value = folder?.let { shownPath(it) }.orEmpty(),
             button = stringResource(R.string.setup_browse),
             onPick = { pick(defaultDownloadPath().substringBeforeLast('/')) },
             placeholder = stringResource(R.string.setup_not_chosen),
@@ -345,7 +346,7 @@ private fun MusicStep(nav: Navigator) {
         if (f != null) {
             NoteLine(stringResource(R.string.setup_share_line))
             Text(
-                stringResource(R.string.setup_share_question, f),
+                stringResource(R.string.setup_share_question, shownPath(f)),
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Bold,
             )

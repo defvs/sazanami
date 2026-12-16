@@ -154,7 +154,7 @@ fun IdentityPane(nav: Navigator) {
                             )
                         }
                     },
-                    leadingContent = { Avatar(info?.avatar, i.display, i.key) },
+                    leadingContent = { Avatar(info?.avatar, i.name.orEmpty(), i.key) },
                     colors = if (selected) {
                         ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
                     } else {
@@ -194,7 +194,7 @@ fun IdentityPane(nav: Navigator) {
             ListItem(
                 headlineContent = { Text(me.display) },
                 supportingContent = { Text(stringResource(R.string.set_profile_line)) },
-                leadingContent = { Avatar(known[me.key]?.avatar, me.display, me.key) },
+                leadingContent = { Avatar(known[me.key]?.avatar, me.name.orEmpty(), me.key) },
                 trailingContent = { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null) },
                 modifier = Modifier.clickable { nav.navigate(ProfileOf(me.key)) },
             )

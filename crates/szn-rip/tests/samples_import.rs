@@ -8,6 +8,8 @@
 //! as a track or a file with a role, the scene name's fields, tracks numbered, the log bound to the audio, and the
 //! review highlights (none on the ripper's plain paths in the EAC logs or on Bandcamp's URL comment).
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;

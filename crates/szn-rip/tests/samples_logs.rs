@@ -1,6 +1,8 @@
 //! The owner's sample rips, read in place (never copied into the repository): their EAC logs and cue sheets. Skips
 //! with a message when the samples are missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;

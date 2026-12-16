@@ -2,6 +2,8 @@
 //! untrusted, leaves only the release the user downloaded in the Library; following again syncs the rest back; a
 //! feed left while the daemon was stopped goes when it starts.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;

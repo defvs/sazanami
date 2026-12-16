@@ -374,6 +374,7 @@ pub struct Pending {
 /// How many times a record may be started on and not finished before it fails for good.
 const PENDING_TRIES: u32 = 2;
 
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 impl Pending {
     /// Reads the marker at `path` (none, or unreadable, is no record).
     pub fn open(path: &Path) -> Self {

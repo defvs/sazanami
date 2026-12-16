@@ -1,6 +1,8 @@
 //! SPEC §7 album groups (edges with reasons, unknown authors) and the ranking of versions with its reasons, on
 //! hand-made records signed by the entries.json test keys and other test identities.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;

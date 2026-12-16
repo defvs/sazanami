@@ -3,6 +3,8 @@
 //! format takes no tags; edits of an own record. A daemon run in this process on synthetic rips of a fictional
 //! release (`szn_fixtures`, written by this workspace's FLAC encoder: no external tool).
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeMap;

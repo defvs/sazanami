@@ -1,6 +1,8 @@
 //! What the node serves peers from its library (SPEC §9, §10): the tracks and files of folders shared now, whatever
 //! its caches hold, and what serving them costs.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::io::Write;

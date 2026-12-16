@@ -27,6 +27,7 @@ use szn_model::{
     PublicKey, Release, ReleaseDraft, ReleaseKind, ReviewFinding, Severity, TrackSlice, version_id,
 };
 use szn_rip::tagedit::{self, Tag};
+use szn_sys::vfs;
 
 use crate::state::Node;
 
@@ -165,7 +166,7 @@ fn record_path(node: &Node, r: &Release) -> Result<PathBuf> {
             }
         }
     }
-    let best = votes.into_iter().filter(|(p, _)| p.exists()).max_by_key(|(_, n)| *n);
+    let best = votes.into_iter().filter(|(p, _)| vfs::exists(p)).max_by_key(|(_, n)| *n);
     best.map(|(p, _)| p).ok_or_else(|| {
         anyhow!("the files of this record are not in a library folder: give the folder or ZIP holding them (path)")
     })
@@ -462,20 +463,21 @@ pub fn write_files(node: &Node, plans: &[Planned]) -> Result<Written> {
     let mut staged = Vec::new();
     let work = node.paths.tmp().join(format!("tagfix-{}", crate::state::random_hex(8)?));
     let res = stage(node, plans, &work, &mut staged);
+    #[allow(clippy::disallowed_methods, reason = "the work folder, in the data folder")]
     let _ = fs::remove_dir_all(&work);
     let done = match res {
         Ok(o) => o,
         Err(e) => {
             for s in &staged {
-                let _ = fs::remove_file(&s.temp);
+                let _ = vfs::remove_file(&s.temp);
             }
             return Err(e);
         }
     };
     for (i, s) in staged.iter().enumerate() {
-        if let Err(e) = fs::rename(&s.temp, &s.target) {
+        if let Err(e) = vfs::rename(&s.temp, &s.target) {
             for later in &staged[i..] {
-                let _ = fs::remove_file(&later.temp);
+                let _ = vfs::remove_file(&later.temp);
             }
             return Err(anyhow!("{}: {e}", s.target.display()));
         }
@@ -498,7 +500,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
                     continue;
                 }
                 staged.push(Staged { temp: temp.clone(), target: src.clone() });
-                fs::set_permissions(&temp, fs::metadata(src)?.permissions())?;
+                vfs::copy_permissions(src, &temp)?;
                 done.origs.push((p.path.clone(), analyze(node, p, &FileRef::Path(temp))?));
             }
             FileRef::ZipMember { zip, raw_name } if write => {
@@ -508,6 +510,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
         }
     }
     for (zip, members) in zips {
+        #[allow(clippy::disallowed_methods, reason = "the work folder, in the data folder")]
         fs::create_dir_all(work)?;
         let mut replace = Vec::new();
         for (i, (p, raw)) in members.into_iter().enumerate() {
@@ -515,6 +518,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
             let name = |what: &str| work.join(format!("{i}-{what}.{}", ext.as_deref().unwrap_or("bin")));
             let (local, fixed) = (name("member"), name("fixed"));
             source::read_with(&p.file, |r| {
+                #[allow(clippy::disallowed_methods, reason = "the work folder, in the data folder")]
                 std::io::copy(r, &mut fs::File::create(&local)?)?;
                 Ok(())
             })?;
@@ -533,7 +537,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
         let temp = temp_beside(&zip)?;
         staged.push(Staged { temp: temp.clone(), target: zip.clone() });
         ziprewrite::rewrite(&zip, &temp, &replace).with_context(|| zip.display().to_string())?;
-        fs::set_permissions(&temp, fs::metadata(&zip)?.permissions())?;
+        vfs::copy_permissions(&zip, &temp)?;
         ziprewrite::check(&temp, &replace).with_context(|| zip.display().to_string())?;
     }
     Ok(done)

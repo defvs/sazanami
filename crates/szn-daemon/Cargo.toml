@@ -36,5 +36,7 @@ notify = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# A document provider over a plain folder, for scans through the SAF backend.
+szn-sys = { workspace = true, features = ["fake-provider"] }
 szn-model = { workspace = true, features = ["test-util"] }
 szn-fixtures = { path = "../../tools/fixtures" }

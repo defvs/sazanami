@@ -4,6 +4,8 @@
 //! later rounds fetch nothing; past twice the limit only key entries arrive; after a raise the release comes, and the
 //! one the stolen device signed never does.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::sync::Arc;
 use std::time::Instant;
 

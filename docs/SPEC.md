@@ -749,9 +749,11 @@ is undecodable: the receiver resets the stream. Semantics:
 - Config: `$XDG_CONFIG_HOME/sazanami/config.toml`; data: `$XDG_DATA_HOME/sazanami/` (SQLite, device keys, blobs,
   outboard cache, materialised track cache, download store). On macOS both are in `~/Library/Application
   Support/sazanami/`. On Windows the config is `%APPDATA%\sazanami\config.toml` and the data
-  `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). Every command
-  takes `--data-dir` for tests and multiple local nodes; with it, the config is `config.toml` in that folder (or
-  `--config <file>`).
+  `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). On Android
+  both are the folder `node` in the app's own storage that is never backed up (`Context.getNoBackupFilesDir()`: the
+  device keys must not reach the user's cloud backup), never on shared storage, and there is no portable mode; work
+  files (`TMPDIR`) go in its `tmp/`. Every command takes `--data-dir` for tests and multiple local nodes; with it, the
+  config is `config.toml` in that folder (or `--config <file>`).
 - **Portable**: when a file named `portable` is beside the running program (`szn` or `sazanami`, its folder as the
   system reports the running executable), the default data folder is `data` in that folder, the config is
   `data/config.toml`, the default download dir is `<data dir>/downloads`, the root key file `szn init` writes goes in
@@ -779,6 +781,34 @@ is undecodable: the receiver resets the stream. Semantics:
   `szn/v1/version` for its records) and kept. A node signs as an identity only while its device key for it has a
   valid `device` entry and no `revoke`; otherwise it refuses with a message saying it waits for the root key holder,
   or that the key was revoked.
+
+### User folders
+
+The **user's folders** are the library folders, the download dir, group folders (§13), the folders and ZIPs imported
+from, and the `--to` folder of a download. On Linux, macOS and Windows they are plain paths. On Android the app never
+asks for access to all files: it reaches them through the system's document providers (the Storage Access
+Framework).
+- The user picks each folder with the system's folder picker, any folder below a volume's root; the app keeps a
+  read and write grant for it that lasts across restarts (a persistable URI permission). The system's list of these
+  grants is the app's list; nothing else keeps them. A folder inside a granted one (group folders in the download
+  dir) needs no grant of its own.
+- Only folders of the device's own storage provider (`com.android.externalstorage.documents`: shared storage, SD
+  cards, USB drives) are accepted. Another provider's folder (a cloud drive, a network share an app offers) is refused
+  with a message, as is the root of a volume (the picker itself refuses the roots of shared storage and SD cards, and
+  the top `Download` folder).
+- A folder is named by the path it has on the device, which the provider's document ID gives: `primary:Music` is
+  `/storage/emulated/<user>/Music`, `<volume UUID>:Music` is `/storage/<volume UUID>/Music`. The library index, the
+  API and the settings keep these paths, as on the desktop.
+- At start the app installs the granted folders; a folder of the node (a library folder, the download dir) that no
+  grant covers any more (the app's data cleared, the folder renamed or deleted by another app, an SD card formatted
+  again) is offline with its index kept, as a missing folder is, and the app asks for it again.
+- A ZIP or a key file the user picks alone (an import, `--root-key`, the root key file `szn init` writes) is read or
+  written through the picked document; the folder holding it is not granted.
+- Nothing tells of changes below a folder there, so `watch` does not apply: the library folders are rescanned when
+  the app comes to the foreground and in full every `rescan_minutes` while the node runs, and the node scans what it
+  writes itself. The rescan at the foreground is quick: a folder that held no other folder at the last scan, and whose
+  own modification time has not changed since, is not listed again and keeps its index (a file changed in place, with
+  no file added, removed or renamed beside it, waits for the next full rescan).
 
 ### Data folder and settings
 
@@ -827,18 +857,18 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `announce_per_hour`, `announce_tick_secs` | 300, 60 (300 in the Android app) | announce budget (§8) and how often the announcer runs |
 | `record_budget` | 1 GB | DHT record store disk budget |
 | `upload_slots`, `upload_rate` | 8, none | peers served at once; bytes per second (0: no limit) |
-| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
+| `download_dir`, `download_dir_shared` | the music folder + `Sazanami`, shared | where releases are rebuilt (`<data dir>/downloads` for a data folder given with `--data-dir`, and in a portable install; on Android `<data dir>/downloads`, inside the app and out of the user's sight, until the user picks one: the app asks at first start, suggesting `Music/Sazanami`); `download_dir` also changes while the daemon runs (`szn download-dir <folder>`, `POST /api/settings`) |
 | `download_keep_free` | 0 | bytes to leave free on top of what a download needs |
 | `download_name` | empty: the original layout | the name template of folder downloads (Downloads, below) |
 | `download_extras` | `auto` | which extras folder downloads write: `auto`, `none`, `all`, or kinds separated by commas |
 | `download_embed_cover` | off | embed the release's cover in downloaded tracks that have no cover of their own |
 | `sync_interval_secs`, `metered_sync_interval_secs` | 300, 900 | feed sync with connected peers and feed providers; the second on a metered network |
-| `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes |
+| `rescan_minutes`, `watch` | 60, on | library rescans; watching library folders for changes (not on Android: User folders, above) |
 | `track_cache_bytes`, `outboard_cache_bytes`, `entry_cache_bytes` | 4 GiB, 1 GiB, 256 MiB | cache sizes (an eighth of `track_cache_bytes` holds inflated ZIP members; a member larger than that is read in place) |
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
 | `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |
-| `ffmpeg`, `ffprobe` | from `PATH` | for WavPack, APE, TAK and TTA |
+| `ffmpeg`, `ffprobe` | from `PATH` (none on Android: the app cannot run programs, so those formats are not read there) | for WavPack, APE, TAK and TTA |
 
 These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
 `bootstrap`, `net_profile`, `mdns`, `upnp`, `relay_server`, `hole_punching`, `assume_reachable`, `announce_per_hour`,
@@ -856,9 +886,9 @@ once.
   in the record. With track IDs only, the record is one that holds them all (a visible one first). A track the
   record does not have is an error. Only the chosen tracks' pieces are fetched, with their tags (the snapshot) and
   the pictures embedded in them.
-- Before starting, the daemon checks free space on the output folder's disk. It needs at least 2 × the estimate +
-  1 GiB, plus `download_keep_free`; otherwise the download is refused and nothing is written. The estimate counts
-  only what is fetched:
+- Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
+  on). It needs at least 2 × the estimate + 1 GiB, plus `download_keep_free`; otherwise the download is refused and
+  nothing is written. The estimate counts only what is fetched:
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
@@ -965,6 +995,17 @@ once.
   made for files that were not written are removed. A ZIP is built in the staging folder and renamed into place; a
   ZIP already there with the same bytes is left as it is, one with other bytes is an error unless replacing (a
   rebuild run again when missing files have arrived).
+- On Android (User folders, above) the provider has no modes, links or mount points below a volume, no way to create
+  a file that fails when the name is taken (it picks `name (1)` instead) and no rename over a file. There the
+  staging folder and each `<i>.part` are created through the provider and the name it returns is checked (another
+  name: what it made is deleted and the run fails); the staging folder holds an empty `.nomedia` file, so that the
+  system's media index skips the partial files. A file is placed by a rename to its final name inside the staging
+  folder, then a move into its folder, which fails if a file of that name is there. Replacing a file is a swap, not
+  one atomic step: a journal in the data folder names the folder, the file and two hidden names (`.szn-new-<random>`,
+  `.szn-old-<random>`, 16 hex digits); the new file is moved into the folder under the first, the old one renamed to
+  the second, the new one renamed to the file's name; then the old one is deleted and the journal removed. Between
+  the two renames no file has the name for a moment; a swap cut short (the app killed) is finished, or undone when the
+  new file is not there, from the journal when the folder is next installed, before anything else uses it.
 - A ZIP gets the top folder `container.root` when the record has one, and none otherwise, and a folder entry for
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
@@ -1041,7 +1082,9 @@ Local file names, the same rules on Linux, macOS and Windows, so that the same f
   names of a folder release are decoded like ZIP names without the UTF-8 flag (one encoding for the release, UTF-8
   when they all are). macOS names stored decomposed (NFD, as HFS+ does) become NFC by step 2. On Windows a name is
   UTF-16, taken as it is, except that a lone surrogate (which Windows allows) becomes U+FFFD; `\` and `/` both
-  separate folders.
+  separate folders. On Android names come from the provider as text (UTF-16), as on Windows; a name on the disk that
+  is not UTF-8 cannot be named through the provider and is skipped, and the scan says so. Shared storage and SD cards
+  ignore case, as Windows does.
 - The library index (local, never sent) keeps each local path exactly, so that any file is found again: its bytes on
   Linux and macOS, WTF-8 (UTF-8 extended to lone surrogates) on Windows.
 - Windows' 260-character path limit does not apply to Sazanami: longer paths are opened with the `\\?\` prefix.
@@ -1156,7 +1199,7 @@ The desktop app (`sazanami`):
 | `POST /api/shutdown` | `{}` | `stop` |
 | `GET /api/peers`, `POST /api/peers/connect` | `{addr}` | `peers [connect <multiaddr>]` |
 | `POST /api/sync` | `{}` | `sync` |
-| `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}` | `library list\|status\|add\|remove\|scan` |
+| `GET /api/library`, `POST /api/library/add`, `/remove`, `/scan` | `{path, shared, scan}`, `{path}`, `{path, quick}` (`quick`: User folders, above) | `library list\|status\|add\|remove\|scan` |
 | `GET /api/import`, `POST /api/import` | `{path, set, drop}`, `{record, path, set, drop}` | `import <path>`, `import --list` |
 | `GET /api/import/candidates` | | `import --candidates` |
 | `GET /api/import/{id}`, `POST /api/import/{id}/edit`, `/sign`, `/discard` | `{set, drop, undrop}`; `/sign`: `{as}` | `import --review\|--sign\|--discard <id>`, `import --as` |
@@ -1477,17 +1520,18 @@ What the catalog holds:
   (`other`).
 
 Rows:
-- Release row: `{id, version, record, title, artist, kind, date, year, label, catalog, bits, rate, format, discs,
-  tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version (hex) or
-  `local-…`. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
+- Release row: `{id, version, record, title, artist, credits, kind, date, year, label, catalog, bits, rate, format,
+  discs, tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version
+  (hex) or `local-…`. `credits` are the names of the artists `artist` credits, in order, as `GET /api/artist` takes
+  them. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
   original audio files and the other files (a track without its original file counts as PCM). `signer` is the
   shown record's author as a user row (null for a local release); `records` counts the version's visible records;
   `path` is the library folder holding most of its tracks, or null; `added_ms` is the newest record's `ts` (local:
   the newest file's time); `thumb` is the thumbnail blob when held (local: the folder's cover image, when its hash
   is known).
-- Track row: `{pcm_id, disc, n, title, artist, seconds, size, held, class, thumb, release: {id, title, artist,
-  year}}`. `artist` is the release's when the track has none; `held` means it is in a library folder; `class` and
-  `thumb` are the release's.
+- Track row: `{pcm_id, disc, n, title, artist, credits, seconds, size, held, class, thumb, release: {id, title,
+  artist, year}}`. `artist` is the release's when the track has none; `credits` as in a release row; `held` means it
+  is in a library folder; `class` and `thumb` are the release's.
 - User row: `{key, fp, name, avatar, class, priority, records}`. `avatar` when held; `records` counts its visible
   records.
 - Artist row: `{name, releases, appears, tracks, seconds, year, covers}`: counts, the length of its tracks, the year
@@ -1623,10 +1667,10 @@ be decoded again.
     were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
     skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
     track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
-    the copies renamed over the originals; otherwise the copies are deleted and nothing is signed. A file whose tags
-    changed on disk since the import is refused (import it again); one that already carries the fixes (an earlier
-    signing that failed after writing) is only checked. The record's `orig` of a rewritten file is the new file's.
-    With the setting off the files are never touched.
+    the copies renamed over the originals (on Android by the swap of §10, Rebuilding the release); otherwise the
+    copies are deleted and nothing is signed. A file whose tags changed on disk since the import is refused (import
+    it again); one that already carries the fixes (an earlier signing that failed after writing) is only checked.
+    The record's `orig` of a rewritten file is the new file's. With the setting off the files are never touched.
   - A ZIP release is rewritten the same way: a new ZIP beside it, the fixed members written anew and every other
     member copied as it is (compressed bytes, name, time, comment), checked, then renamed over the old ZIP. The record
     describes the new ZIP.

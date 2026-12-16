@@ -2,6 +2,8 @@
 //! change below puts one fault into the Japanese text, and the score must find it, in English, as it does for an
 //! English log.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::path::Path;
 
 use szn_rip::log::{self, score};

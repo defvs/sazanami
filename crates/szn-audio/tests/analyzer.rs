@@ -1,5 +1,7 @@
 //! The analyzer on the golden vectors and on small files made here.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

@@ -3,6 +3,8 @@
 //! the hidden track one audio, included), TOC and layout. Skipped with a message when the `flac` or `wavpack` tool is
 //! missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::process::Command;
 
 use szn_fixtures::{Layout, presets, write_rip, zip_dir};

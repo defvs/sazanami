@@ -3,6 +3,8 @@
 //! from peers are stored as given. Each file holds the data's size (u64 LE) and the outboard. Size-capped, least
 //! recently used out first; everything in it can be computed again.
 
+#![allow(clippy::disallowed_methods, reason = "caches in the data folder")]
+
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;

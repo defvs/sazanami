@@ -1,6 +1,8 @@
 //! The API client and the proxy settings of the environment. The client runs in a child process of this test (the
 //! same test binary) started with the settings, so that this process's environment is never changed.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::net::TcpListener;

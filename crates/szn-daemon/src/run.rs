@@ -64,6 +64,7 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
     let paths = Paths::new(&opts.data_dir);
     let config_path = opts.config.clone().unwrap_or_else(|| paths.data.join("config.toml"));
     let config = Config::load(&config_path)?;
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -147,6 +148,7 @@ async fn serve(
         })
         .await;
     workers.stop();
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     let _ = std::fs::remove_file(&api_file);
     if let Some(n) = app.net.clone() {
         let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
@@ -179,6 +181,7 @@ async fn sigterm() {
 }
 
 /// Removes the `api.json` of a daemon that died without removing it (the caller holds the data dir's lock).
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
@@ -190,6 +193,7 @@ fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn write_api_file(path: &std::path::Path, f: &ApiFile) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut out = std::fs::File::create(&tmp)?;

@@ -175,6 +175,7 @@ pub struct Jobs {
 
 impl Jobs {
     /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut list: Vec<Job> = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
@@ -186,6 +187,7 @@ impl Jobs {
         Ok(Self { path, list: Mutex::new(list), next: next.into() })
     }
 
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     fn save(&self, list: &[Job]) -> Result<()> {
         let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
         let tmp = self.path.with_extension("json.tmp");
@@ -497,7 +499,7 @@ pub fn load_tags(blobs: &dyn BlobStore, release: &Release) -> Result<Option<Tags
 
 /// Whether the file at `path` is the blob `hash`.
 fn same_file(path: &Path, hash: &BlobHash) -> bool {
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = szn_sys::vfs::open(path) else { return false };
     let mut h = blake3::Hasher::new();
     std::io::copy(&mut f, &mut h).is_ok() && *h.finalize().as_bytes() == hash.0
 }
@@ -592,7 +594,7 @@ pub fn file_size(f: &szn_audio::rebuild::PlannedFile, tracks: &BTreeMap<PcmId, &
 fn free_space_at(dir: &Path) -> Result<u64> {
     let mut d = dir;
     loop {
-        if d.exists() {
+        if szn_sys::vfs::exists(d) {
             return Ok(szn_net::dstore::free_space(d)?);
         }
         d = d.parent().ok_or_else(|| anyhow!("{}: no such folder", dir.display()))?;
@@ -700,8 +702,8 @@ pub fn remove_staging(job: &Job) {
         return;
     }
     let path = job.out_dir.join(name);
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
-        && let Err(e) = std::fs::remove_dir_all(&path)
+    if szn_sys::vfs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        && let Err(e) = szn_sys::vfs::remove_dir_all(&path)
     {
         tracing::warn!("removing {}: {e}", path.display());
     }

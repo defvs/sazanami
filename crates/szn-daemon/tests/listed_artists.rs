@@ -4,6 +4,8 @@
 //! a list that does not match its credit is not used, and without lists the rules split. Synthetic FLAC files written
 //! by this workspace's encoder at test time (no tool needed) and hand-made records.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;
@@ -122,6 +124,8 @@ fn listed_artists_of_folders_and_signed_releases() {
     let rel = &d.get(&format!("/api/browse?kind=releases&artist={}", esc("Cato Reyes")))["items"][0];
     let page = d.get(&format!("/api/release/{}", rel["id"].as_str().unwrap()));
     assert_eq!(page["credits"], json!(LISTED), "{page}");
+    assert_eq!(rel["credits"], json!(LISTED), "{rel}");
+    assert_eq!(page["discs"][0]["tracks"][0]["credits"], json!(LISTED), "{page}");
     assert!(
         d.get_refused(&format!("/api/artist?name={}", esc("Brin Holloway & Cato Reyes")), 400).contains("no artist")
     );

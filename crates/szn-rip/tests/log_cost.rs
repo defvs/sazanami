@@ -3,6 +3,8 @@
 //! minutes to hours before (a 256 KiB one: 484 s in a release build). Each case below is the worst found for a part
 //! of the scorer and must now take seconds even in a debug build.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::time::{Duration, Instant};
 
 use szn_rip::log;

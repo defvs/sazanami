@@ -18,6 +18,7 @@ workspace = true
 szn-daemon = { workspace = true }
 szn-model = { workspace = true }
 szn-net = { workspace = true }
+szn-sys = { workspace = true }
 uniffi = { workspace = true, features = ["macro-scaffolding"] }
 anyhow = { workspace = true }
 thiserror = { workspace = true }

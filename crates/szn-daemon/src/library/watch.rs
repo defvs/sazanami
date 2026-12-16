@@ -121,7 +121,9 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
                         if watched.contains_key(&r.id) {
                             continue;
                         }
-                        if let Some(w) = watcher.as_mut() {
+                        // A folder granted through Android's document providers cannot be watched: it is rescanned
+                        // every `rescan_interval`, and when the app asks.
+                        if let Some(w) = watcher.as_mut().filter(|_| szn_sys::vfs::watchable(&r.path)) {
                             let err = w.watch(&r.path, RecursiveMode::Recursive).err().map(|e| e.to_string());
                             if let Some(e) = &err {
                                 tracing::warn!(root = %r.path.display(), "cannot watch the library folder: {e}");
@@ -132,7 +134,7 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
                         let skip = lib.state(r.id).no_first_scan.swap(false, Ordering::SeqCst);
                         if !first
                             && !skip
-                            && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], Some(stop))
+                            && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], false, Some(stop))
                         {
                             tracing::warn!(root = %r.path.display(), "library scan failed: {e}");
                         }
@@ -145,7 +147,7 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
 
         let rescan = std::mem::take(&mut sh.pending.lock().unwrap().rescan);
         if rescan || Instant::now() >= next_full {
-            if let Err(e) = lib.scan_all_until(Some(stop)) {
+            if let Err(e) = lib.scan_all_until(false, Some(stop)) {
                 tracing::warn!("library scan failed: {e}");
             }
             next_full = Instant::now() + interval;

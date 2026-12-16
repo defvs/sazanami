@@ -2,6 +2,8 @@
 //! the clock rule, retracts, supersede, uninterpreted entries and refusals. Each case checks the status, the sync
 //! set and what the views show.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

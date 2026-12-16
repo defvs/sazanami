@@ -3,6 +3,8 @@
 //! [`state::Node`] holds a node's data dir (store, keys, library); [`api`] serves the local HTTP API (SPEC §10) that
 //! the `szn` command and the app use; [`run`] starts and stops the daemon.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
+
 pub mod actions;
 pub mod api;
 pub mod apiproof;

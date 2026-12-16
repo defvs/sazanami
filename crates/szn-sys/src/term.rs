@@ -1,5 +1,7 @@
 //! The terminal: hidden input (passphrases) and colours.
 
+#![allow(clippy::disallowed_methods, reason = "the terminal device")]
+
 use std::io::{self, IsTerminal};
 
 /// Asks for a line at the terminal without showing what is typed (a passphrase), also when standard input and

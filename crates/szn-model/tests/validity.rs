@@ -1,6 +1,8 @@
 //! SPEC §5 validity: a passing and a failing case for each rule, the release conditions, clocks and registers, keep
 //! lists (keep-list blobs arriving late), on hand-made entries signed with the entries.json test keys.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

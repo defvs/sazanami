@@ -1,7 +1,6 @@
 //! [`StoreLocator`]: library tracks for playback and for serving peers.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -10,6 +9,7 @@ use std::time::SystemTime;
 use szn_audio::track::{TrackLocation, TrackLocator};
 use szn_model::{FileRef, PcmId, Result};
 use szn_store::{Shares, Store};
+use szn_sys::vfs;
 
 /// ZIP files whose members' compression is remembered.
 const ZIPS_KEPT: usize = 256;
@@ -42,7 +42,7 @@ impl StoreLocator {
 
     /// Whether a ZIP member is stored without compression; `None` when the ZIP cannot be read.
     fn stored(&self, zip: &Path, raw: &[u8]) -> Option<bool> {
-        let m = std::fs::metadata(zip).ok()?;
+        let m = vfs::metadata(zip).ok()?;
         let (len, mtime) = (m.len(), m.modified().ok());
         let mut zips = self.zips.lock().unwrap();
         if let Some(z) = zips.get(zip)
@@ -50,7 +50,7 @@ impl StoreLocator {
         {
             return z.stored.get(raw).copied();
         }
-        let mut za = zip::ZipArchive::new(BufReader::new(File::open(zip).ok()?)).ok()?;
+        let mut za = zip::ZipArchive::new(BufReader::new(vfs::open(zip).ok()?)).ok()?;
         let mut stored = HashMap::new();
         for i in 0..za.len() {
             let Ok(f) = za.by_index_raw(i) else { continue };
@@ -91,7 +91,7 @@ pub fn on_disk(file: &FileRef) -> bool {
         FileRef::Path(p) => p,
         FileRef::ZipMember { zip, .. } => zip,
     };
-    !matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    !matches!(vfs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Whether the library holds a track in a file that is still there.

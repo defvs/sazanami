@@ -1,5 +1,7 @@
 //! `phrase.json` (SPEC §5, recovery phrase) through szn-model's phrase encoder and decoder.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use szn_model::phrase::{PhraseError, WORDS, from_words, to_words};
 use szn_model::{KeyRole, SecretKey, fingerprint, key_to_text};
 use szn_vectors::{array, hash, load, text, uint};

@@ -26,6 +26,14 @@ pub struct Config {
     /// Bootstrap peers (multiaddrs with `/p2p/<peer id>`), dialled with the peer cache at start. Default: the
     /// built-in list ([`szn_net::node::BOOTSTRAP`]); `[]` for none.
     pub bootstrap: Vec<String>,
+    /// The network profile: `desktop`, or `phone` (the timers of a phone, a DHT client, no AutoNAT server;
+    /// docs/android/platform.md). The default is `phone` in the Android app.
+    pub net_profile: String,
+    /// On a metered network (mobile data, as the app reports it: `POST /api/network`), serve nothing and hold
+    /// downloads until the user allows them there.
+    pub wifi_only: bool,
+    /// Feed sync on a metered network, every this many seconds (`sync_interval_secs` elsewhere).
+    pub metered_sync_interval_secs: u64,
     /// Find peers on the LAN by mDNS.
     pub mdns: bool,
     /// Ask the router for a port mapping (UPnP).
@@ -85,14 +93,28 @@ pub struct Config {
     pub ffprobe: PathBuf,
 }
 
+/// [`Config::net_profile`] values.
+pub const PROFILES: &[&str] = &["desktop", "phone"];
+
 impl Default for Config {
+    /// The desktop defaults; in the Android app, [`Config::phone`].
     fn default() -> Self {
+        if cfg!(target_os = "android") { Self::phone() } else { Self::desktop() }
+    }
+}
+
+impl Config {
+    /// The defaults of a desktop node.
+    pub fn desktop() -> Self {
         Self {
             api_listen: DEFAULT_API.parse().expect("valid default"),
             api_host_names: Vec::new(),
             p2p_listen: Vec::new(),
             p2p_external: Vec::new(),
             bootstrap: szn_net::node::BOOTSTRAP.iter().map(|a| a.to_string()).collect(),
+            net_profile: "desktop".into(),
+            wifi_only: true,
+            metered_sync_interval_secs: 900,
             mdns: true,
             upnp: true,
             relay_server: true,
@@ -122,9 +144,25 @@ impl Default for Config {
             ffprobe: "ffprobe".into(),
         }
     }
-}
 
-impl Config {
+    /// The defaults of a phone (docs/android/platform.md, findings "Phone network"): the `phone` profile, no LAN
+    /// discovery, UPnP or relay serving until turned on, and the announcer every 5 min.
+    pub fn phone() -> Self {
+        Self {
+            net_profile: "phone".into(),
+            mdns: false,
+            upnp: false,
+            relay_server: false,
+            announce_tick_secs: 300,
+            ..Self::desktop()
+        }
+    }
+
+    /// Whether the node runs with a phone's profile.
+    pub fn is_phone(&self) -> bool {
+        self.net_profile == "phone"
+    }
+
     /// Reads the file, or the defaults when it does not exist.
     #[allow(clippy::disallowed_methods, reason = "the settings file, in the data folder or given on the command line")]
     pub fn load(path: &Path) -> Result<Self> {
@@ -141,6 +179,9 @@ impl Config {
 
     /// Checks the settings that have a syntax of their own.
     pub fn check(&self) -> Result<()> {
+        if !PROFILES.contains(&self.net_profile.as_str()) {
+            anyhow::bail!("net_profile: one of {}", PROFILES.join(", "));
+        }
         if !self.download_name.is_empty() {
             szn_audio::naming::Template::parse(&self.download_name)
                 .map_err(|e| anyhow::anyhow!("download_name: {e}"))?;
@@ -219,6 +260,21 @@ mod tests {
         let round = toml::to_string(&Config::default()).unwrap();
         assert!(toml::from_str::<Config>(&round).is_ok());
         assert_eq!((c.download_name.as_str(), c.download_extras.as_str(), c.download_embed_cover), ("", "auto", false));
+    }
+
+    #[test]
+    fn phone_defaults() {
+        let (d, p) = (Config::desktop(), Config::phone());
+        assert_eq!(Config::default().net_profile, "desktop");
+        assert!(!d.is_phone() && p.is_phone());
+        assert!(d.mdns && d.upnp && d.relay_server);
+        assert!(!p.mdns && !p.upnp && !p.relay_server);
+        assert_eq!((p.announce_tick_secs, p.sync_interval_secs, p.metered_sync_interval_secs), (300, 300, 900));
+        assert!(p.wifi_only && d.wifi_only);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "net_profile = \"tablet\"").unwrap();
+        assert!(format!("{:#}", Config::load(&path).unwrap_err()).contains("net_profile"));
     }
 
     #[test]

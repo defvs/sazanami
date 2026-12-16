@@ -25,8 +25,9 @@ class SznApplication : Application(), SingletonImageLoader.Factory {
         NativeContext.load(this)
         SafBridge.install(this)
         services = AppServices(this)
-        // The user's folders are in place before the node starts (docs/android/storage.md).
+        // The user's folders are in place before anything starts the node (docs/android/storage.md).
         services.folders.installAll()
+        services.platform.install(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             private var first = true
 

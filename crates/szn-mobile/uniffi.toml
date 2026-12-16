@@ -2,3 +2,6 @@
 [bindings.kotlin]
 package_name = "io.github.defvs.sazanami.ffi"
 cdylib_name = "szn_mobile"
+# plat: no java.lang.ref.Reference.reachabilityFence (Android 9 and later only; the app starts on 8.0); objects use a
+# volatile write instead, and JNA's cleaner on every version.
+java_8_compatible = true

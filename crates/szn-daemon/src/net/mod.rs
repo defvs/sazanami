@@ -6,9 +6,11 @@
 //!   connected peers and the providers of the replicated authors' feeds.
 //! - Orphan lookups for `szn whois` (SPEC §8).
 //! - Downloads and rebuilds ([`jobs`]); pausing, details, uploads and rates ([`transfers`]); previews ([`preview`]).
+//! - The network a phone's app reports, and the switches of the nodes that follow from it ([`phone`]).
 
 pub mod group_nodes;
 pub mod jobs;
+pub mod phone;
 pub mod preview;
 pub mod quota;
 pub mod rounds;
@@ -85,6 +87,8 @@ pub struct Net {
     rebuilds: Mutex<HashMap<u64, Arc<AtomicBool>>>,
     /// The nodes of the private groups (SPEC §13).
     groups: Arc<group_nodes::GroupNets>,
+    /// The network the app reports (a phone).
+    network: Arc<phone::Network>,
 }
 
 /// One peer's sessions of a round; announces what they stored.
@@ -126,10 +130,10 @@ fn multiaddrs(list: &[String], what: &str) -> Result<Vec<Multiaddr>> {
 }
 
 /// `szn-net`'s settings from the node's.
-fn node_config(node: &Node) -> Result<NodeConfig> {
+fn node_config(node: &Node, network: &phone::Network) -> Result<NodeConfig> {
     let c = &node.config;
     let live = node.settings();
-    let mut cfg = NodeConfig::new(node.paths.net());
+    let mut cfg = if c.is_phone() { NodeConfig::phone(node.paths.net()) } else { NodeConfig::new(node.paths.net()) };
     if !c.p2p_listen.is_empty() {
         cfg.listen = multiaddrs(&c.p2p_listen, "p2p_listen")?;
     }
@@ -149,6 +153,7 @@ fn node_config(node: &Node) -> Result<NodeConfig> {
     // change while the daemon runs: `szn-net` checks only the data folder.
     cfg.download_dir = None;
     cfg.resume = true;
+    cfg.switches = network.switches(&live);
     Ok(cfg)
 }
 
@@ -172,14 +177,15 @@ impl Net {
     /// daemon's runtime.
     pub fn start(node: Arc<Node>) -> Result<Arc<Self>> {
         let rt = Handle::current();
-        let cfg = node_config(&node)?;
+        let network = Arc::new(phone::Network::default());
+        let cfg = node_config(&node, &network)?;
         #[allow(clippy::disallowed_methods, reason = "the data folder")]
         std::fs::create_dir_all(node.paths.net())?;
         let tracks = node.track_cache()?;
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
         let blobs: Arc<dyn BlobStore> = Arc::new(node.blobs.scoped(szn_store::Shares::Public));
         let (serve, outboards) = serving(&node)?;
-        let groups = group_nodes::GroupNets::new(node.clone(), rt.clone(), outboards.clone());
+        let groups = group_nodes::GroupNets::new(node.clone(), rt.clone(), outboards.clone(), network.clone());
         let rebuild_pieces = Arc::new(LibraryPieces::new(node.analyzer.clone(), every, tracks));
         let quota = Arc::new(quota::QuotaEntries::new(node.store.clone()));
         quota.refresh()?;
@@ -213,6 +219,7 @@ impl Net {
             previews: Default::default(),
             rebuilds: Mutex::new(HashMap::new()),
             groups,
+            network,
         });
         let _ = net.me.set(Arc::downgrade(&net));
         let n = net.clone();
@@ -294,8 +301,8 @@ impl Net {
                 }
                 _ = stop.changed() => return,
             }
-            // Read each round: the setting changes while the daemon runs.
-            wait = Duration::from_secs(self.node.settings().sync_interval_secs.max(5));
+            // Read each round: the setting and the network change while the daemon runs.
+            wait = Duration::from_secs(self.network.sync_interval_secs(&self.node.settings()).max(5));
             if let Err(e) = self.sync_round().await {
                 tracing::warn!("feed sync: {e:#}");
             }
@@ -817,6 +824,7 @@ impl NetApi for Net {
             "last_sync": self.last_sync.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             "syncing": self.in_round.load(Ordering::Relaxed) > 0 || self.peer_syncs.busy(),
             "downloads_running": running,
+            "network": self.network.view(&self.node.settings()),
         })
     }
 

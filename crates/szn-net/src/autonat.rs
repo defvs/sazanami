@@ -75,8 +75,9 @@ pub(crate) struct Autonat {
 }
 
 impl Autonat {
-    pub(crate) fn new() -> Self {
-        let client = || Client::new(rand::make_rng::<StdRng>(), Config::default());
+    /// `probe`: how often each client tests a candidate address.
+    pub(crate) fn new(probe: std::time::Duration) -> Self {
+        let client = || Client::new(rand::make_rng::<StdRng>(), Config::default().with_probe_interval(probe));
         Self { public: client(), local: client(), conns: HashMap::new(), own: HashSet::new() }
     }
 
@@ -207,7 +208,7 @@ mod tests {
             None
         );
         // A server behind the same router as this node, dialled at the router's public IP.
-        let mut a = Autonat::new();
+        let mut a = Autonat::new(std::time::Duration::from_secs(5));
         assert_eq!(a.conn_side(&m("/ip4/82.1.2.3/tcp/2")), Some(Side::Public));
         a.learn(&m("/ip4/82.1.2.3/udp/1/quic-v1"));
         a.learn(&m("/ip4/192.168.1.4/udp/1/quic-v1"));

@@ -54,6 +54,7 @@ use crate::limits::{
     KAD_PROTOCOL, OTHER_TIMEOUT, OUTBOUND_PER_PEER_PER_PROTOCOL, PENDING_INCOMING, PROVIDER_TTL, SESSIONS_PER_PEER,
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
+use crate::mobile::{LanGate, SwitchState, Switchable, Switches, Timers};
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
@@ -186,6 +187,15 @@ pub struct NodeConfig {
     /// no DHT (the routing table is never fed, Kademlia stays a client), relay reservations and AutoNAT for admitted
     /// peers only. The caller also turns mDNS off and empties the bootstrap list.
     pub group: Option<GroupMode>,
+    /// The libraries' timers ([`Timers::phone`] on a phone).
+    pub timers: Timers,
+    /// Answer AutoNAT tests of other nodes (dial their addresses back).
+    pub autonat_server: bool,
+    /// Accept QUIC connection migration: a peer whose address changes (NAT rebinding, a phone moving between
+    /// networks) keeps its connection.
+    pub quic_migration: bool,
+    /// The switches at start ([`Node::set_switches`] changes them while the node runs).
+    pub switches: SwitchState,
 }
 
 impl NodeConfig {
@@ -220,6 +230,25 @@ impl NodeConfig {
             dropped_retry: DROPPED_RETRY,
             resume: true,
             group: None,
+            timers: Timers::desktop(),
+            autonat_server: true,
+            quic_migration: true,
+            switches: SwitchState::default(),
+        }
+    }
+
+    /// A phone's defaults (docs/android/platform.md): [`Self::new`] with no mDNS, UPnP or relay server, a Kademlia
+    /// client, no AutoNAT server, the announcer every 5 min, and [`Timers::phone`]. The app sets the switches.
+    pub fn phone(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            mdns: false,
+            upnp: false,
+            relay_server: false,
+            kad_server: Some(false),
+            autonat_server: false,
+            announce_tick: Duration::from_secs(300),
+            timers: Timers::phone(),
+            ..Self::new(data_dir)
         }
     }
 }
@@ -501,11 +530,11 @@ struct Behaviour {
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    mdns: Toggle<mdns::tokio::Behaviour>,
+    mdns: Switchable<mdns::tokio::Behaviour>,
     dcutr: Toggle<HolePunch>,
     autonat_client: DirectOnly<crate::autonat::Autonat>,
-    autonat_server: DirectOnly<autonat::v2::server::Behaviour<StdRng>>,
-    upnp: Toggle<Upnp>,
+    autonat_server: Toggle<DirectOnly<autonat::v2::server::Behaviour<StdRng>>>,
+    upnp: Switchable<Upnp>,
     kad: kad::Behaviour<ProviderStore>,
     feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
     recs: DirectOnly<rr::Behaviour<Codec<RecsRequest, RecsResponse>>>,
@@ -589,19 +618,41 @@ type Reply = oneshot::Sender<Result<Response, RequestError>>;
 type StoreFn = Box<dyn FnOnce(&mut ProviderStore) + Send>;
 
 enum Command {
-    Request { peer: PeerId, req: Request, reply: Reply },
-    Dial { addr: Multiaddr, reply: oneshot::Sender<Result<PeerId, String>> },
-    AddAddress { peer: PeerId, addr: Multiaddr },
+    Request {
+        peer: PeerId,
+        req: Request,
+        reply: Reply,
+    },
+    Dial {
+        addr: Multiaddr,
+        reply: oneshot::Sender<Result<PeerId, String>>,
+    },
+    AddAddress {
+        peer: PeerId,
+        addr: Multiaddr,
+    },
     Disconnect(PeerId),
     ListenAddrs(oneshot::Sender<Vec<Multiaddr>>),
     Connected(oneshot::Sender<Vec<PeerInfo>>),
     RoutingPeers(oneshot::Sender<usize>),
     Status(oneshot::Sender<NetStatus>),
-    GetProviders { key: DhtKey, reply: mpsc::UnboundedSender<PeerId> },
+    GetProviders {
+        key: DhtKey,
+        reply: mpsc::UnboundedSender<PeerId>,
+    },
     AnnounceNow,
     AnnouncePlan(Option<AnnouncePlan>),
     WithStore(StoreFn),
-    InboundDone { peer: PeerId, conn: ConnectionId, id: (Proto, InboundRequestId), chan: Channel, resp: Response },
+    InboundDone {
+        peer: PeerId,
+        conn: ConnectionId,
+        id: (Proto, InboundRequestId),
+        chan: Channel,
+        resp: Response,
+    },
+    /// The switches changed (already stored in [`Switches`]): from what they were.
+    Switched(SwitchState),
+    NetworkChanged,
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -674,6 +725,9 @@ struct Task {
     punch: HashMap<PeerId, Punch>,
     /// A group node's admitted peers (SPEC §13): no DHT, relays only at admitted peers.
     gate: Option<Gate>,
+    switches: Arc<Switches>,
+    /// The bootstrap list, dialled again after a network change.
+    bootstrap: Vec<Multiaddr>,
 }
 
 /// How requests can reach a peer now.
@@ -779,7 +833,7 @@ impl ReachState {
             hp_ok: 0,
             hp_failed: 0,
             hp_errors: VecDeque::new(),
-            upnp_state: if cfg.upnp { "searching" } else { "off" },
+            upnp_state: if cfg.upnp && cfg.switches.lan { "searching" } else { "off" },
             upnp_mapped: Vec::new(),
             relay_reservations: 0,
             relay_circuits: 0,
@@ -923,6 +977,87 @@ impl Task {
         }
     }
 
+    /// The switches changed from `before` (docs/android/platform.md, "Phone networking").
+    fn switched(&mut self, before: SwitchState) {
+        let now = self.switches.get();
+        tracing::info!(
+            "switches: serving {}, downloads held {}, local network {}",
+            now.serving,
+            now.hold_downloads,
+            now.lan
+        );
+        if now.lan != before.lan {
+            let b = self.swarm.behaviour_mut();
+            b.mdns.set(now.lan);
+            let upnp = b.upnp.set(now.lan);
+            self.reach.upnp_state = if upnp { "searching" } else { "off" };
+            if !upnp {
+                self.reach.upnp_mapped.clear();
+            }
+            if !now.lan {
+                self.close_where(|c| crate::mobile::is_lan_addr(&c.addr));
+            }
+        }
+        if now.serving != before.serving {
+            if now.serving {
+                self.reserve_relays();
+                self.start_announce();
+            } else {
+                // Relay reservations keep a connection (and its keep-alives) open: only for a node that serves.
+                self.drop_relay_listeners();
+            }
+        }
+    }
+
+    fn drop_relay_listeners(&mut self) {
+        let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
+        for id in ids {
+            self.swarm.remove_listener(id);
+        }
+    }
+
+    /// Closes the connections `f` picks.
+    fn close_where(&mut self, f: impl Fn(&Conn) -> bool) {
+        let ids: Vec<ConnectionId> =
+            self.conns.values().flat_map(|c| c.iter()).filter(|(_, c)| f(c)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.swarm.close_connection(id);
+        }
+    }
+
+    /// The device moved to another network (Wi-Fi to mobile data, another Wi-Fi): what the node learnt of the old
+    /// one is dropped and learnt again at once rather than when timers notice (docs/android/platform.md). QUIC
+    /// connections stay (peers that accept connection migration keep them); TCP connections, bound to an address
+    /// that may be gone, and relayed ones close.
+    fn network_changed(&mut self) {
+        tracing::info!("network changed");
+        let stale: Vec<Multiaddr> =
+            self.swarm.external_addresses().filter(|a| !self.reach.configured.contains(*a)).cloned().collect();
+        for a in stale {
+            self.swarm.remove_external_address(&a);
+        }
+        self.reach.public_failed.clear();
+        self.reach.candidates.clear();
+        self.drop_relay_listeners();
+        self.reach.relay_cooldown.clear();
+        self.close_where(|c| c.kind == PathKind::Relayed || c.addr.iter().any(|p| matches!(p, Protocol::Tcp(_))));
+        let b = self.swarm.behaviour_mut();
+        b.mdns.restart();
+        b.upnp.restart();
+        self.reach.upnp_mapped.clear();
+        self.reach.upnp_state = if self.swarm.behaviour().upnp.is_on() { "searching" } else { "off" };
+        for a in self.bootstrap.clone() {
+            if let Err(e) = self.swarm.dial(a.clone()) {
+                tracing::debug!("bootstrap {a}: {e}");
+            }
+        }
+        if self.gate.is_none() && self.routing_peers() > 0 {
+            let _ = self.kad().bootstrap();
+        }
+        self.update_reach();
+        self.reserve_relays();
+    }
+
     fn reachability(&self) -> Reachability {
         reach::reachability(self.swarm.external_addresses(), self.reach.public_failed.len())
     }
@@ -931,7 +1066,11 @@ impl Task {
     /// [`RELAYS_WANTED`] connected peers that offer a relay, one at a time, leaving alone for a while those whose
     /// reservation failed.
     fn reserve_relays(&mut self) {
-        if !self.reach.auto_relay || self.assume_reachable || reach::public_on_ipv4(self.swarm.external_addresses()) {
+        if !self.reach.auto_relay
+            || !self.switches.serving()
+            || self.assume_reachable
+            || reach::public_on_ipv4(self.swarm.external_addresses())
+        {
             return;
         }
         let now = Instant::now();
@@ -1128,6 +1267,8 @@ impl Task {
                     self.answered(id);
                 }
             }
+            Command::Switched(before) => self.switched(before),
+            Command::NetworkChanged => self.network_changed(),
             Command::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -1359,6 +1500,12 @@ impl Task {
         req: Request,
         chan: Channel,
     ) {
+        // Not serving (a phone on mobile data): what peers fetch is answered `busy`, so that they ask again later.
+        if !self.switches.serving() && matches!(id.0, Proto::Have | Proto::Audio | Proto::Blob) {
+            let busy = req.busy();
+            self.respond(chan, busy);
+            return;
+        }
         let making = self.inbound.get(&peer).copied().unwrap_or(0);
         let held = self.held.get(&peer).copied().unwrap_or(0);
         if making >= INBOUND_PER_PEER {
@@ -1879,8 +2026,9 @@ impl Task {
 
     /// Computes the announce plan off the swarm task (the announce source reads the stores).
     fn start_announce(&mut self) {
-        // A group node announces nothing (SPEC §13), its download store's versions included.
-        if self.announcing || self.routing_peers() == 0 || self.gate.is_some() {
+        // A group node announces nothing (SPEC §13), its download store's versions included; a node not serving
+        // announces nothing until it serves again.
+        if self.announcing || self.routing_peers() == 0 || self.gate.is_some() || !self.switches.serving() {
             return;
         }
         self.announcing = true;
@@ -2036,17 +2184,28 @@ fn build_swarm(
     key: Keypair,
     store: ProviderStore,
     refused: Arc<AtomicU64>,
+    switches: &Switches,
 ) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
         (cfg.mdns, cfg.upnp, cfg.relay_server, cfg.kad_server, cfg.hole_punching);
+    let (timers, autonat_server_on, migration, lan) =
+        (cfg.timers, cfg.autonat_server, cfg.quic_migration, cfg.switches.lan);
     let audio_timeout = cfg.audio_timeout;
     let gate = cfg.group.as_ref().map(|g| g.gate.clone());
+    let lan_flag = switches.lan_flag();
     let builder = SwarmBuilder::with_existing_identity(key)
         .with_tokio()
-        .with_quic()
+        .with_other_transport(|key| {
+            let mut c = libp2p::quic::Config::new(key);
+            c.keep_alive_interval = timers.quic_keep_alive;
+            c.max_idle_timeout = u32::try_from(timers.quic_idle.as_millis()).unwrap_or(u32::MAX);
+            c.server_migration = migration;
+            LanGate::new(libp2p::quic::tokio::Transport::new(c), lan_flag.clone())
+        })
+        .map_err(|e| err(&e))?
         .with_other_transport(|key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
-            Ok(crate::tcp::Tcp::new(tcp::Config::default().nodelay(true))
+            Ok(LanGate::new(crate::tcp::Tcp::new(tcp::Config::default().nodelay(true)), lan_flag.clone())
                 .upgrade(libp2p::core::upgrade::Version::V1Lazy)
                 .authenticate(noise::Config::new(key)?)
                 .multiplex(yamux::Config::default()))
@@ -2075,7 +2234,8 @@ fn build_swarm(
                 // Kademlia sends a provider record without waiting for an answer, and a stream that times out
                 // loses it silently. Streams get the 30 s of the other request protocols (§9) rather than libp2p's
                 // 10 s, so that a peer stalled for some seconds (a slow disk) does not lose records.
-                .set_substreams_timeout(OTHER_TIMEOUT);
+                .set_substreams_timeout(OTHER_TIMEOUT)
+                .set_periodic_bootstrap_interval(Some(timers.kad_bootstrap));
             let mut kad = kad::Behaviour::with_config(id, store, kc);
             // The mode is set from what the node knows of its reachability (`Task::update_reach`), not libp2p's
             // automatic mode: that one counts relay circuit addresses as reachable.
@@ -2091,7 +2251,19 @@ fn build_swarm(
                 r.set_status(Some(relay::Status::Disable));
                 r
             });
-            let mdns = if mdns_on { Some(mdns::tokio::Behaviour::new(mdns::Config::default(), id)?) } else { None };
+            // mDNS and UPnP run while the local network is on (`Node::set_switches`), when their setting is.
+            let mdns = Switchable::new(
+                mdns_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> {
+                    Box::new(move || mdns::tokio::Behaviour::new(mdns::Config::default(), id))
+                }),
+                lan,
+                false,
+            );
+            let upnp = Switchable::new(
+                upnp_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> { Box::new(|| Ok(Upnp::default())) }),
+                lan,
+                true,
+            );
             let limits = connection_limits::ConnectionLimits::default()
                 .with_max_established_per_peer(Some(CONNECTIONS_PER_PEER))
                 .with_max_pending_incoming(Some(PENDING_INCOMING))
@@ -2101,16 +2273,25 @@ fn build_swarm(
                 relay_client,
                 relay_server: relay_server.into(),
                 identify: identify::Behaviour::new(
-                    identify::Config::new("/szn/id/1".into(), key.public()).with_agent_version(AGENT.into()),
+                    identify::Config::new("/szn/id/1".into(), key.public())
+                        .with_agent_version(AGENT.into())
+                        .with_interval(timers.identify)
+                        .with_push_listen_addr_updates(timers.identify_push),
                 ),
-                ping: ping::Behaviour::default(),
-                mdns: mdns.into(),
+                ping: ping::Behaviour::new(ping::Config::new().with_interval(timers.ping)),
+                mdns,
                 dcutr: dcutr_on.then(|| HolePunch::new(id)).into(),
-                autonat_client: DirectOnly::new(crate::autonat::Autonat::new()).any_path().gated(gate.clone()),
-                autonat_server: DirectOnly::new(autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()))
+                autonat_client: DirectOnly::new(crate::autonat::Autonat::new(timers.autonat_probe))
                     .any_path()
                     .gated(gate.clone()),
-                upnp: upnp_on.then(Upnp::default).into(),
+                autonat_server: autonat_server_on
+                    .then(|| {
+                        DirectOnly::new(autonat::v2::server::Behaviour::new(rand::make_rng::<StdRng>()))
+                            .any_path()
+                            .gated(gate.clone())
+                    })
+                    .into(),
+                upnp,
                 kad,
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused, gate.as_ref()),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused, gate.as_ref()),
@@ -2203,6 +2384,7 @@ struct Inner {
     sessions: SessionIds,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    switches: Arc<Switches>,
 }
 
 /// A running node.
@@ -2259,7 +2441,9 @@ impl Node {
         let cached = load_peer_cache(&store);
         let dstore = Arc::new(dstore);
         let serve_stats = Arc::new(ServeStats::default());
-        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone())?;
+        let switches = Arc::new(Switches::new(cfg.switches));
+        tracing::debug!("timers {:?}; QUIC migration {}; switches {:?}", cfg.timers, cfg.quic_migration, cfg.switches);
+        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone(), &switches)?;
         let mut reach = ReachState::new(&cfg);
         for a in &cfg.listen {
             let id = swarm.listen_on(a.clone()).map_err(|e| NodeError::Libp2p(format!("listen on {a}: {e}")))?;
@@ -2282,7 +2466,9 @@ impl Node {
             let _ = swarm.dial(DialOpts::peer_id(p).addresses(addrs).build());
         }
         // A public node has itself in the built-in list.
-        for a in cfg.bootstrap.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2p(peer_id))) {
+        let bootstrap: Vec<Multiaddr> =
+            cfg.bootstrap.iter().filter(|a| !a.iter().any(|p| p == Protocol::P2p(peer_id))).cloned().collect();
+        for a in &bootstrap {
             if let Err(e) = swarm.dial(a.clone()) {
                 tracing::warn!("bootstrap {a}: {e}");
             }
@@ -2340,6 +2526,8 @@ impl Node {
             hole_punching: cfg.hole_punching,
             punch: HashMap::new(),
             gate: cfg.group.as_ref().map(|g| g.gate.clone()),
+            switches: switches.clone(),
+            bootstrap,
         };
         let handle = tokio::spawn(task.run());
         let node = Self {
@@ -2364,6 +2552,7 @@ impl Node {
                 sessions: SessionIds::default(),
                 status,
                 task: Mutex::new(Some(handle)),
+                switches,
             }),
         };
         // Previews are not kept across restarts.
@@ -2396,6 +2585,26 @@ impl Node {
     /// What the node knows about its reachability, relays and paths.
     pub async fn net_status(&self) -> Result<NetStatus, NodeError> {
         self.ask(Command::Status).await
+    }
+
+    /// Sets the switches while the node runs (a phone's network changed type, the local network permission changed;
+    /// see [`crate::mobile`]). Running downloads see the change within a second.
+    pub fn set_switches(&self, s: SwitchState) {
+        let before = self.inner.switches.set(s);
+        if before != s {
+            let _ = self.req.tx.send(Command::Switched(before));
+        }
+    }
+
+    /// What the switches are set to.
+    pub fn switches(&self) -> SwitchState {
+        self.inner.switches.get()
+    }
+
+    /// The device moved to another network: external addresses, reachability, relay reservations, mDNS and UPnP
+    /// start over, TCP and relayed connections close, and the bootstrap peers are dialled again.
+    pub fn network_changed(&self) {
+        let _ = self.req.tx.send(Command::NetworkChanged);
     }
 
     /// A handle for requests.
@@ -2641,6 +2850,7 @@ impl Node {
             dropped_retry: self.inner.dropped_retry,
             origins: self.inner.origins.clone(),
             dials: self.inner.dials.clone(),
+            switches: self.inner.switches.clone(),
         }
     }
 

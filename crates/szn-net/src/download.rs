@@ -63,6 +63,8 @@ pub(crate) struct Ctx {
     pub dropped_retry: Duration,
     pub origins: Arc<Origins>,
     pub dials: Arc<DialBudget>,
+    /// Downloads held (a phone on mobile data, [`crate::mobile`]).
+    pub switches: Arc<crate::mobile::Switches>,
 }
 
 /// First contacts with peers learned from `Have` answers, all downloads of a node together (SPEC §9): a token
@@ -155,6 +157,9 @@ pub enum Waiting {
     Busy,
     /// The peers holding what is missing time out or cannot be reached.
     NotAnswering,
+    /// Downloads are held: the device is on a metered network and downloads there wait for the user's yes
+    /// ([`crate::Node::set_switches`]).
+    Metered,
 }
 
 impl Waiting {
@@ -165,6 +170,7 @@ impl Waiting {
             Self::NotHeld => "not_held",
             Self::Busy => "busy",
             Self::NotAnswering => "not_answering",
+            Self::Metered => "metered",
         }
     }
 }
@@ -458,8 +464,11 @@ impl Sched {
             if self.contents.iter().all(Content::complete) {
                 return self.finish().await;
             }
-            self.lookup();
-            self.schedule();
+            // Held: requests in flight finish, nothing new is asked (lookups included) until downloads go on.
+            if !self.ctx.switches.downloads_held() {
+                self.lookup();
+                self.schedule();
+            }
             let moving =
                 self.contents.iter().any(|c| !c.in_flight.is_empty() || c.whole_in_flight || c.ob_fetch.is_some());
             if moving {
@@ -510,6 +519,9 @@ impl Sched {
 
     /// Why nothing is fetched, once nothing has been in flight for twice the `Have` interval (see [`Waiting`]).
     fn waiting(&self, now: Instant) -> Option<Waiting> {
+        if self.ctx.switches.downloads_held() && !self.contents.iter().all(Content::complete) {
+            return Some(Waiting::Metered);
+        }
         if self.contents.iter().all(Content::complete)
             || self.idle_since.is_none_or(|t| now.duration_since(t) < self.ctx.have_interval * 2)
         {

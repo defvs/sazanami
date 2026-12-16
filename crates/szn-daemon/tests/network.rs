@@ -1,6 +1,8 @@
 //! `GET/POST /api/network` (SPEC §10, Network): a desktop node keeps every switch on; a phone serves only once its
 //! app reported a network, holds downloads on a metered one until the user allows them, and follows `wifi_only`.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::daemon::Daemon;
@@ -16,7 +18,7 @@ fn desktop_keeps_everything_on() {
         [&json!(true), &json!(false), &json!(true), &json!(false)]
     );
     assert_eq!(v["sync_interval_secs"], 5);
-    assert_eq!(d.get("/api/status")["network"]["serving"], true);
+    assert_eq!(d.get("/api/status")["net"]["network"]["serving"], true);
     d.stop();
 }
 
@@ -52,7 +54,7 @@ fn phone_follows_its_network() {
     assert_eq!(d.get("/api/network")["kind"], "cellular", "a refused report changes nothing");
     let auth = d.bearer();
     let h = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
-    assert_eq!(d.raw("POST", "/api/network", &h, Some(r#"{"colour":"blue"}"#)).status, 422, "unknown fields refused");
+    assert_eq!(d.raw("POST", "/api/network", &h, Some(r#"{"colour":"blue"}"#)).status, 400, "unknown fields refused");
     assert!(d.post_refused("/api/settings", json!({ "net_profile": "tablet" }), 400).contains("net_profile"));
     d.stop();
 }

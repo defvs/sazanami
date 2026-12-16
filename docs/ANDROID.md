@@ -151,6 +151,8 @@ cd android && ./gradlew lint test # lint and JVM unit tests
 The Gradle build runs cargo-ndk (`cargoNdk<Variant>`), then the bindings generator (`uniffiBindgen<Variant>`,
 `crates/szn-mobile-bindgen`), then the Kotlin build. Other ABIs: `-PsznAbis=arm64-v8a,x86_64`. Release builds are
 signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set.
+To try an unsigned release build (R8 on) on an emulator, sign it with any throwaway key (`keytool -genkeypair`, then
+`apksigner sign`); it installs next to the debug build, under the application ID without `.debug`.
 
 ## Running
 

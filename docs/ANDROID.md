@@ -211,3 +211,51 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | Lint's dependency-version and target-SDK checks off | They would fail CI each time a library releases; versions move in the catalog on purpose. The target SDK moves by decision (above), not by lint. |
 | System bars follow the app's theme, not the system's | With the theme set to dark on a light system (or the reverse), the bar icons would be drawn for the wrong background: dark icons on a dark app, or light ones on a light app. |
 | Failed node: a retry on the Library screen | A node that stops on its own (a port taken, a full disk) needs a way back without force-stopping the app; the screen that shows the node's state carries it until a settings page does. |
+
+## The player
+
+`player/`: a Media3 `MediaLibraryService` (`PlaybackService`) holds an ExoPlayer and the media session, so playback
+goes on with the app's screens gone and the system (notification, lock screen, Bluetooth, headsets) controls it.
+The screens reach it through `LocalAppServices.current.player`, a `PlayerController` (`PlayerController.kt`, which
+documents each call): `play(tracks, startIndex)`, `playRelease(id, pcmId)`, `playNext`, `addToQueue`, and `state` /
+`progress` as `StateFlow`s. Track rows from the API decode straight into `PlayerTrack`. The interface only grows:
+members are added, never renamed or removed.
+
+Each queue item's URI is `szn://play/<pcm_id>`; `PlayDataSource` reads it from `/api/play` through the signed API
+client, in windows (256 KiB, then 1 MiB), waiting through 204 answers while the track arrives. The service asks the
+node for the tracks not held (`POST /api/preview`, the run of the current release in play order, as the desktop
+does) and polls `/api/play/{id}/state` for the arrived part. The mini player (`MiniPlayer.kt`) sits in the shell's
+slot; the full player is `Route.Player` (`PlayerScreen.kt`, the queue in `PlayerQueue.kt`). What the desktop player
+does and how each feature stands here: [android/parity-player.md](android/parity-player.md).
+
+Debug extras (debug builds, as the table above):
+
+| Extra | What |
+|---|---|
+| `szn.play <release>[/<pcm_id>]` | plays a release (its id, or `q:<words>` for the first release a search finds), from a track |
+| `szn.playNext <release>`, `szn.addToQueue <release>` | its tracks after the current one, or at the end |
+| `szn.player <command>` | `toggle`, `pause`, `resume`, `next`, `previous`, `stop`, `open`, `state`, `seek:<ms>`, `skip:<i>`, `shuffle:on\|off`, `repeat:off\|all\|one`; the state goes to logcat (`szn-debug`) |
+| `szn.follow <key>` | follows a key, to see another test node's releases |
+
+| Decision | Why |
+|---|---|
+| Media3 (ExoPlayer, `MediaLibraryService`), not a player of our own | The session, notification, lock screen, Bluetooth and headset buttons, audio focus and "becoming noisy" come with it and follow each Android version's rules; the desktop engine (symphonia + cpal) would need all of that written again. |
+| No Rust change: the stream goes through `SznApi.raw` | `/api/play` already serves ranges of a WAV file; the signed client gives the bytes, and the token stays in Rust. |
+| The WAV extractor alone, float output | The node only ever sends WAV (16-bit PCM or 24-bit extensible); one extractor means no sniffing of other formats. Float output keeps 24-bit tracks whole instead of cutting them to 16 bits. |
+| Windows of 256 KiB, then 1 MiB, of the 4 MiB the API allows | The first sound comes after a small read; larger reads after that keep the number of signed calls low (a 40 MB track in about 40). |
+| A track the node does not know is asked for again once (a preview), then "No peer has this track." after 10 s; an unreachable node is given up after 30 s | Previews expire; asking again covers a queue resumed later. The desktop shows the same words. |
+| Preview requests replace the previous one | As on the desktop: a node fetches what is about to play, not every track ever queued. |
+| Shuffle with an order of our own (`QueueShuffleOrder`) | ExoPlayer's default shuffle puts added tracks at random places: "Play next" would not play next. Here added tracks go right after the track they follow in play order (Play next: after the current one; Add to queue: at the end of the play order), and turning shuffle on keeps the current track first. |
+| The queue is shown in play order; dragging is off while shuffled | What the list shows is what plays next. Reordering a shuffled order would need a second order to keep. |
+| No volume slider | The system's media volume is the volume on Android; a second one in the app would make a quiet track hard to explain. |
+| The controller connects to the session only while the app is on screen (or a command waits) | A bound controller keeps the service alive; once the app is away, the service alone decides (it stays while playing, goes when paused and dismissed). |
+| Media3's default connection rules: the system and apps holding the media-control permission (notification, lock screen, Bluetooth, Wear, Auto) control playback, other apps only read what plays; items added through the session must carry a track (no plain URIs); the library root is empty | Any app able to queue things would be able to make the node fetch from the network. The empty library keeps browsers (Auto) from listing the user's music until that is designed. |
+| The last queue in a file of `noBackupFilesDir`, its place in preferences | The system's resume (Bluetooth play after a restart, the media resume card) needs the queue without the app's screens; written off the main thread and only when it changed. |
+| Notification channel `playback` ("Playback"), notification 7301, the app's waves as the small icon | One channel the user can silence on its own; a fixed ID that no other area uses. |
+| The player route closes itself when the queue empties | A full-screen player of nothing is a dead end. |
+| Open release / Open artist close the player first | The player is full screen; the page opens in the tab below it, and Back from it goes where it would without the player. |
+| The artist link opens the first credited name ("A feat. B": A) | As the desktop menus do; the credit line splits the same way (`credits()`). |
+| Download track… opens the release's download page | `Route.DownloadPage` takes a release only; the track is chosen there until the route takes one. |
+| The full player and the notification show the full-size cover; while it is not on the node, the release's thumbnail, and the cover is fetched (`POST /api/files/fetch`, the cover row only) | `/api/image` serves held pictures only, and a browsed release usually has only its thumbnail on the node: at 256 px it is blurry across a phone's width. The fetch is one small file, asked once per release per run. |
+| Shuffle and repeat are toggle buttons with a tonal circle when on; repeat one shows its own icon | The Material 3 way to show a mode that is on, read by TalkBack as on or off. |
+| On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. |

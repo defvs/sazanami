@@ -881,7 +881,12 @@ fn routes() {
     let p = d.get(&format!("/api/release/{version}"));
     assert_eq!((p["title"].as_str(), p["class"].as_str()), (Some("Route Album"), Some("net")));
     assert_eq!(p["credits"], json!(["Route Artist", "Guest"]));
+    assert_eq!(p["discs"][0]["tracks"][0]["credits"], json!(["Route Artist", "Guest"]));
     assert_eq!(p["job"], Value::Null);
+    // Rows carry the names `GET /api/artist` takes.
+    assert_eq!(all["releases"]["items"][0]["credits"], json!(["Route Artist", "Guest"]));
+    let t = d.get("/api/browse?kind=tracks");
+    assert_eq!(t["items"][0]["credits"], json!(["Route Artist", "Guest"]));
     let artist = d.get("/api/artist?name=Route%20Artist");
     assert_eq!(titles(&artist["releases"]), ["Route Album"]);
     let k = d.get(&format!("/api/key/{}", key_text(&a.key())));

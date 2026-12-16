@@ -1,0 +1,241 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Library tab's words (ui-lib). -->
+<resources>
+    <!-- Kinds, file roles, classes -->
+    <string name="lib_kind_cd">CD</string>
+    <string name="lib_kind_digital">Digital</string>
+    <string name="lib_kind_vinyl">Vinyl</string>
+    <string name="lib_kind_cassette">Cassette</string>
+    <string name="lib_kind_other">Other</string>
+    <string name="lib_role_log">Log</string>
+    <string name="lib_role_cue">Cue</string>
+    <string name="lib_role_playlist">Playlist</string>
+    <string name="lib_role_cover">Cover</string>
+    <string name="lib_role_scan">Scan</string>
+    <string name="lib_role_booklet">Booklet</string>
+    <string name="lib_role_other">Other</string>
+    <string name="lib_role_audio">Audio</string>
+    <string name="lib_role_tags">Tags</string>
+    <string name="lib_role_thumb">Thumbnail</string>
+    <string name="lib_class_net">On the network</string>
+    <string name="lib_class_local">Here, unsigned</string>
+    <string name="lib_class_shared">Here, shared</string>
+    <string name="lib_class_unshared">Here, not shared</string>
+    <string name="lib_class_own">Signed by you</string>
+    <string name="lib_class_trusted">From trusted users</string>
+
+    <!-- Counts -->
+    <plurals name="lib_discs">
+        <item quantity="one">%1$d disc</item>
+        <item quantity="other">%1$d discs</item>
+    </plurals>
+    <plurals name="lib_tracks">
+        <item quantity="one">%1$s track</item>
+        <item quantity="other">%1$s tracks</item>
+    </plurals>
+    <plurals name="lib_releases">
+        <item quantity="one">%1$s release</item>
+        <item quantity="other">%1$s releases</item>
+    </plurals>
+    <plurals name="lib_appears_on">
+        <item quantity="one">Appears on %1$s release</item>
+        <item quantity="other">Appears on %1$s releases</item>
+    </plurals>
+    <plurals name="lib_on_other_releases">
+        <item quantity="one">on %1$s other release</item>
+        <item quantity="other">on %1$s other releases</item>
+    </plurals>
+    <plurals name="lib_records">
+        <item quantity="one">%1$s record</item>
+        <item quantity="other">%1$s records</item>
+    </plurals>
+    <plurals name="lib_download_n">
+        <item quantity="one">Download %1$d track…</item>
+        <item quantity="other">Download %1$d tracks…</item>
+    </plurals>
+
+    <!-- Users -->
+    <string name="lib_user_you">You</string>
+    <string name="lib_user_identity">Your identity</string>
+    <string name="lib_user_main_identity">Your main identity</string>
+    <string name="lib_user_followed">Followed</string>
+    <string name="lib_user_trusted">Trusted</string>
+    <string name="lib_user_blocked">Blocked</string>
+    <string name="lib_user_not_followed">Not followed</string>
+    <string name="lib_member_of">Member of %1$s</string>
+    <string name="lib_followed_priority">Followed · priority %1$d</string>
+    <string name="lib_trusted_by_line">Trusted by</string>
+    <string name="lib_feed">Feed %1$s</string>
+    <string name="lib_over_limit">Over the limit</string>
+    <string name="lib_near_limit">Near the limit</string>
+    <string name="lib_quota_bytes">%1$s of %2$s</string>
+    <string name="lib_quota_entries">%1$s of %2$s entries</string>
+    <string name="lib_quota_per_day">%1$s of %2$s entries a day</string>
+    <string name="lib_edit_profile">Edit profile</string>
+    <string name="lib_follow">Follow</string>
+    <string name="lib_following">Following %1$s</string>
+    <string name="lib_unfollow">Unfollow</string>
+    <string name="lib_unfollow_q">Unfollow %1$s?</string>
+    <string name="lib_trust">Trust</string>
+    <string name="lib_stop_trusting">Stop trusting</string>
+    <string name="lib_block">Block</string>
+    <string name="lib_block_q">Block %1$s?</string>
+    <string name="lib_unblock">Unblock</string>
+    <string name="lib_copy_follow_link">Copy follow link</string>
+    <string name="lib_follow_link">Follow link</string>
+    <string name="lib_share_follow_link">Share follow link</string>
+    <string name="lib_trusts">Trusts</string>
+    <string name="lib_trusted_by_title">Trusted by</string>
+
+    <!-- Downloads under way -->
+    <string name="lib_wait_no_peers">Looking for peers</string>
+    <string name="lib_wait_no_member">No member online</string>
+    <string name="lib_wait_peer_rest">No peer has the rest</string>
+    <string name="lib_wait_member_rest">No member shares the rest</string>
+    <string name="lib_wait_busy">Peers busy</string>
+    <string name="lib_wait_not_answering">Peers not answering</string>
+    <string name="lib_job_checking">Checking and writing files</string>
+    <string name="lib_job_paused">Paused · %1$s</string>
+    <string name="lib_downloads">Downloads</string>
+
+    <!-- Notes -->
+    <string name="lib_note_comment">Comment</string>
+    <string name="lib_note_metadata">Metadata</string>
+    <string name="lib_note_bad_rip">Bad rip</string>
+    <string name="lib_note_preferred">Preferred</string>
+    <string name="lib_note_same_release">Same release</string>
+    <string name="lib_field_title">Title</string>
+    <string name="lib_field_artist">Artist</string>
+    <string name="lib_field_date">Date</string>
+    <string name="lib_field_label">Label</string>
+    <string name="lib_field_catalog">Catalog number</string>
+    <string name="lib_field_album">Album</string>
+    <string name="lib_field_genre">Genre</string>
+    <string name="lib_field_on_track">Track %2$d: %1$s</string>
+    <string name="lib_field_on_disc_track">Track %2$d.%3$d: %1$s</string>
+    <string name="lib_no_notes">No notes.</string>
+    <string name="lib_corrections">Suggested corrections</string>
+    <string name="lib_note_value">Value</string>
+    <string name="lib_note_hint">Note</string>
+    <string name="lib_note_for">Note for %1$s</string>
+    <string name="lib_add_note_button">Add note</string>
+    <string name="lib_retract_q">Retract this note?</string>
+    <string name="lib_retract">Retract</string>
+
+    <!-- Menus and actions -->
+    <string name="lib_menu">Menu</string>
+    <string name="lib_open">Open</string>
+    <string name="lib_play">Play</string>
+    <string name="lib_pause">Pause</string>
+    <string name="lib_play_release">Play release</string>
+    <string name="lib_sign">Sign…</string>
+    <string name="lib_edit">Edit…</string>
+    <string name="lib_download">Download…</string>
+    <string name="lib_download_track">Download track…</string>
+    <string name="lib_open_release">Open release</string>
+    <string name="lib_open_artist">Open artist</string>
+    <string name="lib_open_named">Open %1$s</string>
+    <string name="lib_open_signer">Open signer</string>
+    <string name="lib_no_tracks">No tracks.</string>
+    <string name="lib_could_not_open">Could not open %1$s</string>
+    <string name="lib_copied">Copied</string>
+
+    <!-- Sync -->
+    <string name="lib_sync_none">No peers to sync with</string>
+    <string name="lib_sync_nothing">nothing new</string>
+    <string name="lib_synced">Synced with %1$s, %2$s</string>
+    <plurals name="lib_sync_peers">
+        <item quantity="one">%1$s peer</item>
+        <item quantity="other">%1$s peers</item>
+    </plurals>
+    <plurals name="lib_sync_new">
+        <item quantity="one">%1$s new entry</item>
+        <item quantity="other">%1$s new entries</item>
+    </plurals>
+
+    <!-- The Library list -->
+    <string name="lib_search">Search</string>
+    <string name="lib_clear_search">Clear search</string>
+    <string name="lib_filters">Filters</string>
+    <string name="lib_sort">Sort</string>
+    <string name="lib_cancel">Cancel</string>
+    <string name="lib_all">All</string>
+    <string name="lib_users">Users</string>
+    <string name="lib_releases">Releases</string>
+    <string name="lib_tracks">Tracks</string>
+    <string name="lib_artists">Artists</string>
+    <string name="lib_ascending">Ascending</string>
+    <string name="lib_descending">Descending</string>
+    <string name="lib_sort_relevance">Relevance</string>
+    <string name="lib_sort_date">Release date</string>
+    <string name="lib_sort_title">Title</string>
+    <string name="lib_sort_artist">Artist</string>
+    <string name="lib_sort_release">Release</string>
+    <string name="lib_sort_length">Length</string>
+    <string name="lib_reset">Reset</string>
+    <string name="lib_filter_show">Show</string>
+    <string name="lib_filter_from">From</string>
+    <string name="lib_public">Public</string>
+    <string name="lib_filter_type">Type</string>
+    <string name="lib_filter_format">Format</string>
+    <string name="lib_flac">FLAC %1$s</string>
+    <string name="lib_filter_released">Released</string>
+    <string name="lib_from">From</string>
+    <string name="lib_to">To</string>
+    <string name="lib_year">Year</string>
+    <string name="lib_nothing_found">Nothing found.</string>
+    <string name="lib_best_matches">Best matches</string>
+    <string name="lib_show_all">Show all</string>
+    <string name="lib_show_fewer">Show fewer</string>
+    <string name="lib_node_stopping">Stopping the node</string>
+    <string name="lib_node_stopped">The node is not running</string>
+    <string name="lib_node_start">Start the node</string>
+
+    <!-- A release -->
+    <string name="lib_versions">Versions</string>
+    <string name="lib_files">Files</string>
+    <string name="lib_notes">Notes</string>
+    <string name="lib_disc">Disc %1$d</string>
+    <string name="lib_not_signed">Not signed</string>
+    <string name="lib_signed_by">Signed by</string>
+    <string name="lib_for_group">for %1$s</string>
+    <string name="lib_for_everyone">For everyone</string>
+    <string name="lib_a_group">a private group</string>
+    <string name="lib_log_score">Log %1$d %%</string>
+    <string name="lib_accuraterip">AccurateRip</string>
+    <string name="lib_ar_match">AccurateRip match</string>
+    <string name="lib_ar_no_match">AccurateRip no match</string>
+    <string name="lib_version_shown">Shown</string>
+    <string name="lib_version_same">Same as shown</string>
+    <string name="lib_version_other">Other master</string>
+    <string name="lib_shared_with">Shared with %1$s</string>
+    <string name="lib_shared">Shared</string>
+    <string name="lib_not_shared">Not shared</string>
+    <string name="lib_everyone">Everyone</string>
+    <string name="lib_nobody">Nobody</string>
+    <string name="lib_unreachable_group">Members of %1$s cannot download this release: its folder is not shared with the group.</string>
+    <string name="lib_unreachable">Others cannot download this release: its folder is not shared.</string>
+    <string name="lib_unreachable_everyone">Others cannot download this release: its folder is not shared with everyone.</string>
+    <string name="lib_share_folder">Share folder…</string>
+    <string name="lib_share_folder_plain">Share folder</string>
+    <string name="lib_share">Share</string>
+    <string name="lib_share_q">Share %1$s?</string>
+    <string name="lib_share_everyone_q">Share %1$s with everyone?</string>
+    <string name="lib_share_with_q">Share %1$s with %2$s?</string>
+    <string name="lib_share_title">Share %1$s</string>
+    <string name="lib_with_everyone">With everyone</string>
+    <string name="lib_with_group">With %1$s</string>
+    <string name="lib_stop_sharing">Stop sharing</string>
+    <string name="lib_stop_sharing_folder">Stop sharing folder</string>
+    <string name="lib_stop_sharing_q">Stop sharing %1$s?</string>
+    <string name="lib_copy_record">Copy record ID</string>
+    <string name="lib_record_id">Record ID</string>
+    <string name="lib_add_note">Add a note…</string>
+    <string name="lib_show_in_downloads">Show in Downloads</string>
+    <string name="lib_also_on">Also on</string>
+    <string name="lib_more_by">More by %1$s</string>
+
+    <!-- An artist -->
+    <string name="lib_appears_on_title">Appears on</string>
+    <string name="lib_signed_by_title">Signed by</string>
+</resources>

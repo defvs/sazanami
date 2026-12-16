@@ -1443,16 +1443,17 @@ What the catalog holds:
   (`other`).
 
 Rows:
-- Release row: `{id, version, record, title, artist, kind, date, year, label, catalog, bits, rate, format, discs,
-  tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version (hex) or
-  `local-…`. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
+- Release row: `{id, version, record, title, artist, credits, kind, date, year, label, catalog, bits, rate, format,
+  discs, tracks, held_tracks, seconds, size, class, thumb, signer, records, path, added_ms}`. `id` is the version
+  (hex) or `local-…`. `credits` are the names of the artists `artist` credits, in order, as `GET /api/artist` takes
+  them. `bits`, `rate` and `format` (`"24/96"`) are the most common format of the tracks. `size` adds up the
   original audio files and the other files (a track without its original file counts as PCM). `signer` is the
   shown record's author as a user row (null for a local release); `records` counts the version's visible records;
   `path` is the library folder holding most of its tracks, or null; `added_ms` is the newest record's `ts` (local:
   the newest file's time); `thumb` is the thumbnail blob when held (local: the folder's cover image, when its hash
   is known).
-- Track row: `{pcm_id, disc, n, title, artist, seconds, size, held, class, thumb, release: {id, title, artist,
-  year}}`. `artist` is the release's when the track has none; `held` means it is in a library folder; `class` and
+- Track row: `{pcm_id, disc, n, title, artist, credits, seconds, size, held, class, thumb, release: {id, title,
+  artist, year}}`. `artist` is the release's when the track has none; `credits` as in a release row; `held` means it is in a library folder; `class` and
   `thumb` are the release's.
 - User row: `{key, fp, name, avatar, class, priority, records}`. `avatar` when held; `records` counts its visible
   records.

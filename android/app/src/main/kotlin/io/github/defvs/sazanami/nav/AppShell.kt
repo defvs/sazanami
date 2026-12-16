@@ -28,6 +28,7 @@ import androidx.navigation3.ui.NavDisplay
 import io.github.defvs.sazanami.core.AppServices
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.ffi.NodeState
+import io.github.defvs.sazanami.library.rememberLibraryScenes
 import io.github.defvs.sazanami.player.MiniPlayer
 
 /**
@@ -58,7 +59,7 @@ fun AppShell(services: AppServices, navigator: Navigator = rememberNavigator()) 
             rememberStackEntries(navigator.stack(tab), provider)
         }
         val setup = rememberStackEntries(navigator.setupStack, provider)
-        val strategies = remember { appSceneStrategies() }
+        val strategies = appSceneStrategies()
 
         if (noIdentity || navigator.inSetup) {
             NavDisplay(
@@ -109,7 +110,11 @@ fun AppShell(services: AppServices, navigator: Navigator = rememberNavigator()) 
  * How entries are laid out: dialogs (entries with `DialogSceneStrategy.dialog()` metadata), else one pane. Areas
  * with a two-pane tablet layout add their strategy here, before the dialogs (append only).
  */
-private fun appSceneStrategies(): List<SceneStrategy<NavKey>> = listOf(DialogSceneStrategy())
+@Composable
+private fun appSceneStrategies(): List<SceneStrategy<NavKey>> {
+    val library = rememberLibraryScenes()
+    return remember(library) { listOf(library, DialogSceneStrategy()) }
+}
 
 /** A stack's entries, each with its own saved state and ViewModels. */
 @Composable

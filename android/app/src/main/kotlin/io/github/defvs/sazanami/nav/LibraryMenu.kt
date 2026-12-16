@@ -6,6 +6,8 @@ import androidx.compose.material3.SnackbarHostState
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.core.AppServices
+import io.github.defvs.sazanami.library.LibState
+import io.github.defvs.sazanami.library.LibSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -35,14 +37,16 @@ object LibraryMenu {
         // library (ui-lib)
         MenuEntry(R.string.menu_sync) {
             scope.launch {
-                val r = services.api.post<JsonObject>("/api/sync")
-                if (r is ApiResult.Failure) snackbar.showSnackbar(r.message)
+                val said = LibSync.run(services.api, activity)
+                if (said.isNotEmpty()) snackbar.showSnackbar(said)
             }
         },
         MenuEntry(R.string.menu_rescan) {
             scope.launch {
-                val r = services.api.post<JsonObject>("/api/library/scan")
-                if (r is ApiResult.Failure) snackbar.showSnackbar(r.message)
+                when (val r = services.api.post<JsonObject>("/api/library/scan")) {
+                    is ApiResult.Failure -> snackbar.showSnackbar(r.message)
+                    is ApiResult.Ok -> LibState.touch()
+                }
             }
         },
         // settings and groups (ui-set)

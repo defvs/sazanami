@@ -22,6 +22,7 @@ Done: works the same way. Differs: works, another way (the reason is given). Mis
 | Volume slider, kept across starts | The system's media volume (the volume keys, the output switcher); no slider in the app | Differs: an in-app slider would sit under the system's and confuse which one is low |
 | Media keys: play/pause, next, previous | Media session: headset buttons, Bluetooth, the notification, the lock screen, a watch | Done |
 | Mini player: cover, title, artist, previous/play/next, position and duration, slider, Buffering, error, volume | Mini player: cover, title, artist (or Buffering, or the error), previous/play/next, a thin position line; tapping it opens the full player, which has the slider, the times and the links | Differs: a phone row has no room for a slider; this is the Material music-app layout |
+| Cover: the release's thumbnail in the bar | The thumbnail in the mini player and the queue; the full-size cover in the player and the notification (fetched from a peer when only the thumbnail is on the node, the thumbnail shown meanwhile) | Done |
 | Cover and title open the release | Release and artist links in the full player, and Open release / Open artist in its menu | Differs |
 | Track menu: Download track… (the track chosen) | Player menu: Download track…, for a track not here; opens the release's download page, where the track is chosen by hand (the route takes no track yet) | Differs (open: needs a track argument on `Route.DownloadPage`) |
 | Release page shows whether this release plays, and toggles it | `state.current?.release?.id` and `state.playing` give it to the release page (its area's work) | Interface done |
@@ -36,4 +37,6 @@ Done: works the same way. Differs: works, another way (the reason is given). Mis
 
 Formats: the node serves every track as WAV (SPEC §10, `/api/play`): 16-bit (`WAVE_FORMAT_PCM`) or 24-bit
 (`WAVE_FORMAT_EXTENSIBLE`), mono or stereo, at the source's rate, whatever the file (FLAC, WAV, AIFF, WavPack, ...).
-The app plays that stream only, with ExoPlayer's WAV extractor and float output (24-bit kept whole).
+The app plays that stream only, with ExoPlayer's WAV extractor and float output (24-bit kept whole). Checked on an
+emulator (Android 16): 16-bit and 24-bit at 44.1 kHz (24-bit reaches the mixer as float), 16-bit mono at 22.05 kHz,
+16-bit at 48 kHz, 24-bit at 96 kHz and 192 kHz, each played through, skipped to and sought in.

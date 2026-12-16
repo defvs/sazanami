@@ -15,8 +15,8 @@ val workspace: File = rootDir.parentFile
 
 android {
     namespace = "io.github.defvs.sazanami"
-    // Compose, Material 3, core and Coil need API 37.1 or later to compile against; the app targets 36
-    // (targetSdk below), so this changes no runtime behaviour.
+    // Compose, Material 3, core and Coil need API 37.1 or later to compile against; runtime behaviour follows
+    // targetSdk (below), not this.
     compileSdk {
         version = release(37) { minorApiLevel = 2 }
     }
@@ -24,7 +24,7 @@ android {
     defaultConfig {
         applicationId = "io.github.defvs.sazanami"
         minSdk = 26
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 1
         // The workspace's version (Cargo.toml), as the desktop app and `szn` show it.
         versionName =

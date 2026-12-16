@@ -28,7 +28,7 @@ private class FakeNode(val file: ByteArray, var arrived: Int = file.size) {
     var error = ""
     val asked = mutableListOf<String>()
 
-    fun get(path: String): ApiResult<RawAnswer> {
+    fun get(path: String, limit: Long): ApiResult<RawAnswer> {
         asked += path
         status?.let { return ApiResult.Ok(RawAnswer(it, emptyMap(), """{"error":"$error"}""".toByteArray())) }
         if (!known) return ApiResult.Ok(RawAnswer(404, emptyMap(), """{"error":"not found"}""".toByteArray()))
@@ -40,6 +40,7 @@ private class FakeNode(val file: ByteArray, var arrived: Int = file.size) {
         val offset = q.getQueryParameter("offset")!!.toLong()
         val len = q.getQueryParameter("len")!!.toLong()
         assertTrue("len $len over 4 MiB", len <= 4L shl 20)
+        assertTrue("limit $limit under len $len", limit >= len)
         if (offset >= file.size) return ApiResult.Ok(RawAnswer(416, emptyMap(), ByteArray(0)))
         if (offset >= arrived) return ApiResult.Ok(RawAnswer(204, emptyMap(), ByteArray(0)))
         val end = minOf(offset + len, arrived.toLong()).toInt()
@@ -93,7 +94,8 @@ class PlayDataSourceTest {
         // The first window is small (quick start), the next ones 1 MiB.
         assertTrue(node.asked.first().endsWith("offset=0&len=${PlayDataSource.FIRST_WINDOW}"))
         assertTrue(node.asked.all { it.startsWith("/api/play/$id?") })
-        assertEquals(1 + 3 + 1, node.asked.size)
+        // The size comes with the first answer: no request past the end.
+        assertEquals(1 + 3, node.asked.size)
     }
 
     @Test

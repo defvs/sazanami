@@ -211,6 +211,7 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | Lint's dependency-version and target-SDK checks off | They would fail CI each time a library releases; versions move in the catalog on purpose. The target SDK moves by decision (above), not by lint. |
 | System bars follow the app's theme, not the system's | With the theme set to dark on a light system (or the reverse), the bar icons would be drawn for the wrong background: dark icons on a dark app, or light ones on a light app. |
 | Failed node: a retry on the Library screen | A node that stops on its own (a port taken, a full disk) needs a way back without force-stopping the app; the screen that shows the node's state carries it until a settings page does. |
+| targetSdk 37 (from 36; platform) | The owner's plan: 37 once the local network permission is handled. Android 17 enforces `ACCESS_LOCAL_NETWORK` only for apps that target 37; the app asks for it (the Permissions step, Background and battery) and works without it, minus peers on the same network (docs/android/platform.md). |
 
 ## The player
 
@@ -256,3 +257,6 @@ Debug extras (debug builds, as the table above):
 | Open release / Open artist close the player first | The player is full screen; the page opens in the tab below it, and Back from it goes where it would without the player. |
 | The artist link opens the first credited name ("A feat. B": A) | As the desktop menus do; the credit line splits the same way (`credits()`). |
 | Download track… opens the release's download page | `Route.DownloadPage` takes a release only; the track is chosen there until the route takes one. |
+| The full player and the notification show the full-size cover; while it is not on the node, the release's thumbnail, and the cover is fetched (`POST /api/files/fetch`, the cover row only) | `/api/image` serves held pictures only, and a browsed release usually has only its thumbnail on the node: at 256 px it is blurry across a phone's width. The fetch is one small file, asked once per release per run. |
+| Shuffle and repeat are toggle buttons with a tonal circle when on; repeat one shows its own icon | The Material 3 way to show a mode that is on, read by TalkBack as on or off. |
+| On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. |

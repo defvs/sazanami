@@ -21,6 +21,7 @@ class SznApplication : Application(), SingletonImageLoader.Factory {
         super.onCreate()
         NativeContext.load(this)
         services = AppServices(this)
+        services.platform.install(this)
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
                 services.node.start()

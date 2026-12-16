@@ -56,5 +56,6 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent) {
         DebugHooks.handle(this, services, intent)
         PlayerIntents.handle(services, intent)
+        services.platform.handleIntent(intent)
     }
 }

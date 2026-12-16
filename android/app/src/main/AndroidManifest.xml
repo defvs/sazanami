@@ -38,11 +38,14 @@
         </activity>
 
         <!-- player: the playback service (media session, notification, lock screen; a library service so that
-             the system can resume playback), and media buttons while it does not run. -->
+             the system can resume playback), and media buttons while it does not run. Exported without a
+             permission, as media sessions are: the session decides who connects (only the system, media-control
+             apps and this app may control playback). -->
         <service
             android:name=".player.PlaybackService"
             android:exported="true"
-            android:foregroundServiceType="mediaPlayback">
+            android:foregroundServiceType="mediaPlayback"
+            tools:ignore="ExportedService">
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="android.media.browse.MediaBrowserService" />

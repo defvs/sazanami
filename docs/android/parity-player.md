@@ -37,4 +37,6 @@ Done: works the same way. Differs: works, another way (the reason is given). Mis
 
 Formats: the node serves every track as WAV (SPEC §10, `/api/play`): 16-bit (`WAVE_FORMAT_PCM`) or 24-bit
 (`WAVE_FORMAT_EXTENSIBLE`), mono or stereo, at the source's rate, whatever the file (FLAC, WAV, AIFF, WavPack, ...).
-The app plays that stream only, with ExoPlayer's WAV extractor and float output (24-bit kept whole).
+The app plays that stream only, with ExoPlayer's WAV extractor and float output (24-bit kept whole). Checked on an
+emulator (Android 16): 16-bit and 24-bit at 44.1 kHz (24-bit reaches the mixer as float), 16-bit mono at 22.05 kHz,
+16-bit at 48 kHz, 24-bit at 96 kHz and 192 kHz, each played through, skipped to and sought in.

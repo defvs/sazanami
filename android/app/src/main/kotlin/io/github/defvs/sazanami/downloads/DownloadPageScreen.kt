@@ -451,7 +451,8 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
             item {
                 Form(vm, onChoose = {
                     choosing = true
-                    picker.launch(services.folders.initialUri(vm.to.ifBlank { PickedImports.primary(context) + "/Music" }))
+                    // At the folder chosen, else Music (the app's own folder is not on shared storage).
+                    picker.launch(services.folders.initialUri(vm.to) ?: services.folders.initialUri(PickedImports.primary(context) + "/Music"))
                 })
             }
             item {

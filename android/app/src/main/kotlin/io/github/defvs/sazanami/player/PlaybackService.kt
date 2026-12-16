@@ -28,12 +28,15 @@ import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.AppServices
 import io.github.defvs.sazanami.core.MainActivity
+import io.github.defvs.sazanami.ffi.NodeState
+import io.github.defvs.sazanami.platform.Hold
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -48,6 +51,10 @@ import kotlinx.coroutines.withContext
  * Audio focus and "becoming noisy" (headphones unplugged) are ExoPlayer's. High-resolution PCM (24-bit) is played
  * as float rather than cut to 16 bits. A [MediaLibraryService] so that the system can resume playback (Bluetooth
  * play after a restart, the System UI's resume card) from the last queue ([QueueStore]); its library is empty.
+ *
+ * Tracks come through the node, so playback holds it ([Hold.PLAYBACK]) while it plays or waits for data to play,
+ * and for a minute after a pause ([PlaybackHold]); the node stops 5 s after that unless something else needs it.
+ * Quit stops playback with the node.
  */
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaLibraryService() {
@@ -58,13 +65,17 @@ class PlaybackService : MediaLibraryService() {
     private lateinit var store: QueueStore
     private var follow: Job? = null
 
+    /** Playback's hold on the node ([Hold.PLAYBACK]). */
+    private val hold = PlaybackHold(
+        hold = { AppServices.of(this).platform.keeper.hold(Hold.PLAYBACK) },
+        release = { AppServices.of(this).platform.keeper.release(Hold.PLAYBACK) },
+        scope = scope,
+    )
+
     private val api: SznApi get() = AppServices.of(this).api
 
     override fun onCreate() {
         super.onCreate()
-        val services = AppServices.of(this)
-        // Playback needs the node, also when the system starts this service (a media button, the resume card).
-        services.node.start()
         store = QueueStore(this)
 
         val http = PlayHttp { path, limit -> runBlocking { api.raw("GET", path, null, limit) } }
@@ -108,6 +119,7 @@ class PlaybackService : MediaLibraryService() {
                 .apply { setSmallIcon(R.drawable.player_notification_icon) },
         )
         PlayerHub.alive.value = true
+        followQuit()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
@@ -115,6 +127,7 @@ class PlaybackService : MediaLibraryService() {
     override fun onDestroy() {
         PlayerHub.alive.value = false
         PlayerHub.arrival.value = null
+        hold.letGo()
         if (player.mediaItemCount > 0) store.save(player)
         session?.release()
         session = null
@@ -140,6 +153,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onEvents(p: Player, events: Player.Events) {
             if (p.playerError == null) PlayerHub.error.value = null
+            hold.update(p.playWhenReady, p.playbackState)
             if (events.containsAny(
                     Player.EVENT_TIMELINE_CHANGED,
                     Player.EVENT_MEDIA_ITEM_TRANSITION,
@@ -161,6 +175,26 @@ class PlaybackService : MediaLibraryService() {
                 p.mediaItemCount > 0
             ) {
                 store.save(p)
+            }
+        }
+    }
+
+    /**
+     * Quit (the node's notification, the Library menu) drops every hold and stops the node: playback stops too and
+     * the service ends (the queue and its place kept for the system's resume), which removes its notification.
+     */
+    private fun followQuit() {
+        val platform = AppServices.of(this).platform
+        scope.launch {
+            // Only Quit itself: a headset's play after Quit plays (and holds the node again).
+            var quit = platform.quitting
+            platform.keeper.held.collect {
+                val now = platform.quitting
+                if (now && !quit) {
+                    hold.letGo()
+                    pauseAllPlayersAndStopSelf()
+                }
+                quit = now
             }
         }
     }
@@ -204,7 +238,10 @@ class PlaybackService : MediaLibraryService() {
         PlayerHub.arrival.value = Arrival(track.pcmId, if (track.held) TrackArrival(held = true, state = "held") else null)
         follow = scope.launch {
             if (!track.held) withContext(Dispatchers.IO) { previews.ensure(track.pcmId) }
+            val node = AppServices.of(this@PlaybackService).node
             while (isActive) {
+                // Paused, the node may stop: wait for it rather than ask a stopped node each second.
+                node.state.first { it is NodeState.Running }
                 val a = withContext(Dispatchers.IO) { arrivalOf(track.pcmId) }
                 if (a != null) PlayerHub.arrival.value = Arrival(track.pcmId, a)
                 if (a != null && (a.held || a.state == "held")) break

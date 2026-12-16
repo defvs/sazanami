@@ -6,6 +6,8 @@
 //! and the FLAC stream as received, served as is; a blob piece file holds the piece's bytes. A file is written and
 //! renamed into place before its row is committed, so a row always means a verified piece on disk.
 
+#![allow(clippy::disallowed_methods, reason = "the download store, in the data folder")]
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

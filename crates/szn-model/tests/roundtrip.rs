@@ -1,6 +1,8 @@
 //! Property tests: random entries survive encode → decode → encode unchanged, random CBOR values round-trip through
 //! the strict decoder, and any bytes the strict decoder accepts re-encode to themselves.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::BTreeMap;
 
 use proptest::collection::{btree_map, vec};

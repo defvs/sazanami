@@ -2011,6 +2011,7 @@ fn load_peer_cache(store: &ProviderStore) -> Vec<(PeerId, Vec<Multiaddr>)> {
 }
 
 /// Loads `<data_dir>/node.key`, or creates it (private: mode 0600, or an owner-only access list on Windows).
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 pub fn load_keypair(data_dir: &Path) -> Result<Keypair, NodeError> {
     let path = data_dir.join("node.key");
     match fs::read(&path) {
@@ -2236,6 +2237,7 @@ impl Node {
             cfg.mdns = false;
             cfg.bootstrap.clear();
         }
+        #[allow(clippy::disallowed_methods, reason = "the data folder")]
         fs::create_dir_all(&cfg.data_dir)?;
         let key = match &cfg.keypair {
             Some(k) => k.clone(),

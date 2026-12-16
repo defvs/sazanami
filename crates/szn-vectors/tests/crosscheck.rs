@@ -5,6 +5,8 @@
 //! few lines each, separately from the Python code, so that a misreading of SPEC on either side shows up as a
 //! mismatch. The real implementations belong to the Phase A crates, which test against the same files.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::BTreeSet;
 use std::io::Cursor;
 

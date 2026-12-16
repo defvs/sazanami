@@ -4,6 +4,7 @@
 //! protocols (§9) and the download scheduler. It works against the `szn-model` traits (`EntryStore`, `BlobStore`,
 //! `OutboardStore`, `PieceSource`, `PieceDecoder`, `AnnounceSource`).
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
 #![warn(missing_docs)]
 
 #[cfg(target_os = "android")]

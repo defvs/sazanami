@@ -1,6 +1,8 @@
 //! `paths.json` (SPEC §10, and the record rule of §5) through szn-model's path check, name mapping and collision
 //! check.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use szn_model::paths::{check_collisions, check_component, check_path, map_name};
 use szn_vectors::{array, load, text};
 

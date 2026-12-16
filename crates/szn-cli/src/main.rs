@@ -1,6 +1,8 @@
 //! The `szn` command: sets up a node (`szn init`, `szn device`), runs it (`szn daemon`), and drives a running daemon
 //! through its local API (every other command). `--json` prints the API's answers as they are.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 mod clean;
 mod import;
 mod keycmd;

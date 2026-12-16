@@ -118,6 +118,9 @@
     </plurals>
     <string name="dl_held">Held</string>
     <string name="dl_arriving">Arriving</string>
+    <string name="dl_no_peers">No peers.</string>
+    <string name="dl_no_pieces">No pieces yet.</string>
+    <string name="dl_nothing_fetched">Every file was already here: nothing was fetched.</string>
 
     <!-- Download page -->
     <string name="dl_page_title">Download %1$s</string>

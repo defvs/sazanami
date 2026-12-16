@@ -44,7 +44,7 @@ data class Job(
     val what: String? = null,
     /** The tracks asked for ("disc.n"), empty for all. */
     val chosen: List<String> = emptyList(),
-    /** Why a running download fetches nothing: no_peers, not_held, busy, not_answering. */
+    /** Why a running download fetches nothing: no_peers, not_held, busy, not_answering, metered. */
     val waiting: String? = null,
     /** Where the files went, once written. */
     val output: String? = null,

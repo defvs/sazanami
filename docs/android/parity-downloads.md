@@ -22,7 +22,7 @@ on the way, with their reasons, follow the tables.
 | Cancel asks first ("Cancel this download?", "Cancel N downloads?") | Same, in an AlertDialog | done |
 | Row menu: Resume, Pause, Cancel, Open folder, Open release | Row's ⋮ opens a bottom sheet with the same lines | done |
 | Open folder: the system file manager on the output | Opens the folder in the Files app when it is on shared storage; a message when no app can open it | partial (folders inside the app's own storage cannot be opened by other apps) |
-| Waiting reasons (no peers, not held, busy, not answering; group variants) | Same words, from `Fmt.waiting` | done |
+| Waiting reasons (no peers, not held, busy, not answering; group variants) | Same words, from `Fmt.waiting`; and "Waiting for Wi-Fi" for a download held on mobile data (`metered`, Android only), in plat's words | done |
 | Empty list | Blank list, as the desktop | done |
 | Status line: peers, down and up rates | The same line under the top bar ("4 peers · ↓ 1.23 MB/s · ↑ 0 B/s", or Offline) | done |
 | Double-click a row: details pane | Tap a row: the job screen | done |
@@ -32,9 +32,9 @@ on the way, with their reasons, follow the tables.
 | Desktop | Android | Status |
 |---|---|---|
 | General: release, artist, state, size, done, speed, ETA, uploaded, peers, pieces, added, started, completed, saved to, template, extras, cover, ZIP, group, error, missing files (JobFacts) | Same facts in a two-column list; Pause, Resume, Cancel and Open folder buttons on the screen | done |
-| Peers: key or name, address, pieces given, rates | List of peers: name or short key (opens the user), address, pieces given, rates | done |
+| Peers: key or name, address, pieces given, rates | List of peers: name or short key (opens the user), address, pieces given, rates; an empty list says "No peers." (the desktop leaves it blank, which on a phone looks broken) | done |
 | Files: path, size, held or missing; the top folder all share dropped | Same; the shared top folder is the list's heading | done |
-| Pieces map: one cell per piece, held/missing colours, count | A Canvas grid of the pieces with the count line, in the theme's primary and surface colours | done |
+| Pieces map: one cell per piece, held/missing colours, count | A Canvas grid of the pieces with the count line, in the theme's primary and surface colours. A finished download that found every file already here fetched no pieces: Peers and Pieces say "Every file was already here: nothing was fetched." and General drops the "0 × 1 MiB" line | done |
 | Upload's details: peers | Same (General and Peers) | done |
 | Orphaned download | Shown from the list; no actions (as the desktop) | done |
 

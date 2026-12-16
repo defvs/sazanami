@@ -143,6 +143,8 @@ fun waitingText(job: Job?): String? {
         "not_held" -> stringResource(if (group) R.string.dl_wait_not_held_group else R.string.dl_wait_not_held)
         "busy" -> stringResource(R.string.dl_wait_busy)
         "not_answering" -> stringResource(R.string.dl_wait_not_answering)
+        // Held on mobile data (the `wifi_only` setting): plat's words, as its notification says it.
+        "metered" -> stringResource(R.string.plat_wait_metered)
         else -> null
     }
 }

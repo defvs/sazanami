@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -61,6 +62,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -239,7 +241,7 @@ fun JobScreen(nav: Navigator, id: String) {
                 }
                 1 -> PeersTab(row, vm.detail, nav)
                 2 -> FilesTab(vm.detail)
-                else -> PiecesTab(vm.detail?.pieces)
+                else -> PiecesTab(row, vm.detail?.pieces)
             }
         }
     }
@@ -359,7 +361,8 @@ private fun jobFacts(row: TransferRow, detail: JobDetail?, nav: Navigator): List
         stringResource(R.string.dl_fact_done),
         DlFormat.size(Math.round(frac * size)) + " · " + DlFormat.percent(frac),
     )
-    detail?.pieces?.let { p ->
+    // A download that found every file already here fetched no pieces: no "0 × 1 MiB" line.
+    detail?.pieces?.takeIf { it.total > 0 }?.let { p ->
         out += Fact(
             stringResource(R.string.dl_fact_pieces),
             stringResource(R.string.dl_fact_pieces_value, DlFormat.count(p.total), DlFormat.pieceSize(p.size), DlFormat.count(p.held)),
@@ -401,6 +404,10 @@ fun placeText(path: String): String {
 @Composable
 private fun PeersTab(row: TransferRow, detail: JobDetail?, nav: Navigator) {
     val active = if (row.isUpload) row.state == "uploading" else row.state == "running"
+    if (detail != null && detail.peers.isEmpty()) {
+        EmptyLine(if (nothingFetched(row, detail.pieces)) R.string.dl_nothing_fetched else R.string.dl_no_peers)
+        return
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("job-peers")) {
         items(detail?.peers.orEmpty(), key = { it.peer }) { p ->
             val who = p.name?.takeIf { it.isNotBlank() }
@@ -483,7 +490,15 @@ private fun FilesTab(detail: JobDetail?) {
                         }
                     }
                 },
-                trailingContent = { Text(DlFormat.size(f.size), style = MaterialTheme.typography.bodySmall) },
+                // One width for every size, so the bars end in one column.
+                trailingContent = {
+                    Text(
+                        DlFormat.size(f.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.widthIn(min = 64.dp),
+                    )
+                },
             )
             HorizontalDivider()
         }
@@ -491,8 +506,12 @@ private fun FilesTab(detail: JobDetail?) {
 }
 
 @Composable
-private fun PiecesTab(p: Pieces?) {
+private fun PiecesTab(row: TransferRow, p: Pieces?) {
     if (p == null) return
+    if (p.total == 0L) {
+        EmptyLine(if (nothingFetched(row, p)) R.string.dl_nothing_fetched else R.string.dl_no_pieces)
+        return
+    }
     val held = MaterialTheme.colorScheme.primary
     val arriving = MaterialTheme.colorScheme.tertiary
     val missing = MaterialTheme.colorScheme.surfaceVariant
@@ -546,4 +565,18 @@ private fun Legend(color: Color, label: String) {
         Spacer(Modifier.width(6.dp))
         Text(label, style = MaterialTheme.typography.bodySmall)
     }
+}
+
+/** A finished download that fetched nothing: every file was already here. */
+private fun nothingFetched(row: TransferRow, p: Pieces?): Boolean = row.state == "done" && (p?.total ?: 0L) == 0L
+
+/** The one line an empty tab shows. */
+@Composable
+private fun EmptyLine(text: Int) {
+    Text(
+        stringResource(text),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(16.dp).testTag("job-empty"),
+    )
 }

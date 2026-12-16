@@ -45,6 +45,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -325,6 +326,12 @@ fun creditText(credit: String, credits: List<String>, onArtist: (String) -> Unit
     }
 }
 
+/**
+ * Keeps taps here from the links in the line below: Compose widens a link's touch area to 48 dp, over the lower half
+ * of a row's title, and a direct hit on another element wins over that. The tap still reaches the row.
+ */
+private fun Modifier.aboveLinks(): Modifier = pointerInput(Unit) {}
+
 /** A link inside a line of text. */
 fun AnnotatedString.Builder.appendLink(text: String, tag: String, style: TextLinkStyles, onClick: () -> Unit) {
     withLink(LinkAnnotation.Clickable(tag, style) { onClick() }) { append(text) }
@@ -393,6 +400,7 @@ fun TrackItem(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 color = if (playing) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.fillMaxWidth().aboveLinks(),
             )
         },
         supportingContent = if (number != null && !showArtist) {

@@ -144,6 +144,9 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
   is at least 600 dp wide (the desktop's side pane), with a badge on the filter icon while filtering in the sheet.
   The list is that wide in one-pane windows from about 700 dp (a tablet held upright); with a page beside it the
   list pane is about 400 dp, too narrow for both.
+- **Links in track rows**: a row's title takes taps ahead of the links in the line below it. Compose widens each
+  link's touch area to 48 dp, which covered the lower half of the title, so a tap on a title could open its artist
+  instead of playing it.
 - **Long press**: picks tracks where the desktop has ticks (the Tracks chip, releases on the network, the artist's
   tracks), opens the menu elsewhere. Picking is how Android lists select; a row's artist and release stay links.
 - **Held tracks** cannot be picked, as the desktop hides their ticks.
@@ -186,8 +189,10 @@ tiles, the context menus in Shell, ReleasePage, NotesPane, ArtistPage, UserPage)
 
 ## Open
 
-- A tap on a track row's second line just beside an artist or release link opens that link: Compose gives links a
-  larger touch target than their words. The row itself stays tappable on its title and elsewhere.
+- On a tablet (navigation rail) while something plays, an empty band the height of the taskbar sits between the
+  Library and the mini player: the mini player pads itself for the taskbar, and the Library's scaffold pads for it
+  too. The shell should consume the bottom inset above the mini player while it shows; the shell and player areas
+  own it.
 - A first follow from a fresh install needs a follow link: the Library menu's Follow by link… opens the settings
   area's screen, still a placeholder in this branch. The Library follows users it already sees through followed
   peers.

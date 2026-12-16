@@ -9,6 +9,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `vfs::saf::fake::DirProvider`: a document provider over a plain folder, for other crates' tests.
+fake-provider = []
+
 [dependencies]
 dunce = { workspace = true }
 getrandom = { workspace = true }

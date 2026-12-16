@@ -8,9 +8,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// `path` made absolute with symbolic links resolved (`std::fs::canonicalize`). On Windows, without the `\\?\`
-/// prefix whenever the path is valid without it, so it reads as the user wrote it and other programs take it.
+/// prefix whenever the path is valid without it, so it reads as the user wrote it and other programs take it. A path
+/// in a user folder goes through [`crate::vfs::canonical`].
 pub fn canonical(path: impl AsRef<Path>) -> io::Result<PathBuf> {
-    dunce::canonicalize(path)
+    crate::vfs::canonical(path.as_ref())
 }
 
 /// A path as bytes, losslessly: on Unix its bytes; on Windows its UTF-16 as WTF-8 (UTF-8, with an unpaired

@@ -149,7 +149,7 @@ fn classify(e: &Error, file: &FileRef) -> Fail {
         FileRef::Path(p) => p,
         FileRef::ZipMember { zip, .. } => zip,
     };
-    if std::fs::symlink_metadata(container).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+    if szn_sys::vfs::symlink_metadata(container).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Fail::Gone;
     }
     match e {
@@ -214,12 +214,14 @@ struct Scan<'a> {
 }
 
 impl Library {
-    /// Scans parts of a folder (all of it for [`Scope::all`]).
+    /// Scans parts of a folder (all of it for [`Scope::all`]); a `quick` scan does not list again the folders that
+    /// held no folder and kept their modification time since the last scan ([`walk::WalkOpts::quick`]).
     pub(crate) fn scan_scopes(
         &self,
         root: &LibraryRoot,
         roots: &[LibraryRoot],
         scopes: Vec<Scope>,
+        quick: bool,
         stop: Option<&AtomicBool>,
     ) -> Result<ScanReport> {
         let st = self.state(root.id);
@@ -236,7 +238,7 @@ impl Library {
         st.scanning.store(true, Ordering::SeqCst);
         let started = Instant::now();
         let mut scan = Scan { lib: self, root, st: &st, stop, rep };
-        let res = scan.run(roots, &scopes);
+        let res = scan.run(roots, &scopes, quick);
         st.scanning.store(false, Ordering::SeqCst);
         let mut rep = scan.rep;
         rep.duration = started.elapsed();
@@ -270,7 +272,7 @@ impl Scan<'_> {
         self.st.done.fetch_add(n, Ordering::Relaxed);
     }
 
-    fn run(&mut self, roots: &[LibraryRoot], scopes: &[Scope]) -> Result<()> {
+    fn run(&mut self, roots: &[LibraryRoot], scopes: &[Scope], quick: bool) -> Result<()> {
         let store = self.lib.store.clone();
         let root_path = self.root.path.clone();
         let root_id = self.root.id;
@@ -308,26 +310,34 @@ impl Scan<'_> {
                 st.seen.fetch_add(1, Ordering::Relaxed);
             }
         };
+        let last = quick.then(|| self.st.dirs.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let opts = walk::WalkOpts { skip: &skip, quick: last.as_ref(), seen: &count };
         for s in scopes {
             let mut one = Walk::default();
-            walk::walk(&root_path, s, &skip, &mut one, &count);
+            walk::walk(&root_path, s, &opts, &mut one);
             if one.missing && s.dir.as_os_str().is_empty() {
                 self.err(&(root_path.clone(), None), "the library folder is missing; its index is kept");
                 return Ok(());
             }
             w.files.extend(one.files);
             w.unreadable.extend(one.unreadable);
+            w.kept.extend(one.kept);
+            w.dirs.extend(one.dirs);
             w.errors.extend(one.errors);
         }
         for (rel, msg) in std::mem::take(&mut w.errors) {
             self.err(&(root_path.join(rel), None), msg);
         }
-        if self.rep.full && w.files.is_empty() && indexed_before {
+        if self.rep.full && w.files.is_empty() && w.kept.is_empty() && indexed_before {
             self.err(&(root_path.clone(), None), "the library folder is empty; its index is kept");
             return Ok(());
         }
-        let unreadable = std::mem::take(&mut w.unreadable);
+        // Below a folder that could not be listed, or that a quick scan did not list again, the index is kept.
+        let mut unreadable = std::mem::take(&mut w.unreadable);
+        self.rep.folders_kept = w.kept.len() as u64;
+        unreadable.append(&mut w.kept);
         let kept_below = |rel: &Path| unreadable.iter().any(|u| rel.starts_with(u));
+        let dirs = std::mem::take(&mut w.dirs);
 
         let mut folders: HashMap<FolderKey, Folder> = HashMap::new();
         let mut units: Vec<Unit> = Vec::new();
@@ -568,7 +578,27 @@ impl Scan<'_> {
             store.remove_file(id)?;
             self.rep.removed += 1;
         }
+        self.remember(scopes, dirs);
         Ok(())
+    }
+
+    /// Keeps the folders this scan listed, for the next quick scan: all of them after a scan of the whole folder,
+    /// else on top of what was kept. A folder where a file had a problem is left out, so that it is listed again.
+    fn remember(&self, scopes: &[Scope], mut dirs: walk::Dirs) {
+        let root = &self.root.path;
+        for e in &self.rep.errors {
+            let Ok(rel) = e.path.strip_prefix(root) else { continue };
+            dirs.remove(rel);
+            if let Some(parent) = rel.parent() {
+                dirs.remove(parent);
+            }
+        }
+        let mut kept = self.st.dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if scopes.contains(&Scope::all()) {
+            *kept = dirs;
+        } else {
+            kept.extend(dirs);
+        }
     }
 
     /// Reads and decodes the units on worker threads, writing the index as results come in.

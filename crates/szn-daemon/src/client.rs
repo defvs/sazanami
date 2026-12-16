@@ -44,6 +44,7 @@ impl Client {
         if !paths.holds_node() {
             bail!("{} holds no node; run `szn init` first", data.display());
         }
+        #[allow(clippy::disallowed_methods, reason = "the data folder")]
         let api = std::fs::read(paths.api()).map_err(|_| {
             anyhow!(
                 "no daemon runs on {}; start one with `szn daemon` (or `szn --data-dir {} daemon`)",

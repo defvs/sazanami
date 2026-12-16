@@ -2,6 +2,8 @@
 //! removing it, gets nothing from the client it can use to reach a daemon, and cannot answer in the daemon's name; a
 //! daemon removes a stale `api.json` at start.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::io::{Read, Write};

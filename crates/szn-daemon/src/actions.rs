@@ -304,7 +304,7 @@ pub fn set_profile(node: &Node, req: &ProfileRequest) -> Result<EntryId> {
     let avatar = match &req.avatar {
         Some(p) if p.is_empty() => None,
         Some(p) => {
-            let bytes = std::fs::read(p).map_err(|e| anyhow!("{p}: {e}"))?;
+            let bytes = szn_sys::vfs::read(std::path::Path::new(p)).map_err(|e| anyhow!("{p}: {e}"))?;
             if bytes.len() > 256 * 1024 {
                 bail!("the avatar is {} bytes; at most 256 KiB", bytes.len());
             }

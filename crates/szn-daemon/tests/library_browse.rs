@@ -2,6 +2,8 @@
 //! the user rows of `GET /api/key/{key}`, on a node with signed records of keys in every class and a synthetic
 //! library index (no audio needed). `browse_speed` (ignored) times the routes on a big synthetic store.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};

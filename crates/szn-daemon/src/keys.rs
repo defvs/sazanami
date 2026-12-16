@@ -4,6 +4,11 @@
 //!
 //! The plain form of both is two lines: a header naming the key's role, then the 32-byte ed25519 seed in hex.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "key files: the data folder, or a root key file named on the command line (the Android app hands over bytes)"
+)]
+
 use std::io::{Read, Write};
 use std::path::Path;
 

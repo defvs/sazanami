@@ -1,6 +1,8 @@
 //! Library scans, identify, candidates, the track locator and library blobs, on synthetic rips (`szn_fixtures`).
 //! Tests that need the `flac` or `metaflac` tool skip with a message when it is missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -405,4 +407,113 @@ fn candidates() {
     c.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(c.iter().map(|c| c.imported).collect::<Vec<_>>(), [false, true, true]);
     assert_eq!(c[1].records, [id_of(&rec)]);
+}
+
+/// A quick scan lists again the folders whose modification time changed and those that hold other folders; the
+/// others keep their index, so a file changed in place waits for the next full scan.
+#[test]
+fn quick_scan() {
+    use std::fs::{File, FileTimes};
+    use std::time::{Duration, SystemTime};
+    // A folder's time set apart from the last scan's (a change within the same millisecond would not show).
+    let touch = |dir: &Path, secs: u64| {
+        let t = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs);
+        File::open(dir).unwrap().set_times(FileTimes::new().set_modified(t)).unwrap();
+    };
+    let t = tempfile::tempdir().unwrap();
+    let lib_dir = t.path().join("lib");
+    for a in ["A/One", "A/Two", "B/Three"] {
+        std::fs::create_dir_all(lib_dir.join(a)).unwrap();
+        std::fs::write(lib_dir.join(a).join("notes.txt"), a).unwrap();
+        touch(&lib_dir.join(a), 1);
+    }
+    let store = store_in(t.path());
+    let lib = library(store.clone(), LibraryConfig::default());
+    let root = lib.add(&lib_dir, true).unwrap();
+
+    // The first quick scan has nothing to go by: everything is listed.
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.indexed, rep.folders_kept), (3, 0), "{rep:?}");
+
+    // Nothing changed: the three album folders are kept, their parents listed.
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.seen, rep.indexed, rep.removed, rep.folders_kept), (0, 0, 0, 3), "{rep:?}");
+
+    // A file added (the folder's time changes), one changed in place (it does not), a folder added.
+    std::fs::write(lib_dir.join("A/Two/cover.txt"), "cover").unwrap();
+    touch(&lib_dir.join("A/Two"), 2);
+    std::fs::write(lib_dir.join("B/Three/notes.txt"), "changed in place").unwrap();
+    std::fs::create_dir(lib_dir.join("B/Four")).unwrap();
+    std::fs::write(lib_dir.join("B/Four/notes.txt"), "four").unwrap();
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.indexed, rep.removed, rep.folders_kept), (2, 0, 2), "{rep:?}");
+    assert!(store.file(root, &rel("A/Two/cover.txt"), None).unwrap().is_some());
+    assert!(store.file(root, &rel("B/Four/notes.txt"), None).unwrap().is_some());
+    let (_, in_place) = store.file(root, &rel("B/Three/notes.txt"), None).unwrap().unwrap();
+    assert_eq!(in_place.size, 7, "kept as it was");
+
+    // A file removed (the folder's time changes) leaves the index on a quick scan.
+    std::fs::remove_file(lib_dir.join("A/One/notes.txt")).unwrap();
+    touch(&lib_dir.join("A/One"), 3);
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.indexed, rep.removed, rep.folders_kept), (0, 1, 3), "{rep:?}");
+
+    // A full scan lists everything and finds the change in place; the quick scan after it goes by it.
+    let rep = lib.scan(root).unwrap();
+    assert_eq!((rep.indexed, rep.removed, rep.folders_kept), (1, 0, 0), "{rep:?}");
+    assert_eq!(store.file(root, &rel("B/Three/notes.txt"), None).unwrap().unwrap().1.size, 16);
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.seen, rep.indexed, rep.folders_kept), (0, 0, 4), "{rep:?}");
+}
+
+/// A library folder reached through a document provider (the SAF backend, as on Android, over a plain folder here):
+/// scanned, decoded and kept current as on the desktop, quick scans included.
+#[test]
+fn scan_through_a_document_provider() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use szn_sys::vfs::{self, saf};
+    if !have("flac") {
+        return;
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    let t = tempfile::tempdir().unwrap();
+    let real = t.path().join("volume");
+    let r = rip(&real.join("Music/Artist/Album"), "tracks-flac8-eac");
+    let journals = t.path().join("swaps");
+    std::fs::create_dir_all(&journals).unwrap();
+    // The folder as the node sees it: a path no real folder is at, reached only through the provider.
+    let music = Path::new("/szn-saf-scan")
+        .join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)))
+        .join("Music");
+    let problems =
+        saf::mount_tree(saf::fake::DirProvider::new("fake", &real), music.clone(), "fake:Music", journals).unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let store = store_in(t.path());
+    let lib = library(store.clone(), LibraryConfig::default());
+    let root = lib.add(&music, true).unwrap();
+    let rep = lib.scan(root).unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(ids_where(&store, root, |f| f.path.starts_with("Artist")), rip_ids(&r));
+    assert_eq!(rep.decoded, r.audio.len() as u64);
+
+    // Unchanged: a quick scan lists the folders above the album and keeps the album.
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.indexed, rep.removed, rep.folders_kept), (0, 0, 1), "{rep:?}");
+
+    // A track deleted by another app: found by a quick scan (the album's time changed) and by a full one.
+    std::fs::remove_file(real.join("Music/Artist/Album").join(&r.audio[1])).unwrap();
+    let album = std::fs::File::open(real.join("Music/Artist/Album")).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    album.set_times(std::fs::FileTimes::new().set_modified(later)).unwrap();
+    let rep = lib.scan_quick(root).unwrap();
+    assert_eq!((rep.removed, rep.folders_kept), (1, 0), "{rep:?}");
+    assert_eq!(lib.scan(root).unwrap().removed, 0);
+
+    // The grant gone: the folder reads as missing and keeps its index.
+    assert!(vfs::unmount(&music));
+    vfs::fence(music.parent().unwrap().to_path_buf());
+    let rep = lib.scan(root).unwrap();
+    assert!(rep.errors.iter().any(|e| e.message.contains("missing")), "{:?}", rep.errors);
+    assert_eq!(ids_where(&store, root, |f| f.path.starts_with("Artist")).len(), rip_ids(&r).len() - 1);
 }

@@ -30,7 +30,7 @@ pub fn report_json(r: &ScanReport) -> Value {
         "seen": r.seen, "unchanged": r.unchanged, "indexed": r.indexed, "removed": r.removed,
         "zips_read": r.zips_read, "files_read": r.files_read, "decoded": r.decoded, "reused": r.reused,
         "hashed": r.hashed, "tracks": r.tracks, "errors": r.errors.iter().map(error_json).collect::<Vec<_>>(),
-        "cancelled": r.cancelled,
+        "cancelled": r.cancelled, "folders_kept": r.folders_kept,
     })
 }
 
@@ -63,7 +63,7 @@ pub fn status(node: &Node) -> Result<Value> {
 /// A folder as given, made absolute and cleaned (symlinks resolved).
 fn folder(path: &Path) -> Result<PathBuf> {
     let p = szn_sys::path::canonical(path).with_context(|| format!("{}", path.display()))?;
-    if !p.is_dir() {
+    if !szn_sys::vfs::is_dir(&p) {
         bail!("{} is not a folder", p.display());
     }
     Ok(p)
@@ -142,12 +142,14 @@ pub fn sweep(node: &Node) {
 }
 
 /// `szn library scan [dir]`: scans one folder or all, and waits.
-pub fn scan(node: &Node, path: Option<&Path>) -> Result<Value> {
+pub fn scan(node: &Node, path: Option<&Path>, quick: bool) -> Result<Value> {
     let reports = match path {
         Some(p) => match root_of(node, p) {
+            Ok(id) if quick => vec![node.library.scan_quick(id)?],
             Ok(id) => vec![node.library.scan(id)?],
             Err(_) => vec![node.library.scan_paths(&[p.to_path_buf()])?],
         },
+        None if quick => node.library.scan_all_quick()?,
         None => node.library.scan_all()?,
     };
     let errors: usize = reports.iter().map(|r| r.errors.len()).sum();

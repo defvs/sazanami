@@ -126,6 +126,7 @@ impl Default for Config {
 
 impl Config {
     /// Reads the file, or the defaults when it does not exist.
+    #[allow(clippy::disallowed_methods, reason = "the settings file, in the data folder or given on the command line")]
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -172,6 +173,7 @@ fn is_custom_data_dir(data: &Path) -> bool {
 pub const PORTABLE_MARKER: &str = "portable";
 
 /// The folder of the running program when it is a portable install.
+#[allow(clippy::disallowed_methods, reason = "the program's own folder")]
 pub fn portable_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;

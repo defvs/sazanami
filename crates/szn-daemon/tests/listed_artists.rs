@@ -4,6 +4,8 @@
 //! a list that does not match its credit is not used, and without lists the rules split. Synthetic FLAC files written
 //! by this workspace's encoder at test time (no tool needed) and hand-made records.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;

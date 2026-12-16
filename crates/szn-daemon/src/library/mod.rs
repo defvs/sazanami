@@ -140,6 +140,8 @@ pub struct ScanReport {
     pub errors: Vec<ScanError>,
     /// The scan was stopped before its end ([`Library::remove`], a [`Watcher`] dropped).
     pub cancelled: bool,
+    /// Folders a quick scan did not list again (unchanged).
+    pub folders_kept: u64,
 }
 
 impl ScanReport {
@@ -162,6 +164,7 @@ impl ScanReport {
         self.tracks += o.tracks;
         self.errors.extend(o.errors);
         self.cancelled |= o.cancelled;
+        self.folders_kept += o.folders_kept;
     }
 }
 
@@ -291,6 +294,8 @@ struct RootState {
     watch_error: Mutex<Option<String>>,
     /// Added without a scan: the watcher does not scan it as a new folder.
     no_first_scan: AtomicBool,
+    /// The folders the last scans listed, for quick scans.
+    dirs: Mutex<walk::Dirs>,
 }
 
 /// The library index and its scans. See the module documentation.
@@ -350,7 +355,7 @@ impl Library {
     /// [`Library::add`]; with `scan` false, the [`Watcher`] leaves the new folder for the next full scan.
     pub fn add_with(&self, path: &Path, shared: bool, scan: bool) -> Result<i64> {
         let path = szn_sys::path::canonical(path)?;
-        if !path.is_dir() {
+        if !szn_sys::vfs::is_dir(&path) {
             return Err(Error::Invalid(format!("{} is not a folder", path.display())));
         }
         let id = self.store.add_root(&path, shared)?;
@@ -394,22 +399,36 @@ impl Library {
         let roots = self.store.roots()?;
         let r =
             roots.iter().find(|r| r.id == root).ok_or_else(|| Error::Invalid(format!("no library folder {root}")))?;
-        self.scan_scopes(r, &roots, vec![Scope::all()], None)
+        self.scan_scopes(r, &roots, vec![Scope::all()], false, None)
+    }
+
+    /// Scans a folder quickly: the folders that held no folder at the last scan and kept their modification time
+    /// are not listed again (SPEC §10, User folders). The first scan of a folder is a full one.
+    pub fn scan_quick(&self, root: i64) -> Result<ScanReport> {
+        let roots = self.store.roots()?;
+        let r =
+            roots.iter().find(|r| r.id == root).ok_or_else(|| Error::Invalid(format!("no library folder {root}")))?;
+        self.scan_scopes(r, &roots, vec![Scope::all()], true, None)
     }
 
     /// Scans every folder in full, one after the other.
     pub fn scan_all(&self) -> Result<Vec<ScanReport>> {
-        self.scan_all_until(None)
+        self.scan_all_until(false, None)
     }
 
-    pub(crate) fn scan_all_until(&self, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
+    /// Scans every folder quickly ([`Library::scan_quick`]), one after the other.
+    pub fn scan_all_quick(&self) -> Result<Vec<ScanReport>> {
+        self.scan_all_until(true, None)
+    }
+
+    pub(crate) fn scan_all_until(&self, quick: bool, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
         let roots = self.store.roots()?;
         let mut out = Vec::new();
         for r in &roots {
             if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 break;
             }
-            out.push(self.scan_scopes(r, &roots, vec![Scope::all()], stop)?);
+            out.push(self.scan_scopes(r, &roots, vec![Scope::all()], quick, stop)?);
         }
         Ok(out)
     }
@@ -432,7 +451,7 @@ impl Library {
             }
             let scopes = by_root.entry(root.id).or_default();
             let parent = rel.parent().map(Path::to_path_buf).unwrap_or_default();
-            match std::fs::symlink_metadata(&p) {
+            match szn_sys::vfs::symlink_metadata(&p) {
                 Ok(m) if m.is_dir() => scopes.push(Scope { dir: rel, recursive: true }),
                 Ok(_) => scopes.push(Scope { dir: parent, recursive: false }),
                 Err(_) => {
@@ -452,7 +471,7 @@ impl Library {
             }
             let Some(r) = roots.iter().find(|r| r.id == id) else { continue };
             let scopes = walk::merge(by_root.remove(&id).unwrap_or_default());
-            report.absorb(self.scan_scopes(r, &roots, scopes, stop)?);
+            report.absorb(self.scan_scopes(r, &roots, scopes, false, stop)?);
         }
         Ok(report)
     }

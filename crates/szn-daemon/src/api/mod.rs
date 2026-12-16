@@ -370,9 +370,18 @@ async fn library_remove(State(app): State<Arc<App>>, Json(b): Json<PathBody>) ->
     Ok(Json(blocking(move || crate::librarian::remove(&node, &path)).await?))
 }
 
-async fn library_scan(State(app): State<Arc<App>>, Json(b): Json<PathBody>) -> R {
+/// `POST /api/library/scan`.
+#[derive(Debug, Default, Deserialize)]
+struct ScanBody {
+    path: Option<std::path::PathBuf>,
+    /// Folders that held no folder and kept their modification time are not listed again (SPEC §10, User folders).
+    #[serde(default)]
+    quick: bool,
+}
+
+async fn library_scan(State(app): State<Arc<App>>, Json(b): Json<ScanBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || crate::librarian::scan(&node, b.path.as_deref())).await?))
+    Ok(Json(blocking(move || crate::librarian::scan(&node, b.path.as_deref(), b.quick)).await?))
 }
 
 async fn import_list(State(app): State<Arc<App>>) -> R {

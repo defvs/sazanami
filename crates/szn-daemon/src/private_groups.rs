@@ -92,6 +92,7 @@ pub fn group_ref(node: &Node, g: Option<&GroupId>) -> Value {
 }
 
 /// The group's node folder, `groups/<id>/net/`, made private.
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 pub fn net_dir(node: &Node, id: &GroupId) -> Result<PathBuf> {
     let dir = node.paths.group_net(id);
     if !dir.exists() {
@@ -122,7 +123,7 @@ fn new_folder(node: &Node, name: &str) -> Result<PathBuf> {
     let roots: HashSet<PathBuf> = node.store.roots()?.into_iter().map(|r| r.path).collect();
     for n in 1u32.. {
         let p = if n == 1 { base.join(&stem) } else { base.join(format!("{stem} ({n})")) };
-        if !p.exists() && !taken.contains(&p) && !roots.contains(&p) {
+        if !szn_sys::vfs::exists(&p) && !taken.contains(&p) && !roots.contains(&p) {
             return Ok(p);
         }
     }
@@ -132,7 +133,7 @@ fn new_folder(node: &Node, name: &str) -> Result<PathBuf> {
 /// Shares a library folder with one more group (adding it as a library folder, not shared publicly, when it is not
 /// one); returns its root ID and canonical path.
 fn share_with(node: &Node, path: &Path, id: &GroupId) -> Result<(i64, PathBuf)> {
-    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    szn_sys::vfs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     let existing =
         szn_sys::path::canonical(path).ok().and_then(|p| node.store.roots().ok()?.into_iter().find(|r| r.path == p));
     let (root, p) = match existing {
@@ -362,6 +363,7 @@ pub fn remove(node: &Node, g: &PrivateGroup, text: &str, online: &HashSet<Public
 
 /// `POST /api/groups/{id}/leave`: forgets the group and removes its node's folder (the caller stops its node
 /// first). The group folder stays a library folder, shared with nobody; its files are untouched.
+#[allow(clippy::disallowed_methods, reason = "the group's node folder, in the data folder")]
 pub fn leave(node: &Node, g: &PrivateGroup) -> Result<Value> {
     if g.is_founder() {
         bail!("the founder cannot leave {}", g.name);

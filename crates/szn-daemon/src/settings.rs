@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
+use szn_sys::vfs;
 
 use crate::config::Config;
 use crate::state::Node;
@@ -154,8 +155,8 @@ pub fn change(node: &Node, body: &Value) -> Result<(Config, Config)> {
         values.push((k.as_str(), v));
     }
     if let Some(dir) = &new_dir {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
-        if !dir.is_dir() {
+        vfs::create_dir_all(dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
+        if !vfs::is_dir(dir) {
             bail!("{} is not a folder", dir.display());
         }
     }
@@ -202,7 +203,7 @@ fn apply(node: &Node, old: &Config, new: &Config, new_dir: Option<PathBuf>) -> R
             && old_dir != dir
             && let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == old_dir)
             && node.store.files(r.id)?.is_empty()
-            && std::fs::read_dir(&old_dir).is_ok_and(|mut d| d.next().is_none())
+            && vfs::list(&old_dir).is_ok_and(|l| l.is_empty())
         {
             node.library.remove(r.id)?;
         }
@@ -218,7 +219,7 @@ fn apply(node: &Node, old: &Config, new: &Config, new_dir: Option<PathBuf>) -> R
 /// (on macOS the temporary folders, for one, are reached through a link: `/var` is `/private/var`).
 pub fn add_download_dir(node: &Node) -> Result<()> {
     let dir = node.download_dir();
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
+    vfs::create_dir_all(&dir).with_context(|| format!("creating the download folder {}", dir.display()))?;
     let dir = szn_sys::path::canonical(&dir)?;
     node.set_download_dir(dir.clone());
     let shared = node.settings().download_dir_shared;
@@ -256,7 +257,7 @@ fn check_download_dir(node: &Node, path: &Path) -> Result<PathBuf> {
 fn resolve(path: &Path) -> Result<PathBuf> {
     let mut base = path;
     let mut rest = Vec::new();
-    while !base.exists() {
+    while !vfs::exists(base) {
         let (Some(name), Some(parent)) = (base.file_name(), base.parent()) else {
             bail!("{}: not a folder name", path.display());
         };
@@ -315,6 +316,7 @@ fn value_lines(lines: &[&str]) -> usize {
 /// Sets top-level keys of the settings file to values, keeping the rest of the file as it is (a key's old value is
 /// replaced where it was, over as many lines as it took; a new key goes at the end). The file written must read
 /// back as the settings it held with `change` made, else nothing is written.
+#[allow(clippy::disallowed_methods, reason = "the settings file")]
 fn write_settings(file: &Path, values: &[(&str, toml::Value)], change: impl FnOnce(&mut Config)) -> Result<()> {
     let old = match std::fs::read_to_string(file) {
         Ok(t) => t,

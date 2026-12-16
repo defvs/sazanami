@@ -7,6 +7,7 @@ use szn_audio::analyzer::detect;
 use szn_audio::rawkey::raw_audio_key;
 use szn_model::{AudioAnalyzer, Error, FileRef, Result};
 use szn_store::{LibraryFile, TrackLocation};
+use szn_sys::vfs;
 
 use super::cue::{self, Folder, Slice, request};
 use super::walk;
@@ -31,7 +32,7 @@ fn tracks_of(slices: &[Slice], tracks: &[TrackLocation], via: Via) -> Vec<Identi
 /// Whether an indexed file is as it was when indexed: a plain file by size and modification time, a ZIP member by
 /// the ZIP's modification time and the member's size and CRC-32.
 pub(crate) fn unchanged(container: &Path, row: &LibraryFile, member: Option<(u64, u32)>) -> bool {
-    let Ok(m) = std::fs::metadata(container) else { return false };
+    let Ok(m) = vfs::metadata(container) else { return false };
     match member {
         None => (m.len(), walk::mtime_ms(&m)) == (row.size, row.mtime_ms),
         Some((size, crc)) => walk::mtime_ms(&m) == row.mtime_ms && (size, Some(crc)) == (row.size, row.crc32),
@@ -47,11 +48,11 @@ impl Library {
         // Seen as the scan sees it: a link to a file in a library folder is that folder's file.
         let file = match file {
             FileRef::Path(p) => {
-                std::fs::metadata(p)?;
+                vfs::metadata(p)?;
                 FileRef::Path(absolute(p))
             }
             FileRef::ZipMember { zip, raw_name } => {
-                std::fs::metadata(zip)?;
+                vfs::metadata(zip)?;
                 FileRef::ZipMember { zip: absolute(zip), raw_name: raw_name.clone() }
             }
         };
@@ -60,14 +61,13 @@ impl Library {
         let (container, name, member) = match &file {
             FileRef::Path(p) => {
                 if let Some(dir) = p.parent()
-                    && let Ok(rd) = std::fs::read_dir(dir)
+                    && let Ok(list) = vfs::list(dir)
                 {
-                    for e in rd.flatten() {
-                        let n = e.file_name();
-                        if walk::hidden(&n) || e.file_type().is_ok_and(|t| t.is_dir()) {
+                    for e in list {
+                        if walk::hidden(&e.name) || e.kind == vfs::Kind::Dir {
                             continue;
                         }
-                        folder.add(&n.to_string_lossy(), || FileRef::Path(e.path()));
+                        folder.add(&e.name.to_string_lossy(), || FileRef::Path(dir.join(&e.name)));
                     }
                 }
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

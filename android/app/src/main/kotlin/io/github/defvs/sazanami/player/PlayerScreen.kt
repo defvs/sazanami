@@ -33,10 +33,8 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
-import androidx.compose.material.icons.filled.RepeatOn
-import androidx.compose.material.icons.filled.RepeatOneOn
+import androidx.compose.material.icons.filled.RepeatOne
 import androidx.compose.material.icons.filled.Shuffle
-import androidx.compose.material.icons.filled.ShuffleOn
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -44,6 +42,7 @@ import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
@@ -177,6 +176,7 @@ private fun PlayerColumn(
         Box(Modifier.weight(1f, fill = false).padding(vertical = 8.dp), contentAlignment = Alignment.Center) {
             TrackCover(
                 track.picture,
+                fallback = track.thumb,
                 size = null,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().aspectRatio(1f, matchHeightConstraintsFirst = true),
@@ -211,6 +211,7 @@ private fun PlayerRow(
     ) {
         TrackCover(
             track.picture,
+            fallback = track.thumb,
             size = null,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true),
@@ -380,14 +381,14 @@ private fun Controls(state: PlayerState, player: PlayerController) {
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val on = MaterialTheme.colorScheme.primary
-        val off = MaterialTheme.colorScheme.onSurfaceVariant
-        IconButton(onClick = { player.setShuffle(!state.shuffle) }) {
-            Icon(
-                if (state.shuffle) Icons.Filled.ShuffleOn else Icons.Filled.Shuffle,
-                contentDescription = stringResource(R.string.player_shuffle),
-                tint = if (state.shuffle) on else off,
-            )
+        // Shuffle and repeat show they are on with a tonal circle behind the icon.
+        val toggle = IconButtonDefaults.iconToggleButtonColors(
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            checkedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+            checkedContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        IconToggleButton(checked = state.shuffle, onCheckedChange = player::setShuffle, colors = toggle) {
+            Icon(Icons.Filled.Shuffle, contentDescription = stringResource(R.string.player_shuffle))
         }
         BigIconButton(Icons.Filled.SkipPrevious, stringResource(R.string.player_previous), onClick = player::previous)
         FilledIconButton(
@@ -409,11 +410,15 @@ private fun Controls(state: PlayerState, player: PlayerController) {
         )
         val (icon, label) = when (state.repeat) {
             RepeatMode.Off -> Icons.Filled.Repeat to R.string.player_repeat_off
-            RepeatMode.All -> Icons.Filled.RepeatOn to R.string.player_repeat_all
-            RepeatMode.One -> Icons.Filled.RepeatOneOn to R.string.player_repeat_one
+            RepeatMode.All -> Icons.Filled.Repeat to R.string.player_repeat_all
+            RepeatMode.One -> Icons.Filled.RepeatOne to R.string.player_repeat_one
         }
-        IconButton(onClick = { player.setRepeat(RepeatMode.entries[(state.repeat.ordinal + 1) % RepeatMode.entries.size]) }) {
-            Icon(icon, contentDescription = stringResource(label), tint = if (state.repeat == RepeatMode.Off) off else on)
+        IconToggleButton(
+            checked = state.repeat != RepeatMode.Off,
+            onCheckedChange = { player.setRepeat(RepeatMode.entries[(state.repeat.ordinal + 1) % RepeatMode.entries.size]) },
+            colors = toggle,
+        ) {
+            Icon(icon, contentDescription = stringResource(label))
         }
     }
 }

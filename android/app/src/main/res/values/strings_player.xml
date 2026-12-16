@@ -35,6 +35,4 @@
 
     <!-- The queue -->
     <string name="player_now_playing">Now playing</string>
-    <string name="player_up_next">Next</string>
-    <string name="player_played">Played</string>
 </resources>

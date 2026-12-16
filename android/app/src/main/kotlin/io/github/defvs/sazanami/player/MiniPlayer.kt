@@ -89,7 +89,13 @@ private fun MiniPlayerBar(state: PlayerState, player: PlayerController, onOpen: 
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+        // The bottom inset is the system bar's when the navigation is a rail (tablets); the bottom navigation bar
+        // takes it on phones.
+        Column(
+            Modifier.windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+            ),
+        ) {
             // The position, a thin line along the top.
             Box(
                 Modifier
@@ -160,9 +166,12 @@ private fun PlayPauseIcon(state: PlayerState, player: PlayerController) {
     }
 }
 
-/** A track's cover ([hash]: a picture blob), or a note on a plain tile while there is none. */
+/**
+ * A track's cover ([hash]: a picture blob), [fallback] (the thumbnail) while it loads or when it cannot, or a note
+ * on a plain tile while there is none.
+ */
 @Composable
-internal fun TrackCover(hash: String?, size: Dp?, shape: Shape, modifier: Modifier = Modifier) {
+internal fun TrackCover(hash: String?, size: Dp?, shape: Shape, modifier: Modifier = Modifier, fallback: String? = null) {
     val box = (if (size != null) modifier.size(size) else modifier).clip(shape)
     val placeholder = @Composable {
         Box(
@@ -179,15 +188,29 @@ internal fun TrackCover(hash: String?, size: Dp?, shape: Shape, modifier: Modifi
             )
         }
     }
+    val instead = @Composable {
+        if (fallback != null && fallback != hash) {
+            SubcomposeAsyncImage(
+                model = ApiImage(fallback),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                loading = { placeholder() },
+                error = { placeholder() },
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            placeholder()
+        }
+    }
     if (hash == null) {
-        Box(box) { placeholder() }
+        Box(box) { instead() }
     } else {
         SubcomposeAsyncImage(
             model = ApiImage(hash),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            loading = { placeholder() },
-            error = { placeholder() },
+            loading = { instead() },
+            error = { instead() },
             modifier = box.background(Color.Transparent),
         )
     }

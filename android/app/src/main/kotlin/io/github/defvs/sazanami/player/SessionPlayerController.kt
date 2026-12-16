@@ -204,6 +204,53 @@ class SessionPlayerController(context: Context, private val api: () -> SznApi) :
             hasPrevious = c.hasPreviousMediaItem(),
             order = playOrder(c),
         )
+        mutableState.value.current?.let(::findCover)
+    }
+
+    // ---- Covers ----------------------------------------------------------------------------------------------
+
+    /** The full-size cover found for each release asked about (null: none, or still asked). */
+    private val covers = mutableMapOf<String, String?>()
+
+    /**
+     * The release's full-size cover for [track] when it has only the thumbnail (256 px, blurred on a phone's
+     * player): the release's cover file, fetched from peers when the node does not hold it (as the desktop does for
+     * a log), then set on the queue's tracks of that release (their artwork in the notification too).
+     */
+    private fun findCover(track: PlayerTrack) {
+        val release = track.release ?: return
+        if (track.cover != null || release.id.startsWith("local-")) return
+        if (covers.containsKey(release.id)) {
+            covers[release.id]?.let { setCover(release.id, it) }
+            return
+        }
+        covers[release.id] = null
+        scope.launch {
+            val blob = fetchCover(release.id)
+            covers[release.id] = blob
+            if (blob != null) setCover(release.id, blob)
+        }
+    }
+
+    private suspend fun fetchCover(releaseId: String): String? {
+        val answer = (api().get<ReleaseAnswer>("/api/release/$releaseId") as? ApiResult.Ok)?.value ?: return null
+        val row = answer.files.firstOrNull { it.role == "cover" && it.blob != null } ?: return null
+        if (row.held) return row.blob
+        val record = answer.record ?: return null
+        val path = row.path ?: return null
+        return when (val r = api().post<FetchAnswer, FetchBody>("/api/files/fetch", FetchBody(record, listOf(path)))) {
+            is ApiResult.Ok -> r.value.files.firstOrNull { it.path == path && it.held }?.let { it.blob ?: row.blob }
+            is ApiResult.Failure -> null.also { Log.i(TAG, "cover of $releaseId: ${r.message}") }
+        }
+    }
+
+    /** Sets [blob] as the cover of the queue's tracks of [releaseId] (the same items: playback goes on). */
+    private fun setCover(releaseId: String, blob: String) {
+        val c = controller?.takeIf { it.isConnected } ?: return
+        for (i in 0 until c.mediaItemCount) {
+            val t = MediaItems.track(c.getMediaItemAt(i)) ?: continue
+            if (t.release?.id == releaseId && t.cover == null) c.replaceMediaItem(i, MediaItems.of(t.copy(cover = blob)))
+        }
     }
 
     private fun updateProgress() {
@@ -389,9 +436,14 @@ class SessionPlayerController(context: Context, private val api: () -> SznApi) :
         data class Disc(val tracks: List<PlayerTrack> = emptyList())
 
         @Serializable
-        data class FileRow(val role: String = "", val blob: String? = null, val held: Boolean = false)
+        data class FileRow(
+            val path: String? = null,
+            val role: String = "",
+            val blob: String? = null,
+            val held: Boolean = false,
+        )
 
-        /** Its tracks in order, with the release (and its record) and the largest cover held. */
+        /** Its tracks in order, with the release (and its record) and its cover when held. */
         fun tracks(): List<PlayerTrack> {
             val release = PlayerRelease(id, title, artist, year, record)
             val cover = files.firstOrNull { it.role == "cover" && it.held && it.blob != null }?.blob
@@ -405,6 +457,13 @@ class SessionPlayerController(context: Context, private val api: () -> SznApi) :
             }
         }
     }
+
+    /** `POST /api/files/fetch`. */
+    @Serializable
+    private data class FetchBody(val record: String, val paths: List<String>)
+
+    @Serializable
+    private data class FetchAnswer(val files: List<ReleaseAnswer.FileRow> = emptyList())
 
     private companion object {
         const val TAG = "szn-player"

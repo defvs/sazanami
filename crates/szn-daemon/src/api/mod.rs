@@ -2,6 +2,7 @@
 //! use. Errors are `{"error": message}` with a 4xx status.
 
 pub mod auth;
+mod backup;
 mod groups;
 mod headers;
 mod library;
@@ -37,6 +38,8 @@ pub struct App {
     pub net: Option<Arc<dyn NetApi>>,
     /// Asks the daemon to stop.
     pub stop: tokio::sync::Notify,
+    /// The backup copy kept for the system's own backup (the Android app).
+    pub system_backup: Option<crate::backup::auto::System>,
 }
 
 /// What the API asks of the network layer.
@@ -201,6 +204,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/identities", get(identities).post(identity_add))
         .route("/api/devices/{key}/entries", get(device_entries))
         .merge(groups::routes())
+        .merge(backup::routes())
         .merge(prefs::routes())
         .merge(transfers::routes())
         .merge(play::routes())

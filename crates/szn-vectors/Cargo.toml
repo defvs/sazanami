@@ -26,3 +26,5 @@ icu_casemap = { workspace = true }
 symphonia = { workspace = true }
 bip39 = { workspace = true }
 sha2 = { workspace = true }
+age = { workspace = true }
+zstd = { workspace = true }

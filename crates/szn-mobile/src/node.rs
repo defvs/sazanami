@@ -279,6 +279,8 @@ impl SznNode {
             config: None,
             listen: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
             embedded: Some(stop),
+            system_backup: None,
+            backup_every: None,
         };
         let inner = self.inner.clone();
         let thread = std::thread::Builder::new().name("szn-node".into()).spawn(move || {

@@ -9,14 +9,20 @@ Usage (see README.md for the venv): python tools/vectors/gen.py [--out DIR] [--c
 import argparse
 import base64
 import hashlib
+import hmac
 import json
 import os
 import sys
+from compression import zstd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import blake3 as blake3_pkg  # noqa: E402
+from cryptography.hazmat.primitives import hashes  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey  # noqa: E402
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305  # noqa: E402
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: E402
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat  # noqa: E402
 
 from sznref import audio, bech32m, bip39, blake3_ref, cbor, flac, text  # noqa: E402
@@ -679,6 +685,139 @@ def gen_groups():
     }
 
 
+# ------------------------------------------------------------------------------------------------------------ backup.json
+
+P25519 = 2 ** 255 - 19
+
+
+def x25519_public_of_ed25519(pub):
+    """RFC 7748 §4.1: the Montgomery u of an Edwards point, from its y (the low 255 bits of the encoding)."""
+    y = int.from_bytes(pub, "little") & ((1 << 255) - 1)
+    return ((1 + y) * pow(1 - y, P25519 - 2, P25519) % P25519).to_bytes(32, "little")
+
+
+def x25519_secret_of_seed(seed):
+    """The ed25519 secret scalar before clamping: the first half of SHA-512 of the seed (X25519 clamps it)."""
+    return hashlib.sha512(seed).digest()[:32]
+
+
+def x25519_public(secret):
+    return X25519PrivateKey.from_private_bytes(secret).public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def b64_unpadded(data):
+    return base64.b64encode(data).rstrip(b"=")
+
+
+def hkdf_sha256(ikm, salt, info):
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=salt, info=info).derive(ikm)
+
+
+def age_encrypt(plaintext, recipient, eph_secret, file_key, nonce):
+    """age v1 (age-encryption.org/v1), binary, one X25519 stanza; the random values given."""
+    eph = X25519PrivateKey.from_private_bytes(eph_secret)
+    share = x25519_public(eph_secret)
+    shared = eph.exchange(X25519PublicKey.from_public_bytes(recipient))
+    wrap_key = hkdf_sha256(shared, share + recipient, b"age-encryption.org/v1/X25519")
+    body = b64_unpadded(ChaCha20Poly1305(wrap_key).encrypt(bytes(12), file_key, None))
+    lines = [body[i:i + 64] for i in range(0, len(body), 64)]
+    if not lines or len(lines[-1]) == 64:
+        lines.append(b"")
+    header = b"age-encryption.org/v1\n-> X25519 " + b64_unpadded(share) + b"\n" + b"".join(x + b"\n" for x in lines)
+    header += b"---"
+    mac = hmac.new(hkdf_sha256(file_key, b"", b"header"), header, hashlib.sha256).digest()
+    out = header + b" " + b64_unpadded(mac) + b"\n" + nonce
+    key = hkdf_sha256(file_key, nonce, b"payload")
+    chunks = [plaintext[i:i + 65536] for i in range(0, len(plaintext), 65536)] or [b""]
+    for n, chunk in enumerate(chunks):
+        flag = b"\x01" if n == len(chunks) - 1 else b"\x00"
+        out += ChaCha20Poly1305(key).encrypt(n.to_bytes(11, "big") + flag, chunk, None)
+    return out
+
+
+def seal_backup(value, device):
+    payload = zstd.compress(cbor.encode(value), level=9)
+    assert zstd.decompress(payload) == cbor.encode(value)
+    sealed = cbor.encode({"payload": payload, "signer": device.pub, "sig": device.sign(b"SZB1" + payload)})
+    return payload, sealed
+
+
+def gen_backup():
+    secret = x25519_secret_of_seed(ROOT.seed)
+    recipient = x25519_public_of_ed25519(ROOT.pub)
+    assert x25519_public(secret) == recipient
+    followed = []
+    for n in (1, 2):
+        sk = Ed25519PrivateKey.from_private_bytes(b3(b"backup vector followed %d" % n))
+        followed.append(sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+    groups = gen_groups()
+    gid = bytes.fromhex(groups["group"])
+    charter = groups["entries"][0]
+    invite = bytes.fromhex(groups["invite"]["cbor"])
+    device = entry_case("device", "device", {"key": DEVICE.pub}, T0, ROOT)
+    blob_bytes = "テストアルバム\r\n".encode("utf-8")
+    band = "/home/user/Music/Band"
+    value = {
+        "v": 1, "made": T0 + 3600 * 1000, "app": "0.1.0", "platform": "linux",
+        "identity": ROOT.pub,
+        "devices": [{"identity": ROOT.pub, "device": DEVICE.pub}],
+        "identities": [{"key": OTHER.pub, "state": "waiting"}],
+        "follows": followed,
+        "limits": [{"key": followed[1], "bytes": 50_000_000}],
+        "groups": [{
+            "id": gid, "name": "テストバンド", "founder": ROOT.pub, "identity": ROOT.pub, "state": "joined",
+            "joined": T0, "folder": band,
+            "invites": [{"invite": invite, "created": T0 + 60_000, "name": "Alice"}],
+        }],
+        "folders": [{"path": "/home/user/Music", "shared": True, "groups": []},
+                    {"path": band, "shared": False, "groups": [gid]}],
+        "settings": {"bootstrap": [], "upload_slots": 4, "wifi_only": False},
+        "prefs": {"android": {"filters": ["flac"], "theme": "dark"}},
+        "entries": [[bytes.fromhex(device["entry_bytes"]), bytes.fromhex(device["sig"])],
+                    [bytes.fromhex(charter["entry_bytes"]), bytes.fromhex(charter["sig"])]],
+        "blobs": [blob_bytes],
+    }
+    payload, sealed = seal_backup(value, DEVICE)
+    eph_secret = b3(b"backup vector ephemeral key")
+    file_key = b3(b"backup vector file key")[:16]
+    nonce = b3(b"backup vector payload nonce")[:16]
+    head = b"sazanami backup v1\n" + bech32m.encode("szn", ROOT.pub).encode() + b"\n"
+    file = head + age_encrypt(sealed, recipient, eph_secret, file_key, nonce)
+
+    unknown = dict(value)
+    unknown["later"] = {"x": 1}
+    unknown["groups"] = [dict(value["groups"][0], colour="red")]
+    _, sealed_unknown = seal_backup(unknown, DEVICE)
+    newer = dict(value, v=2)
+    _, sealed_newer = seal_backup(newer, DEVICE)
+    return {
+        "description": "A backup file (SPEC §10, Backups) of RFC 8032 test key 1's identity, made by its device "
+                       "test key 2 (`device` entry as in entries.json); the other identity is test key 3, the group "
+                       "and invite those of groups.json. `age`: the X25519 secret derived from the root key's seed "
+                       "(the first half of SHA-512 of it), the recipient (the identity key in Montgomery form) and "
+                       "its age1 text, and the age random values fixed here (ephemeral secret, file key, payload "
+                       "nonce). `map`: the backup map's deterministic CBOR; `payload` its zstd frame (level 9, as "
+                       "made here: another zstd may compress it to other bytes); `sealed` the signed age plaintext; "
+                       "`file` the whole file. `unknown_fields`: a sealed plaintext whose map has fields a reader "
+                       "ignores (it reads as `map`); `newer`: one with `v` 2, refused as from a newer version.",
+        "spec": "§10",
+        "generator": GENERATOR,
+        "keys": {"root": ROOT.pub.hex(), "device": DEVICE.pub.hex(), "other": OTHER.pub.hex()},
+        "age": {
+            "secret": secret.hex(), "recipient": recipient.hex(),
+            "recipient_text": bech32m.encode("age", recipient, bech32m.BECH32_CONST),
+            "ephemeral_secret": eph_secret.hex(), "file_key": file_key.hex(), "nonce": nonce.hex(),
+        },
+        "diag": cbor.diag(value),
+        "map": cbor.encode(value).hex(),
+        "payload": payload.hex(),
+        "sealed": sealed.hex(),
+        "file": file.hex(),
+        "unknown_fields": sealed_unknown.hex(),
+        "newer": sealed_newer.hex(),
+    }
+
+
 # ------------------------------------------------------------------------------------------------------ cbor_reject.json
 
 def kv(k, raw_value):
@@ -960,6 +1099,7 @@ def main():
         "version.json": version_vec,
         "entries.json": gen_entries(cd_vec, toc_vec),
         "groups.json": gen_groups(),
+        "backup.json": gen_backup(),
         "cbor_reject.json": gen_cbor_reject(),
         "keys.json": gen_keys(),
         "phrase.json": gen_phrase(),

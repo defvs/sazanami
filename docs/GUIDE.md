@@ -146,3 +146,21 @@ A group shares releases among its members only, beside the public network.
   When you sign a release, you sign it for everyone or for one group. Releases you download from a group go to that
   group's own folder, shared with that group alone.
 - Nothing of a group goes to the public network: people outside it can't see its releases or fetch its files.
+
+## Backups
+
+Your recovery words bring your identity back, and other nodes send back the releases you signed that they hold.
+A backup brings back the rest: whom you follow and in what order, your limits, your private groups and the invites
+you sent, your library folders and how they are shared, your settings, and your other identities.
+
+- Settings → Backup → Save a backup… writes one file. The automatic copy writes one into a folder you pick, every day
+  and after changes, and keeps the last few. On Android, Android's own backup also takes it.
+- The file is locked to your identity: only your recovery words or root key file open it. It holds no key and no
+  music. Keep it private all the same: it holds your group invites.
+- On a new computer or phone, give your words first, then the backup. In a running Sazanami, Settings → Backup →
+  Restore a backup… adds what it holds; nothing you have is removed.
+- If the old computer is gone for good, tick the box that revokes it: it can no longer sign as you, and what it
+  signed stays valid.
+- Folders that are not on the new computer are listed; on Android you pick each folder again.
+- From the command line: `szn backup save <file>`, `szn backup restore <file>`, or `szn init --recover --backup
+  <file>` on a new computer.

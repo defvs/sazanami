@@ -27,6 +27,10 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 age = { workspace = true }
+ed25519-dalek = { workspace = true }
+bech32 = { workspace = true }
+zstd = { workspace = true }
+zeroize = { workspace = true }
 hex = { workspace = true }
 getrandom = { workspace = true }
 ureq = { workspace = true }
@@ -35,6 +39,7 @@ blake3 = { workspace = true }
 notify = { workspace = true }
 
 [dev-dependencies]
+szn-vectors = { path = "../szn-vectors" }
 tempfile = { workspace = true }
 # A document provider over a plain folder, for scans through the SAF backend.
 szn-sys = { workspace = true, features = ["fake-provider"] }

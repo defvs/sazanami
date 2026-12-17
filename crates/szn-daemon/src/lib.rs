@@ -8,6 +8,7 @@
 pub mod actions;
 pub mod api;
 pub mod apiproof;
+pub mod backup;
 pub mod browse;
 pub mod catalog;
 pub mod checks;

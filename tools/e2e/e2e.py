@@ -12,8 +12,8 @@ Build first (release), then run under a memory cap from the repository root:
 `--data` holds the nodes' data folders (SQLite: a local disk, never NFS); `--scratch` holds the prepared inputs
 (converted and changed copies of samples, synthetic releases, fixtures) and every download (about 7 GB). Prepared
 inputs are kept between runs; `--fresh` makes them again. Node data and downloads are deleted at the end of a run
-that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); checks 13 to 17 and
-29 need no samples.
+that passed (`--keep` keeps them). `--checks 1,3` runs only some checks (and what they need); checks 13 to 17, 29
+and 30 need no samples.
 
 Samples are picked by their properties (CD or digital, size, bit depth), never by name. Releases made up for the
 checks have made-up names.
@@ -25,7 +25,9 @@ for check 10); `w1` to `w4` (check 13: recovery words); `fd` (a founder: their i
 group's admin, joining without its root key) and `fl` (follows both) for checks 14 to 16, with `idboot` as their
 bootstrap peer when the samples are not run; `imp` (check 17: imports from folders that are not shared); `qa` (an
 author), `qs` (a second device of qa's identity, then stolen) and `qf` (follows qa with a small limit) for check 29,
-with `qboot` as their bootstrap peer when no other check made one.
+with `qboot` as their bootstrap peer when no other check made one; `ba` (check 30: a user restored from a backup),
+`bg` (founds a group ba joins), `bk0` to `bk2` (keys ba follows, never started) and `bn` (another node of ba's
+identity), with `bboot` as their bootstrap peer when no other check made one.
 """
 
 import argparse
@@ -54,7 +56,7 @@ NODES = {}
 T0 = time.time()
 
 # Checks with their own node and inputs: `--checks` naming only these skips the samples and the other nodes.
-ALONE = {13, 14, 15, 16, 17, 29}
+ALONE = {13, 14, 15, 16, 17, 29, 30}
 
 # Upload rate of n1 and n2, bytes per second: slow enough that a download of the smallest CD sample lasts long
 # enough for a second node to join it (check 4) and to kill a node in the middle (check 10).
@@ -2170,6 +2172,204 @@ def check_29(c, i):
            "; ".join(f"{x[0]}: {'ok' if x[1] else 'FAILED'}" + (f" ({x[2]})" if x[2] else "") for x in parts))
 
 
+def check_30(c, i):
+    """Backups: a user follows four keys in an order (one with a limit), signs a release in a library folder, founds
+    a group with an invite out, joins another group, shares a second folder with their own group, and turns the
+    automatic copy on; szn backup save writes a backup. With every other node offline, the data folder wiped, szn
+    init --recover --backup brings it all back (the release valid from the backup alone); again with --revoke-old,
+    after which the old device key is revoked and the release stays valid on the other founder's node; szn backup
+    restore into a running node of the same identity appends follows, leaves its own limit and adds the groups; a
+    cut file and another identity's root key are refused, nothing changed. Self-contained, so `--checks 30` runs
+    alone."""
+    base = ARGS.scratch / "run" / "c30"
+    shutil.rmtree(base, ignore_errors=True)
+    base.mkdir(parents=True)
+    boot = None
+    if not getattr(ARGS, "boot_addr", None):
+        boot = Node("bboot")
+        boot.init()
+        boot.config()
+        boot.start()
+        ARGS.boot_addr = boot.p2p_addr()
+    ba, bg = Node("ba"), Node("bg")
+    ba.init()
+    bg.init()
+    keys = []
+    for k in range(3):
+        n = Node(f"bk{k}")
+        keys.append(n.init()["identity"])
+    ba.config(upload_slots=3)
+    bg.config()
+    start_all([ba, bg])
+    parts, shown = [], {}
+    words = ba.szn("identity", "words", ba.root_key)["words"]
+
+    # The user's node.
+    ba.szn("profile", "set", "--name", "Odile Varenne")
+    follows = [keys[1], bg.key, keys[0], keys[2]]
+    for k in follows:
+        ba.szn("follow", k)
+    ba.szn("limit", keys[0], "5M")
+    music = base / "music"
+    rel_dir = music / "Odile Varenne - Salt Meadow"
+    synth_release(rel_dir, "Odile Varenne", "Salt Meadow", 2, seed=3001, seconds=1)
+    ba.szn("library", "add", music, "--share")
+    rel = import_as(ba, rel_dir)["entry"]
+    own = ba.szn("group", "create", "Night Shift")
+    invite = ba.szn("group", "invite", own["id"], "--name", "Ines")
+    other = bg.szn("group", "create", "Pantry")
+    link = bg.szn("group", "invite", other["id"], "--name", "Odile")["link"]
+    ba.szn("group", "join", link)
+
+    def joined():
+        g = next((x for x in ba.szn("group", "list")["groups"] if x["id"] == other["id"]), None)
+        return g and g["state"] == "joined"
+
+    wait_for("ba to join the other group", joined, 300, every=3, on_retry=ba.sync)
+    shared = base / "shared"
+    synth_release(shared / "Night Shift - Low Tide", "Night Shift", "Low Tide", 1, seed=3002, seconds=1)
+    ba.szn("library", "add", shared, "--group", own["id"])
+    bg.szn("follow", ba.key)
+    wait_for("bg to hold ba's release", lambda: status_of(bg, rel) == "valid", 300, every=3, on_retry=bg.sync)
+
+    copies = base / "copies"
+    copies.mkdir()
+    extra = dict(ba.extra, backup_auto=True, backup_dir=str(copies), backup_keep=2)
+    ba.stop()
+    ba.config(**extra)
+    ba.start()
+    auto = wait_for("an automatic copy", lambda: (ba.szn("backup", "status").get("last") or None), 120, every=2)
+    mode = oct(Path(auto["path"]).stat().st_mode & 0o777)
+    parts.append(("automatic copy", Path(auto["path"]).parent == copies and mode == "0o600",
+                  f"{Path(auto['path']).name}, {auto['size']} bytes, mode {mode}"))
+    file = base / "odile.szbackup"
+    t = time.time()
+    saved = ba.szn("backup", "save", file)
+    took = time.time() - t
+    head = file.read_bytes()[:200]
+    parts.append(("szn backup save", saved["size"] == file.stat().st_size and head.startswith(b"sazanami backup v1\n")
+                  and oct(file.stat().st_mode & 0o777) == "0o600", f"{saved['size']} bytes in {took:.1f} s"))
+    shown["szn backup status"] = ba.szn("backup", "status", json_out=False)
+    old_device = ba.device
+    before = {
+        "following": [x["key"] for x in ba.szn("following")["following"]],
+        "library": sorted((x["path"], x["shared"], tuple(x["groups"])) for x in ba.szn("library", "list")["folders"]),
+    }
+
+    # Everything offline; the node gone.
+    for n in [ba, bg] + ([boot] if boot else []):
+        n.stop()
+    root_copy = base / "root.key"
+    shutil.copy(ba.root_key, root_copy)
+
+    def wipe(n):
+        shutil.rmtree(n.dir)
+        n.dir.mkdir(parents=True)
+
+    def restored_ok(label, revoke):
+        """Restores ba from its words and the backup, offline, and checks what came back."""
+        wipe(ba)
+        args = ["init", "--recover", "--root-key-out", ba.root_key, "--backup", file] + (["--revoke-old"] if revoke
+                                                                                         else [])
+        t = time.time()
+        p = ba.szn_raw(*args, json_out=revoke, stdin=words + "\n")
+        took = time.time() - t
+        text = masked(p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace"), words)
+        need(p.returncode == 0, f"init --backup: exit {p.returncode}: {text[-600:]}")
+        if revoke:
+            out = json.loads(p.stdout.decode())
+            revoked = out["restored"].get("revoked") or []
+            c.backup_revoke = revoked[0]["entry"] if revoked else None
+            text = json.dumps(revoked, indent=1)
+        shown[f"szn init --recover --backup{' --revoke-old' if revoke else ''}"] = text
+        conf = (ba.dir / "config.toml").read_text()
+        settings = "upload_slots = 3" in conf and "backup_auto = true" in conf
+        ba.config(**extra)
+        ba.start()
+        st = ba.szn("status")
+        follow_order = [x["key"] for x in ba.szn("following")["following"]] == follows
+        limit = ba.szn("limit", keys[0])["quota"]
+        groups = {g["name"]: g for g in ba.szn("group", "list")["groups"]}
+        mine = ba.szn("group", "show", own["id"]) if "Night Shift" in groups else {}
+        inv = [x for x in mine.get("invites", []) if x["id"] == invite["id"]]
+        lib = sorted((x["path"], x["shared"], tuple(x["groups"])) for x in ba.szn("library", "list")["folders"])
+        rel_ok = status_of(ba, rel) == "valid"
+        prof = ba.szn("profile")
+        prof = prof.get("name") or (prof.get("profile") or {}).get("name")
+        devs = ba.szn("device", "list")["devices"]
+        old = next((d for d in devs if d["key"] == old_device), {})
+        checks = {
+            "same identity": st["identity"] == ba.key,
+            "follows in order": follow_order,
+            "limit": limit["limit"] == 5_000_000 and limit["custom"],
+            "groups": set(groups) == {"Night Shift", "Pantry"} and groups["Night Shift"]["role"] == "founder",
+            "invite": len(inv) == 1 and inv[0]["state"] == "open",
+            "folders": lib == before["library"],
+            "release": rel_ok,
+            "settings": settings,
+            "old device": old.get("revoked") is revoke,
+            "profile": prof == "Odile Varenne",
+        }
+        parts.append((label, all(checks.values()),
+                      ", ".join(f"{k} {'ok' if v else 'NO'}" for k, v in checks.items()) + f"; init took {took:.1f} s"))
+        ba.stop()
+
+    restored_ok("init --backup", False)
+    restored_ok("init --backup --revoke-old", True)
+
+    # The other founder's node sees the revocation and keeps the release valid.
+    start_all([bg] + ([boot] if boot else []))
+    ba.start()
+
+    def revoked_there():
+        return c.backup_revoke and status_of(bg, c.backup_revoke) == "valid" or None
+
+    seen = wait_for("bg to get the revocation", revoked_there, 300, every=3, on_retry=bg.sync)
+    parts.append(("revoked elsewhere", bool(seen) and status_of(bg, rel) == "valid",
+                  f"the revocation on bg: {status_of(bg, c.backup_revoke)}; the release: {status_of(bg, rel)}"))
+    ba.stop()
+
+    # Into a running node of the same identity, with its own follow and limit.
+    bn = Node("bn")
+    bn.init(root_key=root_copy)
+    bn.config()
+    bn.start()
+    bn.szn("follow", keys[2])
+    bn.szn("limit", keys[2], "7M")
+    bn.szn("follow", keys[0], "--limit", "9M")
+    cut = base / "cut.szbackup"
+    cut.write_bytes(file.read_bytes()[: file.stat().st_size // 2])
+    p1 = bn.szn_raw("backup", "restore", cut, "--root-key", root_copy, json_out=False)
+    p2 = bn.szn_raw("backup", "restore", file, "--root-key", Node("bk0").root_key, json_out=False)
+    shown["a cut file"] = p1.stderr.decode(errors="replace").strip()
+    shown["another identity's root key"] = p2.stderr.decode(errors="replace").strip()
+    unchanged = [x["key"] for x in bn.szn("following")["following"]] == [keys[2], keys[0]]
+    parts.append(("refused", p1.returncode != 0 and p2.returncode != 0 and unchanged
+                  and "is for the identity" in shown["another identity's root key"],
+                  f"exit {p1.returncode} and {p2.returncode}, nothing changed {unchanged}"))
+    t = time.time()
+    r = bn.szn("backup", "restore", file, "--root-key", root_copy)
+    took = time.time() - t
+    shown["szn backup restore"] = bn.szn("backup", "restore", file, "--root-key", root_copy, json_out=False)
+    order = [x["key"] for x in bn.szn("following")["following"]]
+    want = [keys[2], keys[0]] + [k for k in follows if k not in (keys[2], keys[0])]
+    lim0 = bn.szn("limit", keys[0])["quota"]["limit"]
+    groups = sorted(g["name"] for g in bn.szn("group", "list")["groups"])
+    conf = (bn.dir / "config.toml").read_text()
+    lib = bn.szn("library", "list")["folders"]
+    ok = (order == want and lim0 == 9_000_000 and groups == ["Night Shift", "Pantry"] and "upload_slots" not in conf
+          and not any(x["path"] in (str(music), str(shared)) for x in lib) and r["follows"]["added"] == 2)
+    parts.append(("restore into a running node", ok, f"follows {len(order)} (appended {r['follows']['added']}), "
+                  f"own limit kept {lim0 == 9_000_000}, groups {groups}, settings and folders left; {took:.1f} s"))
+    bn.stop()
+    for n in [bg] + ([boot] if boot else []):
+        n.stop()
+    for k, t in shown.items():
+        log(f"check 30 output, {k}:\n{t}")
+    result(30, all(x[1] for x in parts),
+           "; ".join(f"{x[0]}: {'ok' if x[1] else 'FAILED'}" + (f" ({x[2]})" if x[2] else "") for x in parts))
+
+
 def main():
     global ARGS
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -2212,7 +2412,7 @@ def main():
             phase_b(c, i)
         for n, f in [(3, check_3_4), (5, check_5), (6, check_6), (7, check_7), (8, check_8), (9, check_9),
                      (10, check_10), (12, check_12), (13, check_13), (14, check_14), (15, check_15), (16, check_16),
-                     (17, check_17), (29, check_29)]:
+                     (17, check_17), (29, check_29), (30, check_30)]:
             # 4 needs 3; 16 needs 15, which needs the group's release of 14.
             if wanted(n) or (n == 3 and wanted(4)) or (n in (14, 15) and wanted(16)) or (n == 14 and wanted(15)):
                 guarded(n, f, c, i)

@@ -437,7 +437,9 @@ fn candidates() {
 }
 
 /// A quick scan lists again the folders whose modification time changed and those that hold other folders; the
-/// others keep their index, so a file changed in place waits for the next full scan.
+/// others keep their index, so a file changed in place waits for the next full scan. Quick scans are the phone's
+/// (Unix); setting a folder's time through `File::open` does not work on Windows.
+#[cfg(unix)]
 #[test]
 fn quick_scan() {
     use std::fs::{File, FileTimes};
@@ -494,7 +496,8 @@ fn quick_scan() {
 }
 
 /// A library folder reached through a document provider (the SAF backend, as on Android, over a plain folder here):
-/// scanned, decoded and kept current as on the desktop, quick scans included.
+/// scanned, decoded and kept current as on the desktop, quick scans included. The SAF backend exists on Unix only.
+#[cfg(unix)]
 #[test]
 fn scan_through_a_document_provider() {
     use std::sync::atomic::{AtomicU32, Ordering};

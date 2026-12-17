@@ -27,7 +27,9 @@ impl Backend for Std {
             } else {
                 Kind::Other
             };
-            let meta = if t.is_symlink() { fs::metadata(e.path()) } else { e.metadata() };
+            // Windows answers a listed entry's metadata from the folder listing, which can be behind the file (a
+            // hard link changed under its other name, a file being written): ask the file, as the walk always has.
+            let meta = if t.is_symlink() || cfg!(windows) { fs::metadata(e.path()) } else { e.metadata() };
             out.push(Entry { name: e.file_name(), kind, meta: meta.ok().map(|m| Metadata::from(&m)) });
         }
         Ok(out)

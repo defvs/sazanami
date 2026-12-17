@@ -1,16 +1,19 @@
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(unix)]
 use std::sync::Mutex;
 
 use super::*;
 
 /// A backend serving a made-up folder (`/szn-vfs-test/<n>`) from a real one, counting its calls: what reaches it
-/// went through the router.
+/// went through the router. Mounts and fences are Android's (Unix paths), so these tests run on Unix only.
+#[cfg(unix)]
 struct Remap {
     virt: PathBuf,
     real: PathBuf,
     calls: Mutex<Vec<&'static str>>,
 }
 
+#[cfg(unix)]
 impl Remap {
     fn real(&self, at: &Path) -> PathBuf {
         self.real.join(at.strip_prefix(&self.virt).expect("below the mount"))
@@ -20,6 +23,7 @@ impl Remap {
     }
 }
 
+#[cfg(unix)]
 impl Backend for Remap {
     fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
         self.note("list");
@@ -91,6 +95,7 @@ impl Backend for Remap {
     }
 }
 
+#[cfg(unix)]
 fn remap(name: &str) -> (tempfile::TempDir, Arc<Remap>) {
     let t = tempfile::tempdir().unwrap();
     let virt = PathBuf::from(format!("/szn-vfs-test/{name}"));
@@ -122,7 +127,8 @@ fn std_lists_with_metadata() {
     assert_eq!(local_path(t.path()).as_deref(), Some(t.path()));
     assert!(watchable(t.path()));
     assert!(free_space(t.path()).unwrap() > 0);
-    assert_eq!(canonical(t.path()).unwrap(), std::fs::canonicalize(t.path()).unwrap());
+    // dunce: no `\\?\` prefix on Windows, as the desktop has always shown paths.
+    assert_eq!(canonical(t.path()).unwrap(), dunce::canonicalize(t.path()).unwrap());
 }
 
 #[cfg(unix)]
@@ -185,6 +191,7 @@ fn std_writes() {
     assert!(!exists(&t.path().join("a")));
 }
 
+#[cfg(unix)]
 #[test]
 fn router_sends_paths_below_a_mount_to_its_backend() {
     let (t, b) = remap("router");
@@ -224,6 +231,7 @@ fn router_sends_paths_below_a_mount_to_its_backend() {
     assert!(!is_mounted(&v.join("Album")));
 }
 
+#[cfg(unix)]
 #[test]
 fn fenced_paths_are_missing_unless_mounted() {
     let fence_root = PathBuf::from("/szn-vfs-test/fence");
@@ -254,7 +262,10 @@ fn fenced_paths_are_missing_unless_mounted() {
 
 #[test]
 fn lexical() {
-    assert_eq!(absolute_lexical(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
-    assert_eq!(absolute_lexical(Path::new("/..")), PathBuf::from("/"));
+    #[cfg(unix)]
+    {
+        assert_eq!(absolute_lexical(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(absolute_lexical(Path::new("/..")), PathBuf::from("/"));
+    }
     assert!(absolute_lexical(Path::new("x")).is_absolute());
 }

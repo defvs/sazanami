@@ -238,7 +238,7 @@ ColumnLayout {
         spacing: Theme.gap * 1.5
         Heading { text: "Restore a backup"; Layout.fillWidth: true }
         Muted {
-            text: "Restores a backup file made by Sazanami."
+            text: "Restores a backup made by Sazanami."
             Layout.fillWidth: true
             wrapMode: Text.Wrap
         }

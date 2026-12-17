@@ -279,7 +279,7 @@ def check_backup_first_start_skip(t):
     need(app.js("return Backend.state;") == "no-node", "a node before the backup step")
     need(not app.js("return d.find('setup-backup-revoke').checked;"), "Revoke the old install is on")
     need(not app.js("return d.find('setup-backup-restore').enabled;"), "Restore is on without a file")
-    need("Restores a backup file made by Sazanami." in app.texts(), "the step's line")
+    need("Restores a backup made by Sazanami." in app.texts(), "the step's line")
     t.guard(app)
     s.shoot("setup-backup")
     # Back keeps the words; Continue again.

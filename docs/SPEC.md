@@ -1629,9 +1629,10 @@ The file:
   (age-encryption.org/v1, binary) with one `X25519` recipient stanza. The recipient is the identity's ed25519 public
   key in Montgomery form (RFC 7748's map, `u = (1 + y) / (1 − y)`); its secret is the first 32 bytes of SHA-512 of
   the root key's seed (X25519 clamps them). These are the keys age's `ssh-ed25519` recipients use, here in a plain
-  `X25519` stanza: `age -d -i <file>` opens a backup with that secret written as age writes X25519 identities
-  (`AGE-SECRET-KEY-1…`). The node encrypts with the identity's public key, which it has; opening a backup takes the
-  root key (its words or its file). There is no password.
+  `X25519` stanza: with that secret written as age writes X25519 identities (`AGE-SECRET-KEY-1…`) in `key.txt`,
+  `tail -n +3 <backup> | age -d -i key.txt` opens a backup (checked with age 1.2.1). The node encrypts with the
+  identity's public key, which it has; opening a backup takes the root key (its words or its file). There is no
+  password.
 - The age plaintext is the CBOR map (§5, Encoding) `{payload, signer, sig}`: `payload` one zstd frame (RFC 8878)
   holding the backup map in the same CBOR; `signer` the device key (32 bytes) of the install that made it for the
   main identity; `sig` (64 bytes) that key's ed25519 signature over `"SZB1" ‖ payload`.

@@ -38,6 +38,8 @@ jobs:
     with:
       ref: ${{ needs.check.outputs.sha }}
       version: ${{ needs.check.outputs.version }}
+    # The Android job's release key, from the environment android-release (build.yml).
+    secrets: inherit
 
   publish:
     needs: [check, build]

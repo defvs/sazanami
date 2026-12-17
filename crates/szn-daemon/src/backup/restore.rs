@@ -143,3 +143,50 @@ pub fn restore_offline(node: &Node, opened: &Opened, root: &SecretKey, o: &Resto
     }
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(i: u32) -> EntryId {
+        let mut b = [0u8; 32];
+        b[..4].copy_from_slice(&i.to_be_bytes());
+        EntryId(b)
+    }
+
+    #[test]
+    fn keep_list_leaves_out_peer_entries() {
+        let rows = json!([
+            { "id": id(2).to_hex(), "type": "release" },
+            { "id": id(1).to_hex(), "type": "profile" },
+            { "id": id(3).to_hex(), "type": "peer" },
+            { "id": id(1).to_hex(), "type": "profile" },
+        ]);
+        assert_eq!(keep_of(&rows).unwrap(), vec![id(1), id(2)]);
+        assert!(keep_of(&json!([{ "id": "not hex", "type": "release" }])).is_err());
+    }
+
+    #[test]
+    fn keep_list_inline_then_in_a_blob() {
+        let device = SecretKey::generate().unwrap().public();
+        let small: Vec<EntryId> = (0..INLINE_KEEP as u32).map(id).collect();
+        let EntryBody::Revoke(r) = revoke_body(&device, small.clone(), |_| panic!("no blob")).unwrap() else {
+            panic!("not a revoke")
+        };
+        assert_eq!((r.key, r.keep, r.keep_blob), (device, Some(small), None));
+
+        let big: Vec<EntryId> = (0..=INLINE_KEEP as u32).map(id).collect();
+        let mut stored = None;
+        let EntryBody::Revoke(r) = revoke_body(&device, big.clone(), |blob| {
+            stored = Some(blob.to_vec());
+            Ok(szn_model::codec::blob_hash(blob))
+        })
+        .unwrap() else {
+            panic!("not a revoke")
+        };
+        let blob = stored.unwrap();
+        assert_eq!(r.keep, Some(Vec::new()));
+        assert_eq!(r.keep_blob, Some(szn_model::codec::blob_hash(&blob)));
+        assert_eq!(szn_model::codec::decode_keep_list(&blob).unwrap(), big);
+    }
+}

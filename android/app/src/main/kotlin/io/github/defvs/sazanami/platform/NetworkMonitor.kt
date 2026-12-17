@@ -149,8 +149,25 @@ class NetworkMonitor(
         (node.api.get<NetworkView>("/api/network") as? ApiResult.Ok)?.let { answered.value = it.value }
     }
 
-    /** The user allowed downloads on metered networks until the node stops (`metered_downloads`). */
-    suspend fun allowMeteredDownloads(): ApiResult<NetworkView> = post(NetworkReport(meteredDownloads = true))
+    /**
+     * Mobile data allowed for this app session ("This time"): sent with each report, so a node that stopped while
+     * the app was away allows it again when it starts.
+     */
+    @Volatile
+    private var meteredAllowed = false
+
+    /** The user allowed downloads and playback on metered networks for this app session (`metered_downloads`). */
+    suspend fun allowMeteredDownloads(): ApiResult<NetworkView> {
+        meteredAllowed = true
+        return post(NetworkReport(meteredDownloads = true))
+    }
+
+    /** Ends this session's allowance (Quit, or "Wi-Fi only" turned on again); tells a running node. */
+    suspend fun endMeteredAllowance() {
+        if (!meteredAllowed) return
+        meteredAllowed = false
+        if (node.state.value is NodeState.Running) post(NetworkReport(meteredDownloads = false))
+    }
 
     private suspend fun report(d: DeviceNetwork) {
         val r = NetworkReport(
@@ -159,6 +176,7 @@ class NetworkMonitor(
             dataSaver = d.dataSaver,
             lanPermission = d.lanPermission,
             network = d.name,
+            meteredDownloads = if (meteredAllowed) true else null,
         )
         when (val a = post(r)) {
             is ApiResult.Ok -> {

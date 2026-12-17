@@ -49,7 +49,7 @@ class Navigator internal constructor(
     /** The route on screen. */
     val top: NavKey get() = current.last()
 
-    /** Whether the stack on screen has a screen under the top one (screens show an up arrow then). */
+    /** Whether the stack on screen has a screen under the top one (screens read [LocalCanPop] for their up arrow). */
     val canPop: Boolean get() = current.size > 1
 
     /** Whether [back] goes somewhere within the app. */

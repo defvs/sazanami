@@ -41,7 +41,7 @@ fun PlaceholderScreen(
             TopAppBar(
                 title = { Text(title) },
                 navigationIcon = {
-                    if (nav.canPop) {
+                    if (LocalCanPop.current) {
                         IconButton(onClick = { nav.back() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                         }

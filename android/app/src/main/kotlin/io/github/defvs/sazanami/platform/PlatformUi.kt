@@ -65,6 +65,7 @@ import io.github.defvs.sazanami.api.isSetUp
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.core.findActivity
 import io.github.defvs.sazanami.ffi.NodeState
+import io.github.defvs.sazanami.nav.LocalCanPop
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
 import kotlinx.coroutines.launch
@@ -150,7 +151,7 @@ fun BackgroundSettings(nav: Navigator) {
             TopAppBar(
                 title = { Text(stringResource(R.string.plat_background_title)) },
                 navigationIcon = {
-                    if (nav.canPop) {
+                    if (LocalCanPop.current) {
                         IconButton(onClick = { nav.back() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                         }
@@ -170,13 +171,10 @@ fun BackgroundSettings(nav: Navigator) {
             SwitchRow(stringResource(R.string.plat_wifi_only), wifiOnly) { on ->
                 wifiOnly = on
                 scope.launch {
-                    val r = platform.node.api.post<JsonObject, Map<String, Boolean>>("/api/settings", mapOf("wifi_only" to on))
+                    val r = platform.setWifiOnly(on)
                     if (r is ApiResult.Failure) {
                         wifiOnly = !on
                         snackbar.showSnackbar(r.message)
-                    } else {
-                        platform.prefs.wifiOnly = on
-                        platform.network.refreshView()
                     }
                 }
             }
@@ -344,7 +342,7 @@ fun PlatformOverlays(navigator: Navigator) {
     }
     FirstBackOffer(navigator)
     CancelDownloadDialog()
-    MeteredDownloadsDialog(state)
+    MobileDataDialog(state)
 }
 
 /**
@@ -408,32 +406,55 @@ private fun CancelDownloadDialog() {
 }
 
 /**
- * Downloads wait on mobile data (`waiting` `metered`) while "Share and download on Wi-Fi only" is on: asked once per
- * network while the app is open; Download allows them until the node stops.
+ * "Use mobile data?" while "Share and download on Wi-Fi only" holds downloads on a metered network: for downloads
+ * that wait (`waiting` `metered`) and for a track that plays from peers (its preview is a download too). Asked again
+ * for a new download or track, or on another network. This time allows them for the app session; Always turns
+ * "Wi-Fi only" off.
  */
 @Composable
-private fun MeteredDownloadsDialog(node: NodeState) {
-    val platform = LocalAppServices.current.platform
+private fun MobileDataDialog(node: NodeState) {
+    val services = LocalAppServices.current
+    val platform = services.platform
     val t by platform.transfers.state.collectAsStateWithLifecycle()
+    val reported by platform.network.view.collectAsStateWithLifecycle()
+    val playing by services.player.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var answeredFor by rememberSaveable { mutableStateOf<String?>(null) }
-    val net = t.network?.network ?: "?"
-    val waiting = node is NodeState.Running && t.downloads.any { it.state == "running" && it.waiting == "metered" }
-    if (!waiting || answeredFor == net) return
+    var answered by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    // The node's status, polled every 2 s, else its answer to the last report.
+    val view = t.network ?: reported
+    val net = view?.network ?: "?"
+    val waiting = if (node !is NodeState.Running) emptyList() else buildList {
+        t.downloads.filter { it.state == "running" && it.waiting == "metered" }.forEach { add("$net/dl/${it.id}") }
+        val track = playing.current
+        if (track != null && !track.held && playing.playing && view?.downloadsHeld == true) {
+            add("$net/play/${track.pcmId}")
+        }
+    }
+    if (waiting.all { it in answered }) return
+    val answer = { answered = ArrayList(answered + waiting) }
     AlertDialog(
-        onDismissRequest = { answeredFor = net },
+        onDismissRequest = answer,
         title = { Text(stringResource(R.string.plat_metered_title)) },
         dismissButton = {
-            TextButton(onClick = { answeredFor = net }) { Text(stringResource(R.string.plat_metered_wait)) }
+            TextButton(onClick = answer) { Text(stringResource(R.string.plat_metered_wait)) }
         },
         confirmButton = {
-            TextButton(onClick = {
-                answeredFor = net
-                scope.launch {
-                    platform.network.allowMeteredDownloads()
-                    platform.transfers.pollSoon()
-                }
-            }) { Text(stringResource(R.string.plat_metered_download)) }
+            Row {
+                TextButton(onClick = {
+                    answer()
+                    scope.launch {
+                        platform.network.allowMeteredDownloads()
+                        platform.transfers.pollSoon()
+                    }
+                }) { Text(stringResource(R.string.plat_metered_once)) }
+                TextButton(onClick = {
+                    answer()
+                    scope.launch {
+                        platform.setWifiOnly(false)
+                        platform.transfers.pollSoon()
+                    }
+                }) { Text(stringResource(R.string.plat_metered_always)) }
+            }
         },
     )
 }

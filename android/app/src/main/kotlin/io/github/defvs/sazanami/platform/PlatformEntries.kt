@@ -19,6 +19,7 @@ import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.core.LocalAppServices
+import io.github.defvs.sazanami.nav.LocalCanPop
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
 import kotlinx.serialization.Serializable
@@ -56,7 +57,7 @@ private fun NetworkRestartCheck(nav: Navigator) {
             TopAppBar(
                 title = { Text("Network") },
                 navigationIcon = {
-                    if (nav.canPop) {
+                    if (LocalCanPop.current) {
                         IconButton(onClick = { nav.back() }) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                         }

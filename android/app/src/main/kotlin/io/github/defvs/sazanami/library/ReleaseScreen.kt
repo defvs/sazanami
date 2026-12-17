@@ -98,6 +98,7 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
+import io.github.defvs.sazanami.nav.LocalCanPop
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
 import kotlinx.coroutines.delay
@@ -274,7 +275,7 @@ fun ReleaseScreen(nav: Navigator, id: String, initial: ReleaseTab) {
             } else {
                 TopAppBar(
                     navigationIcon = {
-                        if (nav.canPop) {
+                        if (LocalCanPop.current) {
                             IconButton(onClick = { nav.back() }) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                             }

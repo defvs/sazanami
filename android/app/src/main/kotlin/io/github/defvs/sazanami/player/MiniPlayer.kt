@@ -130,7 +130,7 @@ private fun MiniPlayerBar(state: PlayerState, player: PlayerController, onOpen: 
                     )
                     val (line, color) = when {
                         state.error != null -> state.error to MaterialTheme.colorScheme.error
-                        state.buffering -> stringResource(R.string.player_buffering) to
+                        state.buffering -> bufferingText(state) to
                             MaterialTheme.colorScheme.onSurfaceVariant
                         else -> artistOf(track) to MaterialTheme.colorScheme.onSurfaceVariant
                     }
@@ -214,4 +214,14 @@ internal fun TrackCover(hash: String?, size: Dp?, shape: Shape, modifier: Modifi
             modifier = box.background(Color.Transparent),
         )
     }
+}
+
+/** What the player says while it waits for audio: Wi-Fi, for a track from peers while the node holds downloads. */
+@Composable
+internal fun bufferingText(state: PlayerState): String {
+    val platform = LocalAppServices.current.platform
+    val t by platform.transfers.state.collectAsStateWithLifecycle()
+    val reported by platform.network.view.collectAsStateWithLifecycle()
+    val wifi = state.current?.held == false && (t.network ?: reported)?.downloadsHeld == true
+    return stringResource(if (wifi) R.string.plat_wait_metered else R.string.player_buffering)
 }

@@ -57,6 +57,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,11 +89,11 @@ import io.github.defvs.sazanami.nav.Route
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlayerScreen(nav: Navigator) {
+fun PlayerScreen(nav: Navigator, queueOpen: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) }) {
     val player = LocalAppServices.current.player
     val state by player.state.collectAsStateWithLifecycle()
     var menu by rememberSaveable { mutableStateOf(false) }
-    var queue by rememberSaveable { mutableStateOf(false) }
+    var queue by queueOpen
 
     // The queue was cleared (stopped from the notification, or Clear queue): nothing to show.
     var wasActive by remember { mutableStateOf(state.active) }
@@ -356,7 +357,7 @@ private fun SeekBar(player: PlayerController) {
             Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                 if (state.buffering) {
                     Text(
-                        stringResource(R.string.player_buffering),
+                        bufferingText(state),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

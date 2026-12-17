@@ -176,8 +176,11 @@ notification), then two per download (running, ended).
   dials no LAN address and runs no mDNS or UPnP (`lan` off); the Permissions step and Background and battery say
   "Not allowed · peers on this network are not found". Android 17's question for it reads "Allow Sazanami to find,
   connect to, and determine the relative position of nearby devices?" (the nearby devices group).
-- Downloads held on mobile data (`waiting` `metered`): while the app is open it asks "Download on mobile data?" once
-  per network; Download sets `metered_downloads` until the node stops.
+- Downloads held on mobile data (`waiting` `metered`), and a track that plays from peers while they are held (its
+  preview is a download too): while the app is open it asks "Use mobile data?", again for a new download or track
+  or on another network. Wait for Wi-Fi leaves them held (the player says "Waiting for Wi-Fi"); This time sets
+  `metered_downloads` for the app session (sent again with each report, so a node restarted while the app was away
+  keeps it; Quit and turning "Wi-Fi only" on end it); Always turns `wifi_only` off.
 - Battery optimization: the app asks directly (`ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`): GitHub and F-Droid
   builds only, where it is allowed. "Turn off" in the Permissions step and Background and battery; while background
   sharing is on and optimization is on, the row says "Android may stop sharing in the background".

@@ -53,6 +53,7 @@ import coil3.compose.AsyncImage
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiImage
 import io.github.defvs.sazanami.api.ApiResult
+import io.github.defvs.sazanami.nav.LocalCanPop
 import io.github.defvs.sazanami.nav.Navigator
 import kotlinx.coroutines.delay
 import java.text.NumberFormat
@@ -86,7 +87,7 @@ fun SznTopBar(
             }
         },
         navigationIcon = {
-            if (nav.canPop) {
+            if (LocalCanPop.current) {
                 IconButton(onClick = { nav.back() }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.back))
                 }

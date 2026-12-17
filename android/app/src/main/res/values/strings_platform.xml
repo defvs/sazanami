@@ -45,9 +45,10 @@
     <string name="plat_cancel">Cancel</string>
     <string name="plat_cancel_title">Cancel the download of %1$s?</string>
     <string name="plat_cancel_download">Cancel download</string>
-    <string name="plat_metered_title">Download on mobile data?</string>
+    <string name="plat_metered_title">Use mobile data?</string>
     <string name="plat_metered_wait">Wait for Wi-Fi</string>
-    <string name="plat_metered_download">Download</string>
+    <string name="plat_metered_once">This time</string>
+    <string name="plat_metered_always">Always</string>
 
     <!-- Permissions step, Background and battery -->
     <string name="plat_permissions">Permissions</string>

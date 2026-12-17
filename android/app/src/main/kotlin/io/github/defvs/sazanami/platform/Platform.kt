@@ -154,6 +154,17 @@ class Platform internal constructor(
         if (on) NodeService.start(context) else NodeService.stop(context)
     }
 
+    /** "Share and download on Wi-Fi only" (the node's `wifi_only`); turning it on ends the session's mobile data. */
+    suspend fun setWifiOnly(on: Boolean): ApiResult<JsonObject> {
+        val r = node.api.post<JsonObject, Map<String, Boolean>>("/api/settings", mapOf("wifi_only" to on))
+        if (r is ApiResult.Ok) {
+            prefs.wifiOnly = on
+            if (on) network.endMeteredAllowance()
+            network.refreshView()
+        }
+        return r
+    }
+
     /** Restarts the node (settings that take effect after a restart). */
     suspend fun restart(): Result<NodeState> {
         Log.i(TAG, "restarting the node")
@@ -173,6 +184,7 @@ class Platform internal constructor(
         downloadsSummary.value = null
         transfers.clearNotifications()
         notifications.cancel(Notifications.ID_NODE)
+        network.endMeteredAllowance()
         keeper.stopAll()
     }
 

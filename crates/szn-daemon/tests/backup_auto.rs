@@ -92,3 +92,38 @@ fn copies_on_schedule_kept_n_private() {
     assert_eq!(d.get("/api/backup")["last"]["time"].as_u64(), last);
     assert_eq!(d.get("/api/backup")["auto"], false);
 }
+
+#[test]
+fn a_failed_copy_keeps_the_last_one() {
+    common::daemon::set_backup_every(Duration::from_secs(2));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("copies");
+    std::fs::create_dir_all(&dir).unwrap();
+    let extra = format!("backup_auto = true\nbackup_dir = {}\n", toml::Value::String(dir.display().to_string()));
+    let d = Daemon::start(&extra);
+    let made =
+        wait_for(Duration::from_secs(30), || d.get("/api/backup")["last"]["size"].as_u64().is_some_and(|s| s > 0));
+    assert!(made.is_some(), "a copy: {:#}", d.get("/api/backup"));
+
+    // The folder goes: the attempts fail, the last copy stays what it was.
+    let gone = tmp.path().join("copies-gone");
+    std::fs::rename(&dir, &gone).unwrap();
+    let failed = wait_for(Duration::from_secs(30), || d.get("/api/backup")["error"].is_string());
+    let s = d.get("/api/backup");
+    assert!(failed.is_some(), "an error: {s:#}");
+    let last = s["last"].clone();
+    let name = Path::new(last["path"].as_str().unwrap()).file_name().unwrap().to_owned();
+    assert!(gone.join(&name).is_file(), "{s:#}");
+    std::thread::sleep(Duration::from_secs(5));
+    let s = d.get("/api/backup");
+    assert!(s["error"].is_string(), "{s:#}");
+    assert_eq!(s["last"], last, "the last copy after failed attempts");
+
+    // Back: copies again, no error.
+    std::fs::rename(&gone, &dir).unwrap();
+    let again = wait_for(Duration::from_secs(30), || {
+        let s = d.get("/api/backup");
+        s["error"].is_null() && s["last"]["time"].as_u64() > last["time"].as_u64()
+    });
+    assert!(again.is_some(), "{:#}", d.get("/api/backup"));
+}

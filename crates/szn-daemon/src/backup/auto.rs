@@ -83,6 +83,9 @@ pub struct State {
     /// Why the last attempt failed.
     #[serde(default)]
     pub error: Option<String>,
+    /// When the last attempt failed (Unix ms): the next one waits from then. `last` stays the last copy made.
+    #[serde(default)]
+    pub tried: Option<u64>,
     /// The copy kept for the system's backup.
     #[serde(default)]
     pub system: Option<Made>,
@@ -145,16 +148,20 @@ impl Watch {
         };
         let settled = now.saturating_sub(since) >= t.debounce_ms;
         let mut s = state(node)?;
-        let due = |digest: &Option<String>, last: &Option<Made>| match last {
+        // A copy is due when none was made, a period after `at` (the last one), or once a change since it settled.
+        let due = |digest: &Option<String>, at: Option<u64>| match at {
             None => true,
-            Some(m) => now.saturating_sub(m.time) >= t.period_ms || (settled && digest.as_deref() != Some(d.as_str())),
+            Some(at) => now.saturating_sub(at) >= t.period_ms || (settled && digest.as_deref() != Some(d.as_str())),
         };
         let cfg = node.settings();
         let folder = cfg.backup_dir.clone().filter(|_| cfg.backup_auto);
         let mut changed = false;
         if let Some(dir) = &folder
-            && due(&s.digest, &s.last)
-            && s.error.as_ref().is_none_or(|_| self.retry(now, &s.last, t))
+            && match s.error {
+                // A copy that failed is tried again a minute later (the folder may come back).
+                Some(_) => self.retry(now, s.tried, t),
+                None => due(&s.digest, s.last.as_ref().map(|m| m.time)),
+            }
         {
             match copy(node, dir, cfg.backup_keep, &mut s) {
                 Ok(m) => {
@@ -162,17 +169,18 @@ impl Watch {
                     s.last = Some(m);
                     s.digest = Some(d.clone());
                     s.error = None;
+                    s.tried = None;
                 }
                 Err(e) => {
                     tracing::warn!("backup copy into {}: {e:#}", dir.display());
                     s.error = Some(format!("{e:#}"));
-                    s.last.get_or_insert(Made { time: now, ..Default::default() }).time = now;
+                    s.tried = Some(now);
                 }
             }
             changed = true;
         }
         if let Some(sys) = system
-            && due(&s.system_digest, &s.system)
+            && due(&s.system_digest, s.system.as_ref().map(|m| m.time))
         {
             match system_copy(node, &sys.path) {
                 Ok(m) => {
@@ -194,9 +202,9 @@ impl Watch {
         Ok(())
     }
 
-    /// After a failure, the next attempt waits a debounce period (the folder may come back).
-    fn retry(&self, now: u64, last: &Option<Made>, t: &Timing) -> bool {
-        last.as_ref().is_none_or(|m| now.saturating_sub(m.time) >= t.debounce_ms.max(60_000).min(t.period_ms))
+    /// After a failure, the next attempt waits a debounce period (a minute at least; the test timing's period at most).
+    fn retry(&self, now: u64, tried: Option<u64>, t: &Timing) -> bool {
+        tried.is_none_or(|at| now.saturating_sub(at) >= t.debounce_ms.max(60_000).min(t.period_ms))
     }
 }
 

@@ -1191,13 +1191,15 @@ The desktop app (`sazanami`):
   row's other record as `/api/release/{id}?record=<record>`, a version row without an `id` by its `version`. "Open
   folder" hands a release's local path to the desktop's file manager; the app opens no URL.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
-  init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
-  `--root-key <file>`; with `--backup <file>` when the user picked a backup to restore), then starts the daemon as
-  above; "Add an identity" runs `szn --json … identity new|join` the
-  same way on the running node. The passphrase goes in `SZN_PASSPHRASE` (always set, empty for none, so `szn` never
-  asks at a terminal) and the words on `szn`'s standard input, never on its command line. The app reads `identity`
-  (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on failure it shows `szn`'s last line
-  on stderr. It refuses a root key file that exists for a new or restored identity.
+  init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or `--root-key
+  <file>`; with `--backup <file> [--revoke-old]` when the user picked a backup to restore at the step after the words or
+  the file, which they can skip), then starts the daemon as above; "Add an identity" runs `szn --json … identity
+  new|join` the same way on the running node, and Settings → Backup → Restore a backup… runs `szn --json … backup
+  restore <file> [--root-key <file>] [--settings] [--folders] [--revoke-old]` (from the words when no root key file) and
+  shows its report; Save a backup… is `POST /api/backup/save` with the blobs. The passphrase goes in `SZN_PASSPHRASE`
+  (always set, empty for none, so `szn` never asks at a terminal) and the words on `szn`'s standard input, never on its
+  command line. The app reads `identity` (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on
+  failure it shows `szn`'s last line on stderr. It refuses a root key file that exists for a new or restored identity.
 - The Android app (docs/ANDROID.md) runs the node in its own process and has no `szn` to call: its native library
   does the same steps. Add an identity and revoking a device sign with the root key on the phone, through
   `szn_daemon::rootkey`, which `szn identity join` and `szn device revoke` use too. The root key file comes from the

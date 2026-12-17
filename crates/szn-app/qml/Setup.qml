@@ -6,13 +6,16 @@ import net.sazanami.app
 
 // The first-start setup, shown while the data folder holds no node: the identity (which makes the node and starts its
 // daemon), then the name and the download folder, someone to follow, the music folder, and the rips found there to
-// sign, one import review each. Every step after the identity can be skipped; the app then shows the library.
+// sign, one import review each. Every step after the identity can be skipped; the app then shows the library. An
+// identity restored with a backup file shows what the restore did instead, then the library.
 Page {
     id: p
     objectName: "setup"
     maxWidth: 760
-    // "identity", "name", "follow", "music", "rips", "review".
+    // "identity", "restored", "name", "follow", "music", "rips", "review".
     property string step: "identity"
+    // What the backup's restore did (step "restored").
+    property var restored: null
     readonly property bool up: App.connected && App.ready
     property string error: ""
 
@@ -64,7 +67,10 @@ Page {
         active: p.step === "identity"
         visible: active
         sourceComponent: IdentitySetup {
-            onDone: p.next("name")
+            onDone: {
+                p.restored = report;
+                p.next(report ? "restored" : "name");
+            }
         }
     }
 
@@ -82,6 +88,28 @@ Page {
             visible: parent.stuck
             text: "Try again"
             onClicked: Backend.state === "connected" ? App.boot() : Backend.startDaemon()
+        }
+    }
+
+    // ---- The backup restored with the identity ----
+
+    ColumnLayout {
+        visible: p.step === "restored" && p.up
+        Layout.fillWidth: true
+        spacing: Theme.gap * 1.5
+        Heading { text: "Backup restored"; Layout.fillWidth: true }
+        Panel {
+            RestoreFacts { report: p.restored; fresh: true }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            Item { Layout.fillWidth: true }
+            Btn {
+                objectName: "setup-restored-done"
+                text: "Continue"
+                primary: true
+                onClicked: p.finish()
+            }
         }
     }
 

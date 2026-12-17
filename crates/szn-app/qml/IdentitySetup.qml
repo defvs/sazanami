@@ -7,13 +7,15 @@ import net.sazanami.app
 // The identity part of the first-start setup (`identity` false: makes the node, as `szn init`), and of "Add an
 // identity" on a running node (`identity` true: `szn identity new|join`). A new identity, or one the user has: from its
 // 24 recovery words or its root key file. `done(key)` once the identity is made (after its words, for a new one).
+// At first start, one the user has may come with a backup file of it (`szn init … --backup`): `report` is then what
+// its restore did.
 //
 // The words and the passphrase go to `szn` through the backend only; they are cleared from the fields, and the words
 // shown from this item, as soon as they are used.
 ColumnLayout {
     id: s
     property bool identity: false
-    // "choice", "new", "have" (`from`: "words" or "file"), "words".
+    // "choice", "new", "have" (`from`: "words" or "file"), "backup" (first start, after "have"), "words".
     property string screen: "choice"
     property string from: "words"
     property bool busy: false
@@ -22,6 +24,10 @@ ColumnLayout {
     property string key: ""
     property string file: ""
     property string words: ""
+    // The restore's report (`restored` of `szn init --backup`), null without a backup.
+    property var report: null
+    // The backup file being restored (the request now running).
+    property string restoring: ""
     readonly property var wordList: words ? words.split(" ") : []
     readonly property bool locked: screen === "have" && from === "file" && rootFile.text.trim() !== "" && Backend.rootFileLocked(rootFile.text.trim())
     signal done(string key)
@@ -44,24 +50,42 @@ ColumnLayout {
     }
     Component.onDestruction: forget()
 
-    function make() {
+    // At first start, the identity the user has goes on to the backup step before the node is made.
+    function next() {
+        error = "";
+        if (from !== "file" && pass.text !== again.text) { error = "The passphrases differ."; return; }
+        screen = "backup";
+    }
+    // With `backup` (a file), the node is made with it.
+    function make(backup) {
         error = "";
         const src = screen === "new" ? "new" : from;
         if (src !== "file" && pass.text !== again.text) { error = "The passphrases differ."; return; }
         busy = true;
-        Backend.makeIdentity(s.identity, src, rootFile.text.trim(), pass.text, src === "words" ? recovery.text : "");
+        restoring = backup || "";
+        const words = src === "words" ? recovery.text : "";
+        if (restoring) Backend.makeFromBackup(src, rootFile.text.trim(), pass.text, words, restoring, revokeOld.checked);
+        else Backend.makeIdentity(s.identity, src, rootFile.text.trim(), pass.text, words);
     }
     Connections {
         target: Backend
         enabled: s.busy
-        function onMade(error, key, file, words) {
+        function onMade(error, key, file, words, restored) {
             s.busy = false;
-            if (error) { s.error = error; return; }
+            if (error) {
+                s.error = error;
+                // Without a backup, the error is the identity's.
+                if (s.screen === "backup" && !s.restoring) s.screen = "have";
+                return;
+            }
             recovery.text = "";
             pass.text = "";
             again.text = "";
             s.key = key;
             s.file = file;
+            if (restored) {
+                try { s.report = JSON.parse(restored); } catch (x) { s.report = {}; }
+            }
             if (!s.identity) {
                 // The setup goes on once the node runs.
                 App.inSetup = true;
@@ -182,11 +206,11 @@ ColumnLayout {
                 Btn {
                     id: makeBtn
                     objectName: "setup-make"
-                    text: s.screen === "new" ? "Create" : s.from === "words" ? "Restore" : "Continue"
+                    text: s.screen === "new" ? "Create" : s.from === "words" && s.identity ? "Restore" : "Continue"
                     primary: true
                     busy: s.busy
                     enabled: !busy && rootFile.text.trim() !== "" && (s.screen !== "have" || s.from !== "words" || recovery.text.trim() !== "")
-                    onClicked: s.make()
+                    onClicked: s.screen === "have" && !s.identity ? s.next() : s.make()
                 }
             }
         }
@@ -203,6 +227,72 @@ ColumnLayout {
             title: "Root key file"
             fileMode: FileDialog.OpenFile
             onAccepted: rootFile.text = Backend.localPath(selectedFile)
+        }
+    }
+
+    // ---- First start: a backup of the identity ----
+
+    ColumnLayout {
+        visible: s.screen === "backup"
+        Layout.fillWidth: true
+        spacing: Theme.gap * 1.5
+        Heading { text: "Restore a backup"; Layout.fillWidth: true }
+        Muted {
+            text: "Restores a backup file made by Sazanami."
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+        }
+        Panel {
+            Muted { text: "Backup file"; font.pixelSize: Theme.small }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Field {
+                    id: backupFile
+                    objectName: "setup-backup-file"
+                    Layout.fillWidth: true
+                    Accessible.name: "Backup file"
+                    onAccepted: restoreBtn.clicked()
+                    onTextChanged: s.error = ""
+                }
+                Btn { objectName: "setup-backup-browse"; text: "Browse…"; onClicked: backupDlg.open() }
+            }
+            Check { id: revokeOld; objectName: "setup-backup-revoke"; text: "Revoke the old install" }
+            Msg { objectName: "setup-backup-error"; text: s.screen === "backup" ? s.error : "" }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Btn {
+                    objectName: "setup-backup-back"
+                    text: "Back"
+                    enabled: !s.busy
+                    onClicked: { s.error = ""; s.screen = "have"; }
+                }
+                Item { Layout.fillWidth: true }
+                Btn {
+                    objectName: "setup-backup-skip"
+                    text: "Skip"
+                    enabled: !s.busy
+                    busy: s.busy && !s.restoring
+                    onClicked: s.make("")
+                }
+                Btn {
+                    id: restoreBtn
+                    objectName: "setup-backup-restore"
+                    text: "Restore"
+                    primary: true
+                    busy: s.busy && !!s.restoring
+                    enabled: !s.busy && backupFile.text.trim() !== ""
+                    onClicked: s.make(backupFile.text.trim())
+                }
+            }
+        }
+        FileDialog {
+            id: backupDlg
+            title: "Restore a backup"
+            fileMode: FileDialog.OpenFile
+            nameFilters: ["Sazanami backups (*.szbackup)", "All files (*)"]
+            onAccepted: backupFile.text = Backend.localPath(selectedFile)
         }
     }
 

@@ -1,6 +1,7 @@
-//! The identity part of the first-start setup, and "Add an identity": runs `szn init`, or `szn identity new|join` on
-//! the running node, with JSON output (`szn` beside the app, else from `PATH`, as for `szn daemon`). The app never
-//! touches the store or the keys itself.
+//! The identity part of the first-start setup, and "Add an identity": runs `szn init` (with `--backup` when the user
+//! picked a backup to restore), or `szn identity new|join` on the running node; and "Restore a backup…" on the running
+//! node (`szn backup restore`). Always with JSON output (`szn` beside the app, else from `PATH`, as for `szn daemon`).
+//! The app never touches the store or the keys itself.
 //!
 //! The recovery words and the passphrase reach `szn` only through its standard input and its environment (never its
 //! command line), are never logged or written by the app, and the buffers that held them are wiped once used. The
@@ -80,6 +81,10 @@ pub struct Request {
     pub passphrase: Secret,
     /// With `Source::Words`.
     pub words: Secret,
+    /// A backup file to restore into the new node (`szn init … --backup`): the node itself, from words or a file.
+    pub backup: Option<PathBuf>,
+    /// With `backup`: revoke the device keys of the install that made it, keeping what they signed.
+    pub revoke_old: bool,
 }
 
 /// What `szn` made.
@@ -90,6 +95,28 @@ pub struct Made {
     pub root_key_file: String,
     /// The recovery words of a new identity.
     pub words: Secret,
+    /// What the backup's restore did (`szn init --backup`'s `restored`), as JSON text; empty without a backup.
+    pub restored: String,
+}
+
+/// A restore into the running node (`szn backup restore`).
+pub struct Restore {
+    /// The backup file.
+    pub backup: PathBuf,
+    /// Where the root key comes from: `Words` or `File`.
+    pub source: Source,
+    /// The root key file (with `Source::File`).
+    pub file: PathBuf,
+    /// The root key file's passphrase (with `Source::File`; empty: none).
+    pub passphrase: Secret,
+    /// With `Source::Words`.
+    pub words: Secret,
+    /// Also the backup's settings.
+    pub settings: bool,
+    /// Also its library folders and their sharing.
+    pub folders: bool,
+    /// Revoke the install that made it.
+    pub revoke_old: bool,
 }
 
 /// The first of `~/sazanami-root.key` (as `szn init`), `~/sazanami-root-2.key`, … that does not exist.
@@ -125,6 +152,13 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
     if r.source == Source::Words && r.words.is_empty() {
         bail!("no recovery words");
     }
+    let backup = match &r.backup {
+        Some(_) if r.identity || r.source == Source::New => {
+            bail!("a backup restores into a node of an existing identity")
+        }
+        Some(b) => Some(backup_file(b)?),
+        None => None,
+    };
     let mut args: Vec<OsString> = Vec::new();
     let with_passphrase = r.source != Source::File && !r.passphrase.is_empty();
     match (r.identity, r.source) {
@@ -140,8 +174,19 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
     if with_passphrase {
         args.push("--passphrase".into());
     }
+    if let Some(b) = backup {
+        args.extend(["--backup".into(), b.into_os_string()]);
+        if r.revoke_old {
+            args.push("--revoke-old".into());
+        }
+    }
     let words = (r.source == Source::Words).then_some(&r.words);
-    let v = run_szn(local, &args, &r.passphrase, words)?;
+    let mut v = run_szn(local, &args, &r.passphrase, words)?;
+    // The report holds no secret (keys, paths and counts).
+    let restored = match v.get_mut("restored").map(Value::take) {
+        Some(x @ Value::Object(_)) => x.to_string(),
+        _ => String::new(),
+    };
     let key = v.get("identity").or_else(|| v.get("key")).and_then(Value::as_str).unwrap_or_default().to_owned();
     if key.is_empty() {
         bail!("szn gave no identity");
@@ -152,7 +197,74 @@ pub fn make(local: &Local, r: Request) -> Result<Made> {
         _ => Secret::default(),
     };
     forget(v);
-    Ok(Made { key, root_key_file, words })
+    Ok(Made { key, root_key_file, words, restored })
+}
+
+/// Restores a backup file into the running node (`szn backup restore`): the words go to `szn`'s standard input, the
+/// root key file's passphrase in its environment. `szn` opens and checks the file whole before the node gets
+/// anything. Answers the report as JSON text.
+pub fn restore(local: &Local, r: Restore) -> Result<String> {
+    let backup = backup_file(&r.backup)?;
+    let mut args: Vec<OsString> = vec!["backup".into(), "restore".into(), backup.into_os_string()];
+    match r.source {
+        Source::Words if r.words.is_empty() => bail!("no recovery words"),
+        Source::Words => {}
+        Source::File => {
+            let file = absolute(&r.file)?;
+            if !file.is_file() {
+                bail!("{}: no such file", file.display());
+            }
+            args.extend(["--root-key".into(), file.into_os_string()]);
+        }
+        Source::New => bail!("a backup restores into an existing identity"),
+    }
+    for (on, flag) in [(r.settings, "--settings"), (r.folders, "--folders"), (r.revoke_old, "--revoke-old")] {
+        if on {
+            args.push(flag.into());
+        }
+    }
+    let none = Secret::default();
+    let passphrase = if r.source == Source::File { &r.passphrase } else { &none };
+    let words = (r.source == Source::Words).then_some(&r.words);
+    let v = run_szn(local, &args, passphrase, words)?;
+    if !v.is_object() {
+        bail!("szn gave no report");
+    }
+    Ok(v.to_string())
+}
+
+/// Where "Save a backup…" offers to write: `dir` (the automatic copies' folder), else the home folder, with the name
+/// the daemon gives its copies (`sazanami-backup-YYYY-MM-DD-HHMMSS.szbackup`, UTC).
+pub fn default_backup_file(dir: &str) -> PathBuf {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    let dir = match dir.trim() {
+        "" => dirs::home_dir().unwrap_or_default(),
+        d => expand(Path::new(d)),
+    };
+    dir.join(szn_daemon::backup::file_name(ms))
+}
+
+/// A backup file to read: absolute, and a file.
+fn backup_file(p: &Path) -> Result<PathBuf> {
+    if p.as_os_str().is_empty() {
+        bail!("no backup file");
+    }
+    let p = std::path::absolute(expand(p))?;
+    if !p.is_file() {
+        bail!("{}: no such file", p.display());
+    }
+    Ok(p)
+}
+
+/// `~/…` from the home folder.
+fn expand(p: &Path) -> PathBuf {
+    match p.strip_prefix("~") {
+        Ok(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        Err(_) => p.to_path_buf(),
+    }
 }
 
 /// Revokes a device of an identity (`szn device revoke <device> --root-key <file> --keep-all`): the root key file is
@@ -184,11 +296,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
     if p.as_os_str().is_empty() {
         bail!("no root key file");
     }
-    let p = match p.strip_prefix("~") {
-        Ok(rest) => dirs::home_dir().unwrap_or_default().join(rest),
-        Err(_) => p.to_path_buf(),
-    };
-    Ok(std::path::absolute(&p)?)
+    Ok(std::path::absolute(expand(p))?)
 }
 
 /// Runs `szn --json [--data-dir …] [--config …] <args>` and parses what it prints. The passphrase is always in its
@@ -274,11 +382,62 @@ mod tests {
                 file: file.clone(),
                 passphrase: Secret::default(),
                 words: Secret::new("w".into()),
+                backup: None,
+                revoke_old: false,
             };
             let e = make(&local, r).err().unwrap();
             assert!(e.to_string().ends_with("exists"), "{e}");
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_files_checked_before_szn() {
+        let dir = std::env::temp_dir().join(format!("szn-app-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Named as the daemon names its copies; in the home folder without a folder.
+        let f = default_backup_file(&dir.display().to_string());
+        let name = f.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(f.parent().unwrap(), dir);
+        assert!(name.starts_with("sazanami-backup-") && name.ends_with(".szbackup") && name.len() == 42, "{name}");
+        assert_eq!(default_backup_file(" ").parent().unwrap(), dirs::home_dir().unwrap());
+        assert_eq!(backup_file(Path::new("")).unwrap_err().to_string(), "no backup file");
+        let missing = dir.join("none.szbackup");
+        assert!(backup_file(&missing).unwrap_err().to_string().ends_with("none.szbackup: no such file"));
+        let local = Local { data_dir: dir.join("data"), given: true, config: None };
+        // A new identity has no backup; nothing is run.
+        let r = Request {
+            identity: false,
+            source: Source::New,
+            file: dir.join("root.key"),
+            passphrase: Secret::default(),
+            words: Secret::default(),
+            backup: Some(missing.clone()),
+            revoke_old: false,
+        };
+        assert!(make(&local, r).err().expect("refused").to_string().starts_with("a backup restores into"));
+        let restore_req = |source, words: &str, backup: &Path| Restore {
+            backup: backup.to_path_buf(),
+            source,
+            file: dir.join("root.key"),
+            passphrase: Secret::default(),
+            words: Secret::new(words.into()),
+            settings: false,
+            folders: false,
+            revoke_old: false,
+        };
+        let e = restore(&local, restore_req(Source::Words, "w", &missing)).unwrap_err();
+        assert!(e.to_string().ends_with("no such file"), "{e}");
+        let file = dir.join("b.szbackup");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            restore(&local, restore_req(Source::Words, "", &file)).unwrap_err().to_string(),
+            "no recovery words"
+        );
+        let e = restore(&local, restore_req(Source::File, "", &file)).unwrap_err();
+        assert!(e.to_string().ends_with("root.key: no such file"), "{e}");
+        assert!(!local.data_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

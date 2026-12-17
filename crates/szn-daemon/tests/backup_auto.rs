@@ -41,38 +41,13 @@ fn copies_on_schedule_kept_n_private() {
     );
     let d = Daemon::start(&extra);
 
-    // Copies every 2 s: after a while, the last 3 of its own and the two other files.
+    // Copies every 2 s: after a while, more than 3 of its own made.
     let made = wait_for(Duration::from_secs(60), || {
         let s = d.get("/api/backup");
-        s["last"]["time"].as_u64().is_some_and(|t| t > 0) && copies(&dir).len() >= 4 && {
-            std::thread::sleep(Duration::from_millis(100));
-            true
-        }
+        s["last"]["time"].as_u64().is_some_and(|t| t > 0) && copies(&dir).len() >= 4
     });
     assert!(made.is_some(), "copies: {:?}", copies(&dir));
-    std::thread::sleep(Duration::from_secs(5));
-    let s = d.get("/api/backup");
-    let kept = s["copies"].as_array().unwrap().clone();
-    assert_eq!(kept.len(), 3, "{s:#}");
-    let all = copies(&dir);
-    assert_eq!(all.len(), 4, "3 copies and the other file: {all:?}");
-    assert!(all.contains(&foreign));
-    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
-    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "not a copy of this daemon");
     let root = szn_daemon::keys::load_root(&d.tmp.path().join("root.key"), || Ok(String::new())).unwrap();
-    for p in all.iter().filter(|p| **p != foreign) {
-        let bytes = std::fs::read(p).unwrap();
-        format::open(&bytes, &root).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600, "{}", p.display());
-        }
-    }
-    // No temporary file left behind.
-    let names: Vec<String> =
-        std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
 
     // A change: the next copy holds it.
     let key = szn_model::key_to_text(&szn_model::SecretKey::generate().unwrap().public(), szn_model::KeyRole::Identity);
@@ -89,8 +64,31 @@ fn copies_on_schedule_kept_n_private() {
     std::thread::sleep(Duration::from_secs(1));
     let last = d.get("/api/backup")["last"]["time"].as_u64();
     std::thread::sleep(Duration::from_secs(5));
-    assert_eq!(d.get("/api/backup")["last"]["time"].as_u64(), last);
-    assert_eq!(d.get("/api/backup")["auto"], false);
+    let s = d.get("/api/backup");
+    assert_eq!(s["last"]["time"].as_u64(), last);
+    assert_eq!(s["auto"], false);
+
+    // With no copy being written: the last 3 of its own kept, the two other files untouched, each copy whole and
+    // private, no temporary file left behind.
+    let kept = s["copies"].as_array().unwrap().clone();
+    assert_eq!(kept.len(), 3, "{s:#}");
+    let all = copies(&dir);
+    assert_eq!(all.len(), 4, "3 copies and the other file: {all:?}");
+    assert!(all.contains(&foreign));
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "mine");
+    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "not a copy of this daemon");
+    for p in all.iter().filter(|p| **p != foreign) {
+        let bytes = std::fs::read(p).unwrap();
+        format::open(&bytes, &root).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o777, 0o600, "{}", p.display());
+        }
+    }
+    let names: Vec<String> =
+        std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
 }
 
 #[test]

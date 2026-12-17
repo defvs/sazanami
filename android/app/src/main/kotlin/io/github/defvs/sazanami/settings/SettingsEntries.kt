@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Groups
@@ -25,6 +26,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
 import io.github.defvs.sazanami.R
+import io.github.defvs.sazanami.backup.BackupStatus
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.groups.GroupsAnswer
 import io.github.defvs.sazanami.nav.Navigator
@@ -57,6 +59,7 @@ private fun SettingsIndex(nav: Navigator) {
     val follows = rememberPolled(everyMs = 0) { Follows.list(api) }
     val groups = rememberPolled(everyMs = 0) { api.get<GroupsAnswer>("/api/groups") }
     val ids = rememberPolled(everyMs = 0) { api.get<IdentitiesAnswer>("/api/identities") }
+    val backup = rememberPolled(everyMs = 0) { api.get<BackupStatus>("/api/backup") }
     Scaffold(topBar = { SznTopBar(stringResource(R.string.set_settings), nav) }) { padding ->
         Column(
             Modifier
@@ -88,6 +91,12 @@ private fun SettingsIndex(nav: Navigator) {
                 stringResource(R.string.set_identity),
                 main?.let { if (n > 1) pluralStringResource(R.plurals.set_identity_line_more, n - 1, it.display, n - 1) else it.display },
             ) { nav.navigate(Route.SettingsIdentity) }
+            val made = backup.value?.let { it.last ?: it.system?.last }
+            SettingsRow(
+                Icons.Outlined.Backup,
+                stringResource(R.string.bak_backup),
+                made?.let { stringResource(R.string.bak_index_line, Fmt.stamp(it.time)) },
+            ) { nav.navigate(Route.SettingsBackup) }
             SettingsRow(Icons.Outlined.Settings, stringResource(R.string.set_node), stringResource(R.string.set_node_line)) {
                 nav.navigate(Route.SettingsNode)
             }

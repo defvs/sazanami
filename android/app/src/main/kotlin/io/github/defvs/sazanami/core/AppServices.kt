@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.defvs.sazanami.api.NodeController
 import io.github.defvs.sazanami.api.SznApi
+import io.github.defvs.sazanami.backup.Backups
 import io.github.defvs.sazanami.ffi.SznNode
 import io.github.defvs.sazanami.nav.NavRequests
 import io.github.defvs.sazanami.player.PlayerController
@@ -39,6 +40,9 @@ class AppServices(context: Context) {
     val player: PlayerController by lazy { SessionPlayerController(app) { api } }
     /** The platform layer: services, jobs, notifications, permissions, Quit, Restart (plat). */
     val platform: Platform = Platform(app, node, navRequests)
+
+    /** Backups: the copy for Android's backup, the one it brought back, the app's preferences kept, a restore. */
+    val backup: Backups = Backups(app, node, theme)
 
     companion object {
         /** The app's services, from any Context of the app. */

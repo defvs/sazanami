@@ -58,6 +58,7 @@ import io.github.defvs.sazanami.nav.Navigator
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /** Whom a folder is shared with: "Everyone", its groups' names, both, or "Nobody". */
 fun sharedWith(f: LibraryFolder, groups: List<GroupSummary>, everyone: String, nobody: String): String {
@@ -218,9 +219,11 @@ fun FoldersPane(nav: Navigator) {
                 scope.launch {
                     when (val r = api.post<JsonObject, PathBody>("/api/library/remove", PathBody(f.path))) {
                         is ApiResult.Ok -> {
-                            // The grant stays while another folder of the node lies in it or holds it.
+                            // The grant stays while another folder of the node lies in it or holds it (the
+                            // automatic backup copies' folder too).
+                            val backupDir = (settings.value?.settings?.get("backup_dir") as? JsonPrimitive)?.contentOrNull
                             val others = library.value?.folders.orEmpty().map { it.path }.filter { it != f.path } +
-                                listOfNotNull(downloads)
+                                listOfNotNull(downloads, backupDir)
                             val needed = others.any { it.startsWith(f.path + "/") || f.path.startsWith("$it/") || it == f.path }
                             if (!needed) services.folders.release(f.path)
                             error = null

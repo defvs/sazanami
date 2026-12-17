@@ -169,8 +169,13 @@ private fun NodeStep(nav: Navigator) {
         node.start()
         node.awaitStarted()
     }
+    val backups = LocalAppServices.current.backup
     LaunchedEffect(state) {
-        if (state is NodeState.Running) nav.replace(Route.SetupName)
+        if (state !is NodeState.Running) return@LaunchedEffect
+        // The restore step: the identity came back from its words or root key file (the key is in hand), or the
+        // file Android's backup brought back is this identity's (one of another identity is dropped).
+        val restore = backups.held() || (backups.broughtBackPath != null && backups.loadBroughtBack().isSuccess)
+        nav.replace(if (restore) Route.SetupRestore else Route.SetupName)
     }
     val failed = state as? NodeState.Failed
     StepPage(buttons = if (failed != null || state is NodeState.Stopped) {

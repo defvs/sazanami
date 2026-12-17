@@ -468,8 +468,7 @@ jobs:
   android:
     runs-on: ubuntu-latest
     # The release key is in this environment's secrets (SZN_KEYSTORE_BASE64: the PKCS12 keystore in base64,
-    # SZN_KEYSTORE_PASSWORD), which a job reads without its caller passing them: a scheduled nightly runs main's
-    # nightly.yml, which only changes at a release.
+    # SZN_KEYSTORE_PASSWORD). A called workflow sees them only when its caller has `secrets: inherit`.
     environment: android-release
     env:
       # The SDK packages ci.yml builds with.

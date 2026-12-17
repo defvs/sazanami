@@ -1685,6 +1685,8 @@ Restoring puts a backup of the node's main identity back, adding and removing no
 - Folders (when asked): a folder whose path exists is added (or its sharing set) with its sharing and the groups of
   the node it was shared with, and scanned; a missing one is listed. The Android app has the user pick each again
   (docs/ANDROID.md).
+- The apps' preferences: those of a platform the node keeps none for are kept for its next backups (a platform's
+  own app sends its own); the report gives the backup's as `prefs`, and an app applies its own when asked.
 - Revoking the old install (when asked, and only with the root key in hand): the restoring client signs a `revoke`
   of each device key the backup lists for the main identity, other than this node's, keeping every entry that key
   signed that the node holds but its `peer` entries (in a keep-list blob past 6000). A device key revoked already is
@@ -2011,7 +2013,9 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
   joins or founds the group. Downloads rebuilt from the group's records go there (`to` is refused for them). It may be
   moved (`POST /api/groups/{id}/folder`); the old folder stays a library folder, shared with nobody.
 - Library folders nest: the deepest folder holding a file decides its sharing (§10), so the group folder inside a
-  publicly shared download folder is not public.
+  publicly shared download folder is not public. A library folder may not hold the node's data folder or lie inside
+  it, unless it lies in the download folder (the data folder's `downloads`, with `--data-dir` or in the Android app
+  until the user picks one), as a group folder there does.
 - Signing a record for a group changes no sharing: the import view's `shared_with` says whether the release's
   folder is shared with the group, so the app can offer to share it (`szn import --sign --group` says how).
 

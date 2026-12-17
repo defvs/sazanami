@@ -7,6 +7,7 @@ use std::path::Path;
 use szn_daemon::keys;
 use szn_daemon::state::{self, Paths, RootSource};
 use szn_model::{KeyRole, SecretKey, fingerprint, key_to_text, phrase};
+use zeroize::Zeroize;
 
 use crate::{SznError, fd};
 
@@ -77,22 +78,32 @@ pub(crate) fn key_of_words(words: &str) -> Result<SecretKey, SznError> {
     Ok(SecretKey::from_seed(&seed))
 }
 
+/// A copy of a root key (the copy's bytes are wiped when it is dropped, as the key's).
+fn copy(key: &SecretKey) -> SecretKey {
+    let mut seed = key.seed();
+    let k = SecretKey::from_seed(&seed);
+    seed.zeroize();
+    k
+}
+
 /// An existing identity from its recovery words; the root key file is written back to the descriptor when one is
-/// given (encrypted when a passphrase is given), before the node is set up.
+/// given (encrypted when a passphrase is given), before the node is set up. Returns the root key too, for the
+/// restore step that may follow (backup.rs).
 pub(crate) fn restore_words(
     data: &Path,
     words: &str,
     root_key_fd: Option<i32>,
     pass: Option<String>,
     label: Option<String>,
-) -> Result<Identity, SznError> {
+) -> Result<(Identity, SecretKey), SznError> {
     refuse_set_up(&Paths::new(data))?;
     let key = key_of_words(words)?;
     if let Some(fd) = root_key_fd {
         let bytes = keys::root_file_bytes(&key, passphrase(pass).as_deref()).map_err(|e| SznError::failed(&e))?;
         fd::write_all(fd, &bytes)?;
     }
-    init(data, key, label)
+    let kept = copy(&key);
+    Ok((init(data, key, label)?, kept))
 }
 
 /// The root key in a root key file's bytes.
@@ -113,17 +124,19 @@ pub(crate) fn key_of_file(bytes: &[u8], pass: Option<String>) -> Result<SecretKe
     })
 }
 
-/// An existing identity from its root key file, read from the descriptor.
+/// An existing identity from its root key file, read from the descriptor. Returns the root key too, as
+/// [`restore_words`].
 pub(crate) fn restore_file(
     data: &Path,
     root_key_fd: i32,
     pass: Option<String>,
     label: Option<String>,
-) -> Result<Identity, SznError> {
+) -> Result<(Identity, SecretKey), SznError> {
     refuse_set_up(&Paths::new(data))?;
     let bytes = fd::read_key_file(root_key_fd)?;
     let key = key_of_file(&bytes, pass)?;
-    init(data, key, label)
+    let kept = copy(&key);
+    Ok((init(data, key, label)?, kept))
 }
 
 /// Checks 24 recovery words without setting anything up, for the setup screen.
@@ -178,8 +191,9 @@ mod tests {
         let e = restore_file(&b, for_reading(&file), Some("low tide".into()), None).unwrap_err();
         assert!(matches!(e, SznError::WrongPassphrase(_)), "{e:?}");
         assert!(!Paths::new(&b).holds_node());
-        let id = restore_file(&b, for_reading(&file), Some("tide pool".into()), None).unwrap();
+        let (id, root) = restore_file(&b, for_reading(&file), Some("tide pool".into()), None).unwrap();
         assert_eq!(id.identity, made.identity.identity);
+        assert_eq!(key_to_text(&root.public(), KeyRole::Identity), id.identity);
         assert_ne!(id.device, made.identity.device);
     }
 
@@ -191,7 +205,9 @@ mod tests {
         assert!(matches!(e, SznError::BadWords(_)), "{e:?}");
         assert!(check_recovery_words(made.words.clone()).is_ok());
         let back = tmp.path().join("back.key");
-        let id = restore_words(&tmp.path().join("b"), &made.words, Some(for_writing(&back)), None, None).unwrap();
+        let (id, root) =
+            restore_words(&tmp.path().join("b"), &made.words, Some(for_writing(&back)), None, None).unwrap();
+        assert_eq!(key_to_text(&root.public(), KeyRole::Identity), id.identity);
         assert_eq!(id.identity, made.identity.identity);
         assert!(!root_key_file_locked(for_reading(&back)).unwrap());
         let k = key_of_file(&std::fs::read(&back).unwrap(), None).unwrap();

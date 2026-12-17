@@ -22,6 +22,9 @@ pub enum SznError {
     /// The recovery words are not 24 words of the list with a good checksum.
     #[error("{0}")]
     BadWords(String),
+    /// The file is not a backup this version opens, is another identity's, or is damaged (the message says which).
+    #[error("{0}")]
+    BadBackup(String),
     /// The node is not running (an API request).
     #[error("{0}")]
     NotRunning(String),

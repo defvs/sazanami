@@ -303,6 +303,21 @@ pub fn set_prefs(node: &Node, platform: &str, p: &Json) -> Result<()> {
     Ok(())
 }
 
+/// Adds the backup's app preferences of the systems the node keeps none for.
+fn keep_prefs(node: &Node, b: &Backup) -> Result<()> {
+    let mut all = prefs(node)?;
+    let before = all.len();
+    for (k, v) in &b.prefs {
+        if !all.iter().any(|(have, _)| have == k) {
+            all.push((k.clone(), v.clone()));
+        }
+    }
+    if all.len() > before {
+        node.store.set_backup_meta(PREFS_META, &szn_model::cbor::encode(&Value::Map(all)))?;
+    }
+    Ok(())
+}
+
 /// What a restore puts back besides follows, limits, groups, invites, entries and identities.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ApplyOptions {
@@ -597,6 +612,9 @@ pub fn apply(node: &Node, b: &Backup, o: &ApplyOptions) -> Result<Applied> {
         };
         folders.push(json!({ "path": f.path, "shared": f.shared, "groups": hex_groups, "state": state }));
     }
+
+    // The apps' preferences of the systems this node keeps none for, for its next backups (those it keeps stay).
+    keep_prefs(node, b)?;
 
     let report = json!({
         "identity": key_to_text(&b.identity, KeyRole::Identity),

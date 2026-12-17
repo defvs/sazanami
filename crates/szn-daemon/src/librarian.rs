@@ -112,9 +112,14 @@ pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[G
         return Ok(json!({ "id": r.id, "path": p, "shared": shared, "groups": hexes(&after), "scanning": false,
                           "added": false, "changed": changed }));
     }
-    // `p` is canonical: so is the data folder it is compared with.
+    // `p` is canonical: so are the folders it is compared with. The download folder may lie in the data folder (its
+    // `downloads`, with a data folder given and in the Android app until the user picks one): the group folders made
+    // in it are allowed.
     let data = szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
-    if p.starts_with(&data) || data.starts_with(&p) {
+    let dl = node.download_dir();
+    let downloads = szn_sys::path::canonical(&dl).unwrap_or(dl);
+    let in_downloads = downloads != data && downloads.starts_with(&data) && p.starts_with(&downloads);
+    if (p.starts_with(&data) && !in_downloads) || data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
     let shared = shared.unwrap_or(groups.is_none());

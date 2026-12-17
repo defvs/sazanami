@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Backups (backup): Settings, Backup; a restore; the first start's restore step. -->
+<resources>
+    <string name="bak_backup">Backup</string>
+    <string name="bak_index_line">Last copy %1$s</string>
+    <string name="bak_save">Save a backup…</string>
+    <string name="bak_saved_line">%1$s, %2$s</string>
+    <string name="bak_restore">Restore a backup…</string>
+    <string name="bak_auto">Automatic copy</string>
+    <string name="bak_keep">Copies kept</string>
+    <string name="bak_last_copy">Last copy</string>
+    <string name="bak_none_yet">None yet</string>
+    <string name="bak_time_size">%1$s, %2$s</string>
+    <string name="bak_android_backup">Android\'s backup</string>
+    <string name="bak_without_small_files">Without the small files</string>
+    <string name="bak_last_restore">Last restore</string>
+
+    <string name="bak_restore_title">Restore a backup</string>
+    <string name="bak_restore_line">Restores a backup made by Sazanami.</string>
+    <string name="bak_file">Backup file</string>
+    <string name="bak_from_android">Android\'s backup</string>
+    <string name="bak_size">Size</string>
+    <string name="bak_made">Made</string>
+    <string name="bak_made_line">%1$s, %2$s, Sazanami %3$s</string>
+    <string name="bak_follows">Follows</string>
+    <string name="bak_limits">Limits</string>
+    <string name="bak_groups">Groups</string>
+    <string name="bak_identities">Other identities</string>
+    <string name="bak_entries">Entries</string>
+    <string name="bak_settings">Settings</string>
+    <string name="bak_folders">Library folders</string>
+    <string name="bak_small_files">Small files</string>
+    <string name="bak_left_out">Left out</string>
+    <plurals name="bak_put_settings">
+        <item quantity="one">%1$s setting</item>
+        <item quantity="other">%1$s settings</item>
+    </plurals>
+    <plurals name="bak_put_folders">
+        <item quantity="one">%1$s library folder</item>
+        <item quantity="other">%1$s library folders</item>
+    </plurals>
+    <string name="bak_revoke_old">Revoke the old install</string>
+
+    <string name="bak_restored_title">Backup restored</string>
+    <string name="bak_done">Done</string>
+    <string name="bak_n_of_m_added">%1$s of %2$s added</string>
+    <string name="bak_n_of_m_set">%1$s of %2$s set</string>
+    <string name="bak_n_of_m_here">%1$s of %2$s</string>
+    <string name="bak_n_invalid">%1$s invalid</string>
+    <string name="bak_n_refused">%1$s refused</string>
+    <string name="bak_n_set_m_not">%1$s changed, %2$s not set</string>
+    <string name="bak_folders_pick">Folders to pick again</string>
+    <string name="bak_waiting">Waiting for their root key</string>
+    <string name="bak_device_key">Device key %1$s</string>
+    <string name="bak_revoked">Revoked</string>
+    <string name="bak_revoked_none">None</string>
+    <string name="bak_revoked_before">Revoked before</string>
+    <plurals name="bak_entries_kept">
+        <item quantity="one">%1$s entry kept</item>
+        <item quantity="other">%1$s entries kept</item>
+    </plurals>
+</resources>

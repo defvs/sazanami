@@ -181,7 +181,9 @@ on the way, with their reasons, follow the tables.
 - Download, Pause and the other actions give no message beyond the list changing, as on the desktop; the sign
   message is a toast. A shell-level snackbar host would serve both.
 - The node keeps only unfinished jobs across a restart (SPEC §10, Downloads), as on the desktop; on a phone the node
-  restarts whenever Android stops the app or it is updated, so finished downloads leave the list far sooner.
+  restarts whenever Android stops the app or it is updated, so finished downloads leave the list far sooner. The
+  node stops a few seconds after the app leaves the screen, so a "done" notification tapped later opens a job page
+  that says "This download is no longer listed." (rather than the node's "no download 1").
 - `Open folder` cannot open a download folder inside the app's own storage (no other app may read it).
 - A ZIP picked alone from a folder already in the library is still offered as outside it: the import's path is the
   mount, and only the share box's picker learns where the ZIP is. Signing works either way, and the library's copy

@@ -102,6 +102,10 @@ class JobVm(private val api: SznApi, val ref: JobRef) : ViewModel() {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+
+    /** The node no longer lists the job (a finished one leaves the list when the node restarts). */
+    var gone by mutableStateOf(false)
+        private set
     var thumb by mutableStateOf<String?>(null)
         private set
     private var thumbAsked = false
@@ -115,12 +119,17 @@ class JobVm(private val api: SznApi, val ref: JobRef) : ViewModel() {
                     detail = api.json.decodeFromJsonElement(JobDetail.serializer(), r.value)
                     error = null
                 }
-                is ApiResult.Failure -> error = r.message
+                is ApiResult.Failure -> {
+                    error = r.message
+                    gone = r is ApiResult.Refused && api.get<DownloadsAnswer>("/api/downloads").getOrNull()
+                        ?.downloads?.none { it.id?.toString() == ref.id } == true
+                }
             }
             is JobRef.Orphan -> when (val r = api.get<DownloadsAnswer>("/api/downloads")) {
                 is ApiResult.Ok -> {
                     val job = r.value.downloads.firstOrNull { it.id == null && it.download == ref.download }
                     row = job?.let(TransferRow::of)
+                    gone = job == null
                     error = null
                 }
                 is ApiResult.Failure -> error = r.message
@@ -132,6 +141,7 @@ class JobVm(private val api: SznApi, val ref: JobRef) : ViewModel() {
                         row = TransferRow.of(u)
                         detail = JobDetail(peers = u.peers)
                     }
+                    gone = u == null
                     error = null
                 }
                 is ApiResult.Failure -> error = r.message
@@ -217,7 +227,8 @@ fun JobScreen(nav: Navigator, id: String) {
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             if (row == null) {
-                vm.error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                val why = if (vm.gone) stringResource(R.string.dl_job_gone) else vm.error
+                why?.let { Text(it, Modifier.padding(16.dp).testTag("job-gone"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 return@Column
             }
             JobHead(row, vm.thumb)

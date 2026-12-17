@@ -326,7 +326,7 @@ private fun SetupReviewPage(nav: Navigator, vm: ReviewVm, onDone: () -> Unit) {
                         Text(r?.title.orEmpty(), style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                         OutlinedButton(onClick = { editing = true }, modifier = Modifier.testTag("setup-review-edit")) { Text(stringResource(R.string.rev_edit)) }
                     }
-                    if (!r?.artist.isNullOrBlank()) Text(r?.artist.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (!r?.artist.isNullOrBlank()) Text(r.artist.orEmpty(), color = MaterialTheme.colorScheme.onSurfaceVariant)
                     LabelValue(stringResource(R.string.rev_field_kind), listOfNotNull(kindText(r?.kind).takeIf { it.isNotEmpty() }, r?.digital?.store).joinToString(" · "))
                     LabelValue(stringResource(R.string.rev_field_date), r?.date.orEmpty())
                     LabelValue(stringResource(R.string.rev_field_label), r?.label.orEmpty())

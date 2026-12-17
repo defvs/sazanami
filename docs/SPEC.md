@@ -801,7 +801,8 @@ Framework).
   API and the settings keep these paths, as on the desktop.
 - At start the app installs the granted folders; a folder of the node (a library folder, the download dir) that no
   grant covers any more (the app's data cleared, the folder renamed or deleted by another app, an SD card formatted
-  again) is offline with its index kept, as a missing folder is, and the app asks for it again.
+  again) is offline with its index kept, as a missing folder is, and the app asks for it again. The node starts all
+  the same; a download into an offline download dir fails, naming the folder.
 - A ZIP or a key file the user picks alone (an import, `--root-key`, the root key file `szn init` writes) is read or
   written through the picked document; the folder holding it is not granted.
 - Nothing tells of changes below a folder there, so `watch` does not apply: the library folders are rescanned when
@@ -1141,6 +1142,9 @@ Details:
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
   scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
+- A file is indexed once, under the deepest library folder holding it. A scan of a library folder leaves out the
+  library folders inside it, and drops what its index still holds below one of them (a folder added inside it since
+  its last scan), even when nothing else is left in it.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
   not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder

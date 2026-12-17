@@ -157,4 +157,10 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 - **Access lost.** A library folder or the download folder on shared storage or an SD card that no grant covers says
   "No access to this folder" (the desktop shows such a folder as offline); Allow access… (Choose… for the download
   folder) opens the picker there. Picking another folder than the one asked says which to pick, as only the asked
-  folder (or one above it) gives the node its files back.
+  folder (or one above it) gives the node its files back. A download folder without access used to stop the node at
+  start ("The node stopped", with nowhere to pick the folder, since Settings needs the node); the node now starts
+  with it offline (SPEC §10), and Node and app offers Choose… under it.
+- **A library folder added inside another.** The first start adds the download folder (Music, say) and then the music
+  folder (Music/Albums): the outer folder had already indexed the files below the inner one, its later scans skipped
+  them, and the rows stayed, so the Library showed every release twice. The fix is in the node, shared with the
+  desktop: a scan drops what its index holds below a library folder inside it (SPEC §10).

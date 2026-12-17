@@ -282,11 +282,22 @@ impl Scan<'_> {
             .map(|r| r.path.clone())
             .collect();
 
+        // The library folders inside this one, relative to it: their files are theirs, not this folder's.
+        let inner: Vec<PathBuf> =
+            skip.iter().filter_map(|p| p.strip_prefix(&root_path).ok()).map(Path::to_path_buf).collect();
+
         // What the index holds in the scopes.
         let mut plain: HashMap<PathBuf, (i64, LibraryFile)> = HashMap::new();
         let mut zips: HashMap<PathBuf, ZipRows> = HashMap::new();
+        // Rows below a library folder added inside this one after it was scanned: that folder indexes them now, so
+        // they leave this folder's index (whatever else the scan finds; they do not make the folder look emptied).
+        let mut moved_inside: Vec<i64> = Vec::new();
         for (id, f) in store.files(root_id)? {
             if !scopes.iter().any(|s| s.covers(&f.path)) {
+                continue;
+            }
+            if inner.iter().any(|d| f.path.starts_with(d)) {
+                moved_inside.push(id);
                 continue;
             }
             let path = f.path.clone();
@@ -330,6 +341,10 @@ impl Scan<'_> {
         }
         if self.rep.full && w.files.is_empty() && w.kept.is_empty() && indexed_before {
             self.err(&(root_path.clone(), None), "the library folder is empty; its index is kept");
+            for id in moved_inside {
+                store.remove_file(id)?;
+                self.rep.removed += 1;
+            }
             return Ok(());
         }
         // Below a folder that could not be listed, or that a quick scan did not list again, the index is kept.
@@ -343,7 +358,7 @@ impl Scan<'_> {
         let mut units: Vec<Unit> = Vec::new();
         let mut kept: Vec<Kept> = Vec::new();
         let mut cue_changed: HashSet<FolderKey> = HashSet::new();
-        let mut remove: Vec<i64> = Vec::new();
+        let mut remove: Vec<i64> = moved_inside;
         let mut pending: Vec<ZipPending> = Vec::new();
         let mut zip_files: Vec<Found> = Vec::new();
 

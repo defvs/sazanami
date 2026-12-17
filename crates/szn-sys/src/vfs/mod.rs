@@ -241,6 +241,11 @@ pub fn is_mounted(at: &Path) -> bool {
     matches!(via(at), Via::Mounted(_))
 }
 
+/// Whether `at` is below a fence and no mounted folder holds it: a folder whose access is gone.
+pub fn is_fenced(at: &Path) -> bool {
+    matches!(via(at), Via::Fenced)
+}
+
 /// The backend for `at`.
 enum Via {
     Std,

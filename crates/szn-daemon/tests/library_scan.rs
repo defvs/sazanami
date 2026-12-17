@@ -126,6 +126,33 @@ fn retag_move_and_delete() {
     assert!(lib.scan_all().unwrap().is_empty());
 }
 
+/// A library folder added inside one already scanned takes its files over: the next scan of the outer folder drops
+/// them from its index, even when they were all it held (it does not look emptied, so its index is not kept).
+#[test]
+fn folder_added_inside_takes_its_files() {
+    if !have("flac") {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let outer_dir = t.path().join("Music");
+    let r = rip(&outer_dir.join("Albums").join("Rip"), "tracks-flac8-eac");
+    let store = store_in(t.path());
+    let lib = library(store.clone(), LibraryConfig::default());
+    let outer = lib.add(&outer_dir, true).unwrap();
+    lib.scan(outer).unwrap();
+    let n = store.files(outer).unwrap().len();
+    assert!(n > 0);
+
+    let inner = lib.add(&outer_dir.join("Albums"), true).unwrap();
+    lib.scan(inner).unwrap();
+    let rep = lib.scan(outer).unwrap();
+    assert_eq!(rep.removed, n as u64, "{rep:?}");
+    assert!(store.files(outer).unwrap().is_empty());
+    let inner_dir = szn_sys::path::canonical(outer_dir.join("Albums")).unwrap();
+    let pcm = ids_of(&store, row(&store, inner, &format!("Rip/{}", r.audio[0])).0)[0];
+    assert_eq!(places(&store, &pcm), [inner_dir.join("Rip").join(&r.audio[0]).display().to_string()]);
+}
+
 /// A file v1 refuses is indexed without tracks, with the reason in the report, and not read again.
 #[test]
 fn refused_files() {

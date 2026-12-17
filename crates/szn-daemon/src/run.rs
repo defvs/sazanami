@@ -90,7 +90,14 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
-    crate::settings::add_download_dir(&node)?;
+    if let Err(e) = crate::settings::add_download_dir(&node) {
+        // A download folder whose folder access is gone (Android) is offline, its index kept, and the node runs, so
+        // that the app can ask for the folder again (SPEC §10).
+        if !szn_sys::vfs::is_fenced(&node.download_dir()) {
+            return Err(e);
+        }
+        tracing::warn!("{e:#}: the download folder is offline");
+    }
     // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
     node.drop_unreplicated();
     let token = keys::read_private_string(&node.paths.token())?;

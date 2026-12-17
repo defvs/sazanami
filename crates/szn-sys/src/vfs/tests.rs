@@ -233,12 +233,13 @@ fn fenced_paths_are_missing_unless_mounted() {
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("pick the folder again"), "{e}");
     }
-    assert!(!is_mounted(&lost) && !exists(&lost));
+    assert!(!is_mounted(&lost) && !exists(&lost) && is_fenced(&lost));
     // A mounted folder below the fence works; `..` cannot leave it for a fenced path.
     let (t, _b) = remap("fence/Music");
     std::fs::create_dir(t.path().join("Album")).unwrap();
     std::fs::write(t.path().join("Album/01.flac"), b"x").unwrap();
     assert_eq!(read(&lost).unwrap(), b"x");
+    assert!(!is_fenced(&lost));
     assert!(read(&fence_root.join("Music/../Other/01.flac")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
     let tmp = tempfile::tempdir().unwrap();
     let e = rename(&lost, &fence_root.join("Other/01.flac")).unwrap_err();
@@ -246,8 +247,9 @@ fn fenced_paths_are_missing_unless_mounted() {
     // Paths outside every fence still go to std::fs.
     std::fs::write(tmp.path().join("plain"), b"p").unwrap();
     assert_eq!(read(&tmp.path().join("plain")).unwrap(), b"p");
+    assert!(!is_fenced(&tmp.path().join("plain")));
     assert!(unmount(&fence_root.join("Music")));
-    assert!(read(&lost).is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
+    assert!(read(&lost).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) && is_fenced(&lost));
 }
 
 #[test]

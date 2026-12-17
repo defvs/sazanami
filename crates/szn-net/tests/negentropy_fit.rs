@@ -2,6 +2,8 @@
 //! entry_id), `frame_size_limit` 60,000, and a reconciliation that ends with exactly the IDs each side lacks, over
 //! several round trips once the sets exceed one frame.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 
 fn id(n: u32) -> [u8; 32] {

@@ -1,5 +1,7 @@
 //! entries.json, cbor_reject.json, keys.json, version.json, toc.json and normalise.json through szn-model's own code.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

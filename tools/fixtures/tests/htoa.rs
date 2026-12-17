@@ -4,6 +4,8 @@
 //! holds only a later track's pre-gap, or track 1's pre-gap on a disc without an HTOA, is no track 0 and blocks
 //! signing. Only WAV and this workspace's FLAC encoder are used, so no tool is needed.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::fs;
 use std::path::Path;
 

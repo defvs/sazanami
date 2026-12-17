@@ -7,6 +7,8 @@
 //! data by hash) and cue sheet equal what a separate reader here finds in the metadata blocks; the snapshot
 //! re-embedded into a newly encoded FLAC file reads back the same.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 

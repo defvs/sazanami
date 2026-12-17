@@ -6,6 +6,8 @@
 //!
 //! `Codec::Flac`, `Codec::WavPack` and `Codec::WavPackHybrid` run the `flac` and `wavpack` tools.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};

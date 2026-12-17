@@ -1,4 +1,4 @@
-# Every night, when dev has moved: build dev for Linux, Windows and macOS and replace the "nightly" prerelease.
+# Every night, when dev has moved: build dev for Linux, Windows, macOS and Android and replace the "nightly" prerelease.
 name: nightly
 on:
   schedule:
@@ -50,7 +50,7 @@ jobs:
         with:
           ref: ${{ needs.check.outputs.sha }}
           sparse-checkout: packaging
-      # The downloads, from the artifacts linux, windows and macos.
+      # The downloads, from the artifacts linux, windows, macos and android.
       - uses: actions/download-artifact@v8
         with:
           path: dist

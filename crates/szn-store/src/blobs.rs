@@ -1,7 +1,6 @@
 //! Blobs (SPEC §4): stored copies in pieces of 1 MiB, each compressed with zstd when that makes it smaller, so that a
 //! piece read decompresses one piece; and plain library files whose BLAKE3 is known.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -135,7 +134,7 @@ pub(crate) fn delete_stored(conn: &Connection, hash: &BlobHash) -> Result<()> {
 /// receiver checks pieces against the outboard, so a file changed in place without a new size is caught there.
 fn read_library(conn: &Connection, hash: &BlobHash, start: u64, end: u64) -> Result<Option<Vec<u8>>> {
     for (path, size) in library::blob_files(conn, hash)? {
-        let Ok(mut f) = File::open(&path) else { continue };
+        let Ok(mut f) = szn_sys::vfs::open(&path) else { continue };
         if f.metadata().map(|m| m.len()).ok() != Some(size) {
             continue;
         }
@@ -153,7 +152,7 @@ fn read_library(conn: &Connection, hash: &BlobHash, start: u64, end: u64) -> Res
 
 fn library_size(conn: &Connection, hash: &BlobHash) -> Result<Option<u64>> {
     for (path, size) in library::blob_files(conn, hash)? {
-        if std::fs::metadata(&path).map(|m| m.len()).ok() == Some(size) {
+        if szn_sys::vfs::metadata(&path).map(|m| m.len()).ok() == Some(size) {
             return Ok(Some(size));
         }
     }

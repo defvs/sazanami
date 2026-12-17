@@ -1,5 +1,6 @@
 //! `szn daemon`: opens the node, serves the local API, runs the library watcher and the background work, and stops
-//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows).
+//! on `POST /api/shutdown`, Ctrl-C, SIGTERM (Unix), or Ctrl-Break and the console window closing (Windows). A daemon
+//! run inside an app's process (Android) stops on `POST /api/shutdown` or its [`Stop`] handle.
 
 use std::io::Write;
 use std::net::SocketAddr;
@@ -24,6 +25,21 @@ pub struct Options {
     pub config: Option<PathBuf>,
     /// The API address, overriding the settings (`--listen`).
     pub listen: Option<SocketAddr>,
+    /// For a daemon run inside an app's process (Android): it stops when told through this handle, and listens for
+    /// no signals (Ctrl-C, SIGTERM), whose handlers would be the whole process's. `None` for `szn daemon`.
+    pub embedded: Option<Stop>,
+}
+
+/// Stops a daemon run in this process ([`Options::embedded`]), as `POST /api/shutdown` does. Told before the daemon
+/// listens, it stops as soon as it does.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<tokio::sync::Notify>);
+
+impl Stop {
+    /// Asks the daemon to stop.
+    pub fn stop(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// What `api.json` in the data dir says about a running daemon (the CLI reads it).
@@ -48,6 +64,7 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
     let paths = Paths::new(&opts.data_dir);
     let config_path = opts.config.clone().unwrap_or_else(|| paths.data.join("config.toml"));
     let config = Config::load(&config_path)?;
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -73,15 +90,28 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
-    crate::settings::add_download_dir(&node)?;
+    if let Err(e) = crate::settings::add_download_dir(&node) {
+        // A download folder whose folder access is gone (Android) is offline, its index kept, and the node runs, so
+        // that the app can ask for the folder again (SPEC §10).
+        if !szn_sys::vfs::is_fenced(&node.download_dir()) {
+            return Err(e);
+        }
+        tracing::warn!("{e:#}: the download folder is offline");
+    }
     // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
     node.drop_unreplicated();
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
-    rt.block_on(serve(node, listen, token.trim().to_string(), net))
+    rt.block_on(serve(node, listen, token.trim().to_string(), net, opts.embedded))
 }
 
-async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<NetStarter>) -> Result<()> {
+async fn serve(
+    node: Arc<Node>,
+    listen: SocketAddr,
+    token: String,
+    net: Option<NetStarter>,
+    embedded: Option<Stop>,
+) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening for the API on {listen}"))?;
     let addr = listener.local_addr()?;
@@ -111,14 +141,21 @@ async fn serve(node: Arc<Node>, listen: SocketAddr, token: String, net: Option<N
     let stopper = app.clone();
     let result = axum::serve(listener, api::router(app.clone()))
         .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = stopper.stop.notified() => {}
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm() => {}
+            match embedded {
+                Some(told) => tokio::select! {
+                    _ = stopper.stop.notified() => {}
+                    _ = told.0.notified() => {}
+                },
+                None => tokio::select! {
+                    _ = stopper.stop.notified() => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm() => {}
+                },
             }
         })
         .await;
     workers.stop();
+    #[allow(clippy::disallowed_methods, reason = "the data folder")]
     let _ = std::fs::remove_file(&api_file);
     if let Some(n) = app.net.clone() {
         let _ = tokio::task::spawn_blocking(move || n.shutdown()).await;
@@ -151,6 +188,7 @@ async fn sigterm() {
 }
 
 /// Removes the `api.json` of a daemon that died without removing it (the caller holds the data dir's lock).
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {
@@ -162,6 +200,7 @@ fn remove_stale_api_file(path: &std::path::Path) -> Result<()> {
     }
 }
 
+#[allow(clippy::disallowed_methods, reason = "the data folder")]
 fn write_api_file(path: &std::path::Path, f: &ApiFile) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let mut out = std::fs::File::create(&tmp)?;

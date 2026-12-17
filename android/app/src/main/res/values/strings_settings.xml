@@ -1,0 +1,164 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Settings (ui-set). -->
+<resources>
+    <string name="set_settings">Settings</string>
+    <string name="set_cancel">Cancel</string>
+    <string name="set_save">Save</string>
+    <string name="set_revert">Revert</string>
+    <string name="set_add">Add</string>
+    <string name="set_remove">Remove</string>
+    <string name="set_choose">Choose…</string>
+    <string name="set_more">More</string>
+    <string name="set_copy">Copy</string>
+    <string name="set_share">Share</string>
+    <string name="set_share_dots">Share…</string>
+    <string name="set_none">None</string>
+    <string name="set_you">You</string>
+    <string name="set_as_x">As %1$s</string>
+    <string name="set_act_as">Act as</string>
+    <string name="set_zero_is">0: %1$s</string>
+    <string name="set_comma_list">Separated by commas</string>
+    <string name="set_records_n">%1$s records</string>
+
+    <!-- Index -->
+    <plurals name="set_folders_n">
+        <item quantity="one">%1$d folder</item>
+        <item quantity="other">%1$d folders</item>
+    </plurals>
+    <string name="set_follows_line">%1$s followed · %2$s trusted</string>
+    <plurals name="set_identity_line_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
+    <string name="set_node_line">Downloads, network, feeds, colours</string>
+    <string name="set_background_line">Keep sharing with the app closed</string>
+
+    <!-- Library folders -->
+    <string name="set_folders">Library folders</string>
+    <string name="set_add_folder">Add folder…</string>
+    <string name="set_add_folder_title">Add a library folder</string>
+    <string name="set_folder">Folder</string>
+    <string name="set_share_it">Share it</string>
+    <string name="set_share_with">Shared with</string>
+    <string name="set_shared_with">Shared with</string>
+    <string name="set_shared_with_x">Shared with %1$s</string>
+    <string name="set_shared_with_now">Shared with %1$s now</string>
+    <string name="set_not_shared">Not shared</string>
+    <string name="set_everyone">Everyone</string>
+    <string name="set_nobody">Nobody</string>
+    <string name="set_downloads_mark">(downloads)</string>
+    <string name="set_scanning_pct">Scanning %1$d%%</string>
+    <string name="set_tracks_n">%1$s tracks</string>
+    <string name="set_scanned_at">Scanned %1$s</string>
+    <string name="set_rescan">Rescan</string>
+    <string name="set_remove_folder_q">Remove %1$s from the library?</string>
+    <string name="set_share_everyone_q">Share %1$s with everyone?</string>
+    <string name="set_scanning">Scanning</string>
+    <string name="set_rescan_every">Rescan every</string>
+    <string name="set_unit_min">min</string>
+    <string name="set_never">Never</string>
+
+    <!-- Following and trusts -->
+    <string name="set_follows">Following and trusts</string>
+    <string name="set_follow_hint">Follow link or key</string>
+    <string name="set_follow">Follow</string>
+    <string name="set_trust">Trust</string>
+    <string name="set_block">Block</string>
+    <string name="set_followed">Followed</string>
+    <string name="set_trusted">Trusted</string>
+    <string name="set_blocked">Blocked</string>
+    <string name="set_trusted_by_x">Trusted by %1$s</string>
+    <string name="set_blocked_by_x">Blocked by %1$s</string>
+    <string name="set_feed_x">Feed %1$s</string>
+    <string name="set_raised_limit">Raised limit</string>
+    <string name="set_blocked_by_nat">Blocked by NAT</string>
+    <string name="set_drag">Drag to reorder</string>
+    <string name="set_up">Up</string>
+    <string name="set_down">Down</string>
+    <string name="set_raise_limit">Raise limit</string>
+    <string name="set_default_limit">Default limit</string>
+    <string name="set_unfollow">Unfollow</string>
+    <string name="set_unfollow_q">Unfollow %1$s?</string>
+    <string name="set_stop_trusting">Stop trusting</string>
+    <string name="set_block_q">Block %1$s?</string>
+    <string name="set_unblock">Unblock</string>
+    <string name="set_follows_empty">Nobody followed, trusted or blocked yet.</string>
+
+    <!-- Identity -->
+    <string name="set_identity">Identity</string>
+    <string name="set_identities">Identities</string>
+    <string name="set_add_identity">Add an identity…</string>
+    <string name="set_add_identity_title">Add an identity</string>
+    <string name="set_add_identity_line">Another identity on this node, a group for example.</string>
+    <string name="set_main">Main</string>
+    <string name="set_waiting_to_join">Waiting to join</string>
+    <string name="set_revoked">Revoked</string>
+    <string name="set_follow_link">Follow link</string>
+    <string name="set_profile">Profile</string>
+    <string name="set_profile_line">Name, about, picture</string>
+    <string name="set_name">Name</string>
+    <string name="set_about">About</string>
+    <string name="set_devices">Devices</string>
+    <string name="set_this_device">This device</string>
+    <string name="set_unnamed">Unnamed</string>
+    <string name="set_device_x">device %1$s</string>
+    <string name="set_added_x">Added %1$s</string>
+    <string name="set_revoke">Revoke</string>
+    <string name="set_revoke_q">Revoke %1$s?</string>
+
+    <!-- Node and app -->
+    <string name="set_node">Node and app</string>
+    <string name="set_sec_downloads">Downloads</string>
+    <string name="set_share_downloaded">Share what is downloaded</string>
+    <string name="set_name_template">Name template</string>
+    <string name="set_original_layout">The release’s own layout</string>
+    <string name="set_extras">Extras</string>
+    <string name="set_extras_auto">Auto</string>
+    <string name="set_extras_all">All</string>
+    <string name="set_extras_none">None</string>
+    <string name="set_embed_cover">Embed cover</string>
+    <string name="set_apply_corrections">Apply suggested corrections</string>
+    <string name="set_keep_free">Keep free</string>
+    <string name="set_sec_network">Network</string>
+    <string name="set_port">Port</string>
+    <string name="set_any">Any</string>
+    <string name="set_from_listen">From the listen addresses</string>
+    <string name="set_mdns">Find peers on the local network (mDNS)</string>
+    <string name="set_upnp">Map the port on the router (UPnP)</string>
+    <string name="set_hole_punching">Hole punching</string>
+    <string name="set_relay_server">Relay for other peers when reachable</string>
+    <string name="set_upload_slots">Upload slots</string>
+    <string name="set_upload_limit">Upload limit</string>
+    <string name="set_no_limit">No limit</string>
+    <string name="set_background">Background and battery</string>
+    <string name="set_api_address">API address</string>
+    <string name="set_sec_feeds">Feeds and caches</string>
+    <string name="set_sync_every">Sync every</string>
+    <string name="set_announces">Announces</string>
+    <string name="set_unit_an_hour">an hour</string>
+    <string name="set_announce_every">Announce every</string>
+    <string name="set_dht_records">DHT records</string>
+    <string name="set_track_cache">Track cache</string>
+    <string name="set_outboard_cache">Outboard cache</string>
+    <string name="set_entry_cache">Entry cache</string>
+    <string name="set_accuraterip">Check logs against AccurateRip</string>
+    <string name="set_sec_addresses">Addresses</string>
+    <string name="set_listen">Listen</string>
+    <string name="set_every_interface">Every interface</string>
+    <string name="set_external">External</string>
+    <string name="set_bootstrap">Bootstrap peers</string>
+    <string name="set_api_host_names">API host names</string>
+    <string name="set_assume_reachable">Serve the DHT before reachability is confirmed</string>
+    <string name="set_sec_import">Import</string>
+    <string name="set_write_tag_fixes">Write tag fixes into my files</string>
+    <string name="set_sec_appearance">Appearance</string>
+    <string name="set_colours">Colours</string>
+    <string name="set_colours_system">System</string>
+    <string name="set_colours_light">Light</string>
+    <string name="set_colours_dark">Dark</string>
+    <string name="set_dynamic_colour">Colours from the wallpaper</string>
+    <string name="set_in_app_storage">App storage</string>
+    <string name="set_no_access">No access to this folder</string>
+    <string name="set_allow_access">Allow access…</string>
+    <string name="set_pick_that_folder">Pick %1$s to give access to it.</string>
+</resources>

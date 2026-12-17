@@ -1,6 +1,8 @@
 //! The unknown-author cache (SPEC §9): 30 days after last use, least recently used first out over the size setting,
 //! entries the user acted on kept, replicated authors never pruned.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

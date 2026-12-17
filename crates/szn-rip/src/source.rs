@@ -5,6 +5,7 @@ use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use szn_model::audio::FileRef;
+use szn_sys::vfs;
 use zip::ZipArchive;
 
 use crate::zipname::{self, MemberName, RawName, Refused};
@@ -46,7 +47,7 @@ impl Source {
     /// Lists `path`: a folder (recursively; symbolic links are left out) or a ZIP file.
     pub fn open(path: &Path) -> io::Result<(Source, Listing)> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if path.is_dir() {
+        if vfs::is_dir(path) {
             let mut files = Vec::new();
             walk(path, path, &mut files)?;
             let raws: Vec<(Vec<u8>, bool)> = files.iter().map(|(rel, _, _)| folder_name(rel)).collect();
@@ -67,7 +68,7 @@ impl Source {
                 Listing { folder: name, zip: None, entries, left_out, name_encoding: enc },
             ));
         }
-        let mut za = ZipArchive::new(BufReader::new(File::open(path)?)).map_err(io::Error::other)?;
+        let mut za = ZipArchive::new(BufReader::new(vfs::open(path)?)).map_err(io::Error::other)?;
         struct Raw {
             raw: Vec<u8>,
             utf8: bool,
@@ -154,7 +155,7 @@ impl Source {
 
     fn with_reader(&mut self, file: &FileRef, f: impl FnOnce(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
         match file {
-            FileRef::Path(p) => f(&mut BufReader::new(File::open(p)?)),
+            FileRef::Path(p) => f(&mut BufReader::new(vfs::open(p)?)),
             FileRef::ZipMember { zip, raw_name } => {
                 let Some((_, za)) = self.zip.as_mut().filter(|(p, _)| p == zip) else {
                     return Err(io::Error::other("member of another ZIP"));
@@ -170,15 +171,16 @@ impl Source {
 
 /// Every regular file below `dir`, as (path relative to `root`, absolute path, size). Symbolic links are skipped.
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(PathBuf, PathBuf, u64)>) -> io::Result<()> {
-    for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        let t = e.file_type()?;
-        let p = e.path();
-        if t.is_dir() {
-            walk(root, &p, out)?;
-        } else if t.is_file() {
-            let rel = p.strip_prefix(root).map_err(io::Error::other)?.to_path_buf();
-            out.push((rel, p, e.metadata()?.len()));
+    for e in vfs::list(dir)? {
+        let p = dir.join(&e.name);
+        match e.kind {
+            vfs::Kind::Dir => walk(root, &p, out)?,
+            vfs::Kind::File => {
+                let rel = p.strip_prefix(root).map_err(io::Error::other)?.to_path_buf();
+                let m = e.meta.ok_or_else(|| io::Error::other(format!("{}: cannot read its size", p.display())))?;
+                out.push((rel, p, m.len()));
+            }
+            vfs::Kind::Symlink | vfs::Kind::Other => {}
         }
     }
     Ok(())

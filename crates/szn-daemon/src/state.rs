@@ -16,6 +16,8 @@
 //! | `cache/tracks`, `cache/outboards`, `cache/members` | materialised tracks, outboards, inflated ZIP members |
 //! | `tmp/` | temporary audio (ffmpeg output) |
 
+#![allow(clippy::disallowed_methods, reason = "the data folder")]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 

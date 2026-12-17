@@ -1,5 +1,7 @@
 //! Cue sheets: separate and embedded, INDEX 00/01, HTOA, data tracks, and the encodings rippers write.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use encoding_rs::SHIFT_JIS;
 use szn_rip::cue::{CueIndex, CueSheet, ImageSlice};
 use szn_rip::text;

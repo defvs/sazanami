@@ -3,6 +3,8 @@
 //! Unix: mode 0600 for files, 0700 for folders. Windows: a protected access list giving full access to the user,
 //! SYSTEM and the Administrators group only (what the user's profile folder has), wherever the file is.
 
+#![allow(clippy::disallowed_methods, reason = "the data folder and key files: plain files")]
+
 use std::fs::File;
 use std::io;
 use std::path::Path;

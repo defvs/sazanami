@@ -5,6 +5,8 @@
 //! The TOCs come from the EAC logs, the CRCs from the logs' AccurateRip v2 lines: every track the log calls
 //! accurately ripped must match a record of the disc's dBAR file. Skips with a message when the samples are missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use szn_rip::accuraterip::{self, Lookup};

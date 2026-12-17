@@ -308,8 +308,10 @@ def check_settings_node(t):
     section(app, "node")
     conf = t.api("/api/settings")
     s = conf["settings"]
-    # Shown elsewhere: the name template (its own field) and the folders' scanning (Library folders).
-    keys = [k for k in s if k not in ("download_name", "watch", "rescan_minutes")]
+    # Shown elsewhere: the name template (its own field) and the folders' scanning (Library folders). A phone's own
+    # (the Android app's network settings, docs/android/platform.md) do nothing on a desktop.
+    elsewhere = ("download_name", "watch", "rescan_minutes", "net_profile", "wifi_only", "metered_sync_interval_secs")
+    keys = [k for k in s if k not in elsewhere]
     missing = app.js(f"return {json.dumps(keys)}.filter((k) => !d.find('set-' + k));")
     need(not missing or missing == ["p2p_port"] and s["p2p_port"] is None, f"settings not shown: {missing}")
     need(app.js("return d.find('template-field').text;") == (s["download_name"] or ""), "the name template")

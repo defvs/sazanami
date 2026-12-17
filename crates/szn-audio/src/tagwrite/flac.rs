@@ -2,7 +2,6 @@
 //! metadata block (pictures, padding, seek table, cue sheet, application blocks) and the audio frames are copied as
 //! they are.
 
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -21,7 +20,7 @@ pub(super) fn check(r: &mut dyn Read) -> std::result::Result<(), String> {
 }
 
 pub(super) fn write(src: &Path, dst: &Path, set: &[(String, Vec<Vec<u8>>)]) -> Result<()> {
-    let mut raw = File::open(src)?;
+    let mut raw = szn_sys::vfs::open(src)?;
     let mut head = [0u8; 10];
     let id3 = match raw.read_exact(&mut head) {
         Ok(()) => flacmeta::id3v2_len(&head).unwrap_or(0),

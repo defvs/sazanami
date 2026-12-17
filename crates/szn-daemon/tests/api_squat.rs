@@ -2,6 +2,8 @@
 //! removing it, gets nothing from the client it can use to reach a daemon, and cannot answer in the daemon's name; a
 //! daemon removes a stale `api.json` at start.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::io::{Read, Write};
@@ -143,7 +145,8 @@ fn a_stale_api_json_is_removed_at_start() {
     let api = Paths::new(&data).api();
     let stale = ApiFile { addr: taken.local_addr().unwrap(), pid: 1, instance: "11".repeat(16) };
     std::fs::write(&api, serde_json::to_vec(&stale).unwrap()).unwrap();
-    let opts = Options { data_dir: data.clone(), config: None, listen: Some(taken.local_addr().unwrap()) };
+    let opts =
+        Options { data_dir: data.clone(), config: None, listen: Some(taken.local_addr().unwrap()), embedded: None };
     let e = szn_daemon::run::run(opts, None).unwrap_err();
     assert!(format!("{e:#}").contains("listening for the API"), "{e:#}");
     assert!(!api.exists(), "the stale api.json is still there");

@@ -2,6 +2,8 @@
 //! serves only that group's entries by its members, membership follows the founder's certificates and revocations,
 //! retracts and supersedes stay within their group, invites work once.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::sync::Arc;

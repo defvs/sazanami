@@ -1,6 +1,8 @@
 //! The `szn` command: sets up a node (`szn init`, `szn device`), runs it (`szn daemon`), and drives a running daemon
 //! through its local API (every other command). `--json` prints the API's answers as they are.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 mod clean;
 mod import;
 mod keycmd;
@@ -837,7 +839,7 @@ fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(szn_sys::term::stderr_colours())
         .init();
-    let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen };
+    let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen, embedded: None };
     szn_daemon::run::run(opts, szn_daemon::net::starter())
 }
 

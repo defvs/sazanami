@@ -4,6 +4,8 @@
 //! The titles here are made up. `owner_sample_titles` also reads the track names of the ZIPs in
 //! /workspace/sazanami/samples in place (nothing from them is committed) and skips when they are absent.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;

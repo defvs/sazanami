@@ -5,6 +5,7 @@ pub mod auth;
 mod groups;
 mod headers;
 mod library;
+pub mod network;
 pub mod play;
 pub mod prefs;
 mod review;
@@ -39,7 +40,7 @@ pub struct App {
 }
 
 /// What the API asks of the network layer.
-pub trait NetApi: Send + Sync + transfers::NetTransfers {
+pub trait NetApi: Send + Sync + transfers::NetTransfers + network::NetNetwork {
     /// Network status (peer ID, addresses, peers, announces, serving).
     fn status(&self) -> Value;
     /// The followed or replicated authors whose feed holders answer only through a relay (SPEC §8).
@@ -203,6 +204,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(prefs::routes())
         .merge(transfers::routes())
         .merge(play::routes())
+        .merge(network::routes())
         .layer(axum::middleware::from_fn(json_errors))
         .layer(axum::middleware::from_fn_with_state(app.clone(), auth::check))
         .layer(axum::middleware::from_fn(headers::headers))
@@ -370,9 +372,18 @@ async fn library_remove(State(app): State<Arc<App>>, Json(b): Json<PathBody>) ->
     Ok(Json(blocking(move || crate::librarian::remove(&node, &path)).await?))
 }
 
-async fn library_scan(State(app): State<Arc<App>>, Json(b): Json<PathBody>) -> R {
+/// `POST /api/library/scan`.
+#[derive(Debug, Default, Deserialize)]
+struct ScanBody {
+    path: Option<std::path::PathBuf>,
+    /// Folders that held no folder and kept their modification time are not listed again (SPEC §10, User folders).
+    #[serde(default)]
+    quick: bool,
+}
+
+async fn library_scan(State(app): State<Arc<App>>, Json(b): Json<ScanBody>) -> R {
     let node = app.node.clone();
-    Ok(Json(blocking(move || crate::librarian::scan(&node, b.path.as_deref())).await?))
+    Ok(Json(blocking(move || crate::librarian::scan(&node, b.path.as_deref(), b.quick)).await?))
 }
 
 async fn import_list(State(app): State<Arc<App>>) -> R {

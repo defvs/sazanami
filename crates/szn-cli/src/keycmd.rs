@@ -4,18 +4,16 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
-use szn_daemon::client::{Client, query};
+use szn_daemon::client::query;
 use szn_daemon::keys;
+use szn_daemon::rootkey;
 use szn_daemon::state::{self, Paths, RootSource};
-use szn_model::{Device, EntryBody, EntryId, HexPrefix, KeyRole, Revoke, SecretKey, fingerprint, key_to_text, phrase};
+use szn_model::{Device, EntryBody, EntryId, HexPrefix, KeyRole, SecretKey, fingerprint, key_to_text, phrase};
 
 use crate::out::s;
 use crate::{Ctx, DeviceCmd, IdentityCmd, out};
-
-/// Most entry IDs a `revoke` holds itself; more go to a keep-list blob (entries are at most 256 KiB).
-const INLINE_KEEP: usize = 6000;
 
 /// Reads a passphrase: `$SZN_PASSPHRASE`, else from the terminal without echo.
 pub fn passphrase(prompt: &str, confirm: bool) -> Result<String> {
@@ -192,56 +190,14 @@ pub fn init(
     Ok(())
 }
 
-/// The node's identities as the API lists them.
-fn identities(c: &Client) -> Result<Vec<Value>> {
-    Ok(c.get("/api/identities")?["identities"].as_array().cloned().unwrap_or_default())
-}
-
 /// Signs a root entry and hands it to the daemon. The root key's identity must be one of the node's.
 fn submit(ctx: &Ctx, root: &SecretKey, body: EntryBody) -> Result<Value> {
-    let c = ctx.client()?;
-    let mine = key_to_text(&root.public(), KeyRole::Identity);
-    if !identities(&c)?.iter().any(|i| i["key"].as_str() == Some(mine.as_str())) {
-        bail!("{mine} is not an identity of this node; add it first with szn identity join --root-key <file>");
-    }
-    let e = state::sign_root(root, body)?;
-    c.post("/api/entries", &json!({ "wire": hex::encode(e.to_wire()) }))
+    rootkey::submit(&ctx.client()?, root, body)
 }
 
 /// Adds an identity to the running node and, with its root key, authorises the new device key at once.
 fn join(ctx: &Ctx, key: &szn_model::PublicKey, root: Option<&SecretKey>, label: Option<String>) -> Result<Value> {
-    let c = ctx.client()?;
-    let mut v = c.post("/api/identities", &json!({ "key": key_to_text(key, KeyRole::Identity) }))?;
-    if let Some(root) = root
-        && v["state"] == "waiting"
-    {
-        let device = szn_daemon::resolve::device_key(v["device"].as_str().unwrap_or_default())?;
-        held_device(&ctx.data_dir, key, &device)?;
-        let e = state::sign_root(root, EntryBody::Device(Device { key: device, label }))?;
-        c.post("/api/entries", &json!({ "wire": hex::encode(e.to_wire()) }))?;
-        let now = identities(&c)?;
-        if let Some(i) = now.iter().find(|i| i["key"] == v["key"]) {
-            v["state"] = i["state"].clone();
-        }
-    }
-    Ok(v)
-}
-
-/// Refuses a device key that is not the one this node holds for `identity` (`identities/<szn1…>.key` of the data
-/// dir, read here): the root key signs only a key of this node, whatever the API answered.
-fn held_device(data_dir: &Path, identity: &szn_model::PublicKey, device: &szn_model::PublicKey) -> Result<()> {
-    let path = Paths::new(data_dir).device_key(identity);
-    let held = keys::load_device(&path).context("reading this node's device key for the identity")?.public();
-    if held != *device {
-        bail!(
-            "nothing signed: the API answer names device key {}, but this node's key for the identity is {} ({}); \
-             the program answering on the API port may not be this node's daemon",
-            key_to_text(device, KeyRole::Device),
-            key_to_text(&held, KeyRole::Device),
-            path.display()
-        );
-    }
-    Ok(())
+    rootkey::join(&ctx.client()?, &ctx.data_dir, key, root, label)
 }
 
 /// `szn identity …`.
@@ -399,34 +355,13 @@ pub fn device(ctx: &Ctx, cmd: DeviceCmd) -> Result<()> {
             let k = szn_daemon::resolve::device_key(&key)?;
             let root = load_root(&root_key)?;
             let c = ctx.client()?;
-            let mut ids: Vec<EntryId> = Vec::new();
-            if keep_all {
-                let as_ = Some(key_to_text(&root.public(), KeyRole::Identity));
-                let listed = c.get(&format!("/api/devices/{}/entries{}", query(&key), crate::as_query(&as_)))?;
-                for e in listed.as_array().into_iter().flatten() {
-                    ids.push(e["id"].as_str().unwrap_or_default().parse::<EntryId>().context("entry ID")?);
-                }
-            }
+            let mut ids: Vec<EntryId> = if keep_all { rootkey::device_entries(&c, &root, &k)? } else { Vec::new() };
             for k in &keep {
                 ids.push(full_entry_id(ctx, k)?);
             }
-            ids.sort();
-            ids.dedup();
-            let (keep, keep_blob) = if ids.len() > INLINE_KEEP {
-                let blob = szn_model::codec::encode_keep_list(&ids);
-                let h = c.post("/api/blobs", &json!({ "hex": hex::encode(&blob) }))?;
-                let h = h["hash"].as_str().unwrap_or_default().parse::<szn_model::BlobHash>().context("blob hash")?;
-                (Some(Vec::new()), Some(h))
-            } else {
-                (Some(ids.clone()), None)
-            };
-            let v = submit(ctx, &root, EntryBody::Revoke(Revoke { key: k, keep, keep_blob }))?;
+            let (v, kept) = rootkey::revoke(&c, &root, &k, ids)?;
             ctx.print(&v, |v| {
-                println!(
-                    "Device revoked: entry {}; {} of its entries kept",
-                    v["id"].as_str().unwrap_or_default(),
-                    ids.len()
-                )
+                println!("Device revoked: entry {}; {} of its entries kept", v["id"].as_str().unwrap_or_default(), kept)
             });
         }
     }
@@ -441,29 +376,4 @@ fn full_entry_id(ctx: &Ctx, text: &str) -> Result<EntryId> {
     text.parse::<HexPrefix>().map_err(|_| anyhow!("{text}: not an entry ID"))?;
     let v = ctx.client()?.get(&format!("/api/entries/{}", query(text)))?;
     v["id"].as_str().unwrap_or_default().parse::<EntryId>().map_err(|_| anyhow!("{text}: not an entry ID"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Security review M1: `szn identity join --root-key` signs only the device key this node holds for the identity,
-    /// read from the data dir, not one named by whatever answers on the API port.
-    #[test]
-    fn join_signs_only_the_held_device_key() {
-        let dir = std::env::temp_dir().join(format!("szn-cli-held-device-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = Paths::new(&dir);
-        let identity = SecretKey::generate().unwrap().public();
-        let held = SecretKey::generate().unwrap();
-        szn_sys::private::create_dir_all(&paths.identities()).unwrap();
-        keys::save_device(&paths.device_key(&identity), &held).unwrap();
-        assert!(held_device(&dir, &identity, &held.public()).is_ok());
-        let other = SecretKey::generate().unwrap().public();
-        let e = held_device(&dir, &identity, &other).unwrap_err().to_string();
-        assert!(e.starts_with("nothing signed"), "{e}");
-        let unknown = SecretKey::generate().unwrap().public();
-        assert!(held_device(&dir, &unknown, &held.public()).is_err(), "no key held for that identity");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

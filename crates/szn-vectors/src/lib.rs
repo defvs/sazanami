@@ -12,6 +12,8 @@
 //! Byte strings are lowercase hex in the files. The generator is `tools/vectors/gen.py`; the vectors are
 //! cross-checked against third-party crates in this crate's `tests/crosscheck.rs`.
 
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 use std::path::PathBuf;
 
 pub use serde_json::Value;

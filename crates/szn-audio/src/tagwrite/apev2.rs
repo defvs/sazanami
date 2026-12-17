@@ -2,7 +2,6 @@
 //! the changed names; its other items keep their bytes (keys, flags, values) and their order, and everything before
 //! the tag (the audio) is copied as it is. A file without an APEv2 tag gets one.
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -123,7 +122,7 @@ fn new_key(spelled: &str) -> String {
 }
 
 pub(super) fn write(src: &Path, dst: &Path, set: &[(String, Vec<Vec<u8>>)]) -> Result<()> {
-    let mut raw = File::open(src)?;
+    let mut raw = szn_sys::vfs::open(src)?;
     let len = raw.metadata()?.len();
     let (end, tail) = id3v1(&mut raw, len)?;
     let found = find(&mut raw, end).map_err(crate::unsupported)?;

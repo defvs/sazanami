@@ -1,6 +1,8 @@
 //! The golden vectors `toc.json` and `cd.json` (SPEC Appendix A) through szn-rip's own code: TOCs from synthetic
 //! logs, and the binding of synthetic EAC and XLD logs to the vector's CD values.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::{LogTrack, eac_log, rows, xld_log};

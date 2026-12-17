@@ -4,6 +4,7 @@
 //! Phase A0 defines the types and trait signatures. A3 adds here the entry encoding with the strict CBOR check,
 //! signing, bech32m key text, the validity rules, and the path rules and name mapping (§10).
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "unit tests: plain files on the host"))]
 #![warn(missing_docs)]
 
 pub mod audio;

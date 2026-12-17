@@ -17,7 +17,7 @@
 //!   written.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +29,7 @@ use szn_model::{
     OutboardStore, PcmFormat, PcmId, Picture, PieceDecoder, PieceSource, Release, ReleaseFile, Result, TagsFile,
     TagsSnapshot, Track, TrackHolding, TrackShape, TrackSlice,
 };
+use szn_sys::vfs;
 
 use crate::naming::{self, Template};
 
@@ -1008,7 +1009,7 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = vfs::remove_dir_all(&self.0);
     }
 }
 
@@ -1023,7 +1024,7 @@ enum Existing {
 }
 
 fn existing(path: &Path) -> Result<Existing> {
-    match fs::symlink_metadata(path) {
+    match vfs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => Ok(Existing::Dir),
         Ok(m) if m.is_file() => Ok(Existing::File),
         Ok(_) => Ok(Existing::Other),
@@ -1080,10 +1081,10 @@ impl Writer<'_> {
     /// Writes the release as one ZIP, built in a hidden folder beside it and then moved into place.
     fn zip(&self, plan: &Plan, out_dir: &Path) -> Result<Rebuilt> {
         let dest = out_dir.join(&plan.folder);
-        if dest.is_dir() {
+        if vfs::is_dir(&dest) {
             return Err(invalid(format!("{} is a folder", dest.display())));
         }
-        fs::create_dir_all(out_dir)?;
+        vfs::create_dir_all(out_dir)?;
         let work = Staging::new(out_dir, self.staging)?;
         let staged: Vec<Option<PathBuf>> = (0..plan.items.len()).map(|i| Some(work.file(i))).collect();
         let (written, missing) = self.write_all(&plan.items, &staged)?;
@@ -1180,7 +1181,7 @@ impl Writer<'_> {
                 match existing(&dest)? {
                     Existing::Nothing => {}
                     Existing::File if same_bytes(tmp, &dest)? => {
-                        fs::remove_file(tmp)?;
+                        vfs::remove_file(tmp)?;
                         unchanged.push(items[i].path.clone());
                         continue;
                     }
@@ -1206,7 +1207,7 @@ impl Writer<'_> {
         })();
         // The staging folder is gone (with the files not placed); folders made here and left empty go too.
         for d in made.iter().rev() {
-            let _ = fs::remove_dir(d);
+            let _ = vfs::remove_dir(d);
         }
         result
     }
@@ -1226,13 +1227,13 @@ fn make_dirs_below(out_dir: &Path, folders: &[&str], made: &mut Vec<PathBuf>) ->
         at.push(c);
         let mut tries = 0;
         loop {
-            match fs::symlink_metadata(&at) {
+            match vfs::symlink_metadata(&at) {
                 Ok(m) if m.is_dir() => break,
-                Ok(m) if m.file_type().is_symlink() => {
+                Ok(m) if m.is_symlink() => {
                     return Err(invalid(format!("{} is a link; files are not placed through links", at.display())));
                 }
                 Ok(_) => return Err(invalid(format!("{} is not a folder", at.display()))),
-                Err(e) if e.kind() == io::ErrorKind::NotFound && tries == 0 => match fs::create_dir(&at) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && tries == 0 => match vfs::create_dir(&at) {
                     Ok(()) => {
                         made.push(at.clone());
                         break;
@@ -1250,18 +1251,18 @@ fn make_dirs_below(out_dir: &Path, folders: &[&str], made: &mut Vec<PathBuf>) ->
 /// Moves a staged file to `dest`: a rename, or (`dest` on another file system than the output folder: a mount
 /// point below it) a copy created new beside `dest` under a random name, then renamed.
 fn place(staged: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(staged, dest) {
+    match vfs::rename(staged, dest) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             let dir = dest.parent().expect("below the output folder");
             let tmp = dir.join(szn_sys::staging::random_name(".szn-", ".part")?);
             let r = (|| -> Result<()> {
                 let mut w = BufWriter::with_capacity(1 << 20, szn_sys::staging::create_new(&tmp)?);
-                io::copy(&mut File::open(staged)?, &mut w)?;
+                io::copy(&mut vfs::open(staged)?, &mut w)?;
                 finish(w)?;
-                Ok(fs::rename(&tmp, dest)?)
+                Ok(vfs::rename(&tmp, dest)?)
             })();
             if r.is_err() {
-                let _ = fs::remove_file(&tmp);
+                let _ = vfs::remove_file(&tmp);
             }
             r
         }
@@ -1271,13 +1272,13 @@ fn place(staged: &Path, dest: &Path) -> Result<()> {
 
 /// Creates `dir` and the folders above it that do not exist, noting each one made (outermost first).
 fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
-    if dir.symlink_metadata().is_ok() {
+    if vfs::symlink_metadata(dir).is_ok() {
         return Ok(());
     }
     if let Some(parent) = dir.parent() {
         make_dirs(parent, made)?;
     }
-    match fs::create_dir(dir) {
+    match vfs::create_dir(dir) {
         Ok(()) => made.push(dir.to_path_buf()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.into()),
@@ -1288,13 +1289,13 @@ fn make_dirs(dir: &Path, made: &mut Vec<PathBuf>) -> Result<()> {
 /// The BLAKE3 hash of a file.
 fn file_hash(path: &Path) -> Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    io::copy(&mut File::open(path)?, &mut h)?;
+    io::copy(&mut vfs::open(path)?, &mut h)?;
     Ok(*h.finalize().as_bytes())
 }
 
 /// Whether two files hold the same bytes.
 fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
-    if fs::metadata(a)?.len() != fs::metadata(b)?.len() {
+    if vfs::metadata(a)?.len() != vfs::metadata(b)?.len() {
         return Ok(false);
     }
     Ok(file_hash(a)? == file_hash(b)?)
@@ -1321,7 +1322,7 @@ fn write_item(item: &Item, wr: &Writer<'_>, dest: &Path) -> Result<Outcome> {
             let mut w = create(dest)?;
             if !copy_blob(wr.blobs, hash, *size, &mut w, wr.stop)? {
                 drop(w);
-                fs::remove_file(dest)?;
+                vfs::remove_file(dest)?;
                 return Ok(Outcome::Missing(what()));
             }
             finish(w)?;
@@ -1533,17 +1534,19 @@ fn write_zip(out: &Path, prefix: &str, entries: &[(String, &Path, bool)]) -> Res
             z.add_directory(name.as_str(), zip::write::SimpleFileOptions::default()).map_err(zerr)?;
             continue;
         };
-        let size = fs::metadata(file)?.len();
+        let size = vfs::metadata(file)?.len();
         let method = if deflate { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
         let options = zip::write::SimpleFileOptions::default().compression_method(method).large_file(size >= 1 << 32);
         z.start_file(name.as_str(), options).map_err(zerr)?;
-        io::copy(&mut File::open(file)?, &mut z)?;
+        io::copy(&mut vfs::open(file)?, &mut z)?;
     }
     finish(z.finish().map_err(zerr)?)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use std::sync::Arc;
 

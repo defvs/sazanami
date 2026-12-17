@@ -1,6 +1,8 @@
 //! Private groups across daemons on 127.0.0.1 (SPEC §13): founding, an invite used once, joining with a certificate,
 //! members' nodes admitting each other, removal, and what a node outside the group (or in no group) sees.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::PathBuf;

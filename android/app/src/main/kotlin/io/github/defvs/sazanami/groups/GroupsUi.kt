@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -152,7 +153,7 @@ fun GroupsPane(nav: Navigator) {
 }
 
 @Composable
-private fun pluralMembers(n: Int): String = LocalContext.current.resources.getQuantityString(R.plurals.grp_members_n, n, Fmt.count(n.toLong()))
+private fun pluralMembers(n: Int): String = pluralStringResource(R.plurals.grp_members_n, n, Fmt.count(n.toLong()))
 
 @Composable
 private fun GroupIcon() {
@@ -368,6 +369,7 @@ private fun InviteLinkBox(api: SznApi, groupId: String, x: Invite, groupName: St
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     val link = x.link.orEmpty()
+    val shareTitle = stringResource(R.string.grp_invite_to, groupName)
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = MaterialTheme.shapes.medium,
@@ -388,7 +390,7 @@ private fun InviteLinkBox(api: SznApi, groupId: String, x: Invite, groupName: St
             Text(stringResource(R.string.set_copy), Modifier.padding(start = ButtonDefaults.IconSpacing))
         }
         OutlinedButton(
-            onClick = { shareText(context, link, context.getString(R.string.grp_invite_to, groupName)) },
+            onClick = { shareText(context, link, shareTitle) },
             enabled = link.isNotEmpty(),
         ) {
             Icon(Icons.Filled.Share, null, Modifier.size(ButtonDefaults.IconSize))

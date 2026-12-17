@@ -558,13 +558,13 @@ pub fn sharing(roots: &[LibraryRoot], path: &Path) -> Value {
     match crate::library::owner(roots, path) {
         Some((r, _)) if r.shared => Value::Null,
         Some((r, _)) => json!({ "folder": r.path, "library": true }),
-        None if path.is_dir() => json!({ "folder": path, "library": false, "others": 0 }),
+        None if szn_sys::vfs::is_dir(path) => json!({ "folder": path, "library": false, "others": 0 }),
         None => {
             let folder = path.parent().unwrap_or(path);
-            let others = std::fs::read_dir(folder).map_or(0, |list| {
-                list.flatten()
-                    .filter(|e| Some(e.file_name().as_os_str()) != path.file_name())
-                    .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"."))
+            let others = szn_sys::vfs::list(folder).map_or(0, |list| {
+                list.into_iter()
+                    .filter(|e| Some(e.name.as_os_str()) != path.file_name())
+                    .filter(|e| !e.name.as_encoded_bytes().starts_with(b"."))
                     .count()
             });
             json!({ "folder": folder, "library": false, "others": others })

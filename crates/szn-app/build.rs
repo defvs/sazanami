@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods, reason = "never runs on a phone: plain files on the host")]
+
 use cxx_qt_build::{CxxQtBuilder, QmlFile, QmlModule};
 
 /// QML files that are singletons.

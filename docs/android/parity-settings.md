@@ -39,7 +39,8 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 | "Share <path> with everyone?" when it had groups only | same question | done |
 | Rescan | in the row's sheet | done |
 | Remove, "Remove <path> from the library?" | in the row's sheet, same question; the folder grant is given back unless another folder needs it | done |
-| Scanning: Watch the folders for changes, Rescan every N min (0: Never) | same, under the list | done |
+| Scanning: Watch the folders for changes, Rescan every N min (0: Never) | Rescan every, under the list; no Watch switch (see Decisions) | differs |
+| A folder that went away (offline) | a folder no grant covers shows "No access to this folder" and Allow access…, which opens the picker there and rescans once the folder is picked | done |
 
 ## Following and trusts
 
@@ -144,5 +145,16 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
   its feed, so a lost device cannot be revoked before then. The desktop behaves the same.
 - **Follow step before the profile syncs.** A user followed during the first start shows their fingerprint until
   their profile arrives, as on the desktop.
-- **Folder grants.** Picked folders are taken as persistable tree grants and mapped to file paths for the node
-  (TODO(vfs): replaced by the storage package's grants once merged).
+- **Folder grants.** Every folder picker (library folder, download folder, a group's folder, the first start's music
+  and download folders) goes through the storage package: `Pickers.folder`, then `FolderGrants.accept`, whose
+  device path goes to the node; a removed library folder's grant is released unless another node folder needs it.
+  The root key file pickers are the package's `Pickers.saveKeyFile` and `Pickers.keyFile`.
+- **Profile picture through the Photo Picker, not `Picked.file`.** The picture is decoded, scaled down and written as
+  a JPEG under 256 KB into the app's cache, whose path goes to the node: phone photos are often HEIC or several MB,
+  and the node takes JPEG and PNG only. The Photo Picker needs no permission and is the system's way to pick a photo.
+- **No "Watch the folders for changes".** Nothing can watch below a folder grant; the app rescans quickly each time it
+  comes to the foreground (the storage package's Rescans), so a switch would promise what the phone cannot do.
+- **Access lost.** A library folder or the download folder on shared storage or an SD card that no grant covers says
+  "No access to this folder" (the desktop shows such a folder as offline); Allow access… (Choose… for the download
+  folder) opens the picker there. Picking another folder than the one asked says which to pick, as only the asked
+  folder (or one above it) gives the node its files back.

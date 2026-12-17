@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- First start (ui-set). -->
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
     <string name="setup_your_identity">Your identity</string>
     <string name="setup_identity_line">The key that signs your records, your follows and your profile.</string>
     <string name="setup_new_identity">New identity</string>
@@ -31,7 +31,8 @@
     <string name="setup_name_title">Name and download folder</string>
     <string name="setup_download_folder">Download folder</string>
     <string name="setup_follow_title">Follow someone</string>
-    <string name="setup_follow_hint">Follow link or szn1… key</string>
+    <!-- "szn1" is the start of a key, not a typo. -->
+    <string name="setup_follow_hint" tools:ignore="Typos">Follow link or szn1… key</string>
     <string name="setup_follow">Follow</string>
     <string name="setup_following">Following</string>
     <string name="setup_music_title">Your music folder</string>

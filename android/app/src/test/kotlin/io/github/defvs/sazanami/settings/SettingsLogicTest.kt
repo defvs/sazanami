@@ -4,7 +4,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Test
 import java.util.Locale
 
@@ -49,15 +48,6 @@ class SettingsLogicTest {
         assertEquals("5", NodeSettings.format(5.2, 0))
         Locale.setDefault(Locale.US)
         assertEquals("1.5", NodeSettings.format(1.5, 1))
-    }
-
-    @Test
-    fun treeDocumentIdsBecomePaths() {
-        assertEquals("/storage/emulated/0/Music/Rips", treeDocPath("primary:Music/Rips", "/storage/emulated/0"))
-        assertEquals("/storage/emulated/0", treeDocPath("primary:", "/storage/emulated/0/"))
-        assertEquals("/storage/1A2B-3C4D/Music", treeDocPath("1A2B-3C4D:Music/", "/storage/emulated/0"))
-        assertNull(treeDocPath("nocolon", "/storage/emulated/0"))
-        assertNull(treeDocPath(":x", "/storage/emulated/0"))
     }
 
     @Test

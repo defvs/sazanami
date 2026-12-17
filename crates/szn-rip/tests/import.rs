@@ -1,6 +1,8 @@
 //! The importer on synthetic rips, with a fake `AudioAnalyzer`: CD track and image rips in ZIPs and folders, a
 //! Bandcamp-shaped ZIP, CP932 member names, refused members, renumbering, and the blocking findings.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::fake::{Fake, cd_values, crc32, fake_file, noise, write, zip_stored};

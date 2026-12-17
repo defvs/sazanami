@@ -179,6 +179,7 @@ impl Net {
         let rt = Handle::current();
         let network = Arc::new(phone::Network::default());
         let cfg = node_config(&node, &network)?;
+        #[allow(clippy::disallowed_methods, reason = "the data folder")]
         std::fs::create_dir_all(node.paths.net())?;
         let tracks = node.track_cache()?;
         let every: Arc<dyn TrackLocator> = Arc::new(StoreLocator::new(node.store.clone(), false));
@@ -898,7 +899,8 @@ impl NetApi for Net {
         let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
         if let Some(spec) = &plan.spec {
             // Refused for space before anything is fetched.
-            std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
+            szn_sys::vfs::create_dir_all(&job.out_dir)
+                .with_context(|| format!("creating {}", job.out_dir.display()))?;
             jobs::check_space(&self.node, &job.out_dir, spec)?;
         }
         if !plan.sizeless.is_empty() {
@@ -920,7 +922,8 @@ impl NetApi for Net {
                 Ok(jobs::job_json(&job, None))
             }
             Some(mut spec) => {
-                std::fs::create_dir_all(&job.out_dir).with_context(|| format!("creating {}", job.out_dir.display()))?;
+                szn_sys::vfs::create_dir_all(&job.out_dir)
+                    .with_context(|| format!("creating {}", job.out_dir.display()))?;
                 jobs::check_space(&self.node, &job.out_dir, &spec)?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();

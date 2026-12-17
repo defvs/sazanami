@@ -259,4 +259,18 @@ Debug extras (debug builds, as the table above):
 | Download track… opens the release's download page | `Route.DownloadPage` takes a release only; the track is chosen there until the route takes one. |
 | The full player and the notification show the full-size cover; while it is not on the node, the release's thumbnail, and the cover is fetched (`POST /api/files/fetch`, the cover row only) | `/api/image` serves held pictures only, and a browsed release usually has only its thumbnail on the node: at 256 px it is blurry across a phone's width. The fetch is one small file, asked once per release per run. |
 | Shuffle and repeat are toggle buttons with a tonal circle when on; repeat one shows its own icon | The Material 3 way to show a mode that is on, read by TalkBack as on or off. |
-| On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. |
+| On tablets (navigation rail) the mini player pads itself for the system bar below it | The rail does not take the bottom inset as the navigation bar does on phones. While the mini player shows, the shell has the content above it consume that inset, so no screen pads for it twice. |
+| Playback holds the node (`Hold.PLAYBACK`) while it plays, waits for data, or is held back by a call, and for 1 minute after a pause; ended, stopped or failed, it lets go at once. The node then stops 5 s later (the keeper's grace) unless something else holds it | Tracks come through the node, with background sharing on or off. After the node stops, play starts it again and the buffered audio (up to about 50 s) plays meanwhile, but the next tracks wait for the node to find its peers again; on an emulator, a peer known only from a manual connect was not found again and the next track failed with "No peer has this track." once the buffer ran out. The minute covers the usual short pause (a word with someone, a doorbell) with the peers still connected, and Media3 keeps a paused session in the foreground for 10 minutes, so the process is there for it. Longer pauses let the node go, as background sharing is off. |
+| The service no longer starts the node itself | A service created only to fill the system's resume card would have started a node that nothing stops. Play (from the app, a headset, the resume card) takes the hold, and that starts the node. |
+| Quit pauses playback and ends the service (`pauseAllPlayersAndStopSelf`), which removes its notification; the queue and its place are kept for the system's resume | Quit stops the node, which every track comes through: music going on until its buffer runs out would end in an error. A headset's play after Quit plays again and holds the node. |
+
+## Storage
+
+`storage/`: the user's folders through the Storage Access Framework, never all-files access. The user picks a folder
+(`Pickers.folder`), `AppServices.folders` (`FolderGrants`) checks it, keeps the grant and mounts it in the node's
+`szn_sys::vfs`, and the screens send the grant's `path` to the API as on the desktop; a ZIP, a key file or a picture
+picked alone goes through `Picked`. At start the app mounts every kept grant before the node starts, and it asks for
+a quick rescan each time it comes to the foreground (nothing can watch below a grant). The API, the flows, the debug
+extras (`szn.pickFolder`, `szn.accept`, `szn.pickZip`, `szn.grants`, `szn.scan`, `szn.get`, `szn.post`) and the
+decisions: [android/storage.md](android/storage.md); the desktop features and how each stands here:
+[android/parity-storage.md](android/parity-storage.md).

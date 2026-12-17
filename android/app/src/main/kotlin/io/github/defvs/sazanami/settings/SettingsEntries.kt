@@ -19,7 +19,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.EntryProviderScope
@@ -53,7 +53,6 @@ fun EntryProviderScope<NavKey>.settingsEntries(nav: Navigator) {
 @Composable
 private fun SettingsIndex(nav: Navigator) {
     val api = LocalAppServices.current.api
-    val res = LocalContext.current.resources
     val library = rememberPolled(everyMs = 0) { api.get<LibraryAnswer>("/api/library") }
     val follows = rememberPolled(everyMs = 0) { Follows.list(api) }
     val groups = rememberPolled(everyMs = 0) { api.get<GroupsAnswer>("/api/groups") }
@@ -68,7 +67,7 @@ private fun SettingsIndex(nav: Navigator) {
             SettingsRow(
                 Icons.Outlined.Folder,
                 stringResource(R.string.set_folders),
-                folders?.let { res.getQuantityString(R.plurals.set_folders_n, it, it) },
+                folders?.let { pluralStringResource(R.plurals.set_folders_n, it, it) },
             ) { nav.navigate(Route.SettingsFolders) }
             val f = follows.value
             SettingsRow(
@@ -80,14 +79,14 @@ private fun SettingsIndex(nav: Navigator) {
             SettingsRow(
                 Icons.Outlined.Groups,
                 stringResource(R.string.grp_groups),
-                g?.let { if (it == 0) stringResource(R.string.grp_none_short) else res.getQuantityString(R.plurals.grp_groups_n, it, it) },
+                g?.let { if (it == 0) stringResource(R.string.grp_none_short) else pluralStringResource(R.plurals.grp_groups_n, it, it) },
             ) { nav.navigate(Route.Groups) }
             val main = ids.value?.identities?.firstOrNull { it.main }
             val n = ids.value?.identities?.count { it.state != "revoked" } ?: 0
             SettingsRow(
                 Icons.Outlined.Key,
                 stringResource(R.string.set_identity),
-                main?.let { if (n > 1) stringResource(R.string.set_identity_line_more, it.display, n - 1) else it.display },
+                main?.let { if (n > 1) pluralStringResource(R.plurals.set_identity_line_more, n - 1, it.display, n - 1) else it.display },
             ) { nav.navigate(Route.SettingsIdentity) }
             SettingsRow(Icons.Outlined.Settings, stringResource(R.string.set_node), stringResource(R.string.set_node_line)) {
                 nav.navigate(Route.SettingsNode)

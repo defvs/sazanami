@@ -2,6 +2,8 @@
 //! with deflated FLAC members and a log, a 24-bit digital ZIP, and an unpacked copy of the CD ZIP, copied into the
 //! scratch folder. Skips with a message when the samples are missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;

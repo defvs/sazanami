@@ -339,7 +339,8 @@ object Fmt {
 fun shownPath(path: String): String {
     val context = LocalContext.current
     val own = remember(context) {
-        listOf(context.dataDir.absolutePath, "/data/data/${context.packageName}", "/data/user/0/${context.packageName}")
+        // The data folder by both of its names (`/data/user/0/<package>` links to `/data/data/<package>`).
+        listOf(context.dataDir.absolutePath, context.dataDir.canonicalPath).distinct()
     }
     val shared = remember { android.os.Environment.getExternalStorageDirectory().absolutePath.trimEnd('/') + "/" }
     val inApp = stringResource(R.string.set_in_app_storage)

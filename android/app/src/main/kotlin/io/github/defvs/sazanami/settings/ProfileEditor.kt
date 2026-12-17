@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.core.graphics.scale
 import coil3.compose.AsyncImage
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
@@ -178,7 +179,7 @@ suspend fun pictureFile(context: Context, uri: Uri): Result<File> = withContext(
         val bitmap = decode(context, uri)
         val scale = minOf(1f, 512f / maxOf(bitmap.width, bitmap.height))
         val small = if (scale < 1f) {
-            Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true)
+            bitmap.scale((bitmap.width * scale).toInt(), (bitmap.height * scale).toInt())
         } else {
             bitmap
         }

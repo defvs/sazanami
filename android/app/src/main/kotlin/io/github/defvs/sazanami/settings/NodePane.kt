@@ -16,6 +16,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SuggestionChip
@@ -23,6 +24,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -158,10 +160,13 @@ private fun roleName(r: String?): String = when (r) {
 /** The download folder: its path; Choose… opens Android's folder picker. */
 @Composable
 private fun DownloadFolderRow(s: NodeSettings, polled: Polled<SettingsAnswer>) {
-    val api = LocalAppServices.current.api
+    val services = LocalAppServices.current
+    val api = services.api
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
     val dir = polled.value?.downloadDir ?: NodeSettings.textOf(s.value("download_dir"))
+    val grants by services.folders.grants.collectAsState()
+    val noAccess = remember(grants, dir) { dir.isNotEmpty() && services.folders.needsAccess(dir) }
     val pick = rememberFolderPicker { r ->
         r.onSuccess { path ->
             scope.launch {
@@ -179,6 +184,8 @@ private fun DownloadFolderRow(s: NodeSettings, polled: Polled<SettingsAnswer>) {
         supportingContent = {
             Column {
                 Text(shownPath(dir))
+                // Choose… with the same folder gives the access back.
+                if (noAccess) Text(stringResource(R.string.set_no_access), color = MaterialTheme.colorScheme.error)
                 ErrorLine(error)
             }
         },

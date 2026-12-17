@@ -168,6 +168,7 @@ fun IdentityPane(nav: Navigator) {
             SectionHeader(stringResource(R.string.set_follow_link))
             Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 val l = link.value?.link.orEmpty()
+                val shareTitle = stringResource(R.string.set_follow_link)
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     shape = MaterialTheme.shapes.medium,
@@ -181,7 +182,7 @@ fun IdentityPane(nav: Navigator) {
                         Text(stringResource(R.string.set_copy), Modifier.padding(start = ButtonDefaults.IconSpacing))
                     }
                     OutlinedButton(
-                        onClick = { shareText(context, l, context.getString(R.string.set_follow_link)) },
+                        onClick = { shareText(context, l, shareTitle) },
                         enabled = l.isNotEmpty(),
                     ) {
                         Icon(Icons.Filled.Share, null, Modifier.size(ButtonDefaults.IconSize))

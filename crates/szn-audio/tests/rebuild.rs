@@ -12,6 +12,8 @@
 //! track cache goes to SZN_REBUILD_CACHE (default: a folder of this run's own in the system temp dir, so that two runs
 //! at once do not wipe each other's pieces). SZN_REBUILD_ONLY limits the run to the ZIPs whose name contains it.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};

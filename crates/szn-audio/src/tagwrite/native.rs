@@ -3,7 +3,6 @@
 //! the RIFF INFO list or AIFF text chunks when the name has a place there, else a new ID3v2 tag). Items of other
 //! names keep their values; lofty writes each tag anew (ID3v2 as version 2.4).
 
-use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -46,7 +45,7 @@ fn lofty_err(e: impl std::fmt::Display) -> szn_model::Error {
 }
 
 pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
-    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut file = szn_sys::vfs::open_rw(path)?;
     match kind {
         Kind::Wav => {
             let mut wav = WavFile::read_from(&mut file, options()).map_err(lofty_err)?;

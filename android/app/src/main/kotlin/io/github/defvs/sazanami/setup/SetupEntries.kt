@@ -23,6 +23,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -163,7 +164,7 @@ private fun SetupStart(nav: Navigator) {
 private fun NodeStep(nav: Navigator) {
     val node = LocalAppServices.current.node
     val state by node.state.collectAsStateWithLifecycle()
-    var tries by remember { mutableStateOf(0) }
+    var tries by remember { mutableIntStateOf(0) }
     LaunchedEffect(tries) {
         node.start()
         node.awaitStarted()

@@ -2,6 +2,8 @@
 //! the records the user downloaded or holds a track of, with their author's key entries, profile and retracts; the
 //! unknown-author cache keeps its own rules; following again brings the feed back.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::Path;

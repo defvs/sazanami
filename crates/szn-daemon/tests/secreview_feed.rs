@@ -2,6 +2,8 @@
 //! daemon's quota store (`QuotaEntries`) and the SQLite store, in process. Each test is the review's proof of a
 //! finding, turned round to check that the fix holds.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

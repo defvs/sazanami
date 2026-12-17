@@ -1,6 +1,8 @@
 //! The library index: folders, files and ZIP members with raw name bytes, track locations, change detection, and
 //! plain library files served as blobs.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::path::{Path, PathBuf};

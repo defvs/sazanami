@@ -1,6 +1,8 @@
 //! SPEC §6 trust sets and quotas, on entries signed with the entries.json test keys (the user = test key 1 with
 //! device test key 2; test key 3) and other test identities.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use common::*;

@@ -2,6 +2,8 @@
 //! `MATCH` for queries of 3 or more characters, and `LIKE` for shorter ones. The database lives in the system temp
 //! dir (local disk), never under /workspace.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use rusqlite::Connection;
 
 #[test]

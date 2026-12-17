@@ -5,6 +5,8 @@
 //! Every encoding of luckynight decodes to the pcm_id of the FLAC, and the embedded checksums are checked; both TAK
 //! 1.0 file of lostchord is refused (ffmpeg cannot decode it) and the TAK 2.2 file decodes.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 use std::path::PathBuf;
 
 use szn_audio::Analyzer;

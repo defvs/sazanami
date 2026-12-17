@@ -1,13 +1,10 @@
 package io.github.defvs.sazanami.setup
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
-import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -58,6 +55,7 @@ import io.github.defvs.sazanami.ffi.NewIdentity
 import io.github.defvs.sazanami.ffi.rootKeyFileLocked
 import io.github.defvs.sazanami.settings.ErrorLine
 import io.github.defvs.sazanami.settings.NoteLine
+import io.github.defvs.sazanami.storage.Pickers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -159,16 +157,11 @@ fun IdentityChoice(title: String, line: String, onNew: () -> Unit, onHave: () ->
     }
 }
 
-/** Android's save picker for the root key file, opening in Documents. */
+/** Android's save picker for the root key file, opening in Documents (the storage package's [Pickers.saveKeyFile]). */
 @Composable
 fun rememberSaveKeyFile(onPicked: (Uri) -> Unit): () -> Unit {
     val picked by rememberUpdatedState(onPicked)
-    val launcher = rememberLauncherForActivityResult(
-        object : ActivityResultContracts.CreateDocument("application/octet-stream") {
-            override fun createIntent(context: Context, input: String): Intent =
-                super.createIntent(context, input).putExtra(DocumentsContract.EXTRA_INITIAL_URI, documentsUri())
-        },
-    ) { uri -> if (uri != null) picked(uri) }
+    val launcher = rememberLauncherForActivityResult(Pickers.saveKeyFile) { uri -> if (uri != null) picked(uri) }
     return { launcher.launch(ROOT_KEY_FILE_NAME) }
 }
 
@@ -176,17 +169,9 @@ fun rememberSaveKeyFile(onPicked: (Uri) -> Unit): () -> Unit {
 @Composable
 fun rememberOpenKeyFile(onPicked: (Uri) -> Unit): () -> Unit {
     val picked by rememberUpdatedState(onPicked)
-    val launcher = rememberLauncherForActivityResult(
-        object : ActivityResultContracts.OpenDocument() {
-            override fun createIntent(context: Context, input: Array<String>): Intent =
-                super.createIntent(context, input).putExtra(DocumentsContract.EXTRA_INITIAL_URI, documentsUri())
-        },
-    ) { uri -> if (uri != null) picked(uri) }
+    val launcher = rememberLauncherForActivityResult(Pickers.keyFile) { uri -> if (uri != null) picked(uri) }
     return { launcher.launch(arrayOf("*/*")) }
 }
-
-private fun documentsUri(): Uri =
-    DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Documents")
 
 /** A picked document's name, as the picker showed it. */
 fun displayName(context: Context, uri: Uri): String =

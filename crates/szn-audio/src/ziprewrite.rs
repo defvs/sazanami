@@ -8,11 +8,12 @@
 //! writes the central directory again with the new offsets. [`check`] reads the result back with the zip crate.
 
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use szn_model::{Error, Result};
+use szn_sys::vfs;
 
 use crate::source::show_raw;
 use crate::{enc, invalid, unsupported};
@@ -60,10 +61,10 @@ pub fn rewrite(src: &Path, dst: &Path, replace: &[(Vec<u8>, PathBuf)]) -> Result
     let mut input = Src::open(src)?;
     let archive = read_archive(&mut input)?;
     let with = resolve(&archive, replace)?;
-    let file = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let file = vfs::create_new(dst)?;
     let done = write_copy(&mut input, &archive, &with, file);
     if done.is_err() {
-        let _ = fs::remove_file(dst);
+        let _ = vfs::remove_file(dst);
     }
     done
 }
@@ -80,7 +81,7 @@ pub fn check(zip: &Path, expect: &[(Vec<u8>, PathBuf)]) -> Result<()> {
             return Err(invalid(format!("ZIP member {} is listed twice", show_raw(name))));
         }
     }
-    let mut archive = zip::ZipArchive::new(BufReader::new(File::open(zip)?)).map_err(zip_err)?;
+    let mut archive = zip::ZipArchive::new(BufReader::new(vfs::open(zip)?)).map_err(zip_err)?;
     let mut seen = vec![0usize; expect.len()];
     let mut a = vec![0u8; BUF];
     let mut b = vec![0u8; BUF];
@@ -98,7 +99,7 @@ pub fn check(zip: &Path, expect: &[(Vec<u8>, PathBuf)]) -> Result<()> {
             let path = &expect[k].1;
             let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
             let mut f = archive.by_index_with_options(i, options).map_err(zip_err)?;
-            let mut file = File::open(path)?;
+            let mut file = vfs::open(path)?;
             loop {
                 let n = fill(&mut f, &mut a).map_err(read_err)?;
                 let m = fill(&mut file, &mut b)?;
@@ -522,7 +523,7 @@ struct Src {
 
 impl Src {
     fn open(path: &Path) -> Result<Self> {
-        let f = File::open(path)?;
+        let f = vfs::open(path)?;
         let len = f.metadata()?.len();
         Ok(Self { f, len })
     }
@@ -914,7 +915,7 @@ fn write_replaced(src: &mut Src, e: &Entry, path: &Path, out: &mut Out, buf: &mu
     if local.method != e.method {
         return Err(enc(format!("ZIP: the local header of {} has another method", show_raw(&e.name))));
     }
-    let mut input = File::open(path)?;
+    let mut input = vfs::open(path)?;
     let expected = input.metadata()?.len();
     // Whether the sizes go into a ZIP64 record is settled before the data is written.
     let wide = big(expected) || (e.method == DEFLATED && big(deflate_bound(expected)));
@@ -964,6 +965,8 @@ mod tests {
 
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, DateTime, ZipWriter};
+
+    use std::fs;
 
     use super::*;
 

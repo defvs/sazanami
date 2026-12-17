@@ -26,7 +26,10 @@
         <item quantity="other">%1$d folders</item>
     </plurals>
     <string name="set_follows_line">%1$s followed · %2$s trusted</string>
-    <string name="set_identity_line_more">%1$s and %2$d more</string>
+    <plurals name="set_identity_line_more">
+        <item quantity="one">%1$s and %2$d more</item>
+        <item quantity="other">%1$s and %2$d more</item>
+    </plurals>
     <string name="set_node_line">Downloads, network, feeds, colours</string>
     <string name="set_background_line">Keep sharing with the app closed</string>
 
@@ -51,7 +54,6 @@
     <string name="set_remove_folder_q">Remove %1$s from the library?</string>
     <string name="set_share_everyone_q">Share %1$s with everyone?</string>
     <string name="set_scanning">Scanning</string>
-    <string name="set_watch">Watch the folders for changes</string>
     <string name="set_rescan_every">Rescan every</string>
     <string name="set_unit_min">min</string>
     <string name="set_never">Never</string>
@@ -156,4 +158,7 @@
     <string name="set_colours_dark">Dark</string>
     <string name="set_dynamic_colour">Colours from the wallpaper</string>
     <string name="set_in_app_storage">App storage</string>
+    <string name="set_no_access">No access to this folder</string>
+    <string name="set_allow_access">Allow access…</string>
+    <string name="set_pick_that_folder">Pick %1$s to give access to it.</string>
 </resources>

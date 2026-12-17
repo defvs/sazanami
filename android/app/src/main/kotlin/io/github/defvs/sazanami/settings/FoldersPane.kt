@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
@@ -34,6 +36,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,7 +44,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,7 +72,6 @@ fun sharedWith(f: LibraryFolder, groups: List<GroupSummary>, everyone: String, n
 fun FoldersPane(nav: Navigator) {
     val services = LocalAppServices.current
     val api = services.api
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val library = rememberPolled(everyMs = 2000) { api.get<LibraryAnswer>("/api/library") }
     val settings = rememberPolled(everyMs = 0) { api.get<SettingsAnswer>("/api/settings") }
@@ -84,6 +85,27 @@ fun FoldersPane(nav: Navigator) {
     val everyone = stringResource(R.string.set_everyone)
     val nobody = stringResource(R.string.set_nobody)
     val downloads = settings.value?.downloadDir
+    // The grants as state, so that a folder given access again redraws.
+    val grants by services.folders.grants.collectAsState()
+    val needing = remember(grants, library.value) {
+        library.value?.folders.orEmpty().map { it.path }.filter { services.folders.needsAccess(it) }.toSet()
+    }
+    var granting by remember { mutableStateOf<String?>(null) }
+    val pickThat = stringResource(R.string.set_pick_that_folder, shownPath(granting.orEmpty()))
+    val grant = rememberFolderPicker { r ->
+        val want = granting ?: return@rememberFolderPicker
+        r.onSuccess { picked ->
+            if (want == picked || want.startsWith("$picked/")) {
+                error = null
+                scope.launch {
+                    api.post<JsonObject, PathBody>("/api/library/scan", PathBody(want))
+                    library.reload()
+                }
+            } else {
+                error = pickThat
+            }
+        }.onFailure { error = it.message }
+    }
 
     suspend fun share(f: LibraryFolder, shared: Boolean, groupIds: List<String>) {
         val isDownloads = f.path == downloads
@@ -116,6 +138,14 @@ fun FoldersPane(nav: Navigator) {
                     isDownloads = f.path == downloads,
                     shared = sharedWith(f, groups, everyone, nobody),
                     onMenu = { sheet = f },
+                    onAllow = if (f.path in needing) {
+                        {
+                            granting = f.path
+                            grant(f.path)
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
             item { ScanningSettings(api, settings) }
@@ -192,7 +222,7 @@ fun FoldersPane(nav: Navigator) {
                             val others = library.value?.folders.orEmpty().map { it.path }.filter { it != f.path } +
                                 listOfNotNull(downloads)
                             val needed = others.any { it.startsWith(f.path + "/") || f.path.startsWith("$it/") || it == f.path }
-                            if (!needed) FolderAccess.of(context).release(f.path)
+                            if (!needed) services.folders.release(f.path)
                             error = null
                         }
                         is ApiResult.Failure -> error = r.message
@@ -222,7 +252,7 @@ fun FoldersPane(nav: Navigator) {
 }
 
 @Composable
-private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, onMenu: () -> Unit) {
+private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, onMenu: () -> Unit, onAllow: (() -> Unit)?) {
     val nobody = stringResource(R.string.set_nobody)
     ListItem(
         leadingContent = { Icon(Icons.Filled.Folder, null) },
@@ -257,6 +287,25 @@ private fun FolderRow(f: LibraryFolder, isDownloads: Boolean, shared: String, on
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error)
                         Text(it, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                if (onAllow != null) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Filled.Warning,
+                            null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            stringResource(R.string.set_no_access),
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(start = 6.dp),
+                        )
+                    }
+                    // The label lines up with the text above (a text button pads its label by 12 dp).
+                    TextButton(onClick = onAllow, modifier = Modifier.offset(x = (-12).dp)) {
+                        Text(stringResource(R.string.set_allow_access))
                     }
                 }
             }
@@ -369,7 +418,8 @@ private fun ScanningSettings(api: SznApi, settings: Polled<SettingsAnswer>) {
     Column {
         SectionHeader(stringResource(R.string.set_scanning))
         val node = remember(api) { NodeSettings(api, settings) }
-        node.SwitchRow("watch", stringResource(R.string.set_watch))
+        // No "watch" switch: nothing can watch below a folder grant; the app rescans quickly when it comes to the
+        // foreground instead (docs/android/storage.md, Rescans).
         node.NumberRow(
             key = "rescan_minutes",
             label = stringResource(R.string.set_rescan_every),

@@ -4,6 +4,7 @@
 //! `RecordStore`, and request-response with the CBOR codec. Two local nodes connect over QUIC, exchange a CBOR
 //! request, and one announces a provider record that lands in the other's custom store.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 // The NetworkBehaviour derive emits unreachable code for handlers whose `FromBehaviour` is `Infallible` (ping,
 // AutoNAT v2) under this compiler.
 #![allow(unreachable_code)]

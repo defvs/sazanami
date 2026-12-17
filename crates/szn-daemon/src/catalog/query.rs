@@ -587,6 +587,7 @@ pub(crate) fn release_row(node: &Node, c: &Catalog, i: usize) -> Value {
         "record": r.record.map(|e| e.to_hex()),
         "title": r.title,
         "artist": r.artist,
+        "credits": credit_names(c, &r.credits),
         "kind": r.kind,
         "date": r.date,
         "year": r.year,
@@ -628,6 +629,7 @@ pub(crate) fn track_row(node: &Node, c: &Catalog, i: usize) -> Value {
         "n": t.n,
         "title": t.title,
         "artist": t.artist.as_deref().unwrap_or(&r.artist),
+        "credits": credit_names(c, &t.credits),
         "seconds": secs(t.seconds),
         "size": t.size,
         "held": t.held,
@@ -636,6 +638,11 @@ pub(crate) fn track_row(node: &Node, c: &Catalog, i: usize) -> Value {
         "groups": groups_json(c, &r.groups),
         "release": { "id": r.id, "title": r.title, "artist": r.artist, "year": r.year },
     })
+}
+
+/// The names of the artists a credit names, in order, as `GET /api/artist` takes them.
+fn credit_names<'a>(c: &'a Catalog, credits: &[usize]) -> Vec<&'a str> {
+    credits.iter().map(|&a| c.artists[a].name.as_str()).collect()
 }
 
 /// An artist row.

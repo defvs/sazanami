@@ -5630,6 +5630,7 @@ dependencies = [
  "szn-daemon",
  "szn-model",
  "szn-net",
+ "szn-sys",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -5730,6 +5731,7 @@ version = "0.3.0"
 dependencies = [
  "dunce",
  "getrandom 0.4.3",
+ "jni",
  "rustix",
  "tempfile",
  "windows-sys 0.61.2",

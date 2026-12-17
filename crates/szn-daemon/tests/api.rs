@@ -2,6 +2,8 @@
 //! a temp dir, without a network, on synthetic rips of a fictional release (`szn_fixtures`). Tests that write FLAC
 //! files with the `flac` tool skip with a message when it is missing.
 
+#![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
+
 mod common;
 
 use std::collections::BTreeSet;

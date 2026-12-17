@@ -95,6 +95,9 @@ pub struct State {
     /// Why it failed last.
     #[serde(default)]
     pub system_error: Option<String>,
+    /// When it failed last (Unix ms), as `tried`: `system` stays the last copy made.
+    #[serde(default)]
+    pub system_tried: Option<u64>,
 }
 
 /// Reads the state.
@@ -180,18 +183,22 @@ impl Watch {
             changed = true;
         }
         if let Some(sys) = system
-            && due(&s.system_digest, s.system.as_ref().map(|m| m.time))
+            && match s.system_error {
+                Some(_) => self.retry(now, s.system_tried, t),
+                None => due(&s.system_digest, s.system.as_ref().map(|m| m.time)),
+            }
         {
             match system_copy(node, &sys.path) {
                 Ok(m) => {
                     s.system = Some(m);
                     s.system_digest = Some(d.clone());
                     s.system_error = None;
+                    s.system_tried = None;
                 }
                 Err(e) => {
                     tracing::warn!("backup copy for the system's backup: {e:#}");
                     s.system_error = Some(format!("{e:#}"));
-                    s.system.get_or_insert(Made { time: now, ..Default::default() }).time = now;
+                    s.system_tried = Some(now);
                 }
             }
             changed = true;
@@ -281,4 +288,23 @@ pub fn status(node: &Node, system: Option<&System>) -> Result<Json> {
             "max": SYSTEM_BACKUP_MAX,
         })),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// After a failure, the folder's copy and the system's wait a minute (the test timing's period at most).
+    #[test]
+    fn a_failed_copy_is_tried_again_a_minute_later() {
+        let w = Watch::default();
+        let daily = Timing { tick: TICK, debounce_ms: DEBOUNCE_MS, period_ms: PERIOD_MS };
+        let failed = 1_000_000;
+        assert!(w.retry(failed, None, &daily));
+        assert!(!w.retry(failed + 59_999, Some(failed), &daily));
+        assert!(w.retry(failed + 60_000, Some(failed), &daily));
+        let fast = Timing { tick: Duration::from_millis(500), debounce_ms: 1000, period_ms: 2000 };
+        assert!(!w.retry(failed + 1_999, Some(failed), &fast));
+        assert!(w.retry(failed + 2_000, Some(failed), &fast));
+    }
 }

@@ -76,8 +76,13 @@ interface Route : NavKey {
         override val home get() = Tab.Downloads
     }
 
-    /** The download page of a release: what to download, where, how. [release]: its entry id. */
-    @Serializable data class DownloadPage(val release: String) : Route
+    /**
+     * The download page of a release: what to download, where, how. [release]: its id (as `GET /api/release/{id}`
+     * takes it); [tracks]: the pcm ids of the tracks to tick, empty for all.
+     */
+    @Serializable data class DownloadPage(val release: String, val tracks: List<String> = emptyList()) : Route {
+        override val fullScreen get() = true
+    }
 
     /** Import: pick a folder or a zip to add to the library. */
     @Serializable data object Import : Route
@@ -85,10 +90,31 @@ interface Route : NavKey {
     /** The review of an import before it is signed: release, files, tags. [id]: the import id. */
     @Serializable data class Review(val id: String) : Route {
         override val home get() = Tab.Downloads
+        override val fullScreen get() = true
     }
 
-    /** A text file (a rip log, a cue sheet, notes) of a release or an import. [hash]: its blob; [name]: its file name. */
-    @Serializable data class Text(val hash: String, val name: String) : Route
+    /**
+     * A text file (a rip log, a cue sheet, notes) of a release or an import. [hash]: its blob; [name]: its file name.
+     * With [release] (its id) and [path] (the file's path in it), a file not held here is fetched from peers first.
+     */
+    @Serializable data class Text(
+        val hash: String,
+        val name: String,
+        val release: String = "",
+        val path: String = "",
+    ) : Route {
+        override val fullScreen get() = true
+    }
+
+    /**
+     * The download page for tracks of several releases (a track list, search results): each [tracks] entry is a
+     * release id and the pcm id of one of its tracks.
+     */
+    @Serializable data class DownloadTracks(val tracks: List<Pick>) : Route {
+        @Serializable data class Pick(val release: String, val pcm: String)
+
+        override val fullScreen get() = true
+    }
 
     // ---- setup (ui-set; Permissions: platform; Rips: ui-dl) ---------------------------------------------------
 

@@ -1304,7 +1304,7 @@ report and the settings follow three switches, applied at once to the public nod
 - `lan`: mDNS and UPnP run (when their settings are on) and LAN addresses (private IPv4, link-local, IPv6
   unique-local, `.local` names) are dialled; off without `lan_permission` and on `cellular` or `none`.
 
-`GET /api/network` (and `network` in `GET /api/status`) answers `{profile, wifi_only, reported, kind, metered,
+`GET /api/network` (and `net.network` in `GET /api/status`) answers `{profile, wifi_only, reported, kind, metered,
 data_saver, lan_permission, network, metered_downloads, serving, downloads_held, lan, sync_interval_secs,
 network_changes}`: the report so far (`metered` `null` before one), the switches, the sync interval in use and how
 many network moves were seen. A desktop node gets no report: everything stays on.

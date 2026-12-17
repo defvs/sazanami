@@ -5,7 +5,7 @@
 name: ci
 on:
   push:
-    branches: [dev, xplat, android]
+    branches: [dev, xplat]
   pull_request:
 
 permissions:

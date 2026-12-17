@@ -1,4 +1,4 @@
-# A tag v* on main: build for Linux, Windows and macOS and publish a GitHub release. Tags with a hyphen
+# A tag v* on main: build for Linux, Windows, macOS and Android and publish a GitHub release. Tags with a hyphen
 # (v0.2.0-alpha.1) are prereleases.
 name: release
 on:
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           sparse-checkout: packaging
-      # The downloads, from the artifacts linux, windows and macos.
+      # The downloads, from the artifacts linux, windows, macos and android.
       - uses: actions/download-artifact@v8
         with:
           path: dist

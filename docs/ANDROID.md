@@ -150,7 +150,14 @@ cd android && ./gradlew lint test # lint and JVM unit tests
 
 The Gradle build runs cargo-ndk (`cargoNdk<Variant>`), then the bindings generator (`uniffiBindgen<Variant>`,
 `crates/szn-mobile-bindgen`), then the Kotlin build. Other ABIs: `-PsznAbis=arm64-v8a,x86_64`. Release builds are
-signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set.
+signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set; the version code
+is `-PsznVersionCode` (1 without it).
+
+The nightly and release builds (`.github/workflows/build.yml`, job `android`) sign both APKs with the release key, from
+the secrets of the GitHub environment `android-release`, check them against its certificate (SHA-256
+`4bd5df23…b806b603`) and pass a version code of minutes from 2026 to the commit, so that each APK installs over the
+one before. Every update must be signed with that key: losing it means users have to uninstall to update. `ci.yml`
+builds the release APKs unsigned, for the alignment and R8 checks.
 To try an unsigned release build (R8 on) on an emulator, sign it with any throwaway key (`keytool -genkeypair`, then
 `apksigner sign`); it installs next to the debug build, under the application ID without `.debug`.
 
@@ -203,7 +210,7 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | 16 KB page alignment checked on release APKs | Android 15+ devices may use 16 KB pages, and a misaligned library does not load there. |
 | minSdk 26, targetSdk 36, compileSdk 37.2 | As planned: Android 8 covers nearly every phone in use; target 36. Compose, Material 3, core and Coil only compile against 37.1 or later; compiling against a newer API changes nothing at run time. |
 | Release builds minified (R8), with JNA and the bindings kept | Size; JNA works by reflection. |
-| Release signing from the environment, unsigned otherwise | No key in the repository; CI builds stay secret-free. |
+| Release signing from the environment, unsigned otherwise | No key in the repository. Only the nightly and release builds read the key, from a GitHub environment (a reusable workflow's job reads its secrets without the caller passing them, and a scheduled nightly runs main's `nightly.yml`). |
 | Version name from the workspace's `Cargo.toml` | One version for the desktop app, `szn` and the Android app. |
 | `ApiResult` instead of exceptions | Every caller has to handle "node not running" and "refused" (with the node's message); a sealed type makes the compiler check it. |
 | kotlinx.serialization, unknown fields ignored | The API adds fields over time; a screen declares only what it reads. |

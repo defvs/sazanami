@@ -25,7 +25,8 @@ android {
         applicationId = "io.github.defvs.sazanami"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
+        // CI passes one that grows with every commit (-PsznVersionCode), so that each APK installs over the last.
+        versionCode = providers.gradleProperty("sznVersionCode").orNull?.toInt() ?: 1
         // The workspace's version (Cargo.toml), as the desktop app and `szn` show it.
         versionName =
             Regex("""(?m)^version = "([^"]+)"""").find(File(workspace, "Cargo.toml").readText())?.groupValues?.get(1)

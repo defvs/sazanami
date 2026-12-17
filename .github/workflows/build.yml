@@ -1,10 +1,12 @@
-# Builds the downloads and uploads them as the artifacts "linux", "windows" and "macos":
+# Builds the downloads and uploads them as the artifacts "linux", "windows", "macos" and "android":
 #   linux    sazanami-<version>-x86_64.AppImage (the app, with szn inside), szn-<version>-x86_64-linux (static)
 #   windows  sazanami-<version>-x86_64-windows-setup.exe (installer), sazanami-<version>-x86_64-windows-portable.zip,
 #            szn-<version>-x86_64-windows.exe (static C runtime)
 #   macos    sazanami-<version>-arm64-macos.dmg (Sazanami.app, with szn inside)
-# Each is unpacked, installed or mounted and run once (tools/smoke/smoke.py) before it is uploaded. Nothing is signed.
-# A portable install also runs from a FAT drive (Linux) or an exFAT one (Windows; szn alone on macOS).
+#   android  sazanami-<version>-arm64-android.apk, sazanami-<version>-x86_64-android.apk
+# Each desktop package is unpacked, installed or mounted and run once (tools/smoke/smoke.py) before it is uploaded,
+# and is not signed. A portable install also runs from a FAT drive (Linux) or an exFAT one (Windows; szn alone on
+# macOS). The APKs are signed with the release key and checked against its certificate.
 # Called by release.yml (tags on main), nightly.yml (dev) and ci.yml (to check the packages).
 name: build
 on:
@@ -461,4 +463,78 @@ jobs:
         with:
           name: macos
           path: dist/*.dmg
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-latest
+    # The release key is in this environment's secrets (SZN_KEYSTORE_BASE64: the PKCS12 keystore in base64,
+    # SZN_KEYSTORE_PASSWORD), which a job reads without its caller passing them: a scheduled nightly runs main's
+    # nightly.yml, which only changes at a release.
+    environment: android-release
+    env:
+      # The SDK packages ci.yml builds with.
+      ANDROID_PLATFORM: 'platforms;android-37.2'
+      ANDROID_BUILD_TOOLS: '36.1.0'
+      ANDROID_NDK: '30.0.16248370'
+      # The release key's certificate: an APK signed with any other key is not uploaded.
+      CERT_SHA256: 4bd5df23cc5ec61f5c015d1997a9d49f874e41168225ea7a3e791275b806b603
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-release
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Install the SDK packages and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version 4.1.2
+      - name: Build
+        env:
+          KEYSTORE_BASE64: ${{ secrets.SZN_KEYSTORE_BASE64 }}
+          SZN_KEYSTORE_PASSWORD: ${{ secrets.SZN_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$SZN_KEYSTORE_PASSWORD" ]; then
+            echo "::error::No release key: the android-release environment needs SZN_KEYSTORE_BASE64 and SZN_KEYSTORE_PASSWORD"
+            exit 1
+          fi
+          export SZN_KEYSTORE="$RUNNER_TEMP/release.p12" SZN_KEY_ALIAS=sazanami SZN_KEY_PASSWORD="$SZN_KEYSTORE_PASSWORD"
+          trap 'rm -f "$SZN_KEYSTORE"' EXIT
+          (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$SZN_KEYSTORE")
+          # Minutes from 2026 to the commit: later commits get larger codes, so each APK installs over the one before.
+          code=$(( ($(git log -1 --format=%ct) - 1767225600) / 60 ))
+          tools/android/build.sh release -PsznVersionCode="$code"
+      - name: Check and name the APKs
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          mkdir -p dist
+          for pair in arm64-v8a:arm64 x86_64:x86_64; do
+            abi=${pair%%:*}
+            apk="android/app/build/outputs/apk/release/app-$abi-release.apk"
+            certs=$("$bt/apksigner" verify --print-certs "$apk")
+            echo "$certs"
+            grep -qi "SHA-256 digest: $CERT_SHA256$" <<< "$certs"
+            # One ABI per APK, so that it never installs on a device it cannot run on.
+            badging=$("$bt/aapt2" dump badging "$apk" | grep -E '^(package|native-code)')
+            echo "$badging"
+            grep -qx "native-code: '$abi'" <<< "$badging"
+            cp "$apk" "dist/sazanami-$VERSION-${pair##*:}-android.apk"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*.apk
           if-no-files-found: error

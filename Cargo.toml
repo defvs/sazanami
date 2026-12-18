@@ -48,6 +48,9 @@ rand = "=0.10.4"
 ciborium = "=0.2.2"
 bech32 = "=0.12.0"
 age = "=0.12.1"
+# Under age (its translations): without this feature, each embedded file's creation time on disk, that is when Cargo
+# unpacked the crate, is written into the binary (docs/ANDROID.md, "Reproducible builds").
+rust-embed = { version = "=8.14.0", features = ["deterministic-timestamps"] }
 hex = "=0.4.3"
 zstd = "=0.14.5"
 

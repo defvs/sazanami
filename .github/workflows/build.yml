@@ -527,7 +527,9 @@ jobs:
           export SZN_KEYSTORE="$RUNNER_TEMP/release.p12" SZN_KEY_ALIAS=sazanami SZN_KEY_PASSWORD="$SZN_KEYSTORE_PASSWORD"
           trap 'rm -f "$SZN_KEYSTORE"' EXIT
           (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$SZN_KEYSTORE")
-          tools/android/build.sh release -PsznBuildNumber="$number"
+          # Without Gradle's cache: an output cached by an older build never stands in for this one (docs/ANDROID.md,
+          # "Reproducible builds").
+          tools/android/build.sh release --no-build-cache -PsznBuildNumber="$number"
       - name: Check and name the APKs
         env:
           VERSION: ${{ inputs.version }}

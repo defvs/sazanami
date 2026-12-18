@@ -204,6 +204,8 @@ signed APK (docs/fdroid/README.md). What made builds differ, and what the build 
 | Rust (CI took the latest stable), cargo-ndk, the NDK, build-tools and the JDK, each a different compiler or packager | Pinned in `android/toolchain.properties`, read by CI, `tools/android/build.sh` and the F-Droid recipe; a release build checks each version (`RustTask` in `android/app/build.gradle.kts`) and runs rustup's pinned toolchain whatever the default |
 | Paths in the native library (panic and log locations name the workspace, Cargo's registry and the target folder) | `--remap-path-prefix` maps them to `/szn`, `/szn/target` and `/cargo`, given to rustc by a wrapper (`tools/android/rustc-remap.sh`). Through `RUSTFLAGS`, they would land in Cargo's file names, and fat LTO links the crates in the order of those names: two folders gave two layouts of the same code. The standard library's paths are already `/rustc/<commit>/` (rustup's minimal profile, without the sources) |
 | Flags from the environment (`RUSTFLAGS`, `CFLAGS`, `CARGO_PROFILE_*`, wrappers; the SDK stack's `CC_*` variables) | A release build removes them before it runs cargo-ndk |
+| The creation time of the files that the `age` crate embeds (its translations, through rust-embed), that is when Cargo unpacked the crate on that machine | rust-embed's `deterministic-timestamps` feature (`Cargo.toml`) writes 0 instead |
+| R8, which shrinks the Kotlin code: on several threads it makes one of two slightly different outputs at random (a parameter typed as a class or as its interface) | One thread (`android.r8.threadPoolSize=1` in `android/gradle.properties`). The release workflow and `repro-check.sh` build without Gradle's cache, so that no output of an older build stands in |
 | Native libraries of the Java dependencies (JNA, androidx): AGP strips them only when it finds an NDK, so with or without one installed | Kept as they are (`keepDebugSymbols`), as in 0.4.0 |
 | `META-INF/version-control-info.textproto`: the Git commit, absent from a source tarball | Off (`vcsInfo`) |
 | The dependency info block that AGP signs into the APK (F-Droid asks for it off) | Off (`dependenciesInfo`) |
@@ -211,7 +213,7 @@ signed APK (docs/fdroid/README.md). What made builds differ, and what the build 
 | The bindings were generated from the first library a folder walk found | From the libraries in sorted order; the build fails if two ABIs' libraries give different bindings |
 | ABI splits named every ABI, also those not built | Only the ABIs built (`-PsznAbis`), so F-Droid can build one per run |
 
-Cargo's `Cargo.lock` (`--locked`), the Gradle version catalog, the Gradle wrapper's checksum, R8, the baseline profile
+Cargo's `Cargo.lock` (`--locked`), the Gradle version catalog, the Gradle wrapper's checksum, the baseline profile
 and the zip writer were already deterministic: two builds in different environments gave the same bytes once the
 above was done.
 

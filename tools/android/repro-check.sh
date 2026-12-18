@@ -38,7 +38,8 @@ if [ ${#apks[@]} -eq 0 ]; then
     done
 fi
 
-(unset SZN_KEYSTORE; "$here/build.sh" release "${gradle[@]}")
+# Every task again, without Gradle's cache: an earlier build's output cannot stand in for this one.
+(unset SZN_KEYSTORE; "$here/build.sh" release --rerun-tasks --no-build-cache "${gradle[@]}")
 
 out="$root/android/app/build/outputs/apk/release"
 failed=0

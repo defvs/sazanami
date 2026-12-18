@@ -107,20 +107,22 @@ jobs:
   android:
     runs-on: ubuntu-latest
     env:
-      # The runner's SDK is at ANDROID_HOME; these are the packages the app builds against.
+      # The runner's SDK is at ANDROID_HOME; the platform the app builds against. The other tools are pinned in
+      # android/toolchain.properties.
       ANDROID_PLATFORM: 'platforms;android-37.2'
-      ANDROID_BUILD_TOOLS: 'build-tools;36.1.0'
-      ANDROID_NDK: '30.0.16248370'
     steps:
       - uses: actions/checkout@v7
+      - name: Read the pinned tool versions
+        run: grep -E '^[A-Z_]+=' android/toolchain.properties >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '21'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
-          components: clippy
+          java-version: ${{ env.JDK_VERSION }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy \
+            --target aarch64-linux-android,x86_64-linux-android
+          rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
@@ -128,9 +130,9 @@ jobs:
       - name: Install the SDK packages and cargo-ndk
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "$ANDROID_PLATFORM" "$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK" >> "$GITHUB_ENV"
-          cargo install cargo-ndk --locked --version 4.1.2
+            "$ANDROID_PLATFORM" "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
       - name: Clippy (Android)
         run: cargo ndk -t x86_64 -P 26 clippy --locked -p szn-mobile --all-targets -- -D warnings
       - name: Build, lint and test

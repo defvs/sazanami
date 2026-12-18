@@ -471,23 +471,27 @@ jobs:
     # SZN_KEYSTORE_PASSWORD). A called workflow sees them only when its caller has `secrets: inherit`.
     environment: android-release
     env:
-      # The SDK packages ci.yml builds with.
       ANDROID_PLATFORM: 'platforms;android-37.2'
-      ANDROID_BUILD_TOOLS: '36.1.0'
-      ANDROID_NDK: '30.0.16248370'
       # The release key's certificate: an APK signed with any other key is not uploaded.
       CERT_SHA256: 4bd5df23cc5ec61f5c015d1997a9d49f874e41168225ea7a3e791275b806b603
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
+          # The whole history, for the build number (tools/android/build-number.sh).
+          fetch-depth: 0
+      # The tools the APKs are built with (android/toolchain.properties): F-Droid builds them again with the same
+      # ones and must get the same bytes (docs/ANDROID.md, "Reproducible builds").
+      - name: Read the pinned tool versions
+        run: grep -E '^[A-Z_]+=' android/toolchain.properties >> "$GITHUB_ENV"
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '21'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          java-version: ${{ env.JDK_VERSION }}
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          rustup default "$RUST_VERSION"
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-release
@@ -495,29 +499,42 @@ jobs:
       - name: Install the SDK packages and cargo-ndk
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK" >> "$GITHUB_ENV"
-          cargo install cargo-ndk --locked --version 4.1.2
+            "$ANDROID_PLATFORM" "build-tools;$BUILD_TOOLS_VERSION" "ndk;$NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          cargo install cargo-ndk --locked --version "$CARGO_NDK_VERSION"
       - name: Build
         env:
           KEYSTORE_BASE64: ${{ secrets.SZN_KEYSTORE_BASE64 }}
           SZN_KEYSTORE_PASSWORD: ${{ secrets.SZN_KEYSTORE_PASSWORD }}
+          VERSION: ${{ inputs.version }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$SZN_KEYSTORE_PASSWORD" ]; then
             echo "::error::No release key: the android-release environment needs SZN_KEYSTORE_BASE64 and SZN_KEYSTORE_PASSWORD"
             exit 1
           fi
+          # Version codes (docs/ANDROID.md): a release is the version's own code, as F-Droid builds it; nightly and CI
+          # builds add the number of commits since the version code changed, so that each installs over the last.
+          case "$VERSION" in
+            v*)
+              name=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+              if [ "$VERSION" != "v$name" ]; then
+                echo "::error::The tag $VERSION is not the version in Cargo.toml ($name)"
+                exit 1
+              fi
+              number=0 ;;
+            *) number=$(tools/android/build-number.sh) ;;
+          esac
           export SZN_KEYSTORE="$RUNNER_TEMP/release.p12" SZN_KEY_ALIAS=sazanami SZN_KEY_PASSWORD="$SZN_KEYSTORE_PASSWORD"
           trap 'rm -f "$SZN_KEYSTORE"' EXIT
           (umask 077 && printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$SZN_KEYSTORE")
-          # Minutes from 2026 to the commit: later commits get larger codes, so each APK installs over the one before.
-          code=$(( ($(git log -1 --format=%ct) - 1767225600) / 60 ))
-          tools/android/build.sh release -PsznVersionCode="$code"
+          # Without Gradle's cache: an output cached by an older build never stands in for this one (docs/ANDROID.md,
+          # "Reproducible builds").
+          tools/android/build.sh release --no-build-cache -PsznBuildNumber="$number"
       - name: Check and name the APKs
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          bt="$ANDROID_HOME/build-tools/$BUILD_TOOLS_VERSION"
           mkdir -p dist
           for pair in arm64-v8a:arm64 x86_64:x86_64; do
             abi=${pair%%:*}

@@ -5665,6 +5665,7 @@ dependencies = [
  "icu_casemap",
  "icu_normalizer",
  "proptest",
+ "rust-embed",
  "sha2 0.11.3",
  "szn-vectors",
  "thiserror 2.0.21",

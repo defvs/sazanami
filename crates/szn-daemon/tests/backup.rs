@@ -204,6 +204,8 @@ fn restore_merges_into_a_running_node() {
     let music = tempfile::tempdir().unwrap();
     let shared = music.path().join("Music");
     std::fs::create_dir_all(&shared).unwrap();
+    // The node keeps folders by their canonical path (macOS's temp folder is behind a symlink; Windows normalizes).
+    let shared = szn_sys::path::canonical(&shared).unwrap();
     let a = Daemon::start_net("");
     let ks: Vec<String> = (0..3).map(|_| new_key()).collect();
     for k in &ks {

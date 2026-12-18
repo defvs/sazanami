@@ -389,7 +389,9 @@ mod tests {
             std::fs::write(&config, kept.join("\n")).unwrap();
         };
         let tmp = tempfile::tempdir().unwrap();
-        let a_dir = tmp.path().join("a");
+        // The node reports canonical paths (macOS's temp folder is behind a symlink).
+        let root = szn_sys::path::canonical(tmp.path()).unwrap();
+        let a_dir = root.join("a");
         std::fs::create_dir_all(&a_dir).unwrap();
         let a = node(&a_dir);
         in_app(&a_dir);
@@ -397,13 +399,13 @@ mod tests {
         let g = post(&a, "/api/groups", serde_json::json!({ "name": "Band" }));
         let folder = g["folder"].as_str().unwrap_or_else(|| panic!("{g}")).to_owned();
         assert!(folder.starts_with(&a_dir.join("node/downloads").display().to_string()), "{g}");
-        let file = tmp.path().join("g.szbackup");
+        let file = root.join("g.szbackup");
         a.backup_save(for_writing(&file), true).unwrap();
         assert_eq!(a.stop(60_000), NodeState::Stopped);
         // The old install's folders are gone, as on a new phone.
         std::fs::remove_dir_all(a_dir.join("node/downloads")).unwrap();
 
-        let b_dir = tmp.path().join("b");
+        let b_dir = root.join("b");
         let b = SznNode::new(b_dir.join("node").display().to_string());
         b.restore_from_key_file(for_reading(&a_dir.join("root.key")), None, None).unwrap();
         std::fs::copy(a_dir.join("node/config.toml"), b_dir.join("node/config.toml")).unwrap();

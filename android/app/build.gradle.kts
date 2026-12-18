@@ -22,6 +22,13 @@ val pins: Map<String, String> = Properties().apply { File(rootDir, "toolchain.pr
 
 fun pin(key: String): String = pins[key] ?: error("android/toolchain.properties has no $key")
 
+// R8, which shrinks release builds, must be the one put ahead of AGP's own on the build script's classpath
+// (android/build.gradle.kts): AGP's gives one of two outputs at random, and release builds would not be reproducible.
+com.android.tools.r8.Version.getVersionString().substringBefore(' ').let { r8 ->
+    val pinned = libs.versions.r8.get()
+    check(r8 == pinned) { "R8 $r8 on the build's classpath, not $pinned (gradle/libs.versions.toml)" }
+}
+
 /** The workspace's Cargo.toml: the version (as the desktop app and `szn` show it) and the Android version code. */
 val cargoToml: String = File(workspace, "Cargo.toml").readText()
 val appVersion: String = Regex("""(?m)^version = "([^"]+)"""").find(cargoToml)?.groupValues?.get(1) ?: "0.0.0"

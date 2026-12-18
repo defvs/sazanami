@@ -275,6 +275,9 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | Release builds minified (R8), with JNA and the bindings kept | Size; JNA works by reflection. |
 | Release signing from the environment, unsigned otherwise | No key in the repository. The key is in a GitHub environment; `build.yml`'s callers pass it with `secrets: inherit` (a called workflow sees no environment secret without it). |
 | Version name from the workspace's `Cargo.toml` | One version for the desktop app, `szn` and the Android app. |
+| Version code in `Cargo.toml` (`version-code`), plus a build number and an ABI digit | F-Droid has to know each version's code from the source at its tag, and lists one code per ABI APK; nightlies still install over each other and over the release they follow ("Version codes"). |
+| F-Droid publishes our signed APK (a reproducible build), not one signed with its own key | One signature everywhere: users move between the GitHub release, the nightly and F-Droid without reinstalling. |
+| Release tools pinned in `android/toolchain.properties` and checked by the build | Another Rust, NDK or JDK gives other bytes, and F-Droid then publishes nothing. One file, read by CI, `tools/android/build.sh` and the F-Droid recipe, so they cannot drift apart. |
 | `ApiResult` instead of exceptions | Every caller has to handle "node not running" and "refused" (with the node's message); a sealed type makes the compiler check it. |
 | kotlinx.serialization, unknown fields ignored | The API adds fields over time; a screen declares only what it reads. |
 | Coil 3 with an API fetcher | Pictures come from the signed API, not a URL Coil could fetch itself. |

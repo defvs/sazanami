@@ -126,7 +126,8 @@ android {
             // One APK per ABI for release downloads (GitHub, F-Droid); debug builds carry what they were built for.
             isEnable = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
             reset()
-            // The ABIs built (-PsznAbis): F-Droid builds one per run.
+            // The ABIs built (-PsznAbis): F-Droid builds one per run. Lint cannot see that x86_64 is among them.
+            //noinspection ChromeOsAbiSupport
             include(*abisFor(true).toTypedArray())
             isUniversalApk = false
         }

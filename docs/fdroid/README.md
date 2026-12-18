@@ -24,21 +24,30 @@ says so; `tools/android/repro-check.sh` on the release's tag shows the same chec
 
 The first version F-Droid can build is the first release made with this recipe's rules (pinned tools, a version code
 in `Cargo.toml`); 0.4.0 cannot be, as it was built with other tools and a time-based version code. The recipe names
-0.5.0: change `versionName`, `versionCode`, `commit`, `CurrentVersion` and `CurrentVersionCode` if that release has
-another version.
+0.5.0: change `versionName`, `versionCode`, `CurrentVersion` and `CurrentVersionCode` if that release has another
+version.
 
-1. On GitLab, fork fdroiddata and copy the recipe to `metadata/io.github.defvs.sazanami.yml`.
+F-Droid's inclusion policy asks for an app maintained in public for at least six months (the repository's history
+starts on 2026-12-01); before that, the merge request has to say why an exception applies, or wait.
+
+1. On GitLab, fork fdroiddata (the fork must be public) and copy the recipe to `metadata/io.github.defvs.sazanami.yml`,
+   with `commit:` set to the full hash of the release tag's commit (fdroiddata asks for a hash, not a tag).
 2. Check it, in fdroiddata's folder with fdroidserver installed (or let the merge request's pipeline do it):
    `fdroid lint io.github.defvs.sazanami`, `fdroid rewritemeta io.github.defvs.sazanami` (must change nothing), and
    `fdroid build -v -l io.github.defvs.sazanami`.
-3. Open a merge request with the "App inclusion" template. It asks for: the app's source and licence (MIT), that the
-   app's author agrees (the owner is the author), the anti-features (below), and a short reason for each permission
-   that stands out (the app is a peer-to-peer node: network, local network, foreground service, notifications,
-   battery optimisation, media files). The pipeline then builds the app in F-Droid's container and compares it with
-   the GitHub APKs.
-4. Reviewers usually ask about anything the scanner reports and about network services the app talks to. They may
-   ask to change the recipe (for instance to install Rust another way); keep `docs/fdroid/` in step with what is
-   merged.
+3. Open a merge request titled "New app: Sazanami", with fdroiddata's template filled in. It asks for: what the app
+   does and why it was written, with a few screenshots; that the author agrees (the owner is the author); that the
+   listing is in the source (`fastlane/`); reproducible builds (done: `binary:` and `AllowedAPKSigningKeys`) and ABI
+   splits (done); auto-updates from tags (done). Reviewers also ask why the app needs its permissions: it is a
+   peer-to-peer node that keeps sharing in the background (local network and multicast, foreground services, start at
+   boot, notifications, asking to be left out of battery optimisation).
+4. The pipeline builds both APKs in F-Droid's container and compares each with the GitHub release's APK. Reviewers
+   usually ask about what the scanner reports and about the network services the app talks to (below), and may ask to
+   change the recipe (for instance to install Rust another way); keep `docs/fdroid/` in step with what is merged.
+
+Screenshots (fastlane `images/phoneScreenshots/`, and for the merge request): the Library with a few releases, a
+release page with its signer and rip log score, the player, Downloads with a download in progress, and the setup's
+first screen. They need synthetic music and peers, never real libraries.
 
 ## Anti-features
 
@@ -52,6 +61,6 @@ ask about:
 - The node finds its first peers through the owner's bootstrap node (free software, the same `szn` daemon). On a phone
   whose DNS servers cannot be read, names are resolved through Cloudflare's public DNS. Neither is usually flagged.
 - Libraries: all from Maven Central and Google's Maven repository, no Google Play services or Firebase. JNA's AAR
-  carries its own prebuilt native library (LGPL-2.1 or Apache-2.0), which F-Droid accepts. The Rust crates are under
-  free licences (MIT, Apache-2.0, BSD, ISC, MPL-2.0, Unicode, Zlib, CC0; `webpki-roots` under CDLA-Permissive-2.0,
-  Mozilla's list of root certificates).
+  carries its own prebuilt native library (LGPL-2.1 or Apache-2.0); other F-Droid apps ship it too, but a reviewer may
+  ask about it. The Rust crates are under free licences (MIT, Apache-2.0, BSD, ISC, MPL-2.0, Unicode, Zlib, CC0;
+  `webpki-roots` under CDLA-Permissive-2.0, Mozilla's list of root certificates).

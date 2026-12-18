@@ -149,7 +149,7 @@ JDK 21) and fail with others (`-PsznUnpinned=true` builds anyway, with a warning
 export ANDROID_HOME=<sdk>
 cargo install cargo-ndk --locked --version 4.1.2
 tools/android/build.sh debug      # x86_64 only (emulator); app/build/outputs/apk/debug/app-debug.apk
-tools/android/build.sh release    # arm64-v8a and x86_64, one APK per ABI, 16 KB alignment checked
+tools/android/build.sh release    # arm64-v8a and x86_64, one APK per ABI (and a universal one), 16 KB alignment checked
 tools/android/repro-check.sh      # this commit's release build against the GitHub release's APKs
 cd android && ./gradlew lint test # lint and JVM unit tests
 ```
@@ -205,7 +205,8 @@ signed APK (docs/fdroid/README.md). What made builds differ, and what the build 
 | Paths in the native library (panic and log locations name the workspace, Cargo's registry and the target folder) | `--remap-path-prefix` maps them to `/szn`, `/szn/target` and `/cargo`, given to rustc by a wrapper (`tools/android/rustc-remap.sh`). Through `RUSTFLAGS`, they would land in Cargo's file names, and fat LTO links the crates in the order of those names: two folders gave two layouts of the same code. The standard library's paths are already `/rustc/<commit>/` (rustup's minimal profile, without the sources) |
 | Flags from the environment (`RUSTFLAGS`, `CFLAGS`, `CARGO_PROFILE_*`, wrappers; the SDK stack's `CC_*` variables) | A release build removes them before it runs cargo-ndk |
 | The creation time of the files that the `age` crate embeds (its translations, through rust-embed), that is when Cargo unpacked the crate on that machine | rust-embed's `deterministic-timestamps` feature (`Cargo.toml`) writes 0 instead |
-| R8, which shrinks the Kotlin code: on several threads it makes one of two slightly different outputs at random (a parameter typed as a class or as its interface) | One thread (`android.r8.threadPoolSize=1` in `android/gradle.properties`). The release workflow and `repro-check.sh` build without Gradle's cache, so that no output of an older build stands in |
+| R8, which shrinks the Kotlin code: the version that AGP 9.5.3 brings (9.5.29, and 9.5.39 too) made one of two slightly different outputs at random, with any number of threads (a parameter typed as a class or as its interface) | R8 9.6.3 (`android.r8.versionOverride` in `android/gradle.properties`; Gradle fetches it from Google's Maven repository, like AGP), checked with R8's own determinism check (`-Dcom.android.tools.r8.checkdeterminism`) over twelve runs. The release workflow and `repro-check.sh` build without Gradle's cache, so that no output of an older build stands in |
+| Each ABI's manifest: AGP copies the main manifest into the APK of the build's main output and writes the others again, a blank line apart (the binary manifest keeps line numbers), and which ABI was the main output depended on the ABIs built | A universal APK (all ABIs, the version code's digit 0, never published) is the main output, so that an ABI's APK is the same whether F-Droid builds that ABI alone or CI builds both |
 | Native libraries of the Java dependencies (JNA, androidx): AGP strips them only when it finds an NDK, so with or without one installed | Kept as they are (`keepDebugSymbols`), as in 0.4.0 |
 | `META-INF/version-control-info.textproto`: the Git commit, absent from a source tarball | Off (`vcsInfo`) |
 | The dependency info block that AGP signs into the APK (F-Droid asks for it off) | Off (`dependenciesInfo`) |

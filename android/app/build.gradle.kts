@@ -129,7 +129,10 @@ android {
             // The ABIs built (-PsznAbis): F-Droid builds one per run. Lint cannot see that x86_64 is among them.
             //noinspection ChromeOsAbiSupport
             include(*abisFor(true).toTypedArray())
-            isUniversalApk = false
+            // A universal APK too, never published: it is the build's main output, so that every ABI's APK has a
+            // version code of its own and AGP writes each one's manifest the same way, whichever ABIs are built
+            // (otherwise the main ABI's manifest is a copy and the others are rewritten, a blank line apart).
+            isUniversalApk = true
         }
     }
 

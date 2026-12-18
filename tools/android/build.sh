@@ -5,11 +5,12 @@
 #
 # debug (the default): the native library for x86_64 (the emulator), APK in
 #   android/app/build/outputs/apk/debug/.
-# release: arm64-v8a and x86_64, one APK per ABI, checked for 16 KB page alignment, in
-#   android/app/build/outputs/apk/release/. Signed when SZN_KEYSTORE, SZN_KEYSTORE_PASSWORD, SZN_KEY_ALIAS and
-#   SZN_KEY_PASSWORD are set, unsigned otherwise. Built with the tools in android/toolchain.properties, so that the
-#   APKs match CI's and F-Droid's byte for byte (docs/ANDROID.md, "Reproducible builds"): this script installs that
-#   Rust (rustup) when it is missing; the build stops on another cargo-ndk, NDK or JDK.
+# release: arm64-v8a and x86_64, one APK per ABI (and a universal one, never published), checked for 16 KB page
+#   alignment, in android/app/build/outputs/apk/release/. Signed when SZN_KEYSTORE, SZN_KEYSTORE_PASSWORD,
+#   SZN_KEY_ALIAS and SZN_KEY_PASSWORD are set, unsigned otherwise. Built with the tools in
+#   android/toolchain.properties, so that the APKs match CI's and F-Droid's byte for byte (docs/ANDROID.md,
+#   "Reproducible builds"): this script installs that Rust (rustup) when it is missing; the build stops on another
+#   cargo-ndk, NDK or JDK.
 #
 # Needs: ANDROID_HOME (SDK with platform 37.2 and the NDK of android/toolchain.properties; ANDROID_NDK_HOME picks
 # another NDK for debug builds), a JDK 17 or newer (21 for release builds), rustup or cargo with the Android targets

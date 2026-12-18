@@ -48,7 +48,9 @@
     <string name="bak_n_of_m_here">%1$s of %2$s</string>
     <string name="bak_n_invalid">%1$s invalid</string>
     <string name="bak_n_refused">%1$s refused</string>
-    <string name="bak_n_set_m_not">%1$s changed, %2$s not set</string>
+    <string name="bak_none_changed">None changed</string>
+    <string name="bak_not_set">Not set</string>
+    <string name="bak_after_restart">Takes effect after a restart</string>
     <string name="bak_folders_pick">Folders to pick again</string>
     <string name="bak_waiting">Waiting for their root key</string>
     <string name="bak_device_key">Device key %1$s</string>

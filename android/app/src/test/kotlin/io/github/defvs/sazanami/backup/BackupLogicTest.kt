@@ -2,6 +2,7 @@ package io.github.defvs.sazanami.backup
 
 import io.github.defvs.sazanami.api.ApiJson
 import io.github.defvs.sazanami.library.LibFilters
+import io.github.defvs.sazanami.nav.Route
 import io.github.defvs.sazanami.theme.ThemeChoice
 import io.github.defvs.sazanami.theme.ThemeMode
 import kotlinx.serialization.json.JsonObject
@@ -81,6 +82,40 @@ class BackupLogicTest {
         assertEquals(listOf("download_dir", "ffmpeg"), after.settings!!.skipped.map { it.key })
         assertTrue(after.settingsToPick.isEmpty())
         assertTrue(RestoreReport.parse("""{"settings":{"skipped":[{"key":"download_dir","why":"missing"}]}}""").settingsToPick.isEmpty())
+        // Not set: the others (the folder to pick again is listed with the library folders).
+        assertEquals(listOf("backup_auto", "download_dir", "ffmpeg"), r.notSet.map { it.key })
+        assertEquals(listOf("download_dir", "ffmpeg"), after.notSet.map { it.key })
+    }
+
+    @Test
+    fun stepsAfterARestore() {
+        val phone = RestoreReport.parse(
+            """
+            {"settings":{"applied":[],"restart":[],"skipped":[
+              {"key":"download_dir","value":"/storage/emulated/0/Music/Sazanami","why":"missing"}]},
+             "folders":[{"path":"/storage/emulated/0/Music","shared":true,"groups":[],"state":"failed"}]}
+            """.trimIndent(),
+        )
+        // Named, following: straight from the restore to Permissions, then the music step with the folders to pick.
+        val s = phone.setupSteps(named = true, follows = 2)
+        assertEquals(SetupSteps(name = false, follow = false, music = true, pickAgain = true), s)
+        assertEquals(Route.SetupPermissions, s.after(Route.SetupRestore))
+        assertEquals(Route.SetupMusic, s.after(Route.SetupPermissions))
+        // No name, nobody followed: those steps show, empty.
+        val bare = phone.setupSteps(named = false, follows = 0)
+        assertEquals(Route.SetupName, bare.after(Route.SetupRestore))
+        assertEquals(Route.SetupFollow, bare.after(Route.SetupPermissions))
+        assertEquals(Route.SetupMusic, bare.after(Route.SetupFollow))
+        // The library folders back and none to pick: the music step is left out; the tabs come after Permissions.
+        val back = RestoreReport.parse("""{"folders":[{"path":"/m","shared":false,"groups":[],"state":"added"}]}""")
+            .setupSteps(named = true, follows = 1)
+        assertEquals(SetupSteps(name = false, follow = false, music = false, pickAgain = false), back)
+        assertNull(back.after(Route.SetupPermissions))
+        // No library folder in the backup: the music step as usual.
+        assertEquals(SetupSteps(name = false, follow = false), RestoreReport.parse("{}").setupSteps(named = true, follows = 1))
+        // No restore: every step.
+        assertEquals(Route.SetupName, SetupSteps.ALL.after(Route.SetupRestore))
+        assertEquals(Route.SetupFollow, SetupSteps.ALL.after(Route.SetupPermissions))
     }
 
     @Test

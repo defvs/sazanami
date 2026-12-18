@@ -4,10 +4,12 @@
 //! library folders and their sharing, the other identities, and the app's preferences. It holds no private key.
 //!
 //! [`collect`] reads it from the node and [`make`] seals it; [`apply`] puts one back into a node, adding and removing
-//! nothing else. [`auto`] makes the automatic copies; [`restore`] is the root key holder's side (the CLI, the apps).
+//! nothing else. [`auto`] makes the automatic copies; [`restore`] is the root key holder's side (the CLI, the apps);
+//! [`names`] names a restore's settings for the apps.
 
 pub mod auto;
 pub mod format;
+pub mod names;
 pub mod restore;
 
 use std::collections::{HashMap, HashSet};

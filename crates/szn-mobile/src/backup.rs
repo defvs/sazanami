@@ -262,6 +262,25 @@ pub fn backup_file_name() -> String {
     szn_daemon::backup::file_name(szn_daemon::state::now_ms())
 }
 
+/// A setting of a restore's report (`settings` of `POST /api/backup/restore`'s answer) by its name on the Settings
+/// pages, as the desktop app names it (`szn_daemon::backup::names`).
+#[uniffi::export]
+pub fn backup_setting_name(key: String) -> String {
+    szn_daemon::backup::names::setting_name(&key).to_owned()
+}
+
+/// Why a restore did not set the setting `key` (its `why`), in plain words.
+#[uniffi::export]
+pub fn backup_not_set_why(key: String, why: String) -> String {
+    szn_daemon::backup::names::not_set_why(&key, &why)
+}
+
+/// A system's name as people write it (a backup's `platform`).
+#[uniffi::export]
+pub fn backup_system_name(system: String) -> String {
+    szn_daemon::backup::names::system_name(&system).to_owned()
+}
+
 /// The options of a restore, as the app gives them.
 pub(crate) fn options(settings: bool, folders: bool, revoke_old: bool) -> RestoreOptions {
     RestoreOptions { settings, folders, revoke_old }

@@ -1,6 +1,7 @@
 package io.github.defvs.sazanami.backup
 
 import io.github.defvs.sazanami.api.ApiJson
+import io.github.defvs.sazanami.nav.Route
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -150,6 +151,26 @@ data class RestoreReport(
             it.key in PICKED_SETTINGS && it.why == "missing" && !(it.value as? JsonPrimitive)?.contentOrNull.isNullOrEmpty()
         }
 
+    /**
+     * The settings not set (each with why), less the folders to pick again ([settingsToPick], listed with the library
+     * folders).
+     */
+    val notSet: List<SkippedSetting> get() = settings?.skipped.orEmpty() - settingsToPick.toSet()
+
+    /**
+     * The first start's steps after this restore. [named]: the profile has a name now; [follows]: how many are
+     * followed now.
+     */
+    fun setupSteps(named: Boolean, follows: Int): SetupSteps {
+        val again = toPick.isNotEmpty() || settingsToPick.isNotEmpty()
+        return SetupSteps(
+            name = !named,
+            follow = follows == 0,
+            music = again || folders.none { it.state == "added" || it.state == "kept" },
+            pickAgain = again,
+        )
+    }
+
     /** The other identities that wait for their root key. */
     val waiting: List<RestoredIdentity> get() = identities.filter { it.state == "waiting" }
 
@@ -168,5 +189,35 @@ data class RestoreReport(
         val PICKED_SETTINGS = listOf("download_dir", "backup_dir")
 
         fun parse(text: String): RestoreReport = ApiJson.decodeFromString(serializer(), text)
+    }
+}
+
+/**
+ * Which of the first start's steps show after a restore: the name step unless the profile came back with a name, Follow
+ * unless follows came back, the music folder unless library folders came back and none is to pick again (with folders
+ * to pick again, [pickAgain]: the music step lists them). Permissions belong to this device: always shown.
+ */
+data class SetupSteps(
+    val name: Boolean = true,
+    val follow: Boolean = true,
+    val music: Boolean = true,
+    val pickAgain: Boolean = false,
+) {
+    fun shows(step: Route): Boolean = when (step) {
+        Route.SetupName -> name
+        Route.SetupFollow -> follow
+        Route.SetupMusic -> music
+        else -> true
+    }
+
+    /** The step after [from] (any other route: the first one) that shows; null after the last: the tabs. */
+    fun after(from: Route): Route? = ORDER.drop(ORDER.indexOf(from) + 1).firstOrNull { shows(it) }
+
+    companion object {
+        /** The steps after the identity and the restore, in order (the music step goes on to Rips by itself). */
+        val ORDER = listOf(Route.SetupName, Route.SetupPermissions, Route.SetupFollow, Route.SetupMusic)
+
+        /** Every step: no restore. */
+        val ALL = SetupSteps()
     }
 }

@@ -41,7 +41,10 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.ffi.BackupContents
-import io.github.defvs.sazanami.platform.RestartNote
+import io.github.defvs.sazanami.ffi.backupNotSetWhy
+import io.github.defvs.sazanami.ffi.backupSettingName
+import io.github.defvs.sazanami.ffi.backupSystemName
+import io.github.defvs.sazanami.platform.RestartButton
 import io.github.defvs.sazanami.settings.ErrorLine
 import io.github.defvs.sazanami.settings.Fmt
 import io.github.defvs.sazanami.settings.LibraryAdd
@@ -63,21 +66,24 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-// A restore, in three pages: the file (and the root key when none is in hand), what it holds and what to put back,
-// then what came back. The words and passphrases live only in these pages' memory (never in routes, saved state or
-// logs); the root key and the file stay in the node's library between the pages (Backups).
+// A restore, in three pages: the file (and the root key when none is in hand; with the root key in hand, when the file
+// was made), what it holds and what to put back, then what came back. The words and passphrases live only in these
+// pages' memory (never in routes, saved state or logs); the root key and the file stay in the node's library between
+// the pages (Backups).
 
 /**
  * A restore at the first start ([firstStart]: the root key is in hand from the setup, settings and library folders are
  * applied) or from Settings ([uri]: the file the user picked; settings and folders by a checkbox each). [onLeave]:
- * Cancel or Skip; [onDone]: after the report.
+ * Cancel or Skip; [onDone]: after the report (its button shows busy meanwhile).
  */
 @Composable
-fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: () -> Unit) {
+fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) {
     val backups = LocalAppServices.current.backup
     val report by backups.lastRestore.collectAsStateWithLifecycle()
     // Set once this restore is made: the report shows (kept across a rotation; the report stays in Backups).
     var done by rememberSaveable { mutableStateOf(false) }
+    // Set once Continue leaves the file page (the file may be open before: with the root key in hand, it opens at once).
+    var opened by rememberSaveable { mutableStateOf(false) }
     val leave = {
         backups.forget()
         if (firstStart) backups.dropBroughtBack()
@@ -88,14 +94,17 @@ fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: 
     val c = backups.contents
     when {
         done && r != null -> ReportPage(r, firstStart, onDone)
-        c != null -> ContentsPage(c, firstStart, onLeave = leave) { done = true }
-        else -> FilePage(firstStart, uri, onLeave = leave)
+        c != null && opened -> ContentsPage(c, firstStart, onLeave = leave) { done = true }
+        else -> FilePage(firstStart, uri, onLeave = leave) { opened = true }
     }
 }
 
-/** The file: picked, or Android's backup's; then, with no root key in hand, the words or the root key file. */
+/**
+ * The file: picked, or Android's backup's, with its size; then, with no root key in hand, the words or the root key
+ * file. With the root key in hand the file is opened at once: when it was made shows here too.
+ */
 @Composable
-private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit) {
+private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onOpened: () -> Unit) {
     val backups = LocalAppServices.current.backup
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -127,6 +136,14 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit) {
         }
         busy = false
     }
+    val contents = backups.contents
+    // The root key in hand: the file taken in is opened at once (what it holds is counted, when it was made shown).
+    LaunchedEffect(picked, backups.holdsRoot) {
+        if (picked == null || !backups.holdsRoot || backups.contents != null) return@LaunchedEffect
+        busy = true
+        backups.openHeld().onFailure { error = it.message }
+        busy = false
+    }
     val pickFile = rememberOpenBackup { load(it) }
     val pickKey = rememberOpenKeyFile { u ->
         keyFile = u
@@ -150,6 +167,10 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit) {
             enabled = picked != null && keyReady,
             busy = busy,
             onPrimary = {
+                if (contents != null) {
+                    onOpened()
+                    return@StepButtons
+                }
                 busy = true
                 error = null
                 scope.launch {
@@ -163,6 +184,7 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit) {
                     r.onSuccess {
                         words = ""
                         pass = ""
+                        onOpened()
                     }.onFailure { error = it.message }
                 }
             },
@@ -184,6 +206,7 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit) {
             placeholder = stringResource(R.string.setup_not_chosen),
         )
         if (picked != null) Fact(stringResource(R.string.bak_size), Fmt.size(picked.file.size.toLong()))
+        if (picked != null && contents != null) Fact(stringResource(R.string.bak_made), madeLine(contents.made.toLong(), contents.platform, contents.app))
         if (needKey && picked != null) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                 SegmentedButton(
@@ -297,9 +320,23 @@ private fun ContentsPage(c: BackupContents, firstStart: Boolean, onLeave: () -> 
 
 /** What came back, the folders to pick again, the identities waiting for their root key, the devices revoked. */
 @Composable
-private fun ReportPage(r: RestoreReport, firstStart: Boolean, onDone: () -> Unit) {
+private fun ReportPage(r: RestoreReport, firstStart: Boolean, onDone: suspend () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
     StepPage(buttons = {
-        StepButtons(left = null, onLeft = {}, primary = stringResource(if (firstStart) R.string.setup_continue else R.string.bak_done), onPrimary = onDone)
+        StepButtons(
+            left = null,
+            onLeft = {},
+            primary = stringResource(if (firstStart) R.string.setup_continue else R.string.bak_done),
+            busy = busy,
+            onPrimary = {
+                busy = true
+                scope.launch {
+                    onDone()
+                    busy = false
+                }
+            },
+        )
     }) {
         StepHeading(stringResource(R.string.bak_restored_title))
         ReportFacts(r)
@@ -325,9 +362,25 @@ fun ReportFacts(r: RestoreReport) {
             if (e.refused > 0) stringResource(R.string.bak_n_refused, Fmt.count(e.refused)) else null,
         ).joinToString(", "),
     )
+    // Each setting by its name on the Settings pages (the desktop app's names); the folders to pick again are listed
+    // below with the library folders.
     r.settings?.let { s ->
-        Fact(stringResource(R.string.bak_settings), stringResource(R.string.bak_n_set_m_not, Fmt.count(s.applied.size.toLong()), Fmt.count(s.skipped.size.toLong())))
-        if (s.restart.isNotEmpty()) RestartNote()
+        Fact(
+            stringResource(R.string.bak_settings),
+            if (s.applied.isEmpty()) stringResource(R.string.bak_none_changed) else s.applied.joinToString(", ") { backupSettingName(it) },
+        )
+        val notSet = r.notSet
+        if (notSet.isNotEmpty()) {
+            Fact(stringResource(R.string.bak_not_set), notSet.joinToString("\n") { backupSettingName(it.key) + ": " + backupNotSetWhy(it.key, it.why) })
+        }
+        if (s.restart.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Fact(stringResource(R.string.bak_after_restart), s.restart.joinToString(", ") { backupSettingName(it) })
+                }
+                RestartButton()
+            }
+        }
     }
     PickAgain(r)
     if (r.waiting.isNotEmpty()) {
@@ -366,10 +419,11 @@ fun ReportFacts(r: RestoreReport) {
 
 /**
  * The report's folders to pick again (on a phone, every one), each by its old name with Choose…: the library folders,
- * then the download folder and the automatic copy's.
+ * then the download folder and the automatic copy's; and the library folders back. [inStep]: the first start's music
+ * step, whose heading names the folders to pick again: they come first, without their label.
  */
 @Composable
-private fun PickAgain(r: RestoreReport) {
+fun PickAgain(r: RestoreReport, inStep: Boolean = false) {
     val services = LocalAppServices.current
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf<String?>(null) }
@@ -410,12 +464,12 @@ private fun PickAgain(r: RestoreReport) {
         }.onFailure { error = it.message }
     }
     val back = r.folders.filter { it.state == "added" || it.state == "kept" }
-    if (back.isNotEmpty()) {
+    if (back.isNotEmpty() && !inStep) {
         Label(stringResource(R.string.bak_folders))
         back.forEach { f -> FolderLine(f, r, null) }
     }
     if (r.toPick.isNotEmpty() || r.settingsToPick.isNotEmpty()) {
-        Label(stringResource(R.string.bak_folders_pick))
+        if (!inStep) Label(stringResource(R.string.bak_folders_pick))
         r.toPick.forEach { f ->
             FolderLine(f, r) {
                 picking = f
@@ -430,6 +484,10 @@ private fun PickAgain(r: RestoreReport) {
                 pickSetting(path)
             }
         }
+    }
+    if (back.isNotEmpty() && inStep) {
+        Label(stringResource(R.string.bak_folders))
+        back.forEach { f -> FolderLine(f, r, null) }
     }
     ErrorLine(error)
 }
@@ -490,16 +548,7 @@ private fun CheckLine(label: String, checked: Boolean, onChange: (Boolean) -> Un
     }
 }
 
-/** "2026-12-17 14:05, Android, Sazanami 0.4.0". */
+/** "2026-12-17 14:05, Android, Sazanami 0.4.0" (the system named as the desktop app names it). */
 @Composable
 fun madeLine(ms: Long, platform: String, app: String): String =
-    stringResource(R.string.bak_made_line, Fmt.stamp(ms), platformName(platform), app)
-
-/** A system's name as people write it. */
-fun platformName(p: String): String = when (p) {
-    "android" -> "Android"
-    "linux" -> "Linux"
-    "macos" -> "macOS"
-    "windows" -> "Windows"
-    else -> p
-}
+    stringResource(R.string.bak_made_line, Fmt.stamp(ms), backupSystemName(platform), app)

@@ -368,11 +368,13 @@ Default order, with the reasons shown to the user:
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and
   the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
-  after the identity can be skipped. The app makes the node and identities by running `szn` (never the store or the
-  keys itself), so the recovery words and the passphrase reach only `szn`, through its standard input and
-  environment; the words are shown once, and no log or settings file holds them. The root key file is written
-  where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
-  setting, changed through the API, so a node on another machine keeps its own.
+  after the identity can be skipped. An identity restored with a backup shows what came back, then only the steps
+  whose content did not (the folders not on this computer listed to pick again). The app makes the node and
+  identities by running `szn` (never the store or the keys itself), so the recovery words and the passphrase reach
+  only `szn`, through its standard input and environment; the words are shown once, and no log or settings file
+  holds them. The root key file is written where the user picks (`~/sazanami-root.key` by default) and is never
+  overwritten. The download folder is a node setting, changed through the API, so a node on another machine keeps
+  its own.
 - The player (the QML singleton `Audio`) is the app's own. It reads a track as a WAV file from the node's
   `/api/play` through the app's connection, so a node on another machine plays the same; a fetching thread keeps
   some seconds of bytes ahead of the decoder, so the output never waits on the network, and a track still arriving

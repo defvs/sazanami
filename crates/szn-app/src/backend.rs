@@ -109,6 +109,21 @@ pub mod qobject {
         #[cxx_name = "defaultBackupFile"]
         fn default_backup_file(self: &Backend, dir: &QString) -> QString;
 
+        /// A setting's name on the Settings pages, for a restore's report (the Android app's names too).
+        #[qinvokable]
+        #[cxx_name = "settingName"]
+        fn setting_name(self: &Backend, key: &QString) -> QString;
+
+        /// Why a restore did not set the setting `key` (a `why` of its report), in plain words.
+        #[qinvokable]
+        #[cxx_name = "notSetWhy"]
+        fn not_set_why(self: &Backend, key: &QString, why: &QString) -> QString;
+
+        /// A system's name as people write it (`linux`: Linux), for the system a backup was made on.
+        #[qinvokable]
+        #[cxx_name = "systemName"]
+        fn system_name(self: &Backend, system: &QString) -> QString;
+
         /// Revokes a device of an identity with its root key file (`szn device revoke`); the passphrase goes to
         /// `szn` in its environment. The answer comes as `revoked`.
         #[qinvokable]
@@ -353,6 +368,18 @@ impl qobject::Backend {
 
     fn default_backup_file(&self, dir: &QString) -> QString {
         QString::from(&setup::default_backup_file(&dir.to_string()).display().to_string())
+    }
+
+    fn setting_name(&self, key: &QString) -> QString {
+        QString::from(szn_daemon::backup::names::setting_name(&key.to_string()))
+    }
+
+    fn not_set_why(&self, key: &QString, why: &QString) -> QString {
+        QString::from(&szn_daemon::backup::names::not_set_why(&key.to_string(), &why.to_string()))
+    }
+
+    fn system_name(&self, system: &QString) -> QString {
+        QString::from(szn_daemon::backup::names::system_name(&system.to_string()))
     }
 
     fn revoke_device(self: Pin<&mut Self>, device: &QString, file: &QString, passphrase: &QString) {

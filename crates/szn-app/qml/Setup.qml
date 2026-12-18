@@ -7,7 +7,10 @@ import net.sazanami.app
 // The first-start setup, shown while the data folder holds no node: the identity (which makes the node and starts its
 // daemon), then the name and the download folder, someone to follow, the music folder, and the rips found there to
 // sign, one import review each. Every step after the identity can be skipped; the app then shows the library. An
-// identity restored with a backup file shows what the restore did instead, then the library.
+// identity restored with a backup file shows what the restore did, then only the steps whose content the backup did
+// not bring back: the name and download folder when the profile has no name or the download folder is not on this
+// computer, Follow when nobody is followed, and the music folder when no library folder came back (the folders not on
+// this computer listed to pick again, then the library).
 Page {
     id: p
     objectName: "setup"
@@ -16,6 +19,11 @@ Page {
     property string step: "identity"
     // What the backup's restore did (step "restored").
     property var restored: null
+    // The steps left out after a restore ({name, follow, music}: true when the backup brought their content back).
+    property var skip: ({})
+    // The library folders of the backup not on this computer, for the music step to pick again: [{path, shared,
+    // groups, picked}] (`picked`: the folder chosen instead).
+    property var again: []
     readonly property bool up: App.connected && App.ready
     property string error: ""
 
@@ -24,6 +32,39 @@ Page {
         step = s;
         contentY = 0;
         if (s === "name") enterName();
+        if (s === "follow") loadFollows();
+    }
+    // The next step after `from` ("" for the first) that a restore did not leave out; the library after the last.
+    function forward(from) {
+        const order = ["name", "follow", "music"];
+        for (let i = order.indexOf(from) + 1; i < order.length; i++) {
+            if (!skip[order[i]]) { next(order[i]); return; }
+        }
+        finish();
+    }
+    // After the restore's report: what the backup brought back decides the steps.
+    function afterRestore() {
+        error = "";
+        const r = restored || {};
+        const s = r.settings;
+        const dirBack = !s || !(s.skipped || []).some((k) => k.key === "download_dir");
+        const folders = r.folders || [];
+        const groups = (r.groups || []).map((g) => g.id);
+        again = folders.filter((x) => x.state === "missing" || x.state === "failed").map((x) => ({
+            path: x.path, shared: !!x.shared, groups: (x.groups || []).filter((g) => groups.includes(g)), picked: ""
+        }));
+        const back = folders.some((x) => x.state === "added" || x.state === "kept");
+        restoredBtn.busy = true;
+        const fail = (m) => { restoredBtn.busy = false; p.error = m; };
+        call("/api/profile", undefined, (v) => call("/api/follows", undefined, (fl) => {
+            restoredBtn.busy = false;
+            p.skip = {
+                name: !!(v && v.name) && dirBack,
+                follow: ((fl && fl.following) || []).length > 0,
+                music: back && !p.again.length
+            };
+            p.forward("");
+        }, fail), fail);
     }
     function finish() {
         App.inSetup = false;
@@ -101,14 +142,16 @@ Page {
         Panel {
             RestoreFacts { report: p.restored; fresh: true }
         }
+        Msg { text: p.step === "restored" ? p.error : "" }
         RowLayout {
             Layout.fillWidth: true
             Item { Layout.fillWidth: true }
             Btn {
+                id: restoredBtn
                 objectName: "setup-restored-done"
                 text: "Continue"
                 primary: true
-                onClicked: p.finish()
+                onClicked: p.afterRestore()
             }
         }
     }
@@ -135,8 +178,8 @@ Page {
         const dir = dirField.text.trim();
         const fail = (m) => { nameBtn.busy = false; p.error = m; };
         const saveDir = () => {
-            if (!dir || dir === dirWas) { nameBtn.busy = false; next("follow"); return; }
-            call("/api/settings", { download_dir: dir }, () => { nameBtn.busy = false; next("follow"); }, fail);
+            if (!dir || dir === dirWas) { nameBtn.busy = false; forward("name"); return; }
+            call("/api/settings", { download_dir: dir }, () => { nameBtn.busy = false; forward("name"); }, fail);
         };
         if (name && name !== nameWas) call("/api/profile", { name: name }, saveDir, fail);
         else saveDir();
@@ -174,7 +217,7 @@ Page {
         RowLayout {
             Layout.fillWidth: true
             spacing: 8
-            Btn { objectName: "setup-skip"; text: "Skip"; onClicked: p.next("follow") }
+            Btn { objectName: "setup-skip"; text: "Skip"; onClicked: p.forward("name") }
             Item { Layout.fillWidth: true }
             Btn {
                 id: nameBtn
@@ -193,17 +236,20 @@ Page {
 
     // ---- 3. Follow someone ----
 
+    // The names of those followed, in the node's order.
     property var followed: []
+    function loadFollows(then) {
+        call("/api/follows", undefined, (v) => {
+            p.followed = ((v && v.following) || []).map((u) => Fmt.userName(u));
+            if (then) then();
+        }, (m) => { p.error = m; if (then) then(); });
+    }
     function follow() {
         error = "";
         followBtn.busy = true;
         call("/api/follow", { key: followKey.text.trim() }, (r) => {
             followKey.text = "";
-            const k = r.following;
-            const done = () => call("/api/key/" + k, undefined, (v) => {
-                followBtn.busy = false;
-                p.followed = p.followed.concat([(v && (v.name || v.fp)) || k]);
-            }, () => { followBtn.busy = false; p.followed = p.followed.concat([k]); });
+            const done = () => p.loadFollows(() => { followBtn.busy = false; });
             call("/api/sync", {}, done, done);
         }, (m) => { followBtn.busy = false; p.error = m; });
     }
@@ -244,14 +290,26 @@ Page {
                 text: p.followed.length ? "Continue" : "Skip"
                 primary: p.followed.length > 0 && followKey.text.trim() === ""
                 enabled: !followBtn.busy
-                onClicked: p.next("music")
+                onClicked: p.forward("follow")
             }
         }
     }
 
-    // ---- 4. The music folder ----
+    // ---- 4. The music folder (after a restore: the backup's folders not on this computer, to pick again) ----
 
     property string music: ""
+    // The folder picked in place of `again[i]`: added with its sharing (as `POST /api/backup/restore` would have).
+    function pickAgain(i, path) {
+        error = "";
+        const x = again[i];
+        call("/api/library/add", { path: path, shared: x.shared, groups: x.groups, scan: true }, (v) => {
+            const list = p.again.slice();
+            list[i] = Object.assign({}, x, { picked: v.path });
+            p.again = list;
+        });
+    }
+    property int againAt: -1
+    readonly property bool againPicked: again.some((x) => x.picked)
     function addMusic(shared, btn) {
         error = "";
         btn.busy = true;
@@ -268,8 +326,42 @@ Page {
         visible: p.step === "music" && p.up
         Layout.fillWidth: true
         spacing: Theme.gap * 1.5
-        Heading { text: "Your music folder"; Layout.fillWidth: true }
+        Heading { text: p.again.length ? "Folders to pick again" : "Your music folder"; Layout.fillWidth: true }
         Panel {
+            visible: p.again.length > 0
+            Repeater {
+                model: p.again
+                delegate: RowLayout {
+                    required property var modelData
+                    required property int index
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        PText {
+                            objectName: "setup-again-path-" + index
+                            text: modelData.picked || modelData.path
+                            Layout.fillWidth: true
+                            wrapMode: Text.WrapAnywhere
+                        }
+                        Muted {
+                            text: "Shared with " + App.sharedWith(modelData)
+                            font.pixelSize: Theme.small
+                            Layout.fillWidth: true
+                        }
+                    }
+                    Btn {
+                        objectName: "setup-again-" + index
+                        visible: !modelData.picked
+                        text: "Browse…"
+                        onClicked: { p.againAt = index; againDlg.open(); }
+                    }
+                }
+            }
+        }
+        Panel {
+            visible: p.again.length === 0
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 8
@@ -321,11 +413,20 @@ Page {
         RowLayout {
             Layout.fillWidth: true
             Item { Layout.fillWidth: true }
-            Btn { objectName: "setup-skip"; text: "Skip"; onClicked: p.finish() }
+            Btn {
+                objectName: p.againPicked ? "setup-next" : "setup-skip"
+                text: p.againPicked ? "Continue" : "Skip"
+                primary: p.againPicked
+                onClicked: p.finish()
+            }
         }
         FolderDialog {
             id: musicDlg
             onAccepted: musicField.text = Backend.localPath(selectedFolder)
+        }
+        FolderDialog {
+            id: againDlg
+            onAccepted: p.pickAgain(p.againAt, Backend.localPath(selectedFolder))
         }
     }
 

@@ -125,6 +125,12 @@ class Backups(context: Context, private val node: NodeController, private val th
         node.setSystemBackup(systemFile.path)
     }
 
+    /**
+     * The first start's steps after its restore (null: no restore, every step), in memory: the setup's steps read it
+     * to go on.
+     */
+    var setupSteps: SetupSteps? = null
+
     /** A restore was made: keeps its report, applies its preferences when [prefs]. */
     fun restored(r: RestoreReport, prefs: Boolean) {
         report.value = r

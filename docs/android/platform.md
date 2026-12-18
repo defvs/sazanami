@@ -243,9 +243,10 @@ first starts. SPEC §10, Backups, has the file and the restore rules.
   keeps it meanwhile (a new node's own copy, nearly empty, would replace it). After the node's first start
   (`SetupNode`), the restore step (`Route.SetupRestore`) comes when the root key is in hand (the identity came back
   from its words or root key file) or the file is the new node's identity's; a file of another identity is dropped.
-  The step offers it as "Android's backup"; Browse… picks another file. Skip or a restore deletes the copy aside, and
-  the node writes its own copy for Android's backup from its next start; so does an app start with the node set up
-  (the app was stopped during the step, which does not come again).
+  The step offers it as "Android's backup" with its size and, the root key being in hand, when it was made (the file
+  is opened at once); Browse… picks another file. Skip or a restore deletes the copy aside, and the node writes its
+  own copy for Android's backup from its next start; so does an app start with the node set up (the app was stopped
+  during the step, which does not come again).
 - **The automatic copy into a folder**: the folder comes from the folder picker with a persisted grant, as library
   folders do (`FolderGrants`); `backup_dir` is its device path, and choosing it turns `backup_auto` on. The node
   writes into it through `szn_sys::vfs`, as into a library folder's tree (a temporary file, then a rename, each
@@ -269,8 +270,16 @@ first starts. SPEC §10, Backups, has the file and the restore rules.
   so the report lists every library folder of the backup by its old name with Choose…; the folder picked is added
   with the old one's sharing and groups (`POST /api/library/add`). The download folder and the automatic copy's
   folder, when the backup's is not found here, are listed there too; picking one sets it, and the copies' folder
-  also brings back the backup's on or off for the automatic copy (`POST /api/settings`). The report stays on the
-  Backup page (Last restore) while the app runs.
+  also brings back the backup's on or off for the automatic copy (`POST /api/settings`). The report names each
+  setting as the Settings pages do (Settings, Not set with why, Takes effect after a restart with Restart), from the
+  node's table shared with the desktop app (`szn_daemon::backup::names`, through `backupSettingName`,
+  `backupNotSetWhy` and `backupSystemName`). The report stays on the Backup page (Last restore) while the app runs.
+- **The first start after a restore** (`SetupSteps`, kept in `Backups.setupSteps` while the setup runs): the name
+  step is left out when the profile came back with a name, Follow when follows came back, the music step when
+  library folders came back and none is to pick again; Permissions always shows (this device's). With folders to
+  pick again (every library folder on a phone, and the download folder or the copies' folder when not found), the
+  music step lists them (the report's list, Choose… each), then Continue or Skip ends the setup (the rips in them
+  were signed before). A step that shows shows what is there (the name, the follows in order).
 - **Pickers stop the node**: a picker covers the app, so the node stops 5 s later (as when the app leaves the
   screen). What comes after a pick, and the Backup page's polls, wait up to a minute for the node to run again.
 - **The app's preferences** (`prefs.android` in the file): `theme` (`system`, `light`, `dark`), `dynamic`, and

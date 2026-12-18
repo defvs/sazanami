@@ -59,6 +59,8 @@ def bk(t):
     for k in order:
         api("/api/follow", {"key": k})
     api("/api/limit", {"key": nodes["carol"]["key"], "limit": "double"})
+    # A name: its profile comes back with the backup (the first start's name step is then left out).
+    api("/api/profile", {"name": BK_NAME})
     libs = []
     for i, shared in ((1, True), (2, False), (3, False)):
         f = t.scratch / f"bk-lib-{i}"
@@ -70,6 +72,9 @@ def bk(t):
     b = t.bk = {"dir": d, "root": root, "app": app, "api": api, "order": order, "libs": libs, "device": device,
                 "key": api("/api/status")["identity"], "words": words_of(t, root)}
     return b
+
+
+BK_NAME = "bk"
 
 
 def bob_backup(t):
@@ -407,13 +412,15 @@ def check_backup_restore(t):
     f = facts(app)
     need(f.get("Follows") == "3 added", f"Follows {f.get('Follows')!r}")
     need(f.get("Limits") == "1 set", f"Limits {f.get('Limits')!r}")
+    # Each setting by its name on the Settings page.
     applied = f.get("Settings", "").split(", ")
-    need("upload_slots" in applied and "announce_per_hour" in applied, f"Settings {f}")
-    need("backup_dir: missing" in f.get("Not set", "").split("\n"), f"Not set {f.get('Not set')!r}")
-    need(f.get("Takes effect after a restart", "").split(", ") == ["announce_per_hour"], f"restart {f}")
+    need("Upload slots" in applied and "Announces" in applied and not any("_" in x for x in applied), f"Settings {f}")
+    not_set = f.get("Not set", "").split("\n")
+    need("Folder of the automatic copies: not on this computer" in not_set, f"Not set {f.get('Not set')!r}")
+    need(f.get("Takes effect after a restart", "").split(", ") == ["Announces"], f"restart {f}")
     back = f.get("Folders", "").split("\n")
     need(f"{libs[0]} (Everyone)" in back and str(libs[1]) in back, f"Folders {f.get('Folders')!r}")
-    need(f.get("Missing here") == str(libs[2]), f"Missing here {f.get('Missing here')!r}")
+    need(f.get("Not on this computer") == str(libs[2]), f"Not on this computer {f.get('Not on this computer')!r}")
     revoked = f.get("Revoked", "")
     need(revoked.endswith(" entries kept") or revoked.endswith(" entry kept"), f"Revoked {revoked!r}")
     t.guard(app)
@@ -451,7 +458,8 @@ def check_backup_restore(t):
     t.close(app)
     return (f"window (boxes off); another identity's backup and a damaged one refused, nothing changed; bk's with the three "
             f"boxes: follows {len(before)} → {len(order)} (erin first, then bk's 3 in order), carol's limit, 2 settings "
-            f"(1 after a restart), backup_dir left out (missing), 2 folders back and 1 missing here, bk's device revoked "
+            f"(1 after a restart), each by its name ({f.get('Settings')!r}; not set: {f.get('Not set')!r}), 2 folders "
+            f"back and 1 not on this computer, bk's device revoked "
             f"({revoked}); the views reloaded; again from the root key file: nothing new; no word in {checked} files")
 
 
@@ -495,19 +503,48 @@ def check_backup_first_start(t):
     f = facts(app)
     need(f.get("Follows") == "3 added" and f.get("Limits") == "1 set", f"facts {f}")
     need("Takes effect after a restart" not in f, "a restart at first start")
-    need(f.get("Missing here") == str(libs[2]) and "Revoked" in f, f"facts {f}")
+    need(f.get("Not on this computer") == str(libs[2]) and "Revoked" in f, f"facts {f}")
+    need("Upload slots" in f.get("Settings", "").split(", "), f"Settings {f.get('Settings')!r}")
     need(app.js("return d.findAll('recovery-word').length;") == 0, "words shown")
     root = s.home / "sazanami-root.key"
     need(root.exists() and words_of(t, root) == b["words"], "the root key file written back")
     t.guard(app)
     s.shoot("setup-restored")
+    # The name, the download folder and the follows came back: straight to the folder to pick again.
     app.click("setup-restored-done")
+    app.wait("the folders to pick again", "const s = d.find('setup'); return !!s && s.step === 'music' && s.up "
+             "&& !!d.find('setup-again-0');", 60)
+    app.idle()
+    need(app.js("const k = d.find('setup').skip; return [!!k.name, !!k.follow, !!k.music];") == [True, True, False],
+         "the steps left out")
+    need(not app.has(name="setup-music") and app.js("return d.findAll('setup-again-path-0').length;") == 1,
+         "the music folder field beside the folders to pick again")
+    need(app.js("return d.find('setup-again-path-0').text;") == str(libs[2]), "the folder to pick again")
+    texts = app.texts()
+    need("Folders to pick again" in texts and "Shared with Nobody" in texts, "the music step's texts")
+    need(app.js("return d.find('setup-skip').text;") == "Skip", "Skip before a folder is picked")
+    t.guard(app)
+    s.shoot("setup-restored-again")
+    here = t.scratch / "bk-lib-3-here"
+    shutil.rmtree(here, ignore_errors=True)
+    here.mkdir(parents=True)
+    app.js(f"d.find('setup').pickAgain(0, {js_str(str(here))}); return true;")
+    app.wait("picked", "return !!d.find('setup-next') && !d.find('setup-again-0');", 30)
+    need(app.js("return d.find('setup-again-path-0').text;") == str(here), "the folder picked")
+    folders = {f["path"]: f["shared"] for f in api("/api/library")["folders"]}
+    need(folders.get(str(here)) is False and str(libs[0]) in folders and str(libs[1]) in folders,
+         f"folders after the pick {folders}")
+    need(app.js("return d.find('setup-next').text;") == "Continue", "Continue once a folder is picked")
+    app.click("setup-next")
     s.landed()
     need(app.js("return App.identities.length;") == 1, "identities")
+    need(api("/api/profile").get("name") == BK_NAME, "the name")
     t.guard(app)
     checked = s.check_secrets()
+    shutil.rmtree(here, ignore_errors=True)
     s.close()
     return (f"words, bk's backup with Revoke: Backup restored ({', '.join(k for k in f)}); follows in bk's order, "
-            f"carol's limit, settings (no restart), 2 folders and 1 missing, bk's device revoked; then the library; "
-            f"no word in {checked} files")
+            f"carol's limit, settings named (no restart), 2 folders and 1 not on this computer, bk's device revoked; "
+            f"Continue: no name or follow step, the music step lists the folder to pick again (not shared), picked, "
+            f"Continue; then the library; no word in {checked} files")
 

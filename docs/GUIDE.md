@@ -157,8 +157,9 @@ you sent, your library folders and how they are shared, your settings, and your 
   and after changes, and keeps the last few. On Android, Android's own backup also takes it.
 - The file is locked to your identity: only your recovery words or root key file open it. It holds no key and no
   music. Keep it private all the same: it holds your group invites.
-- On a new computer or phone, give your words first, then the backup. In a running Sazanami, Settings → Backup →
-  Restore a backup… adds what it holds; nothing you have is removed.
+- On a new computer or phone, give your words first, then the backup; the setup then asks only for what the backup
+  did not bring back. In a running Sazanami, Settings → Backup → Restore a backup… adds what it holds; nothing you
+  have is removed.
 - If the old computer is gone for good, tick the box that revokes it: it can no longer sign as you, and what it
   signed stays valid.
 - Folders that are not on the new computer are listed; on Android you pick each folder again.

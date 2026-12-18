@@ -1,0 +1,11 @@
+Sazanami shares music between people, straight from one device to another. It knows a track by its sound, not by its file: renamed, retagged or converted files are still the same track, and still shared.
+
+<ul>
+<li>File names, folders, tags and formats don't matter: arrange your library as you like, or keep releases in their ZIPs.</li>
+<li>A download takes pieces from everyone who has the same music, whatever their files look like.</li>
+<li>A release comes with its rip log, cue, cover and scans, as its ripper published it.</li>
+<li>You see the releases signed by the people you follow, and by the people they trust.</li>
+<li>No server, no tracker, no account.</li>
+</ul>
+
+Follow people whose rips you rely on, search, download, and play. What you download is shared on as it arrives. Sazanami also runs on Windows, macOS and Linux, and they all share with each other.

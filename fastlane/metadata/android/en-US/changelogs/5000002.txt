@@ -1,0 +1,1 @@
+Sazanami is now on F-Droid. F-Droid builds it from source and checks that it is the same app as the download on GitHub, so you can move between the two without reinstalling.

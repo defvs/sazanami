@@ -10,6 +10,11 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+# The Android app's version code for this version: X.Y.Z is X·10⁸ + Y·10⁶ + Z·10⁴ (docs/ANDROID.md, "Version codes").
+# Change it with the version: the Android build checks it, and F-Droid reads it here at each release tag.
+[workspace.metadata.android]
+version-code = 4000000
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

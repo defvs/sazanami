@@ -5,7 +5,8 @@
 //! request proofs are made here with the API token, which never leaves this library, and answers without the
 //! daemon's proof are refused, as `szn_daemon::client` does for the `szn` command and the desktop app. Calls that are
 //! not API requests are the node's lifecycle, where the API is not up yet: set up an identity (new, from the recovery
-//! words, from a root key file), start, stop, restart, and the node's state.
+//! words, from a root key file), start, stop, restart, and the node's state; and the calls that hold a root key: the
+//! identities added in Settings, and the steps of a restore from a backup file (backup.rs).
 //!
 //! The Kotlin bindings are generated with UniFFI (proc-macros, no UDL) by `szn-mobile-bindgen`. Rust panics are
 //! caught at the FFI edge by UniFFI (the call fails with an internal error) and on the node's thread (the state goes
@@ -16,6 +17,7 @@
 uniffi::setup_scaffolding!();
 
 mod api;
+mod backup;
 #[cfg(target_os = "android")]
 mod context;
 mod error;
@@ -28,6 +30,7 @@ mod roots;
 mod storage;
 
 pub use api::ApiAnswer;
+pub use backup::{BackupContents, BackupFile};
 pub use error::SznError;
 pub use identity::{Identity, NewIdentity};
 pub use node::{NodeListener, NodeState, SznNode};

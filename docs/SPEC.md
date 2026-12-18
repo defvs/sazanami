@@ -751,7 +751,8 @@ is undecodable: the receiver resets the stream. Semantics:
   Support/sazanami/`. On Windows the config is `%APPDATA%\sazanami\config.toml` and the data
   `%LOCALAPPDATA%\sazanami\` (the local profile, not the roaming one a domain copies at every logon). On Android
   both are the folder `node` in the app's own storage that is never backed up (`Context.getNoBackupFilesDir()`: the
-  device keys must not reach the user's cloud backup), never on shared storage, and there is no portable mode; work
+  device keys must not reach the user's cloud backup; Android's own backup takes only the app's backup file, Backups
+  below), never on shared storage, and there is no portable mode; work
   files (`TMPDIR`) go in its `tmp/`. Every command takes `--data-dir` for tests and multiple local nodes; with it, the
   config is `config.toml` in that folder (or `--config <file>`).
 - **Portable**: when a file named `portable` is beside the running program (`szn` or `sazanami`, its folder as the
@@ -769,7 +770,8 @@ is undecodable: the receiver resets the stream. Semantics:
   §5), prints its recovery words once (§5), and authorises a first device key with no label. Key files are private
   (below).
   `szn init --recover` writes the root key file back from the words and sets the node up with it; `szn init
-  --root-key <file>` sets it up as one more device of an existing identity.
+  --root-key <file>` sets it up as one more device of an existing identity. Either takes `--backup <file>`, a backup
+  file (Backups, below) restored into the new node.
 - **Identities**: the identity `szn init` set up is the node's main identity (`meta` key `identity` in the store); it
   cannot be changed. More identities are added with `szn identity new` (a new root key, its words, and a device key)
   or `szn identity join` (an identity made elsewhere: the node makes a device key for it; with `--root-key` or
@@ -869,6 +871,7 @@ Settings (`config.toml`, every key optional; an unknown key is an error):
 | `download_apply_corrections` | off | the desktop app's default for applying the followed keys' corrections to a download (`get` takes `apply_corrections` itself) |
 | `accuraterip` | on | ask the AccurateRip database when checking logs |
 | `write_tag_fixes` | on | write the tag fixes made in the import review into the files too, not only into the record (§12) |
+| `backup_auto`, `backup_dir`, `backup_keep` | off, none, 7 | automatic backup copies (Backups, below): on or off, their folder (an absolute path; `backup_auto` needs it), and how many of its own copies the daemon keeps there (at least 1) |
 | `ffmpeg`, `ffprobe` | from `PATH` (none on Android: the app cannot run programs, so those formats are not read there) | for WavPack, APE, TAK and TTA |
 
 These settings take effect at the next start: `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`,
@@ -1188,12 +1191,15 @@ The desktop app (`sazanami`):
   row's other record as `/api/release/{id}?record=<record>`, a version row without an `id` by its `version`. "Open
   folder" hands a release's local path to the desktop's file manager; the app opens no URL.
 - First start: when the folder has no node, the app makes one with `szn --json [--data-dir <dir>] [--config <file>]
-  init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or
-  `--root-key <file>`), then starts the daemon as above; "Add an identity" runs `szn --json … identity new|join` the
-  same way on the running node. The passphrase goes in `SZN_PASSPHRASE` (always set, empty for none, so `szn` never
-  asks at a terminal) and the words on `szn`'s standard input, never on its command line. The app reads `identity`
-  (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on failure it shows `szn`'s last line
-  on stderr. It refuses a root key file that exists for a new or restored identity.
+  init` (`--root-key-out <file>` for a new identity, `--recover --root-key-out <file>` from its words, or `--root-key
+  <file>`; with `--backup <file> [--revoke-old]` when the user picked a backup to restore at the step after the words or
+  the file, which they can skip), then starts the daemon as above; "Add an identity" runs `szn --json … identity
+  new|join` the same way on the running node, and Settings → Backup → Restore a backup… runs `szn --json … backup
+  restore <file> [--root-key <file>] [--settings] [--folders] [--revoke-old]` (from the words when no root key file) and
+  shows its report; Save a backup… is `POST /api/backup/save` with the blobs. The passphrase goes in `SZN_PASSPHRASE`
+  (always set, empty for none, so `szn` never asks at a terminal) and the words on `szn`'s standard input, never on its
+  command line. The app reads `identity` (or `key`), `root_key_file` and, for a new identity, `words` from the JSON; on
+  failure it shows `szn`'s last line on stderr. It refuses a root key file that exists for a new or restored identity.
 - The Android app (docs/ANDROID.md) runs the node in its own process and has no `szn` to call: its native library
   does the same steps. Add an identity and revoking a device sign with the root key on the phone, through
   `szn_daemon::rootkey`, which `szn identity join` and `szn device revoke` use too. The root key file comes from the
@@ -1240,6 +1246,7 @@ The desktop app (`sazanami`):
 | `GET /api/network`, `POST /api/network` | `{kind, metered, data_saver, lan_permission, network, metered_downloads}` | (Android app) |
 | `GET /api/devices`, `GET /api/devices/{key}/entries` | `?as=` | `device list`, `device entries` |
 | `GET /api/identities`, `POST /api/identities` | `{key}` | `identity list`; `identity new\|join` |
+| `GET /api/backup`, `GET /api/backup/file`, `POST /api/backup/save`, `/restore`, `/prefs` | `?blobs=`; `{path, blobs}`; `{sealed, settings, folders}`; `{platform, prefs}` (Backups, below) | `backup status\|save\|restore` |
 | `GET /api/releases` | `?held=&by=&sort=&offset=&limit=` | |
 | `GET /api/browse` | `?q=&kind=&show=&type=&format=&from=&to=&sort=&desc=&by=&artist=&class=&offset=&limit=&as=` | (app) |
 | `GET /api/release/{id}`, `GET /api/artist` | `?record=&as=`; `?name=&offset=&limit=&as=` | (app) |
@@ -1285,8 +1292,8 @@ included, are kept as they are; a value of several lines is replaced whole; noth
 reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`
 (below), `download_dir_shared` (the download folder's sharing changes), `upload_slots` and `upload_rate` (pieces
 already being served finish), `sync_interval_secs` and `metered_sync_interval_secs` (from the next round), `wifi_only`
-(Network, below), `entry_cache_bytes`, `download_*` and `write_tag_fixes` (from the next download or signing). It
-answers as `GET`.
+(Network, below), `entry_cache_bytes`, `download_*` and `write_tag_fixes` (from the next download or signing), and
+`backup_*` (Backups, below). It answers as `GET`.
 
 Network (the Android app; docs/android/platform.md): the app reports the device's default network with `POST
 /api/network`, each field optional: `kind` (`unknown`, `wifi`, `ethernet`, `cellular`, `vpn`, `other`, `none`),
@@ -1611,6 +1618,120 @@ release rows, newest first, and `tracks` as `{items, total, next}`: its tracks b
 first), then disc and number, paged by `offset` and `limit` (1 to 500, default 100). A name the library does not
 credit is refused (400).
 
+### Backups
+
+A backup file holds what a restore from the recovery words or the root key file alone does not bring back: what the
+node keeps for itself, and its own entries when no other node is online to send them. It holds no private key (root,
+device or peer key), not the API token, no audio or library file, no cache, no other author's feed (group entries
+and the members' `device` and `revoke` entries aside) and no download piece. It is private: it holds the founder's
+group invites.
+
+The file:
+- The line `sazanami backup v1`, then the main identity's `szn1…` key, each ended by a line feed, then an age v1 file
+  (age-encryption.org/v1, binary) with one `X25519` recipient stanza. The recipient is the identity's ed25519 public
+  key in Montgomery form (RFC 7748's map, `u = (1 + y) / (1 − y)`); its secret is the first 32 bytes of SHA-512 of
+  the root key's seed (X25519 clamps them). These are the keys age's `ssh-ed25519` recipients use, here in a plain
+  `X25519` stanza: with that secret written as age writes X25519 identities (`AGE-SECRET-KEY-1…`) in `key.txt`,
+  `tail -n +3 <backup> | age -d -i key.txt` opens a backup (checked with age 1.2.1). The node encrypts with the
+  identity's public key, which it has; opening a backup takes the root key (its words or its file). There is no
+  password.
+- The age plaintext is the CBOR map (§5, Encoding) `{payload, signer, sig}`: `payload` one zstd frame (RFC 8878)
+  holding the backup map in the same CBOR; `signer` the device key (32 bytes) of the install that made it for the
+  main identity; `sig` (64 bytes) that key's ed25519 signature over `"SZB1" ‖ payload`.
+- Opening checks, in this order, and nothing is written unless all of it passes: the first line (any other file is
+  not a backup; a larger version number is refused as made by a newer Sazanami, saying to update it); the second
+  line against the root key given (a backup of another identity is refused, naming that identity's fingerprint and
+  key); the age file (a damaged or cut file is refused); the signature; the payload, decompressed (at most 1 GiB) and
+  read; its `identity`, the same as the second line's; and the signer: a `device` entry for it signed by the root key
+  among the backup's `entries`, and no `revoke` of it there.
+- File names the node chooses: `sazanami-backup-YYYY-MM-DD-HHMMSS.szbackup` (UTC). Every copy is written as a private
+  file (Data folder and settings, above) under a temporary name in the same folder, then renamed.
+
+The backup map (fields this version does not know are ignored, at every level; a missing list or map is empty):
+
+| Key | Value |
+|---|---|
+| `v` | 1, the format version; a larger one is refused as above |
+| `made`, `app`, `platform` | when it was made (Unix ms); the version of the program; `linux`, `macos`, `windows` or `android` |
+| `identity` | the main identity (32 bytes) |
+| `devices` | `[{identity, device}]`: the install's device key for each identity it held |
+| `identities` | `[{key, state}]`: the node's other identities in the order added, `state` as `GET /api/identities` gives it |
+| `follows` | the main identity's follows (32-byte keys) in priority order (§6) |
+| `limits` | `[{key, bytes}]`: the author limits the user set (§6) |
+| `groups` | `[{id, name, founder, identity, state, joined, folder, invite, error, invites}]`: the private groups as the store keeps them (§13), `folder`, `invite` (the invite's CBOR while joining) and `error` only when set; `invites`, on the founder's node, `[{invite, created, name, used, used_by, cancelled}]` with `invite` the invite map's CBOR (§13, Invite links) and the last four only when set |
+| `folders` | `[{path, shared, groups}]`: the library folders but the download folder, with the IDs of the groups each is shared with |
+| `settings` | the keys set in the settings file that this version knows, with their values (text, integers, booleans, lists) |
+| `prefs` | `{<platform>: {…}}`: the apps' own preferences (`POST /api/backup/prefs`) |
+| `entries` | `[[entry_bytes, sig]]`: every entry the node holds with its bytes (valid, pending, or signed by a revoked device) that one of its identities authored, in any scope, or that belongs to one of its groups, with the public `device` and `revoke` entries of the authors of those group entries; `device` and `revoke` entries first, then by `ts` and ID |
+| `blobs` | the small blobs those entries name that the node holds (`refs::small_blobs`: logs, cues, playlists, tag snapshots and thumbnails up to 1 MiB, avatars, keep lists) |
+| `blobs_left_out` | true when the backup was made without the small blobs: `blobs` then holds only keep lists |
+
+Restoring puts a backup of the node's main identity back, adding and removing nothing else:
+- The other identities come back as `identity join` adds them: a new device key each, shown with its fingerprint,
+  which waits for its root key holder (`szn device add`).
+- Follows the node does not have are appended in the backup's order (its own identities are skipped); a limit is
+  set where the user has set none.
+- Groups the node is not in are added as the backup has them, without their folder. The entries go in through the
+  store's checks, as from the network: a group's through that group's store, the rest as from a feed sync (an entry
+  refused or invalid is counted and left out); an entry of one of the node's identities that is held is marked kept, as
+  one it signs is. A small blob goes in with an entry held now whose device is known, as
+  with a sync answer. Each group added and `joined` or `joining` gets its folder back when the backup's path exists
+  here, else a new one (§13, Sharing folders with groups); the node signs a `peer` entry for its new group node when
+  it can sign as the group identity, and starts it.
+- The founder's invites come back with when they were used or cancelled; a token the node has is left as it is. An
+  invite names the founder's group node (`peer`, `addrs`), whose peer key is not in the backup: one made before a
+  restore on a new install reaches nobody, and the founder makes a new one.
+- Settings (when asked): each key the backup sets, one at a time through `POST /api/settings`'s checks, except
+  `api_listen`, `api_host_names`, `p2p_listen`, `p2p_external`, `net_profile`, `download_dir`, `backup_dir`, `ffmpeg`
+  and `ffprobe` from a backup made on another system, and a path that does not exist here. Each one left is listed
+  with why.
+- Folders (when asked): a folder whose path exists is added (or its sharing set) with its sharing and the groups of
+  the node it was shared with, and scanned; a missing one is listed. The Android app has the user pick each again
+  (docs/ANDROID.md).
+- The apps' preferences: those of a platform the node keeps none for are kept for its next backups (a platform's
+  own app sends its own); the report gives the backup's as `prefs`, and an app applies its own when asked.
+- Revoking the old install (when asked, and only with the root key in hand): the restoring client signs a `revoke`
+  of each device key the backup lists for the main identity, other than this node's, keeping every entry that key
+  signed that the node holds but its `peer` entries (in a keep-list blob past 6000). A device key revoked already is
+  left. Other identities' old device keys need their own root key (`szn device revoke`).
+
+`szn init --recover --backup <file>` (or `--root-key <file> --backup <file>`) opens the backup before writing
+anything, sets the node up, then restores it with its settings and folders (`--revoke-old` also revokes). `szn
+backup restore <file>` restores into the running daemon: the words are asked as `szn init --recover` asks them (or
+read from standard input), or `--root-key <file>`; `--settings` and `--folders` (off by default) put those back too;
+`--revoke-old` revokes. `szn backup save <file> [--no-blobs]` writes a backup of the running node (refusing to
+overwrite a file that is not a backup); `szn backup status` shows the automatic copies.
+
+Automatic copies: while `backup_auto` is on, the daemon writes a backup into `backup_dir` when it has made none there
+yet, every 24 hours, and 60 s after a change that matters settles: follows and their order, limits, the identities,
+groups (joined, left, their state), invites (made, used, cancelled), library folders and their sharing, the
+settings file and the apps' preferences (a digest of these is compared every 15 s). It keeps the last `backup_keep`
+of the copies it made in that folder (kept in its `meta`) and deletes no other file there. A copy that fails is
+tried again a minute later; the status says why. In the Android app the daemon also keeps one copy for Android's own
+backup (docs/ANDROID.md), on the same schedule, without the small blobs when the full one is over 25,000,000 bytes
+(Android's limit for an app is 25 MB). For tests, `SZN_TEST_BACKUP_SECS=<n>` in the daemon's environment makes a
+copy every n seconds and a second after a change settles.
+
+Local API:
+- `GET /api/backup`: `{auto, dir, keep, last, error, copies, system}`: the three settings, the last copy
+  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed (null), the paths of the copies
+  the daemon keeps, and in the Android app `system: {path, last, error, max}` (null elsewhere).
+- `GET /api/backup/file?blobs=` (default true): the backup of the node now, as `application/octet-stream`, its name
+  in `Content-Disposition`. `POST /api/backup/save {path, blobs}` writes it to `path` (absolute) and answers `{path,
+  size, made, blobs_left_out}`. Both refuse (400) when the node's device key for its main identity is revoked.
+- `POST /api/backup/restore {sealed, settings, folders}`: `sealed` is the age plaintext in hex (the client opened the
+  file with the root key; the daemon never sees the root key), checked whole as above (the identity must be the
+  node's main one); `settings` and `folders` default to false. It answers what it did: `{identity, fp, made, app,
+  platform, follows: {added, in_backup}, limits: {set, in_backup}, groups: [{id, name, role, state, added, folder,
+  invites}], invites, entries: {in_backup, stored, known, invalid, refused, skipped}, blobs: {in_backup, stored,
+  left_out}, identities: [{key, fp, device, device_fp, state, added}], settings: {applied, skipped: [{key, value,
+  why}], restart} or null, folders: [{path, shared, groups, state}], devices: [{identity, device, device_fp}],
+  prefs}`; a folder's `state` is `added`, `kept`, `missing`, `failed` or `not_restored`. The client adds `revoked:
+  [{device, device_fp, entry, kept, outcome}]` when it revoked (`entry` the revocation's ID, null when the key was
+  revoked already). The body may be up to 1 GiB.
+- `POST /api/backup/prefs {platform, prefs}`: the app's preferences (a JSON object of text, whole numbers, booleans,
+  lists and objects) kept for the next backups under `platform` (lower-case letters).
+
 ## 11. Search normalisation
 
 The same function normalises indexed text and queries:
@@ -1895,7 +2016,9 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
   joins or founds the group. Downloads rebuilt from the group's records go there (`to` is refused for them). It may be
   moved (`POST /api/groups/{id}/folder`); the old folder stays a library folder, shared with nobody.
 - Library folders nest: the deepest folder holding a file decides its sharing (§10), so the group folder inside a
-  publicly shared download folder is not public.
+  publicly shared download folder is not public. A library folder may not hold the node's data folder or lie inside
+  it, unless it lies in the download folder (the data folder's `downloads`, with `--data-dir` or in the Android app
+  until the user picks one), as a group folder there does.
 - Signing a record for a group changes no sharing: the import view's `shared_with` says whether the release's
   folder is shared with the group, so the app can offer to share it (`szn import --sign --group` says how).
 
@@ -2029,5 +2152,6 @@ spec in the same commit. Each file has a `description` of its fields.
 | `outboard.json` | outboard bytes (or their BLAKE3) and root for inputs of 0, 1, 16384, 16385, 49152, 82020 and 1,048,592 bytes |
 | `pieces.json` | `b0`, `b1`, `f0`, `f1` of every piece of four tracks (16-bit stereo over 4 pieces, 24-bit stereo over 3, a 16-bit `S` of exactly 2 MiB, a one-piece 24-bit track) and the grid of a 2,621,447-byte blob |
 | `paths.json` | names and their mapped forms (§10); valid paths; invalid paths with the rule they break; sets of paths that collide (equal, or one a folder of another) and sets that do not; records' track and file paths, per disc with its layout, valid together or not (§5) |
+| `backup.json` | a small backup of test key 1's identity (§10, Backups): the age secret and recipient derived from the key, the backup map's CBOR, the payload, the sealed plaintext signed by test key 2 as its device, the whole file (age's ephemeral key, file key and nonce fixed), and the same backup with an unknown field and with `v` 2 |
 | `groups.json` | a group's entries (§13): the charter, `member` with and without a name, `unmember`, `peer` with and without addresses and name, a `release`, a `note` and a `retract` with `group`, as in `entries.json`; an invite's CBOR, its base64url text and link |
 | `normalise.json` | search normalisation inputs and outputs (§11), including hiragana, half-width katakana, full-width letters and digits, the wave dash, long vowel and dash forms (U+2014 and U+2212 folded, `-` kept), case folding and whitespace |

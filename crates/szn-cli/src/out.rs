@@ -1031,6 +1031,131 @@ pub fn group_sync(v: &Value) {
     }
 }
 
+/// `szn backup restore` and `szn init --backup`: what came back.
+pub fn restored(v: &Value) {
+    let n = |x: &Value| x.as_u64().unwrap_or(0);
+    println!(
+        "Backup of {} ({}) made {} on {}, version {}",
+        s(&v["identity"]),
+        s(&v["fp"]),
+        time(&v["made"]),
+        s(&v["platform"]),
+        s(&v["app"])
+    );
+    println!("Follows    {} added of {}", n(&v["follows"]["added"]), n(&v["follows"]["in_backup"]));
+    println!("Limits     {} set of {}", n(&v["limits"]["set"]), n(&v["limits"]["in_backup"]));
+    let e = &v["entries"];
+    println!(
+        "Entries    {} of {}: {} stored, {} here already, {} refused, {} invalid",
+        n(&e["stored"]) + n(&e["known"]),
+        n(&e["in_backup"]),
+        n(&e["stored"]),
+        n(&e["known"]),
+        n(&e["refused"]),
+        n(&e["invalid"]),
+    );
+    let b = &v["blobs"];
+    let left_out = if b["left_out"] == true { " (the backup was made without the small files)" } else { "" };
+    println!("Files      {} stored of {}{left_out}", n(&b["stored"]), n(&b["in_backup"]));
+    let groups = v["groups"].as_array().cloned().unwrap_or_default();
+    if !groups.is_empty() {
+        println!("Groups");
+        for g in &groups {
+            let added = if g["added"] == true { "added" } else { "here already" };
+            let invites = match n(&g["invites"]) {
+                0 => String::new(),
+                k => format!(", {k} invites"),
+            };
+            println!("  {}  {}, {}, {added}{invites}", s(&g["name"]), s(&g["role"]), s(&g["state"]));
+        }
+    }
+    for i in v["identities"].as_array().into_iter().flatten() {
+        println!("Identity   {}  ({})", s(&i["key"]), s(&i["fp"]));
+        println!("  Device key  {}", s(&i["device"]));
+        println!("  Fingerprint {}", crate::keycmd::grouped(s(&i["device_fp"])));
+        match s(&i["state"]) {
+            "active" => println!("  Signs as this identity."),
+            "revoked" => println!("  This device key was revoked."),
+            _ => println!("  Waits for its root key: szn device add {} --root-key <file>", s(&i["device"])),
+        }
+    }
+    let st = &v["settings"];
+    if st.is_object() {
+        let applied: Vec<&str> = st["applied"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        println!("Settings   {}", if applied.is_empty() { "none changed".to_owned() } else { applied.join(", ") });
+        for k in st["skipped"].as_array().into_iter().flatten() {
+            println!("  {} not set: {}", s(&k["key"]), s(&k["why"]));
+        }
+        let restart: Vec<&str> = st["restart"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if !restart.is_empty() {
+            println!("  Restart the daemon for {}", restart.join(", "));
+        }
+    }
+    let folders = v["folders"].as_array().cloned().unwrap_or_default();
+    if !folders.is_empty() {
+        println!("Folders");
+        for f in &folders {
+            let state = match s(&f["state"]) {
+                "added" => "added",
+                "kept" => "here already",
+                "missing" => "missing",
+                "failed" => "failed",
+                _ => "not restored",
+            };
+            let shared = if f["shared"] == true { ", shared" } else { "" };
+            let groups = f["groups"].as_array().map_or(0, Vec::len);
+            let groups = if groups > 0 { format!(", {groups} groups") } else { String::new() };
+            println!("  {}  {state}{shared}{groups}", s(&f["path"]));
+        }
+    }
+    for r in v["revoked"].as_array().into_iter().flatten() {
+        println!(
+            "Revoked    {}  ({}): {}, {} entries kept",
+            s(&r["device"]),
+            s(&r["device_fp"]),
+            s(&r["outcome"]),
+            n(&r["kept"])
+        );
+    }
+}
+
+/// `szn backup status`.
+pub fn backup_status(v: &Value) {
+    let dir = v["dir"].as_str().unwrap_or("no folder");
+    let auto = if v["auto"] == true { "on" } else { "off" };
+    println!("Automatic copies  {auto}, {dir}, keeping {}", v["keep"]);
+    match &v["last"] {
+        Value::Object(_) => println!(
+            "Last copy         {}  {}  {}",
+            time(&v["last"]["time"]),
+            s(&v["last"]["path"]),
+            size(v["last"]["size"].as_u64().unwrap_or(0))
+        ),
+        _ => println!("Last copy         none"),
+    }
+    if let Some(e) = v["error"].as_str() {
+        println!("Error             {e}");
+    }
+    let sys = &v["system"];
+    if sys.is_object() {
+        match &sys["last"] {
+            Value::Object(l) => {
+                let without =
+                    if l.get("blobs_left_out") == Some(&Value::Bool(true)) { ", without the small files" } else { "" };
+                println!(
+                    "System backup     {}  {}{without}",
+                    time(&sys["last"]["time"]),
+                    size(sys["last"]["size"].as_u64().unwrap_or(0))
+                );
+            }
+            _ => println!("System backup     none"),
+        }
+        if let Some(e) = sys["error"].as_str() {
+            println!("Error             {e}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

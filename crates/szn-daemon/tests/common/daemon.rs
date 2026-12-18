@@ -19,7 +19,8 @@ pub const SLOW: Duration = Duration::from_secs(180);
 
 /// A running daemon. Stopped (`POST /api/shutdown`) and its temp dir deleted when dropped.
 pub struct Daemon {
-    /// The temp dir: `data/` (the data dir), `downloads/`, `root.key`; tests may add folders beside them.
+    /// The temp dir: `data/` (the data dir), `downloads/`, `root.key` (a new identity's); tests may add folders beside
+    /// them.
     pub tmp: tempfile::TempDir,
     /// The data dir.
     pub data: PathBuf,
@@ -33,6 +34,14 @@ pub struct Daemon {
     thread: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
+/// Automatic backup copies this often in every daemon this test binary starts from now ([`set_backup_every`]).
+static BACKUP_EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+
+/// Makes the daemons this test binary starts copy their backups every `every`, a change a second after it.
+pub fn set_backup_every(every: std::time::Duration) {
+    let _ = BACKUP_EVERY.set(every);
+}
+
 /// Starts a daemon on an initialised data dir; returns once its API answers.
 fn launch(data: &Path, net: bool) -> (JoinHandle<anyhow::Result<()>>, SocketAddr, String, Client) {
     let opts = Options {
@@ -40,6 +49,8 @@ fn launch(data: &Path, net: bool) -> (JoinHandle<anyhow::Result<()>>, SocketAddr
         config: None,
         listen: Some("127.0.0.1:0".parse().unwrap()),
         embedded: None,
+        system_backup: None,
+        backup_every: BACKUP_EVERY.get().copied(),
     };
     let thread = std::thread::Builder::new()
         .name("daemon".into())
@@ -82,7 +93,30 @@ impl Daemon {
         Self::start_full(&format!("{net}{extra}"), true, |_| {})
     }
 
+    /// A new node of the identity of `root` (one more device of it), with the network when `net`, as
+    /// [`Daemon::start`] and [`Daemon::start_net`].
+    pub fn start_as(root: &szn_model::SecretKey, extra: &str, net: bool) -> Self {
+        let root = szn_model::SecretKey::from_seed(&root.seed());
+        let extra = if net {
+            format!(
+                "p2p_listen = [\"/ip4/127.0.0.1/tcp/0\"]\nbootstrap = []\nsync_interval_secs = 5\nrelay_server = false\n{extra}"
+            )
+        } else {
+            extra.to_owned()
+        };
+        Self::start_from(&extra, net, |_| RootSource::Existing(root), |_| {})
+    }
+
     fn start_full(extra: &str, net: bool, prepare: impl FnOnce(&Path)) -> Self {
+        Self::start_from(extra, net, |out| RootSource::New { out, passphrase: None }, prepare)
+    }
+
+    fn start_from(
+        extra: &str,
+        net: bool,
+        source: impl FnOnce(PathBuf) -> RootSource,
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         // `SZN_LOG` (an `EnvFilter`) logs every daemon of the test, with the test's output.
         if let Ok(f) = std::env::var("SZN_LOG") {
             let filter = tracing_subscriber::EnvFilter::new(f);
@@ -91,7 +125,7 @@ impl Daemon {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         let out = tmp.path().join("root.key");
-        szn_daemon::state::init(&Paths::new(&data), RootSource::New { out, passphrase: None }, None).unwrap();
+        szn_daemon::state::init(&Paths::new(&data), source(out), None).unwrap();
         prepare(&data);
         let downloads = toml::Value::String(tmp.path().join("downloads").display().to_string());
         let config = format!(

@@ -15,6 +15,7 @@ use szn_daemon::client::Client;
 use szn_daemon::run::{self, Options, Stop};
 use szn_daemon::state::Paths;
 
+use crate::backup::{self, BackupContents, BackupFile, Held};
 use crate::identity::{self, Identity, NewIdentity};
 use crate::{ApiAnswer, SznError, api, log, roots};
 
@@ -66,6 +67,10 @@ struct Shared {
 struct Inner {
     data: PathBuf,
     shared: Mutex<Shared>,
+    /// The file the node keeps for Android's backup (`Options::system_backup`), from the next start.
+    system_backup: Mutex<Option<PathBuf>>,
+    /// A restore in progress (backup.rs).
+    held: Mutex<Held>,
     /// Wakes the thread that tells the listener.
     notify: Mutex<Sender<()>>,
 }
@@ -73,6 +78,10 @@ struct Inner {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sets the state (with the lock held) and wakes the listener's thread.
@@ -163,6 +172,8 @@ impl SznNode {
                 client: None,
                 listener: None,
             }),
+            system_backup: Mutex::new(None),
+            held: Mutex::new(Held::default()),
             notify: Mutex::new(tx),
         });
         let weak = Arc::downgrade(&inner);
@@ -217,7 +228,9 @@ impl SznNode {
     }
 
     /// Sets the node up as one more device of an existing identity, from its 24 recovery words. With
-    /// `root_key_fd`, the root key file is written back there first (encrypted when `passphrase` is given).
+    /// `root_key_fd`, the root key file is written back there first (encrypted when `passphrase` is given). The
+    /// root key stays in this library for the restore step that follows (`backup_open_held`), until
+    /// `backup_forget` or a restore.
     pub fn restore_from_words(
         &self,
         words: String,
@@ -225,23 +238,33 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<Identity, SznError> {
-        let id = identity::restore_words(&self.inner.data, &words, root_key_fd, passphrase, label)?;
+        let words = zeroize::Zeroizing::new(words);
+        let (id, root) = identity::restore_words(&self.inner.data, &words, root_key_fd, passphrase, label)?;
         self.set_up();
+        self.inner.held().hold_root(root);
         Ok(id)
     }
 
     /// Sets the node up as one more device of an existing identity, from its root key file (a document the user
     /// picked, opened for reading and detached; this call closes it). An encrypted file needs `passphrase`:
-    /// without it the call fails with `PassphraseNeeded`, with a wrong one with `WrongPassphrase`.
+    /// without it the call fails with `PassphraseNeeded`, with a wrong one with `WrongPassphrase`. The root key
+    /// stays in this library for the restore step, as with `restore_from_words`.
     pub fn restore_from_key_file(
         &self,
         root_key_fd: i32,
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<Identity, SznError> {
-        let id = identity::restore_file(&self.inner.data, root_key_fd, passphrase, label)?;
+        let (id, root) = identity::restore_file(&self.inner.data, root_key_fd, passphrase, label)?;
         self.set_up();
+        self.inner.held().hold_root(root);
         Ok(id)
+    }
+
+    /// The file the node keeps current for Android's own backup (in the app's files, which that backup takes), or
+    /// `None`; from the next start.
+    pub fn set_system_backup(&self, path: Option<String>) {
+        *self.inner.system_backup.lock().unwrap_or_else(|e| e.into_inner()) = path.map(PathBuf::from);
     }
 
     /// Starts the node on its own thread; returns at once (the state goes to `Starting`, then `Running` once its
@@ -279,6 +302,8 @@ impl SznNode {
             config: None,
             listen: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0))),
             embedded: Some(stop),
+            system_backup: self.inner.system_backup.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            backup_every: None,
         };
         let inner = self.inner.clone();
         let thread = std::thread::Builder::new().name("szn-node".into()).spawn(move || {
@@ -415,12 +440,84 @@ impl SznNode {
     ) -> Result<u64, SznError> {
         roots::revoke(&*self.client()?, &identity, &device, root_key_fd, passphrase)
     }
+
+    // ---- Backups (backup.rs): save, and a restore in steps ----------------------------------------------------
+
+    /// Writes the running node's backup to a document the user made (opened for writing and detached; this call
+    /// closes it), with the small files (`blobs`) or not. Returns its size in bytes.
+    pub fn backup_save(&self, fd: i32, blobs: bool) -> Result<u64, SznError> {
+        backup::save(&*self.client()?, fd, blobs)
+    }
+
+    /// A restore's first step: the backup file the user picked (opened for reading and detached; this call closes
+    /// it), read into this library. Fails with `BadBackup` when it is not a backup this version opens, or is for
+    /// another identity than the root key held or the running node's (the message names whose it is).
+    pub fn backup_load(&self, fd: i32) -> Result<BackupFile, SznError> {
+        let bytes = backup::read_fd(fd)?;
+        self.load(bytes)
+    }
+
+    /// As `backup_load`, for a file in the app's own folders (the one Android's backup brought back).
+    pub fn backup_load_path(&self, path: String) -> Result<BackupFile, SznError> {
+        let bytes = backup::read_path(std::path::Path::new(&path))?;
+        self.load(bytes)
+    }
+
+    /// Whether a root key is held: the first start's (`restore_from_words`, `restore_from_key_file`), or the one
+    /// that opened the file.
+    pub fn backup_holds_root(&self) -> bool {
+        self.inner.held().holds_root()
+    }
+
+    /// Opens the file loaded with the root key held. Fails with `BadBackup` when it is damaged or not made by a
+    /// device of the identity.
+    pub fn backup_open_held(&self) -> Result<BackupContents, SznError> {
+        self.inner.held().open_held()
+    }
+
+    /// Opens the file loaded with the root key of 24 recovery words (`BadWords` when they are not).
+    pub fn backup_open_words(&self, words: String) -> Result<BackupContents, SznError> {
+        let root = backup::key_of_words_wiped(words)?;
+        self.inner.held().open(root)
+    }
+
+    /// Opens the file loaded with a root key file (a document the user picked; this call closes it), as
+    /// `restore_from_key_file` reads it.
+    pub fn backup_open_key_file(
+        &self,
+        root_key_fd: i32,
+        passphrase: Option<String>,
+    ) -> Result<BackupContents, SznError> {
+        let root = backup::key_of_key_file(root_key_fd, passphrase)?;
+        self.inner.held().open(root)
+    }
+
+    /// Restores the opened backup into the running node: what it always puts back, and the settings, the library
+    /// folders and the revocation of the install that made it when asked. Returns what it did (`POST
+    /// /api/backup/restore`'s answer as JSON text, with `revoked` when asked), then wipes the root key and the file.
+    /// On a failure they stay, so that it can be tried again.
+    pub fn backup_restore(&self, settings: bool, folders: bool, revoke_old: bool) -> Result<String, SznError> {
+        let c = self.client()?;
+        self.inner.held().restore(&c, backup::options(settings, folders, revoke_old))
+    }
+
+    /// Drops the restore in progress: the root key and the file are wiped.
+    pub fn backup_forget(&self) {
+        self.inner.held().wipe();
+    }
 }
 
 impl SznNode {
     /// The running node's API client.
     fn client(&self) -> Result<Arc<Client>, SznError> {
         self.inner.lock().client.clone().ok_or_else(|| SznError::NotRunning("The node is not running.".into()))
+    }
+
+    fn load(&self, bytes: Vec<u8>) -> Result<BackupFile, SznError> {
+        // The running node's identity, when no root key is held to say whose files fit.
+        let node =
+            if self.backup_holds_root() { None } else { self.client().ok().and_then(|c| backup::node_identity(&c)) };
+        self.inner.held().load(bytes, node)
     }
 
     /// After a setup: the folder holds a node now.

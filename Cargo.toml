@@ -53,6 +53,8 @@ age = "=0.12.1"
 rust-embed = { version = "=8.14.0", features = ["deterministic-timestamps"] }
 hex = "=0.4.3"
 zstd = "=0.14.5"
+# Wiping the backup key derived from the root key (SPEC §10, Backups). Already in the lock through ed25519-dalek.
+zeroize = "=1.9.2"
 
 # Text
 encoding_rs = "=0.8.44"

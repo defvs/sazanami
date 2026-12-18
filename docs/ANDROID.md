@@ -36,6 +36,7 @@ android/app (Kotlin)                               crates/szn-mobile (Rust, libs
   | `library` | ui-lib | the Library tab and release, artist and user pages |
   | `downloads`, `review` | ui-dl | the Downloads tab, the download page, Import, the review, the text viewer |
   | `setup`, `settings`, `groups` | ui-set | first start (but Permissions), Settings (but Background), groups |
+  | `backup` | backup | Settings, Backup; a restore; the first start's restore step; the copy for Android's backup |
 
 ### The node in the app
 
@@ -43,8 +44,11 @@ android/app (Kotlin)                               crates/szn-mobile (Rust, libs
   the node each time the app comes to the foreground (`ProcessLifecycleOwner` onStart). It does not stop the node in
   the background: whether it keeps running there (a foreground service, jobs) is the platform area's call, through
   `NodeController.start()`/`stop()`/`restart()`, which a service can call too.
-- The node's data folder is `noBackupFilesDir/node`. Backups and device transfer exclude everything
-  (`allowBackup="false"`, `data_extraction_rules.xml`).
+- The node's data folder is `noBackupFilesDir/node`, which Android's backup never takes. Android's backup and device
+  transfer take one file: the backup file (SPEC §10, Backups) that the node keeps current in
+  `filesDir/backup/sazanami.szbackup`, encrypted to the identity (`allowBackup="true"`, `backup_rules.xml` for
+  Android 8 to 11, `data_extraction_rules.xml` for 12 and newer, each including only that file). See
+  docs/android/platform.md, Backups.
 - `NodeController.state` is a `StateFlow<NodeState>`: `NoNode` (no identity: the app shows setup), `Stopped`,
   `Starting`, `Running(api)`, `Stopping`, `Failed(message)`.
 - The API has no event stream (SPEC §10), so screens poll the routes they show while they are visible
@@ -102,6 +106,7 @@ Routes (`nav/Routes.kt`), each a `@Serializable` class in `Route`, grouped by ow
 | ui-dl | `DownloadJob(id)`, `DownloadPage(release)`, `Import`, `Review(id)`, `Text(hash, name)`, `SetupRips` |
 | ui-set | `SetupStart`, `SetupNew`, `SetupWords`, `SetupHave`, `SetupNode`, `SetupName`, `SetupFollow`, `SetupMusic`, `SettingsFolders`, `SettingsFollows`, `SettingsIdentity`, `SettingsProfile`, `SettingsAddIdentity`, `SettingsRevoke`, `SettingsNode`, `FollowLink(link)`, `Groups`, `Group(id)`, `GroupNew`, `GroupJoin(link)`, `GroupInvite(id)` |
 | plat | `SetupPermissions`, `SettingsBackground` |
+| backup | `SettingsBackup`, `SetupRestore` (full screen, between `SetupNode` and `SetupName`) |
 
 Moving between screens:
 
@@ -261,7 +266,7 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | The API listens on an ephemeral loopback port | A release and a debug build (or a `szn` in Termux) never fight over 7740. |
 | Polling instead of events | SPEC §10 has no event stream; adding one is a format change for all clients. Screens poll only while visible. |
 | Node started on each foreground, not stopped in the background | The app shows live data; background policy (service, jobs, battery) belongs to the platform area. |
-| Data in `noBackupFilesDir`, backups off | The node's device key is per device: a backup restored onto another phone would make two devices with one key. |
+| Data in `noBackupFilesDir`; Android's backup takes the backup file only | The node's device key is per device: the node's folder restored onto another phone would make two devices with one key. The backup file holds no key, is encrypted to the identity, and brings back what the words alone do not (follows, groups, folders, settings); a restore makes a new device. No Google Play services (no Block Store): Google's backup and Seedvault both take it. |
 | Navigation 3, a back stack per tab | Tabs keep their place, as in the desktop app; Navigation 3 keeps stacks as plain lists the app owns, so `reveal` and setup are simple list operations, and routes are typed `@Serializable` classes. |
 | One `Route` interface with nested classes | One file lists every destination; `fullScreen` and `home` let the shell hide the bar and route `reveal` without a table elsewhere. |
 | `NavigationSuiteScaffold` | Material's adaptive bar/rail choice by window size, no layout code of our own. |

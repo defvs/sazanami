@@ -457,6 +457,11 @@ fn library_import_and_record() {
     assert_eq!(d.get("/api/import/candidates")["candidates"][0]["records"], json!([entry]));
     let msg = d.post_refused("/api/library/add", json!({ "path": d.data }), 400);
     assert_eq!(msg, "a library folder cannot hold the node's data folder or be inside it");
+    // Inside it too, a `downloads` there included when the download folder lies elsewhere.
+    let inner = d.data.join("downloads").join("x");
+    std::fs::create_dir_all(&inner).unwrap();
+    let msg = d.post_refused("/api/library/add", json!({ "path": inner }), 400);
+    assert_eq!(msg, "a library folder cannot hold the node's data folder or be inside it");
     d.stop();
 }
 

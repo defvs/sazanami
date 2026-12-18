@@ -153,6 +153,15 @@ the files are as downloaded), and corroboration by trusted buyers.
   the group; before that, signing as the group is refused with a message saying it waits for the founder. Removing
   an admin: the founder revokes that device key, and every node rejects the entries it signs after that. The admin
   never held the root key, so they cannot come back on their own.
+- **Backups**: the words bring the identity back, and other nodes send back what they hold of its feed, but not what
+  the node keeps for itself: follows and their order, author limits, private groups (a founder's own group and its
+  invites), library folders and their sharing, settings, the other identities, and its own entries when no node that
+  holds them is online. A backup file holds those, encrypted to the identity's own key (age, X25519 from the ed25519
+  key), so the node can write one on its own, daily and after changes, and only the root key opens it: no password
+  to forget, and nothing a stolen copy gives away without the words. It holds no private key. Restoring appends and
+  adds, never removes; settings and folders are put back on a new node and are a choice on a running one. A restore
+  can also revoke the old install's device key, keeping what it signed. On Android the same file goes into Android's
+  own backup (Google's or Seedvault), the node's data staying out of it.
 - Keys are written in bech32m (`szn1…`), so a typo is caught by the checksum.
 - The **username** is a label in the profile, not unique. The app always shows it with something that pins the key:
   an 80-bit fingerprint (16 characters; shorter ones can be matched by grinding keys), or "followed by N you follow".
@@ -359,11 +368,13 @@ Default order, with the reasons shown to the user:
 - A data folder without a node opens a first-start setup: the identity (new, or from its words or root key file),
   then the profile name and the download folder, someone to follow, the music folder with the share question, and
   the rips found there, each looked up and, if no one has signed it, signed after its import review. Every step
-  after the identity can be skipped. The app makes the node and identities by running `szn` (never the store or the
-  keys itself), so the recovery words and the passphrase reach only `szn`, through its standard input and
-  environment; the words are shown once, and no log or settings file holds them. The root key file is written
-  where the user picks (`~/sazanami-root.key` by default) and is never overwritten. The download folder is a node
-  setting, changed through the API, so a node on another machine keeps its own.
+  after the identity can be skipped. An identity restored with a backup shows what came back, then only the steps
+  whose content did not (the folders not on this computer listed to pick again). The app makes the node and
+  identities by running `szn` (never the store or the keys itself), so the recovery words and the passphrase reach
+  only `szn`, through its standard input and environment; the words are shown once, and no log or settings file
+  holds them. The root key file is written where the user picks (`~/sazanami-root.key` by default) and is never
+  overwritten. The download folder is a node setting, changed through the API, so a node on another machine keeps
+  its own.
 - The player (the QML singleton `Audio`) is the app's own. It reads a track as a WAV file from the node's
   `/api/play` through the app's connection, so a node on another machine plays the same; a fetching thread keeps
   some seconds of bytes ahead of the decoder, so the output never waits on the network, and a track still arriving

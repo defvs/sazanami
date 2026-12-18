@@ -132,7 +132,7 @@ fn new_folder(node: &Node, name: &str) -> Result<PathBuf> {
 
 /// Shares a library folder with one more group (adding it as a library folder, not shared publicly, when it is not
 /// one); returns its root ID and canonical path.
-fn share_with(node: &Node, path: &Path, id: &GroupId) -> Result<(i64, PathBuf)> {
+pub(crate) fn share_with(node: &Node, path: &Path, id: &GroupId) -> Result<(i64, PathBuf)> {
     szn_sys::vfs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     let existing =
         szn_sys::path::canonical(path).ok().and_then(|p| node.store.roots().ok()?.into_iter().find(|r| r.path == p));
@@ -159,7 +159,7 @@ pub fn groups_of_root(node: &Node, root: i64) -> Result<Vec<GroupId>> {
 }
 
 /// Makes the group folder of a group the node founded or joins.
-fn make_folder(node: &Node, g: &PrivateGroup) -> Result<()> {
+pub(crate) fn make_folder(node: &Node, g: &PrivateGroup) -> Result<()> {
     let path = new_folder(node, &g.name)?;
     let (_, p) = share_with(node, &path, &g.id)?;
     node.store.set_private_group_folder(&g.id, Some(&p))?;

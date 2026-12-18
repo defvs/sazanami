@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 8 to 11 (fullBackupContent): Android's backup takes the backup file only (filesDir/backup, kept current
+     by the node, encrypted to the identity). Keep the path in step with data_extraction_rules.xml and
+     Backups.SYSTEM_FILE. -->
+<full-backup-content>
+    <include domain="file" path="backup/sazanami.szbackup" />
+</full-backup-content>

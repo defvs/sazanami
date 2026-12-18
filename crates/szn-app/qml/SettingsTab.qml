@@ -4,24 +4,27 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import net.sazanami.app
 
-// Tab 3: library folders, following and trusts, groups (only once the node has one), identity, node and app settings.
+// Tab 3: library folders, following and trusts, groups (only once the node has one), identity, backup, node and app
+// settings.
 // The node's settings (`GET /api/settings`) are held here for the panes: `value(key)`, `set(key, value, fail)` (sent
 // at once), `pending(key)` (changed, used from the next start).
 Item {
     id: st
     objectName: "settings-tab"
     property int section: 0
-    readonly property var sections: ["folders", "follow", "groups", "identity", "node"]
-    readonly property var names: ["Library folders", "Following and trusts", "Groups", "Identity", "Node and app"]
+    readonly property var sections: ["folders", "follow", "groups", "identity", "backup", "node"]
+    readonly property var names: ["Library folders", "Following and trusts", "Groups", "Identity", "Backup", "Node and app"]
     // The sections in the list: Groups only for a node with a group (or the section shown).
     readonly property var listed: sections.filter((s, i) => s !== "groups" || App.hasGroups || i === section)
     property alias folders: foldersPane
     property alias follow: followPane
     property alias groups: groupsPane
     property alias identity: identityPane
+    property alias backup: backupPane
     property alias node: nodePane
     property alias prompt: promptWin
     property alias revoke: revokeWin
+    property alias restore: restoreWin
 
     // The answer of `GET /api/settings`.
     property var conf: null
@@ -37,7 +40,7 @@ Item {
         App.send("/api/settings", b, (a) => { st.conf = a; if (done) done(); }, (m) => { if (fail) fail(m); else App.fail(m); st.load(); });
     }
 
-    // Shows a section: "folders", "follow", "groups", "identity" or "node".
+    // Shows a section: "folders", "follow", "groups", "identity", "backup" or "node".
     function show(name) {
         const i = sections.indexOf(name);
         section = i < 0 ? 0 : i;
@@ -127,6 +130,7 @@ Item {
                 FollowPane { id: followPane }
                 GroupsPane { id: groupsPane; prompt: promptWin }
                 IdentityPane { id: identityPane; revoke: revokeWin }
+                BackupPane { id: backupPane; settings: st; restore: restoreWin }
                 NodePane { id: nodePane; settings: st }
             }
         }
@@ -139,4 +143,16 @@ Item {
 
     PromptWindow { id: promptWin; transientParent: st.Window.window }
     RevokeWindow { id: revokeWin; transientParent: st.Window.window }
+    RestoreWindow {
+        id: restoreWin
+        transientParent: st.Window.window
+        // What the node holds now: its identities, groups, follows, settings and folders, in every view.
+        onRestored: {
+            App.reloadIdentities();
+            App.reloadGroups();
+            st.load();
+            backupPane.load();
+            Nav.changed();
+        }
+    }
 }

@@ -13,7 +13,7 @@ use szn_daemon::state::{self, Paths, RootSource};
 use szn_model::{Device, EntryBody, EntryId, HexPrefix, KeyRole, SecretKey, fingerprint, key_to_text, phrase};
 
 use crate::out::s;
-use crate::{Ctx, DeviceCmd, IdentityCmd, out};
+use crate::{BackupCmd, Ctx, DeviceCmd, IdentityCmd, out};
 
 /// Reads a passphrase: `$SZN_PASSPHRASE`, else from the terminal without echo.
 pub fn passphrase(prompt: &str, confirm: bool) -> Result<String> {
@@ -87,7 +87,7 @@ fn print_words(words: &str) {
 }
 
 /// A fingerprint in groups of four characters, for reading out and comparing.
-fn grouped(fp: &str) -> String {
+pub(crate) fn grouped(fp: &str) -> String {
     fp.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" ")
 }
 
@@ -125,24 +125,56 @@ fn root_file_advice(file: &str) {
     println!("You need it only to add or revoke devices.");
 }
 
+/// `szn init`'s options.
+pub struct InitArgs {
+    /// Encrypt a new root key file with a passphrase.
+    pub with_passphrase: bool,
+    /// Join the identity of this root key file.
+    pub root_key: Option<PathBuf>,
+    /// Restore the root key from its words.
+    pub recover: bool,
+    /// Where to write the root key.
+    pub root_key_out: Option<PathBuf>,
+    /// The device's label.
+    pub label: Option<String>,
+    /// A backup file to restore into the new node.
+    pub backup: Option<PathBuf>,
+    /// Revoke the install that made the backup.
+    pub revoke_old: bool,
+}
+
+/// Reads a backup file and checks that it is one (before the words are asked).
+fn read_backup(path: &Path) -> Result<Vec<u8>> {
+    #[allow(clippy::disallowed_methods, reason = "a file named on the command line")]
+    let bytes = std::fs::read(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    szn_daemon::backup::format::peek(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    Ok(bytes)
+}
+
 /// `szn init`.
-pub fn init(
-    ctx: &Ctx,
-    with_passphrase: bool,
-    root_key: Option<&Path>,
-    recover: bool,
-    root_key_out: Option<PathBuf>,
-    label: Option<String>,
-) -> Result<()> {
+pub fn init(ctx: &Ctx, a: InitArgs) -> Result<()> {
+    let InitArgs { with_passphrase, root_key, recover, root_key_out, label, backup, revoke_old } = a;
     let paths = Paths::new(&ctx.data_dir);
     if paths.holds_node() {
         bail!("{} already holds a node", paths.data.display());
     }
+    if backup.is_some() && root_key.is_none() && !recover {
+        bail!("--backup restores into an existing identity: give --recover or --root-key too");
+    }
+    let file = backup.as_deref().map(read_backup).transpose()?;
+    // The backup is opened and checked whole before anything is written.
+    let check = |k: &SecretKey| -> Result<Option<szn_daemon::backup::Opened>> {
+        file.as_deref().map(|f| szn_daemon::backup::restore::open(f, k)).transpose()
+    };
     let mut restored = None;
-    let source = if let Some(p) = root_key {
-        RootSource::Existing(load_root(p)?)
+    let mut opened = None;
+    let source = if let Some(p) = &root_key {
+        let k = load_root(p)?;
+        opened = check(&k)?;
+        RootSource::Existing(k)
     } else if recover {
         let k = read_words()?;
+        opened = check(&k)?;
         let out = root_out(root_key_out, default_root_out)?;
         write_root(&out, &k, with_passphrase)?;
         restored = Some(out);
@@ -155,9 +187,13 @@ pub fn init(
         let passphrase = if with_passphrase { Some(passphrase("Passphrase for the root key: ", true)?) } else { None };
         RootSource::New { out, passphrase }
     };
+    let root = match &source {
+        RootSource::Existing(k) => Some(SecretKey::from_seed(&k.seed())),
+        RootSource::New { .. } => None,
+    };
     let joined = root_key.is_some();
     let r = state::init(&paths, source, label)?;
-    let v = json!({
+    let mut v = json!({
         "identity": key_to_text(&r.identity, KeyRole::Identity),
         "fp": fingerprint(&r.identity, KeyRole::Identity),
         "device": key_to_text(&r.device, KeyRole::Device),
@@ -167,6 +203,12 @@ pub fn init(
         "joined": joined,
         "recovered": recover,
     });
+    if let (Some(o), Some(root)) = (&opened, &root) {
+        let config = ctx.config_file().ok_or_else(|| anyhow!("no folder for the settings file"))?;
+        let node = state::Node::open(paths.clone(), szn_daemon::config::Config::load(&config)?, config)?;
+        let opts = szn_daemon::backup::restore::RestoreOptions { settings: true, folders: true, revoke_old };
+        v["restored"] = szn_daemon::backup::restore::restore_offline(&node, o, root, &opts)?;
+    }
     ctx.print(&v, |v| {
         println!("Identity {}  ({})", v["identity"].as_str().unwrap_or_default(), v["fp"].as_str().unwrap_or_default());
         println!("Device   {}", v["device"].as_str().unwrap_or_default());
@@ -185,8 +227,52 @@ pub fn init(
             None => println!("This computer is now one more device of the identity."),
         }
         println!();
-        println!("Next: szn daemon, then szn library add <folder> --share");
+        if v["restored"].is_object() {
+            out::restored(&v["restored"]);
+            println!();
+            println!("Next: szn daemon");
+        } else {
+            println!("Next: szn daemon, then szn library add <folder> --share");
+        }
     });
+    Ok(())
+}
+
+/// `szn backup …`.
+pub fn backup(ctx: &Ctx, cmd: BackupCmd) -> Result<()> {
+    match cmd {
+        BackupCmd::Save { file, no_blobs } => {
+            let path = crate::absolute(&file);
+            if path.exists() {
+                #[allow(clippy::disallowed_methods, reason = "a file named on the command line")]
+                let head = std::fs::read(&path).unwrap_or_default();
+                if szn_daemon::backup::format::peek(&head).is_err() {
+                    bail!("{} exists and is not a backup file", path.display());
+                }
+            }
+            let c = ctx.client()?;
+            let bytes = c.get_bytes(&format!("/api/backup/file?blobs={}", !no_blobs))?;
+            szn_daemon::backup::write_private(&path, &bytes)?;
+            let v = json!({ "path": path, "size": bytes.len() });
+            ctx.print(&v, |v| println!("Saved {} ({} bytes)", s(&v["path"]), v["size"]));
+        }
+        BackupCmd::Restore { file, root_key, settings, folders, revoke_old } => {
+            let bytes = read_backup(&file)?;
+            let c = ctx.client()?;
+            let root = match &root_key {
+                Some(p) => load_root(p)?,
+                None => read_words()?,
+            };
+            let opened = szn_daemon::backup::restore::open(&bytes, &root)?;
+            let opts = szn_daemon::backup::restore::RestoreOptions { settings, folders, revoke_old };
+            let v = szn_daemon::backup::restore::restore(&c, &opened, &root, &opts)?;
+            ctx.print(&v, out::restored);
+        }
+        BackupCmd::Status => {
+            let v = ctx.client()?.get("/api/backup")?;
+            ctx.print(&v, out::backup_status);
+        }
+    }
     Ok(())
 }
 

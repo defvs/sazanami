@@ -2,6 +2,7 @@ package io.github.defvs.sazanami.nav
 
 import androidx.navigation3.runtime.EntryProviderScope
 import androidx.navigation3.runtime.NavKey
+import io.github.defvs.sazanami.backup.backupEntries
 import io.github.defvs.sazanami.downloads.downloadsEntries
 import io.github.defvs.sazanami.groups.groupsEntries
 import io.github.defvs.sazanami.library.libraryEntries
@@ -24,4 +25,5 @@ fun EntryProviderScope<NavKey>.appEntries(nav: Navigator) {
     settingsEntries(nav)
     groupsEntries(nav)
     platformEntries(nav)
+    backupEntries(nav)
 }

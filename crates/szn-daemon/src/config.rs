@@ -87,6 +87,12 @@ pub struct Config {
     pub accuraterip: bool,
     /// Write tag fixes made in the import review into the files too (SPEC §12).
     pub write_tag_fixes: bool,
+    /// Make automatic backup copies into `backup_dir` (SPEC §10, Backups).
+    pub backup_auto: bool,
+    /// The folder of the automatic backup copies.
+    pub backup_dir: Option<PathBuf>,
+    /// How many automatic backup copies to keep there (the oldest of those the node made go).
+    pub backup_keep: u32,
     /// The ffmpeg and ffprobe programs (TAK, APE, WavPack, TTA).
     pub ffmpeg: PathBuf,
     /// See `ffmpeg`.
@@ -140,6 +146,9 @@ impl Config {
             entry_cache_bytes: 256 << 20,
             accuraterip: true,
             write_tag_fixes: true,
+            backup_auto: false,
+            backup_dir: None,
+            backup_keep: 7,
             ffmpeg: "ffmpeg".into(),
             ffprobe: "ffprobe".into(),
         }
@@ -188,6 +197,12 @@ impl Config {
         }
         szn_audio::rebuild::Extras::parse(&self.download_extras)
             .map_err(|e| anyhow::anyhow!("download_extras: {e}"))?;
+        if self.backup_keep == 0 {
+            anyhow::bail!("backup_keep: at least 1");
+        }
+        if self.backup_dir.as_deref().is_some_and(|d| !d.is_absolute()) {
+            anyhow::bail!("backup_dir: an absolute path");
+        }
         Ok(())
     }
 

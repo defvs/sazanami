@@ -1,19 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- No cloud backup and no device transfer: the node's keys and database stay on this phone (the identity moves
-     through its recovery words or root key file). -->
+<!-- Android 12 and newer: cloud backup and device transfer take the backup file only (filesDir/backup, kept current
+     by the node, encrypted to the identity). The node's folder is in noBackupFilesDir, never taken. Keep the path
+     in step with backup_rules.xml and Backups.SYSTEM_FILE. -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="root" />
-        <exclude domain="file" />
-        <exclude domain="database" />
-        <exclude domain="sharedpref" />
-        <exclude domain="external" />
+        <include domain="file" path="backup/sazanami.szbackup" />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="root" />
-        <exclude domain="file" />
-        <exclude domain="database" />
-        <exclude domain="sharedpref" />
-        <exclude domain="external" />
+        <include domain="file" path="backup/sazanami.szbackup" />
     </device-transfer>
 </data-extraction-rules>

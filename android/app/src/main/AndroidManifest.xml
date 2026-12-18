@@ -22,14 +22,16 @@
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- No backup at all (docs/ANDROID.md): allowBackup covers Android 11 and older, dataExtractionRules
-         Android 12 and newer, so lint's request for fullBackupContent does not apply. -->
+    <!-- Android's own backup takes one file (docs/ANDROID.md, docs/android/platform.md): the backup file the node
+         keeps in filesDir/backup, encrypted to the identity. The node's folder (keys, database) is in
+         noBackupFilesDir, never backed up. fullBackupContent: Android 8 to 11; dataExtractionRules (cloud backup and
+         device transfer): Android 12 and newer. -->
     <application
         android:name=".core.SznApplication"
-        android:allowBackup="false"
+        android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
-        tools:ignore="DataExtractionRules"
         tools:targetApi="33"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"

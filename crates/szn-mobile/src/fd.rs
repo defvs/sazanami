@@ -1,5 +1,5 @@
 //! File descriptors the app hands over: the documents the user picked with Android's file pickers (the root key file
-//! to write or read), opened by the app (`ContentResolver.openFileDescriptor`) and detached
+//! to write or read, a backup file), opened by the app (`ContentResolver.openFileDescriptor`) and detached
 //! (`ParcelFileDescriptor.detachFd`), so this library owns and closes them. The key never passes through Kotlin.
 
 use std::fs::File;
@@ -13,7 +13,7 @@ const KEY_FILE_MAX: u64 = 64 << 10;
 /// Takes ownership of a descriptor the app detached.
 #[cfg(unix)]
 #[allow(unsafe_code)]
-fn adopt(fd: i32) -> Result<File, SznError> {
+pub(crate) fn adopt(fd: i32) -> Result<File, SznError> {
     use std::os::fd::{FromRawFd, OwnedFd};
     if fd < 0 {
         return Err(SznError::Failed(format!("no file to use (descriptor {fd})")));
@@ -25,16 +25,19 @@ fn adopt(fd: i32) -> Result<File, SznError> {
 }
 
 #[cfg(not(unix))]
-fn adopt(fd: i32) -> Result<File, SznError> {
+pub(crate) fn adopt(fd: i32) -> Result<File, SznError> {
     Err(SznError::Failed(format!("file descriptors are an Android feature (descriptor {fd})")))
 }
 
-/// Writes all of `bytes` to a descriptor and closes it.
+/// Writes all of `bytes` (a root key file) to a descriptor and closes it.
 pub(crate) fn write_all(fd: i32, bytes: &[u8]) -> Result<(), SznError> {
+    write_file(fd, bytes, "the root key file")
+}
+
+/// Writes all of `bytes` (`what`, for the error) to a descriptor and closes it.
+pub(crate) fn write_file(fd: i32, bytes: &[u8], what: &str) -> Result<(), SznError> {
     let mut f = adopt(fd)?;
-    f.write_all(bytes)
-        .and_then(|()| f.flush())
-        .map_err(|e| SznError::Failed(format!("writing the root key file: {e}")))?;
+    f.write_all(bytes).and_then(|()| f.flush()).map_err(|e| SznError::Failed(format!("writing {what}: {e}")))?;
     // Documents providers may not support fsync on their descriptors (pipes); the write itself is what counts.
     let _ = f.sync_all();
     Ok(())

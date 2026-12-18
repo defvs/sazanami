@@ -182,6 +182,9 @@ fn check(c: &Config) -> Result<()> {
     if c.upload_slots == 0 {
         bail!("upload_slots: at least 1");
     }
+    if c.backup_auto && c.backup_dir.is_none() {
+        bail!("backup_auto: choose the folder first (backup_dir)");
+    }
     for (what, list) in [("p2p_listen", &c.p2p_listen), ("p2p_external", &c.p2p_external), ("bootstrap", &c.bootstrap)]
     {
         for a in list {

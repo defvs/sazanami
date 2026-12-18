@@ -300,8 +300,8 @@ abstract class RustTask : DefaultTask() {
         val env = mutableMapOf<String, String>()
         // Settings from the environment that would change the library: compiler flags, profile overrides.
         val unset = System.getenv().keys.filter { k ->
-            k in setOf("RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_INCREMENTAL", "CFLAGS", "CXXFLAGS",
-                "TARGET_CFLAGS", "TARGET_CXXFLAGS") ||
+            k in setOf("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS", "CARGO_INCREMENTAL", "CFLAGS",
+                "CXXFLAGS", "TARGET_CFLAGS", "TARGET_CXXFLAGS") ||
                 listOf("CARGO_PROFILE_", "CFLAGS_", "CXXFLAGS_").any { k.startsWith(it) } ||
                 (k.startsWith("CARGO_TARGET_") && k.endsWith("_RUSTFLAGS"))
         }.toMutableSet()
@@ -322,7 +322,6 @@ abstract class RustTask : DefaultTask() {
             env["RUSTUP_TOOLCHAIN"] = want
         }
         env["RUSTC"] = rustc
-        unset += "RUSTC_WRAPPER"
         val rustcVersion = output(rustc, "-V").orEmpty()
         if (!rustcVersion.startsWith("rustc $want ")) mismatch("release builds use Rust $want, not '$rustcVersion'")
 
@@ -349,12 +348,16 @@ abstract class RustTask : DefaultTask() {
 
         // Paths that end up in the library (panic messages name source files): the registry's sources and the
         // workspace's (its own crates are relative already, the build scripts' output is not). Rust's standard
-        // library is /rustc/<commit>/ already. These flags change no symbol name (cargo keeps them out of
-        // -C metadata).
-        val cargoHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
-        val remaps = mutableListOf(cargoHome to "/cargo", workspace.get().asFile.path to "/szn")
-        System.getenv("CARGO_TARGET_DIR")?.let { remaps += File(it).absolutePath to "/szn/target" }
-        env["CARGO_ENCODED_RUSTFLAGS"] = remaps.joinToString("\u001f") { (from, to) -> "--remap-path-prefix=$from=$to" }
+        // library is /rustc/<commit>/ already. tools/android/rustc-remap.sh maps them out. Not through RUSTFLAGS:
+        // Cargo puts RUSTFLAGS in its file names (not in symbol names), and fat LTO links the crates in the order
+        // of those names, so the build's folders would change the library's layout.
+        val home = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
+        env["RUSTC_WRAPPER"] = workspace.get().asFile.resolve("tools/android/rustc-remap.sh").path
+        env["SZN_REMAP_CARGO_HOME"] = File(home).absolutePath
+        env["SZN_REMAP_WORKSPACE"] = workspace.get().asFile.absolutePath
+        System.getenv("CARGO_TARGET_DIR")?.let { env["SZN_REMAP_TARGET"] = workspace.get().asFile.resolve(it).path }
+        unset += listOf("RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "SZN_REMAP_TARGET")
         return Cargo(cargo, env, unset)
     }
 

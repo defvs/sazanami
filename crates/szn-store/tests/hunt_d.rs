@@ -121,3 +121,36 @@ fn retract_of_invalid_target_depends_on_order() {
     assert_eq!(target_first, Status::Invalid);
     assert_eq!(retract_first, target_first, "the retract's status depends on arrival order");
 }
+
+/// DATA-20: the key-state cache is rebuilt inside a transaction from rows not yet committed. When the commit fails,
+/// the rows go but the cache kept them: a device entry rolled back still made later entries of its device valid.
+#[test]
+fn a_failed_commit_leaves_no_device_key_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("szn.sqlite");
+    let store = Store::open_with_clock(&path, Box::new(|| T0 + 3_600_000)).unwrap();
+    let a = ident(12);
+    let unknown = InsertOutcome::Pending(PendingReason::UnknownDevice);
+    // Signed by a device the store has no entry for yet: it waits for one.
+    let first = a.sign(T0 + 20, release(digital("One", &[1])));
+    assert_eq!(store.insert(&first).unwrap(), unknown);
+    // The device entry arrives, and its commit fails: a deferred foreign key that a trigger breaks is checked only at
+    // commit, which then fails and rolls the transaction back.
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TABLE hunt_parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE hunt_child (p INTEGER REFERENCES hunt_parent (id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER hunt_fail AFTER INSERT ON entries BEGIN INSERT INTO hunt_child VALUES (1); END;",
+        )
+        .unwrap();
+    assert!(store.insert(&a.device_entry(T0)).is_err(), "the commit was meant to fail");
+    other.execute_batch("DROP TRIGGER hunt_fail").unwrap();
+    assert_eq!(
+        store.entry_info(&id_of(&first)).unwrap().unwrap().status,
+        Status::Pending(PendingReason::UnknownDevice)
+    );
+    // The device entry is not stored, so another entry of that device waits too.
+    let second = a.sign(T0 + 30, release(digital("Two", &[2])));
+    assert_eq!(store.insert(&second).unwrap(), unknown, "the rolled-back device entry still counts");
+}

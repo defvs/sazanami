@@ -215,11 +215,9 @@ impl BlobStore for Store {
             }
             Ok(hash)
         });
-        match res {
-            Ok(hash) => {
-                tx.commit().db()?;
-                Ok(hash)
-            }
+        // The key cache may hold rows of this transaction: it starts over when they go, a failed commit included.
+        match res.and_then(|hash| tx.commit().db().map(|()| hash)) {
+            Ok(hash) => Ok(hash),
             Err(e) => {
                 keys.clear();
                 Err(e)
@@ -237,11 +235,9 @@ impl BlobStore for Store {
             return Ok(());
         }
         let tx = conn.unchecked_transaction().db()?;
-        match put_stored_pieces(&tx, hash, size, piece, now).and_then(|()| blob_added(&tx, keys, hash, now)) {
-            Ok(()) => {
-                tx.commit().db()?;
-                Ok(())
-            }
+        let res = put_stored_pieces(&tx, hash, size, piece, now).and_then(|()| blob_added(&tx, keys, hash, now));
+        match res.and_then(|()| tx.commit().db()) {
+            Ok(()) => Ok(()),
             Err(e) => {
                 keys.clear();
                 Err(e)

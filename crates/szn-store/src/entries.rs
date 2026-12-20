@@ -880,11 +880,9 @@ impl Store {
                 None => insert_in(&tx, keys, e, &id, &env, now, fits),
             }
         })();
-        match res {
-            Ok(out) => {
-                tx.commit().db()?;
-                Ok(out)
-            }
+        // The key cache may hold rows of this transaction: it starts over when they go, a failed commit included.
+        match res.and_then(|out| tx.commit().db().map(|()| out)) {
+            Ok(out) => Ok(out),
             Err(err) => {
                 keys.clear();
                 Err(err)
@@ -996,7 +994,7 @@ impl Store {
         let now = self.now();
         let mut g = self.lock();
         let Inner { conn, keys } = &mut *g;
-        promote_due(conn, keys, now)
+        promote_due(conn, keys, now).inspect_err(|_| keys.clear())
     }
 
     /// The writer, after the clock rule ran.

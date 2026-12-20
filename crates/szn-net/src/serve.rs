@@ -18,7 +18,7 @@ use crate::dstore::DownloadStore;
 use crate::feed::FeedSessions;
 use crate::group::GroupMode;
 use crate::limits::{
-    AUDIO_DATA_MAX, AUDIO_TIMEOUT, HAVE_PEER_ADDRS, HAVE_PEERS, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX,
+    AUDIO_DATA_MAX, AUDIO_TIMEOUT, HAVE_PEER_ADDRS, HAVE_PEERS, OTHER_TIMEOUT, PACE_BACKLOG_MAX, PIECE, SMALL_BLOB_MAX,
 };
 use crate::origin::{AddrKey, Origins};
 use crate::pieces::piece_count;
@@ -413,9 +413,10 @@ impl Uploads {
         self.state.lock().unwrap().release(peer, served, Instant::now());
     }
 
-    /// Waits until `bytes` may be sent under the upload rate; `false` at once instead if the answers already waiting
-    /// take more than [`PACE_BACKLOG_MAX`] (the asker would rather hear `busy` than time out).
-    pub async fn pace(&self, bytes: u64) -> bool {
+    /// Waits until `bytes` may be sent under the upload rate. `false` at once instead (the asker would rather hear
+    /// `busy` than time out) if the answers already waiting take more than [`PACE_BACKLOG_MAX`], or if this answer
+    /// would go out only after `deadline` (when its asker gives up); a refused answer takes nothing of the rate.
+    pub async fn pace(&self, bytes: u64, deadline: Instant) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
         if bytes == 0 || rate == 0 {
             return true;
@@ -424,11 +425,12 @@ impl Uploads {
             let mut next = self.next_free.lock().await;
             let now = Instant::now();
             let start = (*next).max(now);
-            if start > now + PACE_BACKLOG_MAX {
+            let done = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
+            if start > now + PACE_BACKLOG_MAX || done > deadline {
                 return false;
             }
-            *next = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
-            *next
+            *next = done;
+            done
         };
         tokio::time::sleep_until(done.into()).await;
         true
@@ -523,6 +525,7 @@ pub struct Server {
 impl Server {
     /// Answers one request of `peer`.
     pub async fn handle(self: Arc<Self>, peer: PeerId, req: Request) -> Response {
+        let arrived = Instant::now();
         let piece_of = match &req {
             Request::Audio(AudioRequest::PieceAudio { pcm_id, .. }) => Some(pcm_id.0),
             Request::Audio(AudioRequest::PieceBlob { hash, .. }) | Request::Blob(BlobRequest::Get { hash }) => {
@@ -564,9 +567,16 @@ impl Server {
         .await
         .unwrap_or(fallback);
         // The upload rate holds back only audio and blob answers (SPEC §9): feed, recs, `Have` and group answers go
-        // at once, and their bytes do not count against it.
-        let paced = matches!(resp, Response::Audio(_) | Response::Blob(_));
-        if paced && !self.uploads.pace(resp.payload_len()).await {
+        // at once, and their bytes do not count against it. The asker gives up the protocol's timeout after it sent
+        // the request.
+        let timeout = match resp {
+            Response::Audio(_) => Some(AUDIO_TIMEOUT),
+            Response::Blob(_) => Some(OTHER_TIMEOUT),
+            _ => None,
+        };
+        if let Some(t) = timeout
+            && !self.uploads.pace(resp.payload_len(), arrived + t).await
+        {
             self.stats.busy_rate.fetch_add(1, Ordering::Relaxed);
             return busy;
         }
@@ -911,6 +921,25 @@ mod tests {
         s.release(third, false, later);
         assert!(s.acquire(8, closing[0], one, later) && s.acquire(8, PeerId::random(), one, later));
         assert!(s.held.len() == 8 && s.held.values().all(|x| x.key == one));
+    }
+
+    /// NET-19: under the upload rate, an answer that would go out after its request's timeout is answered `busy` at
+    /// once rather than sent after the asker gave up: 1 MiB at 8 KiB/s takes 128 s, past the 120 s audio timeout. The
+    /// answers already waiting count too, and a refused answer takes nothing of the rate.
+    #[tokio::test]
+    async fn pace_refuses_an_answer_that_would_arrive_late() {
+        let audio = || Instant::now() + AUDIO_TIMEOUT;
+        let u = Uploads::new(8, Some(8 << 10));
+        let r = tokio::time::timeout(Duration::from_secs(5), u.pace(1 << 20, audio())).await;
+        assert_eq!(r, Ok(false), "refused at once");
+        let r = tokio::time::timeout(Duration::from_secs(5), u.pace(1 << 10, audio())).await;
+        assert_eq!(r, Ok(true), "a small answer still goes");
+        // At 1 MiB/s with 1 MiB already waiting, against a deadline 2 s away.
+        let u = Uploads::new(8, Some(1 << 20));
+        let _ = tokio::time::timeout(Duration::from_millis(1), u.pace(1 << 20, audio())).await;
+        let soon = Instant::now() + Duration::from_secs(2);
+        assert!(!u.pace(3 << 19, soon).await, "1.5 MiB more would go out 2.5 s from now");
+        assert!(u.pace(1 << 19, soon).await, "0.5 MiB more goes out 1.5 s from now");
     }
 
     #[test]

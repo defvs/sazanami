@@ -30,8 +30,8 @@ pub const OTHER_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TIMEOUT_ROUNDS_DROP: u32 = 3;
 /// How long a download keeps a peer dropped for timeouts before asking it again (§9).
 pub const DROPPED_RETRY: Duration = Duration::from_secs(300);
-/// The longest an answer waits for the upload rate; a request whose answer would wait longer is answered `busy`
-/// (§9), rather than answered after the asker's timeout.
+/// The longest an answer waits for the upload rate; a request whose answer would wait longer, or go out only after
+/// the request's timeout, is answered `busy` (§9), rather than answered after the asker gave up.
 pub const PACE_BACKLOG_MAX: Duration = Duration::from_secs(30);
 
 /// Requests in flight to one peer, per protocol (§9).

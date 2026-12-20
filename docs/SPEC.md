@@ -698,8 +698,9 @@ is undecodable: the receiver resets the stream. Semantics:
   carries the protocol (a group's node: one the group lets it on).
 - The upload rate holds back only `/szn/audio/1` and `/szn/blob/1` answers; answers of the other protocols go at once
   and do not count against it. An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests
-  `busy` at once while the answers already waiting for the rate take more than 30 s, so that askers hear `busy`
-  rather than time out.
+  `busy` at once while the answers already waiting for the rate take more than 30 s, and when an answer would go out
+  only after its request's timeout (counted from the request's arrival) once those and its own bytes are sent, so that
+  askers hear `busy` rather than time out.
 - **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
   first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
   address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
@@ -717,7 +718,7 @@ is undecodable: the receiver resets the stream. Semantics:
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
 | timeout rounds in a row before a peer is dropped for a download | 3; asked again 5 minutes later |
-| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| answers waiting for the upload rate | 30 s of sending; past it, or when an answer would go out past its request's timeout, `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
 | peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
 | first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |

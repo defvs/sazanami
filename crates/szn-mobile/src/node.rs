@@ -17,7 +17,7 @@ use szn_daemon::state::Paths;
 
 use crate::backup::{self, BackupContents, BackupFile, Held};
 use crate::identity::{self, Identity, NewIdentity};
-use crate::{ApiAnswer, SznError, api, log, roots};
+use crate::{ApiAnswer, SznError, api, fd, log, roots};
 
 /// How often a starting node is asked whether its API answers.
 const POLL: Duration = Duration::from_millis(100);
@@ -222,7 +222,8 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<NewIdentity, SznError> {
-        let made = identity::create(&self.inner.data, root_key_fd, passphrase, label)?;
+        let f = fd::adopt(root_key_fd)?;
+        let made = identity::create(&self.inner.data, f, passphrase, label)?;
         self.set_up();
         Ok(made)
     }
@@ -239,7 +240,8 @@ impl SznNode {
         label: Option<String>,
     ) -> Result<Identity, SznError> {
         let words = zeroize::Zeroizing::new(words);
-        let (id, root) = identity::restore_words(&self.inner.data, &words, root_key_fd, passphrase, label)?;
+        let f = root_key_fd.map(fd::adopt).transpose()?;
+        let (id, root) = identity::restore_words(&self.inner.data, &words, f, passphrase, label)?;
         self.set_up();
         self.inner.held().hold_root(root);
         Ok(id)
@@ -255,7 +257,8 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<Identity, SznError> {
-        let (id, root) = identity::restore_file(&self.inner.data, root_key_fd, passphrase, label)?;
+        let f = fd::adopt(root_key_fd)?;
+        let (id, root) = identity::restore_file(&self.inner.data, f, passphrase, label)?;
         self.set_up();
         self.inner.held().hold_root(root);
         Ok(id)
@@ -403,7 +406,8 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<NewIdentity, SznError> {
-        roots::add_new(&*self.client()?, &self.inner.data, root_key_fd, passphrase, label)
+        let f = fd::adopt(root_key_fd)?;
+        roots::add_new(&*self.client()?, &self.inner.data, f, passphrase, label)
     }
 
     /// Adds an existing identity to the running node from its 24 recovery words; with `root_key_fd`, its root key
@@ -415,7 +419,8 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<Identity, SznError> {
-        roots::add_words(&*self.client()?, &self.inner.data, &words, root_key_fd, passphrase, label)
+        let f = root_key_fd.map(fd::adopt).transpose()?;
+        roots::add_words(&*self.client()?, &self.inner.data, &words, f, passphrase, label)
     }
 
     /// Adds an existing identity to the running node from its root key file (as in `restore_from_key_file`).
@@ -425,7 +430,8 @@ impl SznNode {
         passphrase: Option<String>,
         label: Option<String>,
     ) -> Result<Identity, SznError> {
-        roots::add_file(&*self.client()?, &self.inner.data, root_key_fd, passphrase, label)
+        let f = fd::adopt(root_key_fd)?;
+        roots::add_file(&*self.client()?, &self.inner.data, f, passphrase, label)
     }
 
     /// Revokes `device` (`szd1…`) of `identity` (`szn1…`) with the identity's root key file (a document the user
@@ -438,7 +444,8 @@ impl SznNode {
         root_key_fd: i32,
         passphrase: Option<String>,
     ) -> Result<u64, SznError> {
-        roots::revoke(&*self.client()?, &identity, &device, root_key_fd, passphrase)
+        let f = fd::adopt(root_key_fd)?;
+        roots::revoke(&*self.client()?, &identity, &device, f, passphrase)
     }
 
     // ---- Backups (backup.rs): save, and a restore in steps ----------------------------------------------------
@@ -446,7 +453,8 @@ impl SznNode {
     /// Writes the running node's backup to a document the user made (opened for writing and detached; this call
     /// closes it), with the small files (`blobs`) or not. Returns its size in bytes.
     pub fn backup_save(&self, fd: i32, blobs: bool) -> Result<u64, SznError> {
-        backup::save(&*self.client()?, fd, blobs)
+        let f = fd::adopt(fd)?;
+        backup::save(&*self.client()?, f, blobs)
     }
 
     /// A restore's first step: the backup file the user picked (opened for reading and detached; this call closes
@@ -710,7 +718,6 @@ mod hunt_plat {
     /// it: the node not running (Settings' Add an identity, Revoke, Save a backup… right after their pickers), or a
     /// folder set up already.
     #[test]
-    #[ignore = "hunt: APPS-23"]
     fn descriptors_handed_over_are_closed_on_errors() {
         let tmp = tempfile::tempdir().unwrap();
         let n = node(tmp.path());

@@ -35,6 +35,30 @@ def records_of(n):
     return [r["entry"] for r in (n.state.get("records") or {}).values()]
 
 
+def blackholes(n):
+    """Blackhole routes left in a node's network namespace."""
+    p = n.net_exec("ip", "route", check=False)
+    return 0 if p is None else p.stdout.decode().count("blackhole")
+
+
+def received_at(n, entries):
+    """entry id (hex) -> (signed, received) in seconds since the epoch, for the entries the node's store holds, read
+    straight from its database (read-only: a quick look, the daemon keeps writing)."""
+    import sqlite3
+
+    out = {}
+    try:
+        db = sqlite3.connect(f"file:{n.dir / 'store.sqlite'}?mode=ro", uri=True, timeout=10)
+        for e in entries:
+            r = db.execute("SELECT ts, received FROM entries WHERE id = ?", (bytes.fromhex(e),)).fetchone()
+            if r is not None:
+                out[e] = (r[0] / 1000, r[1] / 1000)
+        db.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
 def holds(n, entry):
     """Whether node n holds the entry (szn entry): True/False/None (node down)."""
     p = n.szn_raw("entry", entry, timeout=60)
@@ -1199,6 +1223,7 @@ class Churn:
         self.lock = __import__("threading").Lock()
         self.down = set()
         self.partitioned = False
+        self.sides = None  # (side a, side b) while partitioned
         self.stable = {"n01", "n03", "n11"}  # never faulted: their memory, threads and handles over the hour
         self.log0 = {n.name: log_size(n) for n in self.ns}
         self.rng = random.Random(args.seed if hasattr(args, "seed") else 7)
@@ -1257,6 +1282,10 @@ class Churn:
             else:
                 took = n.start(timeout=240)
                 self.started[n.name] = time.time()
+                with self.lock:
+                    sides = self.sides
+                if sides is not None:  # its new network namespace has no routes: back into its side
+                    mn.blackhole_to(n, sides[1] if n in sides[0] else sides[0])
                 if took > 60:
                     self.ev(f"SLOW START {n.name}: {took:.0f} s")
             self.ev(f"back {n.name} after {kind} ({secs:.0f} s)")
@@ -1276,14 +1305,19 @@ class Churn:
             self.rng.shuffle(names)
             a = [self.B[x] for x in names[: len(names) // 2]]
             b = [self.B[x] for x in names[len(names) // 2:]]
+            with self.lock:
+                self.sides = (a, b)
             mn.partition(a, b)
             self.partitioned = True
             self.ev(f"partition {[x.name for x in a]} | {[x.name for x in b]}")
             # each side publishes during the partition
             time.sleep(240)
+            with self.lock:
+                self.sides = None
             mn.partition(a, b, heal=True)
             self.partitioned = False
-            self.ev("partition healed")
+            left = {n.name: r for n in self.ns if (r := blackholes(n))}
+            self.ev("partition healed" + (f"; BLACKHOLES LEFT {left}" if left else ""))
 
     # workload
     def work_loop(self):
@@ -1430,21 +1464,25 @@ def s_churn(args):
 
     def missing():
         miss = []
-        for author, e in c.notes:
-            for n in c.ns:
-                if author in expected_feeds(n.name) and not holds(n, e):
-                    miss.append((n.name, author, e[:10]))
+        for n in c.ns:
+            want = [(a, e) for a, e in c.notes if a != n.name and a in expected_feeds(n.name)]
+            got = received_at(n, [e for _, e in want])
+            miss += [(n.name, a, e[:10]) for a, e in want if e not in got]
         return miss
 
     last = []
+    first = None
 
     def conv():
-        nonlocal last
+        nonlocal last, first
+        c.check_jobs()  # jobs end while this waits: see them when they do
         last = missing()
+        if first is None:
+            first = last
         return not last
 
     try:
-        _, took = wait_for("notes to converge after churn", conv, 600, every=10)
+        _, took = wait_for("notes to converge after churn", conv, 600, every=2)
         conv_s = round(took, 1)
     except Fail:
         conv_s = None
@@ -1458,6 +1496,19 @@ def s_churn(args):
             n = c.B[j["node"]]
             d = job(n, j["id"]) or {}
             j["final"] = {k: d.get(k) for k in ("state", "pieces_done", "pieces_total", "waiting", "error")}
+    # how long each note took to reach each node that replicates its author's feed (signed -> stored)
+    delays = []
+    for n in c.ns:
+        want = [(a, e) for a, e in c.notes if a != n.name and a in expected_feeds(n.name)]
+        got = received_at(n, [e for _, e in want])
+        delays += [round(got[e][1] - got[e][0], 1) for _, e in want if e in got]
+    delays.sort()
+
+    def q(f):
+        return delays[min(len(delays) - 1, int(f * len(delays)))] if delays else None
+
+    note_delay = {"pairs": len(delays), "median": q(0.5), "p90": q(0.9), "p99": q(0.99),
+                  "max": delays[-1] if delays else None, "over_60": sum(1 for d in delays if d > 60)}
     errs = {}
     panics = {}
     for n in c.ns:
@@ -1474,6 +1525,9 @@ def s_churn(args):
         "notes": len(c.notes),
         "notes_converged_s": conv_s,
         "notes_missing": last[:50],
+        "notes_missing_at_heal": first[:100] if first else [],
+        "note_delay_s": note_delay,
+        "note_entries": c.notes,
         "jobs": c.jobs,
         "jobs_done": sum(1 for j in c.jobs if j.get("state") == "done"),
         "jobs_failed": [j for j in c.jobs if j.get("state") in ("failed", "vanished")],

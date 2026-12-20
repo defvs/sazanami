@@ -319,6 +319,16 @@ class Node:
     def unpause(self):
         sh(["docker", "unpause", self.cname])
 
+    def net_exec(self, *args, check=True):
+        """Runs `ip` or `tc` in the container's network namespace from the host (`sudo -n nsenter`), which also
+        works while the container is paused (`docker exec` does not). Nothing to do for a stopped container: its
+        namespace, routes and qdiscs went with it."""
+        p = sh(["docker", "inspect", "-f", "{{.State.Pid}}", self.cname], check=False)
+        pid = p.stdout.decode().strip() if p.returncode == 0 else "0"
+        if pid in ("", "0"):
+            return None
+        return sh(["sudo", "-n", "nsenter", "-t", pid, "-n", *args], check=check)
+
     def exec(self, *args, root=False, timeout=120, check=True, stdin=None):
         cmd = ["docker", "exec"] + (["-i"] if stdin is not None else []) + (["--user", "0"] if root else []) + [
             self.cname] + list(args)
@@ -362,9 +372,9 @@ class Node:
                       timeout=30)
         if p.returncode != 0:
             return None
-        out = p.stdout.decode().split()
+        out = p.stdout.decode().split()  # VmRSS: N kB Threads: N FDS
         try:
-            return {"rss_kb": int(out[1]), "threads": int(out[4]), "fds": int(out[6])}
+            return {"rss_kb": int(out[1]), "threads": int(out[4]), "fds": int(out[5])}
         except (IndexError, ValueError):
             return None
 
@@ -660,18 +670,24 @@ def setup_graph(all_nodes):
 def netem(n, spec):
     """spec: e.g. 'delay 80ms 20ms loss 5%'; None clears."""
     if spec is None:
-        n.exec("tc", "qdisc", "del", "dev", "eth0", "root", root=True, check=False)
+        n.net_exec("tc", "qdisc", "del", "dev", "eth0", "root", check=False)
     else:
-        n.exec("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", *spec.split(), root=True)
+        n.net_exec("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", *spec.split())
 
 
 def partition(side_a, side_b, heal=False):
-    """Blackhole routes between two sets of nodes (both ways)."""
+    """Blackhole routes between two sets of nodes (both ways), also in paused containers. A container started again
+    comes with a new network namespace, without its routes: `blackhole_to` puts them back."""
     op = "del" if heal else "add"
     for a in side_a:
         for b in side_b:
-            a.exec("ip", "route", op, "blackhole", f"{b.ip}/32", root=True, check=False)
-            b.exec("ip", "route", op, "blackhole", f"{a.ip}/32", root=True, check=False)
+            a.net_exec("ip", "route", op, "blackhole", f"{b.ip}/32", check=False)
+            b.net_exec("ip", "route", op, "blackhole", f"{a.ip}/32", check=False)
+
+
+def blackhole_to(n, others):
+    for o in others:
+        n.net_exec("ip", "route", "replace", "blackhole", f"{o.ip}/32", check=False)
 
 
 # ---------------------------------------------------------------------------------------------------------------

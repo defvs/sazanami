@@ -20,7 +20,6 @@ use szn_net::{Request, Response};
 /// feed. Meanwhile the wait counts against the rate's backlog, so a 1 KiB blob asked a few seconds later is answered
 /// `busy`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-6"]
 async fn upload_rate_does_not_starve_feed_sync() {
     init_log();
     let s = TestNode::builder(Net::Tcp4, "sv2-seeder").upload_rate(20 << 10).start().await;

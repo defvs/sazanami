@@ -696,8 +696,10 @@ is undecodable: the receiver resets the stream. Semantics:
   restarted download gives dropped peers a new chance. A request still unanswered a minute past its timeout (one
   waiting for a connection that never comes) fails as a timeout. Requests go only over a direct connection that
   carries the protocol (a group's node: one the group lets it on).
-- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
-  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
+- The upload rate holds back only `/szn/audio/1` and `/szn/blob/1` answers; answers of the other protocols go at once
+  and do not count against it. An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests
+  `busy` at once while the answers already waiting for the rate take more than 30 s, so that askers hear `busy`
+  rather than time out.
 - **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
   first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
   address; loopback ones only when the answering peer is connected directly over loopback (this machine); never

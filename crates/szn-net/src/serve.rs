@@ -413,9 +413,9 @@ impl Uploads {
         self.state.lock().unwrap().release(peer, served, Instant::now());
     }
 
-    /// Waits until `bytes` may be sent under the upload rate. With `refusable`, `false` at once instead if the
-    /// answers already waiting take more than [`PACE_BACKLOG_MAX`] (the asker would rather hear `busy` than time out).
-    pub async fn pace(&self, bytes: u64, refusable: bool) -> bool {
+    /// Waits until `bytes` may be sent under the upload rate; `false` at once instead if the answers already waiting
+    /// take more than [`PACE_BACKLOG_MAX`] (the asker would rather hear `busy` than time out).
+    pub async fn pace(&self, bytes: u64) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
         if bytes == 0 || rate == 0 {
             return true;
@@ -424,7 +424,7 @@ impl Uploads {
             let mut next = self.next_free.lock().await;
             let now = Instant::now();
             let start = (*next).max(now);
-            if refusable && start > now + PACE_BACKLOG_MAX {
+            if start > now + PACE_BACKLOG_MAX {
                 return false;
             }
             *next = start + Duration::from_secs_f64(bytes as f64 / rate as f64);
@@ -563,8 +563,10 @@ impl Server {
         })
         .await
         .unwrap_or(fallback);
-        let refusable = matches!(resp, Response::Audio(_) | Response::Blob(_));
-        if !self.uploads.pace(resp.payload_len(), refusable).await {
+        // The upload rate holds back only audio and blob answers (SPEC §9): feed, recs, `Have` and group answers go
+        // at once, and their bytes do not count against it.
+        let paced = matches!(resp, Response::Audio(_) | Response::Blob(_));
+        if paced && !self.uploads.pace(resp.payload_len()).await {
             self.stats.busy_rate.fetch_add(1, Ordering::Relaxed);
             return busy;
         }

@@ -104,3 +104,31 @@ fn hunt_backup_folder_cannot_be_cleared() {
     let r = d.client.post("/api/settings", &json!({ "backup_auto": false, "backup_dir": null }));
     assert!(r.is_ok(), "{:?}", r.err());
 }
+
+/// DATA-38: one invite a restore cannot read stopped the restore half-way (follows, limits and earlier groups
+/// written; entries, settings and folders not), and the restore was reported as failed. It is now left out.
+#[test]
+fn a_restore_leaves_out_an_invite_it_cannot_read() {
+    use szn_daemon::backup::{format, restore};
+    let a = Daemon::start_net("");
+    let g = a.post("/api/groups", json!({ "name": "Band" }));
+    let gid = g["id"].as_str().unwrap().to_owned();
+    a.post(&format!("/api/groups/{gid}/invite"), json!({ "name": "Alice" }));
+    a.post(&format!("/api/groups/{gid}/invite"), json!({ "name": "Bob" }));
+    let file = a.client.get_bytes("/api/backup/file").unwrap();
+    let root = szn_daemon::keys::load_root(&a.tmp.path().join("root.key"), || Ok(String::new())).unwrap();
+    let id = a.get("/api/status")["identity"].as_str().unwrap().to_owned();
+    let device = szn_daemon::keys::load_device(&a.data.join("identities").join(format!("{id}.key"))).unwrap();
+    drop(a);
+
+    let b = Daemon::start_as(&root, "", true);
+    let mut backup = restore::open(&file, &root).unwrap().backup;
+    let invites = &mut backup.groups.iter_mut().find(|x| x.id.to_hex() == gid).unwrap().invites;
+    assert_eq!(invites.len(), 2);
+    invites[0].invite = vec![0xff, 0x00, 0x13];
+    let sealed = format::seal_plain(&backup, &device).unwrap();
+    let r = b.client.post("/api/backup/restore", &json!({ "sealed": hex::encode(&sealed) }));
+    let r = r.unwrap_or_else(|e| panic!("the restore failed on the unreadable invite: {e:#}"));
+    assert_eq!(r["invites"], 1, "{r:#}");
+    assert!(r["entries"]["stored"].as_u64().unwrap() + r["entries"]["known"].as_u64().unwrap() > 0, "{r:#}");
+}

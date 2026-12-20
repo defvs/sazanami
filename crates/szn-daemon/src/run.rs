@@ -283,7 +283,7 @@ fn every(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), period: Duration, 
 }
 
 /// Computes the ranking facts (log score, AccurateRip) of the records of the user, followed and trusted keys whose
-/// logs are held. Returns how many were set.
+/// logs are held, and asks AccurateRip again for those whose result was not known yet. Returns how many were set.
 pub fn fill_facts(node: &Node) -> Result<usize> {
     let sets = node.store.trust_sets()?;
     let mut authors = sets.followed.clone();
@@ -311,6 +311,9 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
         node.store.set_record_facts(&id, facts)?;
         pending.done();
         n += 1;
+    }
+    if node.config.accuraterip && !node.ar.failing() {
+        n += checks::recheck_ar(&node.store, &node.ar, &authors, |id| Ok(show::release(node, id)?.map(|(_, _, r)| r)))?;
     }
     Ok(n)
 }

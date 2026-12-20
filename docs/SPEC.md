@@ -476,6 +476,9 @@ come from peers, so these checks have fixed limits, far above what a real releas
 A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
 score; its facts are stored all the same, so the background check does not take it again.
 
+An AccurateRip result the node could not get (the lookup failed, or the `accuraterip` setting was off) counts
+as no match, and is asked again later; no lookup is made for 10 minutes after one failed.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT

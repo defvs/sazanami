@@ -70,7 +70,8 @@ pub enum Written {
     /// `dst` holds the copy.
     Copy,
     /// Nothing (`dst` does not exist): the file takes no tags, for the reason given as [`writable`] gives it. Found
-    /// on writing: an ID3v2 tag rewritten would lose frames outside the names edited.
+    /// on writing: an ID3v2 tag rewritten would lose frames outside the names edited, or an edit the format cannot
+    /// hold (a value for a name held in an ID3v2 link frame, an MP4 track number that is not a number).
     NotWritable(String),
 }
 
@@ -99,6 +100,10 @@ pub fn write(analyzer: &Analyzer, src: &Path, dst: &Path, new: &[Vec<u8>]) -> Re
                     // An ID3v2 tag lofty cannot write through: the file takes no tags, as `writable` finds.
                     if kind != Kind::Mp4 && !id3keep::keeps(kind, &id3keep::tags_at(kind, src)?) {
                         return Ok(Written::NotWritable(id3keep::LOST.into()));
+                    }
+                    // An edit the format cannot hold: this file is left as it is.
+                    if let szn_model::Error::Unsupported(why) = e {
+                        return Ok(Written::NotWritable(why));
                     }
                     return Err(e);
                 }

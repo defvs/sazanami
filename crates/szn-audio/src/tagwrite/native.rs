@@ -22,7 +22,7 @@ use szn_model::Result;
 use super::text;
 use crate::decode::Kind;
 use crate::tags::{id3_name, mp4_name, riff_info_name};
-use crate::{enc, invalid};
+use crate::{enc, invalid, unsupported};
 
 type Set = [(String, Vec<Vec<u8>>)];
 
@@ -44,6 +44,7 @@ fn lofty_err(e: impl std::fmt::Display) -> szn_model::Error {
     enc(format!("tags: {e}"))
 }
 
+/// Writes the tags in place; [`szn_model::Error::Unsupported`] (a plain sentence) for an edit the file cannot hold.
 pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
     let mut file = szn_sys::vfs::open_rw(path)?;
     match kind {
@@ -211,9 +212,9 @@ fn id3_insert(tag: &mut Id3v2Tag, spelled: &str, values: &[Vec<u8>], removed: &[
         Some(Frame::UserText(f)) => {
             Frame::UserText(ExtendedTextFrame::new(utf8, f.description.clone().into_owned(), joined))
         }
-        Some(Frame::Comment(f)) => {
-            Frame::Comment(CommentFrame::new(utf8, f.language, f.description.clone().into_owned(), joined))
-        }
+        // Not the old frame's description: COMM frames of other uses (iTunes' "iTunNORM", say) are taken out too,
+        // and players hide a comment with a description.
+        Some(Frame::Comment(f)) => Frame::Comment(CommentFrame::new(utf8, f.language, String::new(), joined)),
         Some(Frame::UnsynchronizedText(f)) => Frame::UnsynchronizedText(UnsynchronizedTextFrame::new(
             utf8,
             f.language,
@@ -221,7 +222,7 @@ fn id3_insert(tag: &mut Id3v2Tag, spelled: &str, values: &[Vec<u8>], removed: &[
             joined,
         )),
         Some(Frame::Timestamp(f)) => date_frame(frame_id(f.id().as_str())?, joined),
-        Some(_) => return Err(invalid(format!("{upper} is held in an ID3v2 link frame, which is not written"))),
+        Some(_) => return Err(unsupported(format!("{upper} is held in an ID3v2 link frame, which is not written."))),
         None => match upper.as_str() {
             "DATE" => date_frame(frame_id("TDRC")?, joined),
             "COMMENT" => Frame::Comment(CommentFrame::new(utf8, *b"XXX", String::new(), joined)),
@@ -330,8 +331,10 @@ fn mp4_set(ilst: &mut Ilst, set: &Set) -> Result<()> {
             }
             match wanted(name).as_slice() {
                 [] => Ok(0),
-                [v] => text(v).trim().parse().map_err(|_| invalid(format!("{name} must be a number in an MP4 file"))),
-                _ => Err(invalid(format!("{name} takes one value in an MP4 file"))),
+                [v] => {
+                    text(v).trim().parse().map_err(|_| unsupported(format!("{name} must be a number in an MP4 file.")))
+                }
+                _ => Err(unsupported(format!("{name} takes one value in an MP4 file."))),
             }
         };
         let (a, b) = old.unwrap_or((0, 0));

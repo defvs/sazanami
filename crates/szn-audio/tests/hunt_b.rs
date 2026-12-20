@@ -1,7 +1,7 @@
-//! Bug hunt, data area, reviewer B (audio readers, tag writing, ZIP rewriting). Each test shows one finding and
-//! fails until it is fixed; all are ignored so that the suite stays green:
+//! Bug hunt, data area, reviewer B (audio readers, tag writing, ZIP rewriting). Each test shows one finding; those
+//! not fixed yet are ignored so that the suite stays green:
 //!
-//! `cargo test -p szn-audio --test hunt_b -- --ignored --test-threads=1`
+//! `cargo test -p szn-audio --test hunt_b -- --include-ignored --test-threads=1`
 //!
 //! The memory tests read the process's peak RSS (VmHWM), reset first through `/proc/self/clear_refs`: run them one
 //! at a time (`--test-threads=1`). Linux only.
@@ -260,4 +260,110 @@ fn b4_aiff_text_chunk_not_utf8_makes_the_file_unreadable() {
     let src = put(dir.path(), "t.aiff", &aiff(&[chunk(b"NAME", b"Caf\x8E", false)], 4410));
     let probed = a.probe(&FileRef::Path(src));
     assert!(probed.is_ok(), "an AIFF with a Mac Roman NAME chunk: {:?}", probed.err());
+}
+
+/// An ID3v2.4 tag of these frames, each with its content as stored.
+fn id3_raw(frames: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let synchsafe = |n: usize| [(n >> 21) as u8 & 0x7F, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F];
+    let mut body = Vec::new();
+    for (id, content) in frames {
+        body.extend_from_slice(*id);
+        body.extend(synchsafe(content.len()));
+        body.extend([0, 0]);
+        body.extend(content);
+    }
+    let mut tag = b"ID3\x04\x00\x00".to_vec();
+    tag.extend(synchsafe(body.len()));
+    tag.extend(body);
+    tag
+}
+
+/// The contents of the frames `id` of the first ID3v2.4 tag in a file (as written: frames stored plain).
+fn id3_frames_in(file: &[u8], id: &[u8; 4]) -> Vec<Vec<u8>> {
+    let synchsafe = |b: &[u8]| b.iter().fold(0usize, |n, &x| (n << 7) | usize::from(x & 0x7F));
+    let start = file.windows(4).position(|w| w == b"ID3\x04").expect("an ID3v2.4 tag");
+    let tag = &file[start..];
+    let body = &tag[10..10 + synchsafe(&tag[6..10])];
+    let (mut pos, mut out) = (0, Vec::new());
+    while pos + 10 <= body.len() && body[pos] != 0 {
+        let size = synchsafe(&body[pos + 4..pos + 8]);
+        if &body[pos..pos + 4] == id {
+            out.push(body[pos + 10..pos + 10 + size].to_vec());
+        }
+        pos += 10 + size;
+    }
+    out
+}
+
+/// The comments of a file with the values of one name replaced.
+fn with_set(a: &Analyzer, src: &Path, name: &str, values: &[&str]) -> Vec<Vec<u8>> {
+    let old = read_tags(a, &FileRef::Path(src.to_path_buf())).unwrap().file.comments;
+    let set = [(name.to_owned(), values.iter().map(|v| v.as_bytes().to_vec()).collect())];
+    szn_audio::comments::replace(&old, &set)
+}
+
+/// A one-second ALAC file made by ffmpeg with these tags, or `None` without ffmpeg.
+fn alac(dir: &Path, meta: &[&str]) -> Option<PathBuf> {
+    let out = dir.join("t.m4a");
+    let mut args = vec!["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=44100"];
+    args.extend(["-ac", "2", "-sample_fmt", "s16p", "-c:a", "alac"]);
+    for m in meta {
+        args.extend(["-metadata", m]);
+    }
+    args.push(out.to_str()?);
+    match std::process::Command::new("ffmpeg").args(&args).status() {
+        Ok(s) if s.success() => Some(out),
+        _ => {
+            eprintln!("ffmpeg is missing: the MP4 part is skipped");
+            None
+        }
+    }
+}
+
+/// DATA-41: an edit the review takes but the file's format cannot hold (a value for a name held in an ID3v2 link
+/// frame; an MP4 TRACKNUMBER that is not a number) fails the whole signing with an error, where the file should only
+/// be left as it is and marked not writable, as a file whose ID3v2 tag would lose frames is.
+#[test]
+fn b6_edit_a_format_cannot_hold_leaves_that_file_as_it_is() {
+    let a = Analyzer::new(AudioConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let tag = id3_raw(&[(b"TIT2", b"\x03Song".to_vec()), (b"WOAR", b"https://example.org/old".to_vec())]);
+    let src = put(dir.path(), "t.wav", &wav(&[chunk(b"data", &pcm(4410), true), chunk(b"ID3 ", &tag, true)]));
+    let dst = dir.path().join("t.fixed.wav");
+    let new = with_set(&a, &src, "WOAR", &["https://example.org/new"]);
+    assert_eq!(
+        tagwrite::write(&a, &src, &dst, &new).map_err(|e| e.to_string()),
+        Ok(Written::NotWritable("WOAR is held in an ID3v2 link frame, which is not written.".into()))
+    );
+    assert!(!dst.exists());
+    let Some(m4a) = alac(dir.path(), &["title=Song", "track=3/12"]) else { return };
+    let dst = dir.path().join("t.fixed.m4a");
+    let new = with_set(&a, &m4a, "TRACKNUMBER", &["A1"]);
+    assert_eq!(
+        tagwrite::write(&a, &m4a, &dst, &new).map_err(|e| e.to_string()),
+        Ok(Written::NotWritable("TRACKNUMBER must be a number in an MP4 file.".into()))
+    );
+    assert!(!dst.exists());
+}
+
+/// DATA-42: a COMMENT edit takes out every COMM frame and writes the new one with the description of the first
+/// taken out: in a file tagged by iTunes that is "iTunNORM" (its loudness data), a frame players hide, so the
+/// comment the user wrote seems to vanish.
+#[test]
+fn b7_new_comment_frame_has_no_description() {
+    let a = Analyzer::new(AudioConfig::default());
+    let dir = tempfile::tempdir().unwrap();
+    let comm = |desc: &str, text: &str| [&[3u8][..], b"eng", desc.as_bytes(), &[0], text.as_bytes()].concat();
+    let tag = id3_raw(&[
+        (b"TIT2", b"\x03Song".to_vec()),
+        (b"COMM", comm("iTunNORM", " 00000A2C 00000B1D")),
+        (b"COMM", comm("", "Old note")),
+    ]);
+    let src = put(dir.path(), "t.wav", &wav(&[chunk(b"data", &pcm(4410), true), chunk(b"ID3 ", &tag, true)]));
+    let dst = dir.path().join("t.fixed.wav");
+    let new = with_set(&a, &src, "COMMENT", &["New note"]);
+    assert_eq!(tagwrite::write(&a, &src, &dst, &new).unwrap(), Written::Copy);
+    let comms = id3_frames_in(&std::fs::read(&dst).unwrap(), b"COMM");
+    assert_eq!(comms.len(), 1, "{comms:?}");
+    assert!(comms[0].starts_with(b"\x03eng\0New note"), "the new COMM frame: {:?}", String::from_utf8_lossy(&comms[0]));
 }

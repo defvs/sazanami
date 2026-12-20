@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use libp2p::PeerId;
 use szn_model::mem::{MemBlobStore, MemEntryStore};
 use szn_model::{Announce, BlobStore, EntryStore, FeedClass, PublicKey};
-use szn_net::feed::{self, FeedSessions};
+use szn_net::feed::{self, FeedSessions, SyncError};
 use szn_net::wire::FeedRequest;
 
 use common::*;
@@ -23,7 +23,6 @@ use common::*;
 /// only the error: what was stored is lost from the report (and from `/api/sync`, the daemon's `stored` count and
 /// its `announce_now`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-1"]
 async fn sy1_report_lost_on_get_error() {
     let author = [5u8; 32];
     let server = Arc::new(MemEntryStore::new(standin_meta));
@@ -58,7 +57,8 @@ async fn sy1_report_lost_on_get_error() {
     let held = mine.len();
     eprintln!("NET-1: {r:?}; the initiator holds {held}");
     assert_eq!(held, 1_000, "the first answer was stored");
-    let reported = r.as_ref().map(|r| r.stored).unwrap_or(0);
+    assert!(matches!(&r, Err(f) if matches!(f.error, SyncError::Request(_))), "the error reaches the caller: {r:?}");
+    let reported = r.as_ref().map_or_else(|f| f.report.stored, |r| r.stored);
     assert_eq!(reported, held, "what the session stored before the error reaches the caller: {r:?}");
 }
 

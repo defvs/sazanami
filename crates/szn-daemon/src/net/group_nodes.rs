@@ -572,7 +572,11 @@ impl GroupNet {
                         out["stored"] = json!(r.stored);
                         out["invalid"] = json!(r.invalid);
                     }
-                    Ok(Err(e)) => out["error"] = json!(e.to_string()),
+                    Ok(Err(e)) => {
+                        out["stored"] = json!(e.report.stored);
+                        out["invalid"] = json!(e.report.invalid);
+                        out["error"] = json!(e.to_string());
+                    }
                     Err(_) => out["error"] = json!("timed out"),
                 }
                 (peer, out)

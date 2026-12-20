@@ -97,26 +97,7 @@ async fn sync_peer(
     peer: PeerId,
     sessions: Vec<(Vec<PublicKey>, Option<Vec<String>>)>,
 ) -> Value {
-    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-    for (authors, types) in sessions {
-        match p2p.sync_feed_typed(peer, authors, types).await {
-            Ok(r) => {
-                for (k, n) in [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)] {
-                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
-                }
-                if r.cut.is_some() {
-                    out["more"] = json!(true);
-                }
-            }
-            Err(e) => {
-                if matches!(e, szn_net::feed::SyncError::RelayOnly) {
-                    out["relay_only"] = json!(true);
-                }
-                out["error"] = json!(e.to_string());
-                break;
-            }
-        }
-    }
+    let out = rounds::peer_sessions(&peer, sessions, |authors, types| p2p.sync_feed_typed(peer, authors, types)).await;
     let stored = out["stored"].as_u64().unwrap_or(0);
     if stored > 0 {
         p2p.announce_now();

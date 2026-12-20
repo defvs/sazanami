@@ -628,13 +628,15 @@ is undecodable: the receiver resets the stream. Semantics:
   - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
     fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
     for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
-    at a limit after storing entries.
+    at a limit, or failed, after storing entries. A failed session keeps what it stored. After a peer's session
+    fails, the node skips its other full sessions of the round but still runs its typed ones, unless the peer was
+    dropped or is reachable only through a relay.
   - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
     a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
-    `more: true` when a session stopped at a limit, `error` (with `relay_only: true` when the peer is reachable only
-    through a relay), or only `running: true` for a peer still syncing. `GET /api/status` gives `syncing`: a round
-    or a peer's sync is running.
+    `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
+    `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still
+    syncing. `GET /api/status` gives `syncing`: a round or a peer's sync is running.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it

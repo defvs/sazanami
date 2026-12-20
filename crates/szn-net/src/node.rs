@@ -45,7 +45,7 @@ use crate::announce::{self, AnnouncePlan, Announcer};
 use crate::direct::DirectOnly;
 use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
-use crate::feed::{self, SyncError, SyncReport};
+use crate::feed::{self, SyncError, SyncFailed, SyncReport};
 use crate::group::{Gate, GroupMode};
 use crate::keys::DhtKey;
 use crate::limits::{
@@ -2654,8 +2654,9 @@ impl Node {
     }
 
     /// Reconciles the feeds of `authors` with a peer and fetches the entries this node lacks (SPEC §9
-    /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused.
-    pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncError> {
+    /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused. A sync that fails returns
+    /// what it did before with the error.
+    pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncFailed> {
         self.sync_feed_typed(peer, authors, None).await
     }
 
@@ -2666,10 +2667,11 @@ impl Node {
         peer: PeerId,
         authors: Vec<PublicKey>,
         types: Option<Vec<String>>,
-    ) -> Result<SyncReport, SyncError> {
+    ) -> Result<SyncReport, SyncFailed> {
         // A round whose connection closed is not sent again (rounds have state), but the whole sync starts again
         // once, over the peer's other connection: hole punching closes the relayed one a sync often began on.
         let mut again = true;
+        let mut earlier = SyncReport::default();
         loop {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let relay_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2704,15 +2706,26 @@ impl Node {
             )
             .await;
             drop(guard);
-            if matches!(r, Err(SyncError::Request(_))) && relay_only.load(Ordering::Relaxed) {
-                return Err(SyncError::RelayOnly);
+            // What an earlier attempt stored counts with this one.
+            let (mut report, error) = match r {
+                Ok(report) => (report, None),
+                Err(SyncFailed { error, report }) => (report, Some(error)),
+            };
+            report.after(&earlier);
+            let request_failed = matches!(error, Some(SyncError::Request(_)));
+            if request_failed && relay_only.load(Ordering::Relaxed) {
+                return Err(SyncFailed { error: SyncError::RelayOnly, report });
             }
-            if again && matches!(r, Err(SyncError::Request(_))) && closed.load(Ordering::Relaxed) {
+            if again && request_failed && closed.load(Ordering::Relaxed) {
                 tracing::debug!(%peer, "feed sync: connection closed, starting again");
                 again = false;
+                earlier = report;
                 continue;
             }
-            return r;
+            return match error {
+                None => Ok(report),
+                Some(error) => Err(SyncFailed { error, report }),
+            };
         }
     }
 

@@ -595,6 +595,22 @@ pub enum SyncError {
     RelayOnly,
 }
 
+/// A sync that stopped on an error, with what it did before: the entries it stored stay stored.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct SyncFailed {
+    /// Why it stopped.
+    pub error: SyncError,
+    /// What it did before.
+    pub report: SyncReport,
+}
+
+impl From<SyncError> for SyncFailed {
+    fn from(error: SyncError) -> Self {
+        SyncFailed { error, report: SyncReport::default() }
+    }
+}
+
 /// What a sync did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
@@ -622,6 +638,20 @@ pub struct SyncReport {
     pub blobs: usize,
     /// Set when the session stopped at one of its limits: the next sync goes on from what was stored.
     pub cut: Option<Cut>,
+}
+
+impl SyncReport {
+    /// Counts in an earlier attempt of the same sync, which failed: its round trips, requests and what it stored add
+    /// up; what is left to fetch (`need`, `have`, `wanted`, `missing`, `cut`) is this attempt's.
+    pub(crate) fn after(&mut self, earlier: &SyncReport) {
+        self.rounds += earlier.rounds;
+        self.max_sent = self.max_sent.max(earlier.max_sent);
+        self.max_received = self.max_received.max(earlier.max_received);
+        self.stored += earlier.stored;
+        self.invalid += earlier.invalid;
+        self.gets += earlier.gets;
+        self.blobs += earlier.blobs;
+    }
 }
 
 /// The limit an initiator's feed session stopped at (SPEC §9).
@@ -664,7 +694,7 @@ pub async fn sync<F, Fut>(
     authors: Vec<PublicKey>,
     session: u64,
     request: F,
-) -> Result<SyncReport, SyncError>
+) -> Result<SyncReport, SyncFailed>
 where
     F: FnMut(FeedRequest) -> Fut,
     Fut: Future<Output = Result<FeedResponse, String>>,
@@ -681,7 +711,7 @@ pub async fn sync_typed<F, Fut>(
     types: Option<Vec<String>>,
     session: u64,
     request: F,
-) -> Result<SyncReport, SyncError>
+) -> Result<SyncReport, SyncFailed>
 where
     F: FnMut(FeedRequest) -> Fut,
     Fut: Future<Output = Result<FeedResponse, String>>,
@@ -692,7 +722,7 @@ where
 /// [`sync_typed`] within `limits` (SPEC §9). The session stops reconciling after `limits.rounds` rounds or once it
 /// has learned `limits.need` IDs to fetch, and fetches what it has learned; it stops with what it has stored once
 /// `limits.time` has passed, and when a `Get` answer holds none of the entries asked for. [`SyncReport::cut`] says
-/// which limit it stopped at.
+/// which limit it stopped at. A session that stops on an error returns what it did before with the error.
 pub async fn sync_limited<F, Fut>(
     entries: Arc<dyn EntryStore>,
     blobs: Arc<dyn BlobStore>,
@@ -700,8 +730,31 @@ pub async fn sync_limited<F, Fut>(
     types: Option<Vec<String>>,
     session: u64,
     limits: SyncLimits,
+    request: F,
+) -> Result<SyncReport, SyncFailed>
+where
+    F: FnMut(FeedRequest) -> Fut,
+    Fut: Future<Output = Result<FeedResponse, String>>,
+{
+    let mut report = SyncReport::default();
+    match run_session(entries, blobs, authors, types, session, limits, request, &mut report).await {
+        Ok(()) => Ok(report),
+        Err(error) => Err(SyncFailed { error, report }),
+    }
+}
+
+/// [`sync_limited`], counting what it does in `report` as it goes.
+#[allow(clippy::too_many_arguments)]
+async fn run_session<F, Fut>(
+    entries: Arc<dyn EntryStore>,
+    blobs: Arc<dyn BlobStore>,
+    authors: Vec<PublicKey>,
+    types: Option<Vec<String>>,
+    session: u64,
+    limits: SyncLimits,
     mut request: F,
-) -> Result<SyncReport, SyncError>
+    report: &mut SyncReport,
+) -> Result<(), SyncError>
 where
     F: FnMut(FeedRequest) -> Fut,
     Fut: Future<Output = Result<FeedResponse, String>>,
@@ -713,7 +766,6 @@ where
     if types.as_deref().is_some_and(|t| !types_ok(t)) {
         return Err(SyncError::Refused(Refusal::BadRequest));
     }
-    let mut report = SyncReport::default();
     let store = entries.clone();
     let list = authors.clone();
     let typed = types.clone();
@@ -742,7 +794,7 @@ where
         });
         let Ok(resp) = tokio::time::timeout_at(deadline, req).await else {
             report.cut = Some(Cut::Time);
-            return Ok(report);
+            return Ok(());
         };
         let resp = resp.map_err(SyncError::Request)?;
         report.rounds += 1;
@@ -833,7 +885,7 @@ where
         }
         pending.retain(|id| !received.contains(id));
     }
-    Ok(report)
+    Ok(())
 }
 
 /// In a typed session: the first asked-for entry whose `type` is not one of `types` (or that does not decode), as a
@@ -1110,7 +1162,7 @@ mod tests {
         a: &Arc<MemEntryStore>,
         b: &Arc<MemEntryStore>,
         authors: Vec<PublicKey>,
-    ) -> Result<SyncReport, SyncError> {
+    ) -> Result<SyncReport, SyncFailed> {
         run_sync_typed(a, b, authors, None, false)
     }
 
@@ -1122,7 +1174,7 @@ mod tests {
         authors: Vec<PublicKey>,
         types: Option<Vec<String>>,
         ignores_types: bool,
-    ) -> Result<SyncReport, SyncError> {
+    ) -> Result<SyncReport, SyncFailed> {
         let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let sessions = Arc::new(FeedSessions::default());
         let server: Arc<MemEntryStore> = b.clone();
@@ -1194,14 +1246,14 @@ mod tests {
         // release is not stored.
         let a = Arc::new(MemEntryStore::new(entry_meta));
         let err = run_sync_typed(&a, &b, authors.clone(), Some(types.clone()), true).unwrap_err();
-        assert!(matches!(err, SyncError::Dropped(_)), "{err}");
+        assert!(matches!(err.error, SyncError::Dropped(_)), "{err}");
         assert_eq!(a.state(&id_of(&rel)).unwrap(), EntryState::Unknown);
 
         // Limits: 16 types of at most 64 bytes.
         assert!(types_ok(&types) && types_ok(&vec!["x".repeat(64); 16]));
         assert!(!types_ok(&vec!["x".into(); 17]) && !types_ok(&["x".repeat(65)]));
         let err = run_sync_typed(&a, &b, authors.clone(), Some(vec!["x".into(); 17]), false).unwrap_err();
-        assert!(matches!(err, SyncError::Refused(Refusal::BadRequest)), "{err}");
+        assert!(matches!(err.error, SyncError::Refused(Refusal::BadRequest)), "{err}");
         let sessions = FeedSessions::default();
         let mut c = Negentropy::owned(storage(&[]).unwrap(), FRAME_SIZE_LIMIT).unwrap();
         let init = c.initiate().unwrap();
@@ -1266,7 +1318,7 @@ mod tests {
         let invalid_id = EntryId(*blake3::hash(&entry(1, 0).entry_bytes).as_bytes());
         a.mark_invalid(invalid_id);
         let err = run_sync(&a, &b, vec![PublicKey([1; 32])]).unwrap_err();
-        assert!(matches!(err, SyncError::Dropped(_)), "{err}");
+        assert!(matches!(err.error, SyncError::Dropped(_)), "{err}");
         assert_eq!(a.state(&invalid_id).unwrap(), EntryState::Invalid);
         assert!(a.len() <= 4);
     }

@@ -41,7 +41,7 @@ fn one_release(d: &Daemon) -> String {
 /// the release stays indexed under the shared outer folder, so the page read again still says it is shared (and it is
 /// still served) until the outer folder's next scan.
 #[test]
-#[ignore = "hunt: APPS-7"]
+#[ignore = "hunt: APPS-7, fixed by DATA-7"]
 fn hunt_lib_stop_sharing_a_release_in_a_library_folder() {
     let d = Daemon::start("");
     let id = one_release(&d);
@@ -73,11 +73,10 @@ fn hunt_lib_stop_sharing_a_release_in_a_library_folder() {
 }
 
 /// The download folder's public sharing is the `download_dir_shared` setting: the node sets the folder from it at each
-/// start (settings::add_download_dir). The Android Folders pane, once a group is joined, sends the download folder's
-/// "Everyone" change as `library/add` (FoldersPane.share) instead, as for any folder: a download folder made private
-/// that way is shared with everyone again after the next start (and one made public is private again).
+/// start (settings::add_download_dir). The desktop Folders pane (FoldersPane.qml) changes the download folder's groups
+/// with `library/add`, its public flag sent unchanged, then its public sharing with the setting: made private with a
+/// group joined, it stays private after the next start.
 #[test]
-#[ignore = "hunt: APPS-11"]
 fn hunt_lib_download_folder_unshared_from_the_folders_pane_stays_unshared_after_a_restart() {
     let mut d = Daemon::start("");
     let dir = d.get("/api/settings")["download_dir"].clone();
@@ -88,12 +87,21 @@ fn hunt_lib_download_folder_unshared_from_the_folders_pane_stays_unshared_after_
     };
     assert_eq!(shared(&d), Some(json!(true)), "the download folder, shared by default");
 
-    // What the Android pane sends on Share with, Everyone off, with a group joined (no group picked here).
-    d.post("/api/library/add", json!({ "path": dir, "shared": false, "groups": [], "scan": false }));
+    // What the desktop pane sends on Share with, Everyone off, with a group joined: the groups (none picked here) with
+    // the public flag as it is, then the setting.
+    d.post("/api/library/add", json!({ "path": dir, "shared": true, "groups": [], "scan": false }));
+    assert_eq!(shared(&d), Some(json!(true)), "the groups' change leaves the public flag");
+    d.post("/api/settings", json!({ "download_dir_shared": false }));
     assert_eq!(shared(&d), Some(json!(false)), "unshared at once");
 
     d.restart();
     assert_eq!(shared(&d), Some(json!(false)), "the download folder is shared with everyone again after a restart");
+
+    // And shared again the same way, it stays shared.
+    d.post("/api/settings", json!({ "download_dir_shared": true }));
+    assert_eq!(shared(&d), Some(json!(true)), "shared at once");
+    d.restart();
+    assert_eq!(shared(&d), Some(json!(true)), "the download folder is private again after a restart");
     d.stop();
 }
 
@@ -101,7 +109,6 @@ fn hunt_lib_download_folder_unshared_from_the_folders_pane_stays_unshared_after_
 /// `rescan_minutes = 0`, as config.rs documents it. The watcher takes 0 as 100 ms (library/watch.rs): every library
 /// folder is scanned again and again, for ever.
 #[test]
-#[ignore = "hunt: APPS-19"]
 fn hunt_lib_rescan_never_does_not_rescan() {
     let d = Daemon::start("rescan_minutes = 0\nwatch = false\n");
     one_release(&d);

@@ -16,9 +16,9 @@
 //! When nothing has been in flight for a while, the scheduler says why ([`Waiting`]): no peer to ask, no peer holding
 //! what is missing, the holders busy, or the holders not answering.
 //!
-//! Peers listed in `Have` answers are taken within limits (SPEC §9): at most 30 per answer and 200 per download, only
-//! addresses [`keep_from_have`] keeps, first contacts at a rate shared by all downloads, and a peer that cannot be
-//! reached at the addresses given is dropped after three tries.
+//! Peers listed in `Have` answers are taken within limits (SPEC §9): at most 30 per answer and 200 per download (those
+//! it dropped included), only addresses [`keep_from_have`] keeps, first contacts at a rate shared by all downloads,
+//! and a peer that cannot be reached at the addresses given is dropped after three tries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -971,13 +971,14 @@ impl Sched {
         self.take_hinted(p, others);
     }
 
-    /// Takes the peers a `Have` answer of `p` lists (SPEC §9): at most 30, while the download keeps fewer than 200
-    /// from `Have` answers (dropped ones not counted), each with at most 16 addresses, those [`keep_from_have`] keeps.
+    /// Takes the peers a `Have` answer of `p` lists (SPEC §9): at most 30, while the download has taken fewer than 200
+    /// from `Have` answers (those it dropped included: else peers listing made-up peers would have it take new ones as
+    /// fast as it drops them), each with at most 16 addresses, those [`keep_from_have`] keeps.
     /// The addresses go to the address book only for a peer it has none of, so that an answer cannot replace a known
     /// peer's addresses.
     fn take_hinted(&mut self, p: PeerId, others: Vec<crate::wire::WirePeer>) {
         let via = self.ctx.origins.get(&p).map(|o| o.via);
-        let mut kept = self.peers.values().filter(|x| x.hinted && !x.dropped).count();
+        let mut kept = self.peers.values().filter(|x| x.hinted).count();
         for o in others.into_iter().take(HAVE_PEERS) {
             if kept >= HAVE_PEERS_KEPT {
                 break;

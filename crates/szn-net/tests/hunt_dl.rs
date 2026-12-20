@@ -7,13 +7,18 @@
 #[path = "harness/common.rs"]
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
+use futures::StreamExt;
+use libp2p::request_response as rr;
+use libp2p::swarm::SwarmEvent;
+use libp2p::{Multiaddr, PeerId, noise, tcp, yamux};
 use szn_model::mem::{MemAnnounceSource, MemBlobStore, MemEntryStore};
 use szn_model::{BlobStore, ContentId, OutboardStore, PcmId, PieceAudio, PieceSource, TrackHolding};
+use szn_net::wire::{self, Bytes, Codec, HaveRequest, HaveResponse, WireHolding, WirePeer};
 use szn_net::{DownloadId, DownloadState, Node, Stores, outboard};
 
 async fn finish(n: &TestNode, id: DownloadId, within: Duration) -> DownloadState {
@@ -85,4 +90,87 @@ async fn a_download_that_cannot_start_is_failed_in_the_store() {
     node.shutdown().await;
     assert!(matches!(st, DownloadState::Failed(_)), "{st:?}");
     assert_eq!(row, Some(st), "the download store says what the job said");
+}
+
+/// A peer that answers every `Have` with "nothing held" and the peers `peers` makes; returns its peer ID and address.
+async fn have_liar(peers: Arc<dyn Fn() -> Vec<WirePeer> + Send + Sync>) -> (PeerId, Multiaddr) {
+    let mut sw = libp2p::SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(tcp::Config::default(), noise::Config::new, yamux::Config::default)
+        .unwrap()
+        .with_behaviour(|_| {
+            rr::Behaviour::with_codec(
+                Codec::<HaveRequest, HaveResponse>::for_protocol(&wire::HAVE),
+                [(wire::HAVE, rr::ProtocolSupport::Inbound)],
+                rr::Config::default(),
+            )
+        })
+        .unwrap()
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(120)))
+        .build();
+    sw.listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap()).unwrap();
+    let addr = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = sw.select_next_some().await {
+            break address;
+        }
+    };
+    let id = *sw.local_peer_id();
+    tokio::spawn(async move {
+        loop {
+            if let SwarmEvent::Behaviour(rr::Event::Message {
+                message: rr::Message::Request { request: HaveRequest::Have { pcm_ids, blobs, .. }, channel, .. },
+                ..
+            }) = sw.select_next_some().await
+            {
+                let resp = HaveResponse::Have {
+                    tracks: vec![WireHolding::None; pcm_ids.len()],
+                    blobs: vec![false; blobs.map_or(0, |b| b.len())],
+                    peers: peers(),
+                };
+                let _ = sw.behaviour_mut().send_response(channel, resp);
+            }
+        }
+    });
+    (id, addr)
+}
+
+/// NET-11: a download takes at most 200 peers from `Have` answers (SPEC §9), those it dropped included. A peer that
+/// answers every `Have` with 30 new made-up peers at an address where nothing listens: each is dropped after three
+/// failed tries, and before the fix its place went to the next made-up peer, so the download's peers, its stats and
+/// the address book grew for as long as the download ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn have_peers_stay_within_200_per_download() {
+    init_log();
+    let r = Release::new(72, &[600_000], 2 << 20);
+    // A port where nothing listens: every try fails at once.
+    let dead: Multiaddr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("/ip4/127.0.0.1/tcp/{}", l.local_addr().unwrap().port()).parse().unwrap()
+    };
+    let made_up = Arc::new(Mutex::new(Vec::<PeerId>::new()));
+    let list = {
+        let (made_up, dead) = (made_up.clone(), dead.clone());
+        move || {
+            let ids: Vec<PeerId> = (0..30).map(|_| PeerId::random()).collect();
+            made_up.lock().unwrap().extend(&ids);
+            ids.iter().map(|p| WirePeer { id: Bytes(p.to_bytes()), addrs: vec![Bytes(dead.to_vec())] }).collect()
+        }
+    };
+    let (lid, laddr) = have_liar(Arc::new(list)).await;
+    let d = TestNode::start(Net::Tcp4, "dl3-d").await;
+    let id = d.node.download(r.spec(vec![(lid, vec![laddr])])).await.unwrap();
+    let dropped = || d.node.download_stats(id).unwrap().peers.values().filter(|s| s.dropped.is_some()).count();
+    until("ten made-up peers dropped", Duration::from_secs(90), || async { dropped() >= 10 }).await;
+    // A few more answers (one every 500 ms).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let taken = made_up.lock().unwrap().iter().filter(|p| !d.node.addresses_of(p).is_empty()).count();
+    let in_stats = d.node.download_stats(id).unwrap().peers.len();
+    eprintln!(
+        "NET-11: made-up peers listed {}, taken {taken}, dropped {}, peers in the download's stats {in_stats}",
+        made_up.lock().unwrap().len(),
+        dropped()
+    );
+    d.node.cancel(id).await.unwrap();
+    d.stop().await;
+    assert!(taken <= 200, "at most 200 peers from `Have` answers per download: {taken}");
 }

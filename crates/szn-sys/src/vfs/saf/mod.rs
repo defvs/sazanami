@@ -754,3 +754,50 @@ pub fn mount_picked<P: Provider + 'static>(provider: P, id: &str, name: &str) ->
     super::mount(dir.clone(), std::sync::Arc::new(picked));
     Ok(dir.join(name))
 }
+
+#[cfg(test)]
+mod hunt_a {
+    use std::sync::Arc;
+
+    use super::fake::{DirProvider, Fault};
+    use super::*;
+    use crate::vfs;
+
+    /// DATA-33: a replace (`--replace`) on shared storage that fails after the new file was moved out of the staging
+    /// folder (the old file cannot be renamed aside: rename 2; or the new one cannot take the name: rename 3) removes
+    /// the journal and leaves the full-size `.szn-new-<hex>` in the album folder, where nothing ever removes it (the
+    /// staging folder's removal does not reach it, and the library skips hidden names).
+    #[test]
+    #[ignore = "hunt: DATA-33"]
+    fn a_failed_swap_from_the_staging_folder_leaves_nothing_behind() {
+        for nth in [2, 3] {
+            let tmp = tempfile::tempdir().unwrap();
+            let real = tmp.path().join("volume");
+            std::fs::create_dir_all(real.join("Music/Album/.szn-stage")).unwrap();
+            std::fs::write(real.join("Music/Album/01.flac"), b"old").unwrap();
+            std::fs::write(real.join("Music/Album/.szn-stage/1.part"), b"new").unwrap();
+            let provider = Arc::new(DirProvider::new("fake", &real));
+            let music = PathBuf::from(format!("/szn-saf-test/hunt-a3-{nth}/Music"));
+            let journals = tmp.path().join("data/tmp/swaps");
+            let saf = Saf::new(provider.clone(), music.clone(), "fake:Music".into(), journals.clone()).unwrap();
+            vfs::mount(music.clone(), Arc::new(saf));
+            provider.inject("rename", nth, Fault::Fail);
+            let r = vfs::rename(&music.join("Album/.szn-stage/1.part"), &music.join("Album/01.flac"));
+            vfs::unmount(&music);
+            assert!(r.is_err(), "rename {nth}: the injected failure");
+            let mut names: Vec<String> = std::fs::read_dir(real.join("Music/Album"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let journals_left = std::fs::read_dir(&journals).map_or(0, |d| d.count());
+            assert_eq!(std::fs::read(real.join("Music/Album/01.flac")).unwrap(), b"old", "rename {nth}");
+            assert_eq!(
+                names,
+                [".szn-stage", "01.flac"],
+                "rename {nth}: the new file is neither back in the staging folder nor journaled ({journals_left} \
+                 journals)"
+            );
+        }
+    }
+}

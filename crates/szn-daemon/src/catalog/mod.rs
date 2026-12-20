@@ -756,36 +756,42 @@ fn unsigned(parts: &mut Parts, lib: &Lib<'_>, node: &Node, tags: &Arc<TagCache>)
         }
     }
     // Tags: read what is missing (now when few).
-    let key_of = |i: usize| {
-        let (_, f) = &lib.index.files[i];
-        TagKey { file: lib.file_ref(i), size: f.size, mtime: f.mtime_ms }
-    };
     let mut jobs = Vec::new();
-    let mut keys: Vec<TagKey> = Vec::new();
+    let mut keys: HashMap<usize, TagKey> = HashMap::new();
     for (fi, audio) in &found {
         let folder = &lib.folders[*fi];
-        let cues: Vec<(String, FileRef)> = folder
+        let cue_files: Vec<(String, usize)> = folder
             .files
             .iter()
             .map(|&i| (lib.name_in(folder, i), i))
             .filter(|(n, _)| n.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("cue")))
-            .map(|(n, i)| (n, lib.file_ref(i)))
+            .collect();
+        let cues: Vec<(String, FileRef)> = cue_files.iter().map(|(n, i)| (n.clone(), lib.file_ref(*i))).collect();
+        // A disc image shows its cue sheet's titles: read again when a cue sheet of its folder changes.
+        let stamps: Vec<(u64, u64, Option<u32>)> = cue_files
+            .iter()
+            .map(|(_, i)| {
+                let (_, f) = &lib.index.files[*i];
+                (f.size, f.mtime_ms, f.crc32)
+            })
             .collect();
         for &i in audio {
-            let key = key_of(i);
-            if tags.get(&key).is_none() {
-                let n = lib.tracks_of.get(&lib.index.files[i].0).map_or(0, Vec::len);
+            let (_, f) = &lib.index.files[i];
+            let image = lib.tracks_of.get(&lib.index.files[i].0).map_or(0, Vec::len) > 1;
+            let cues_seen = if image { stamps.clone() } else { Vec::new() };
+            let key = TagKey { file: lib.file_ref(i), size: f.size, mtime: f.mtime_ms, cues: cues_seen };
+            if tags.wanted(&key) {
                 let name = lib.name_in(folder, i);
                 let name = name.rsplit('/').next().unwrap_or(&name).to_owned();
-                jobs.push(Job { key: key.clone(), name, image: n > 1, cues: cues.clone() });
+                jobs.push(Job { key: key.clone(), name, image, cues: cues.clone() });
             }
-            keys.push(key);
+            keys.insert(i, key);
         }
     }
     let done = tags.read(&node.analyzer, jobs);
-    tags.retain(&keys.iter().collect());
+    tags.retain(&keys.values().collect());
     for (fi, audio) in found {
-        local(parts, lib, &lib.folders[fi], &audio, tags, key_of);
+        local(parts, lib, &lib.folders[fi], &audio, tags, &keys);
     }
     done && !tags.busy()
 }
@@ -797,7 +803,7 @@ fn local(
     folder: &Folder,
     audio: &[usize],
     tags: &TagCache,
-    key_of: impl Fn(usize) -> TagKey,
+    keys: &HashMap<usize, TagKey>,
 ) {
     let path = lib.path(folder);
     let mut files: Vec<(String, usize)> = folder.files.iter().map(|&i| (lib.name_in(folder, i), i)).collect();
@@ -812,7 +818,7 @@ fn local(
             continue;
         }
         let (id, f) = &lib.index.files[*i];
-        let ft = tags.get(&key_of(*i)).unwrap_or_default();
+        let ft = keys.get(i).and_then(|k| tags.get(k)).unwrap_or_default();
         let locs = &lib.tracks_of[id];
         let total: u64 = locs.iter().map(|t| t.frames).sum();
         let stem = {
@@ -824,8 +830,12 @@ fn local(
             position += 1;
             formats.push(t.format);
             let (title, artist, n) = if locs.len() > 1 {
-                let (title, artist) = ft.cue.get(k).cloned().unwrap_or_default();
-                (title.or_else(|| Some(format!("{stem} {}", k + 1))), artist, k as u32 + 1)
+                // The cue's track that starts there: its number (0 for audio before track 1) and its title.
+                let (n, title, artist) = match ft.cue.iter().find(|c| c.start == t.start) {
+                    Some(c) => (c.n, c.title.clone(), c.performer.clone()),
+                    None => (k as u32 + 1, None, None),
+                };
+                (title.or_else(|| Some(format!("{stem} {n}"))), artist, n)
             } else {
                 (ft.title.clone().or_else(|| Some(stem.clone())), ft.artist.clone(), ft.n.unwrap_or(position))
             };

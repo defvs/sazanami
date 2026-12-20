@@ -180,12 +180,11 @@ fn removing_outer_folder_keeps_watching_inner_one() {
     assert!(seen.is_some(), "a file copied into the inner folder after the outer one was removed is not seen");
 }
 
-/// DATA-11: the local (unsigned) release of a disc image with a hidden track one audio numbers and names its tracks
-/// one off: the HTOA slice takes track 1's number and cue title, each track the next one's, and the last is named
-/// "<image stem> 4".
+/// DATA-11: the local (unsigned) release of a disc image with a hidden track one audio numbered and named its tracks
+/// one off: the HTOA slice took track 1's number and cue title, each track the next one's, and the last was named
+/// "<image stem> 4". Each track now has its cue track's number and title.
 #[test]
-#[ignore = "hunt: DATA-11"]
-fn hunt_local_image_release_with_htoa_is_numbered_one_off() {
+fn local_image_release_with_htoa_is_numbered_as_its_cue() {
     if !have("flac") {
         return;
     }
@@ -234,12 +233,11 @@ fn local_titles(node: &Arc<Node>) -> Vec<String> {
     page["discs"][0]["tracks"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap_or("").into()).collect()
 }
 
-/// DATA-12: the local release of a disc image keeps the titles of its cue sheet as first read: the catalog's tag
-/// cache is keyed by the audio file (path, size, time) only, so a cue sheet edited later (a typo fixed) shows its
-/// old titles until the daemon restarts or the image itself changes.
+/// DATA-12: the local release of a disc image kept the titles of its cue sheet as first read: the catalog's tag
+/// cache was keyed by the audio file (path, size, time) only, so a cue sheet edited later (a typo fixed) showed its
+/// old titles until the daemon restarted or the image itself changed. The cue sheet now keys the cache too.
 #[test]
-#[ignore = "hunt: DATA-12"]
-fn hunt_local_image_release_keeps_old_cue_titles() {
+fn local_image_release_shows_edited_cue_titles() {
     if !have("flac") {
         return;
     }

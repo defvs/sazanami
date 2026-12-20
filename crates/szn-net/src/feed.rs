@@ -952,8 +952,9 @@ impl Asked<'_> {
 /// Inserts what one answer (`Get` or `Find`) may carry, and nothing else (SPEC §9): the entries asked for; the
 /// `device` and `revoke` entries of their authors, at most [`KEY_ENTRIES_PER_ANSWER`] per author, inserted first; and
 /// the small blobs those reference, each stored once the entry that references it is (a keep list once its `revoke`
-/// is held), never for an entry whose signer is unknown. Returns the IDs of the asked-for entries received. Stops at
-/// the first entry that fails the signature or encoding checks.
+/// is held), never for an entry whose signer is unknown. Each entry goes in with the bytes of the small blobs the node
+/// lacks that come with it ([`EntryStore::insert_with_blobs`]). Returns the IDs of the asked-for entries received.
+/// Stops at the first entry that fails the signature or encoding checks.
 pub fn insert_answer(
     store: &dyn EntryStore,
     blobs: &dyn BlobStore,
@@ -1010,7 +1011,21 @@ pub fn insert_answer(
     keys.extend(asked_keys);
     for (list, key) in [(keys, true), (entries, false)] {
         for (id, e) in list {
-            let outcome = store.insert(&e)?;
+            // The small blobs of the answer the entry references, and the bytes of those the node lacks: a store with
+            // quotas counts them with the entry (SPEC §6).
+            let carried: Vec<BlobHash> = if bytes.is_empty() {
+                Vec::new()
+            } else {
+                let named = decode_entry(&e.entry_bytes).map(|entry| szn_model::refs::small_blobs(&entry));
+                named.unwrap_or_default().into_iter().filter(|h| bytes.contains_key(h)).collect()
+            };
+            let mut new_bytes = 0u64;
+            for h in &carried {
+                if blobs.size(h)?.is_none() {
+                    new_bytes += bytes[h].len() as u64;
+                }
+            }
+            let outcome = store.insert_with_blobs(&e, new_bytes)?;
             let with_blobs = match &outcome {
                 InsertOutcome::Stored => true,
                 InsertOutcome::Pending(r) => *r != PendingReason::UnknownDevice,
@@ -1027,9 +1042,8 @@ pub fn insert_answer(
                 }
                 _ => {}
             }
-            if with_blobs && !bytes.is_empty() {
-                let Ok(entry) = decode_entry(&e.entry_bytes) else { continue };
-                for h in szn_model::refs::small_blobs(&entry) {
+            if with_blobs {
+                for h in carried {
                     if let Some(b) = bytes.remove(&h) {
                         blobs.put(&b)?;
                         out.blobs += 1;

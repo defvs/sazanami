@@ -399,8 +399,11 @@ releases supersede one record and are themselves not superseded, all of them are
   author's own `revoke` makes them.
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
-  again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
-  past the room left are not stored or recorded (they read as already known), so they are fetched once they fit.
+  again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: the
+  entries, the entries of each day on top of those it held that day, and the bytes of the small blobs it did not hold
+  that come with them. Entries past the room left are not stored or recorded (they read as already known), so they
+  are fetched once they fit; an entry that comes while some small-blob room is left goes in with its blobs, even past
+  the limit.
 - **Leaving the replicated feeds.** When the node stops replicating an author, for whatever reason (the user
   unfollows, untrusts or blocks them, a followed key's `untrust` or `block` arrives, the followed key whose `trust`
   carried them is unfollowed), it drops the author's feed at once: every entry of theirs it holds or has recorded,

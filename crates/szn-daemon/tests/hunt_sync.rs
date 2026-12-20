@@ -89,7 +89,6 @@ fn follower(dir: &std::path::Path, n: u8, x: &TestIdentity) -> (Arc<Store>, Arc<
 /// limit of 150,000 bytes (30 entries, 3 a day), one round stores ten releases with 70 KB logs: 700 KB, 4.7 times
 /// the limit, and the node keeps it (over a quota it keeps what it holds).
 #[test]
-#[ignore = "hunt: NET-2"]
 fn sy2_small_blob_limit_in_one_round() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -114,7 +113,6 @@ fn sy2_small_blob_limit_in_one_round() {
 /// NET-16: the per-day room of a round starts from zero, whatever the author already holds on that day. With 6 a
 /// day (a limit of 250,001 bytes) and 5 held on day D, one round takes 6 more of day D: 11.
 #[test]
-#[ignore = "hunt: NET-16"]
 fn sy4_per_day_room_ignores_held() {
     let dir = tempfile::tempdir().unwrap();
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

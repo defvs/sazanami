@@ -115,7 +115,7 @@ ColumnLayout {
             columnSpacing: 10
             rowSpacing: 6
             Name { text: "Folder" }
-            SettingText { settings: bp.settings; key: "backup_dir"; folder: true }
+            SettingText { settings: bp.settings; key: "backup_dir"; folder: true; nullable: true }
             Gap {}
             SettingCheck {
                 settings: bp.settings

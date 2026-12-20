@@ -94,15 +94,21 @@ fn hunt_backup_auto_without_folder_is_accepted_from_the_file() {
     assert!(s["auto"] == false || !s["error"].is_null(), "copies are on, none can be made, and nothing says so: {s}");
 }
 
-/// The backup folder cannot be cleared through `POST /api/settings` once set.
+/// DATA-36: the backup folder could not be cleared through `POST /api/settings` once set. `backup_dir: null` now
+/// removes its line from the settings file.
 #[test]
-#[ignore = "hunt: DATA-36"]
 fn hunt_backup_folder_cannot_be_cleared() {
     let d = Daemon::start("");
     let dir = szn_sys::path::canonical(d.dir("backups")).unwrap();
     d.post("/api/settings", json!({ "backup_dir": dir }));
     let r = d.client.post("/api/settings", &json!({ "backup_auto": false, "backup_dir": null }));
     assert!(r.is_ok(), "{:?}", r.err());
+    assert!(d.get("/api/settings")["settings"]["backup_dir"].is_null());
+    let file = std::fs::read_to_string(d.data.join("config.toml")).unwrap();
+    assert!(!file.contains("backup_dir"), "{file}");
+    // Copies on without a folder are still refused.
+    let r = d.client.post("/api/settings", &json!({ "backup_auto": true }));
+    assert!(r.is_err_and(|e| format!("{e:#}").contains("backup_dir")));
 }
 
 /// DATA-38: one invite a restore cannot read stopped the restore half-way (follows, limits and earlier groups

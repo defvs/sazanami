@@ -583,6 +583,23 @@ impl<P: Provider> Backend for Saf<P> {
         }
     }
 
+    /// Never replaces: a name taken is refused before the move, and the move is checked (the provider gives a name
+    /// taken since another one, which is undone, see [`Saf::move_new`]).
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (fdir, fdir_id, fname) = self.split(from)?;
+        let (tdir, tdir_id, tname) = self.split(to)?;
+        self.provider.stat(&child_id(&fdir_id, &fname))?;
+        match self.provider.stat(&child_id(&tdir_id, &tname)) {
+            Ok(_) => Err(error(io::ErrorKind::AlreadyExists, format!("{} exists", to.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let f = (fdir.as_path(), fdir_id.as_str(), fname.as_str());
+                let t = (tdir.as_path(), tdir_id.as_str(), tname.as_str());
+                self.move_new(from, to, f, t)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn remove_file(&self, at: &Path) -> io::Result<()> {
         let id = self.id(at)?;
         if self.provider.stat(&id)?.dir {
@@ -720,6 +737,9 @@ impl<P: Provider> Backend for Picked<P> {
         Err(self.read_only(at))
     }
     fn rename(&self, from: &Path, _to: &Path) -> io::Result<()> {
+        Err(self.read_only(from))
+    }
+    fn rename_new(&self, from: &Path, _to: &Path) -> io::Result<()> {
         Err(self.read_only(from))
     }
     fn remove_file(&self, at: &Path) -> io::Result<()> {

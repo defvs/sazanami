@@ -1130,14 +1130,23 @@ impl Writer<'_> {
         written.sort();
         let mut unchanged = Vec::new();
         self.stop.check()?;
+        let other_bytes = || invalid(format!("{} exists with other bytes; --replace replaces it", dest.display()));
         match existing(&dest)? {
             Existing::File if same_bytes(&out_zip, &dest)? => unchanged = std::mem::take(&mut written),
-            Existing::Nothing => place(&out_zip, &dest)?,
-            Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
-            _ if !self.replace => {
-                return Err(invalid(format!("{} exists with other bytes; --replace replaces it", dest.display())));
+            Existing::Nothing => {
+                if !place(&out_zip, &dest, self.replace)? {
+                    // Written since by another download of the same name.
+                    if !(matches!(existing(&dest)?, Existing::File) && same_bytes(&out_zip, &dest)?) {
+                        return Err(other_bytes());
+                    }
+                    unchanged = std::mem::take(&mut written);
+                }
             }
-            _ => place(&out_zip, &dest)?,
+            Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
+            _ if !self.replace => return Err(other_bytes()),
+            _ => {
+                place(&out_zip, &dest, true)?;
+            }
         }
         Ok(Rebuilt { path: dest, written, unchanged, missing, notes: Vec::new() })
     }
@@ -1209,11 +1218,23 @@ impl Writer<'_> {
                 return Err(differ_error(&differ));
             }
             self.stop.check()?;
+            let mut written = Vec::new();
             for &i in &placed {
-                place(staged[i].as_deref().expect("staged"), &szn_sys::path::join_rel(out_dir, &items[i].path))?;
+                let (tmp, dest) =
+                    (staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path));
+                if place(tmp, &dest, self.replace)? {
+                    written.push(items[i].path.clone());
+                } else if matches!(existing(&dest)?, Existing::File) && same_bytes(tmp, &dest)? {
+                    // Placed since by another download of the same files.
+                    vfs::remove_file(tmp)?;
+                    unchanged.push(items[i].path.clone());
+                } else {
+                    // Another file placed since (another download to the same path): it stays, and the rest of the
+                    // release is not placed.
+                    return Err(differ_error(&[items[i].path.clone()]));
+                }
             }
             drop(work);
-            let mut written: Vec<String> = placed.iter().map(|&i| items[i].path.clone()).collect();
             written.sort();
             unchanged.sort();
             let path = if plan.folder.is_empty() { out_dir.to_path_buf() } else { out_dir.join(&plan.folder) };
@@ -1263,19 +1284,28 @@ fn make_dirs_below(out_dir: &Path, folders: &[&str], made: &mut Vec<PathBuf>) ->
 }
 
 /// Moves a staged file to `dest`: a rename, or (`dest` on another file system than the output folder: a mount
-/// point below it) a copy created new beside `dest` under a random name, then renamed.
-fn place(staged: &Path, dest: &Path) -> Result<()> {
-    match vfs::rename(staged, dest) {
+/// point below it) a copy created new beside `dest` under a random name, then renamed. A file at `dest` is replaced
+/// when `replace`; else it stays, also one placed there since `dest` was looked at, and the answer is `false`.
+fn place(staged: &Path, dest: &Path, replace: bool) -> Result<bool> {
+    let rename = |from: &Path, to: &Path| -> io::Result<bool> {
+        let r = if replace { vfs::rename(from, to) } else { vfs::rename_new(from, to) };
+        match r {
+            Ok(()) => Ok(true),
+            Err(e) if !replace && e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    match rename(staged, dest) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             let dir = dest.parent().expect("below the output folder");
             let tmp = dir.join(szn_sys::staging::random_name(".szn-", ".part")?);
-            let r = (|| -> Result<()> {
+            let r = (|| -> Result<bool> {
                 let mut w = BufWriter::with_capacity(1 << 20, szn_sys::staging::create_new(&tmp)?);
                 io::copy(&mut vfs::open(staged)?, &mut w)?;
                 finish(w)?;
-                Ok(vfs::rename(&tmp, dest)?)
+                Ok(rename(&tmp, dest)?)
             })();
-            if r.is_err() {
+            if !matches!(r, Ok(true)) {
                 let _ = vfs::remove_file(&tmp);
             }
             r

@@ -4,13 +4,18 @@
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use szn_audio::naming::Template;
 use szn_audio::rebuild::{Layout, Options, TrackAudio, plan_files, rebuild};
 use szn_audio::{Analyzer, AudioConfig, pcm};
 use szn_model::mem::MemBlobStore;
 use szn_model::{CdDisc, Disc, DiscLayout, PcmFormat, PcmId, Release, ReleaseKind, TocEntry, Track, TrackShape};
+use szn_sys::vfs::{Backend, Entry, Metadata, Std};
 
 const CD: PcmFormat = PcmFormat::CD;
 
@@ -191,4 +196,130 @@ fn a_zip_of_a_release_with_a_long_folder_name_can_be_written() {
     let zip = std::fs::read(&r.path).unwrap();
     let top = format!("{}/", release.folder);
     assert!(zip.windows(top.len()).any(|w| w == top.as_bytes()), "the top folder keeps the whole folder name");
+}
+
+/// Plain files, where a placing at `01.flac` waits (up to 10 s) until two are on their way: two downloads placing one
+/// path at the same moment.
+#[derive(Default)]
+struct Together {
+    arrived: Mutex<usize>,
+    all: Condvar,
+}
+
+impl Together {
+    fn meet(&self, to: &Path) {
+        if to.file_name() != Some("01.flac".as_ref()) {
+            return;
+        }
+        let mut n = self.arrived.lock().unwrap();
+        *n += 1;
+        self.all.notify_all();
+        let _ = self.all.wait_timeout_while(n, Duration::from_secs(10), |n| *n < 2).unwrap();
+    }
+}
+
+impl Backend for Together {
+    fn list(&self, dir: &Path) -> io::Result<Vec<Entry>> {
+        Std.list(dir)
+    }
+    fn metadata(&self, at: &Path) -> io::Result<Metadata> {
+        Std.metadata(at)
+    }
+    fn symlink_metadata(&self, at: &Path) -> io::Result<Metadata> {
+        Std.symlink_metadata(at)
+    }
+    fn open(&self, at: &Path) -> io::Result<File> {
+        Std.open(at)
+    }
+    fn open_rw(&self, at: &Path) -> io::Result<File> {
+        Std.open_rw(at)
+    }
+    fn create_new(&self, at: &Path) -> io::Result<File> {
+        Std.create_new(at)
+    }
+    fn create_dir(&self, at: &Path) -> io::Result<()> {
+        Std.create_dir(at)
+    }
+    fn create_private_dir(&self, at: &Path) -> io::Result<()> {
+        Std.create_private_dir(at)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.meet(to);
+        Std.rename(from, to)
+    }
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.meet(to);
+        Std.rename_new(from, to)
+    }
+    fn remove_file(&self, at: &Path) -> io::Result<()> {
+        Std.remove_file(at)
+    }
+    fn remove_dir(&self, at: &Path) -> io::Result<()> {
+        Std.remove_dir(at)
+    }
+    fn remove_dir_all(&self, at: &Path) -> io::Result<()> {
+        Std.remove_dir_all(at)
+    }
+    fn copy_permissions(&self, from: &Path, to: &Path) -> io::Result<()> {
+        Std.copy_permissions(from, to)
+    }
+    fn free_space(&self, at: &Path) -> io::Result<u64> {
+        Std.free_space(at)
+    }
+    fn canonical(&self, at: &Path) -> io::Result<PathBuf> {
+        Std.canonical(at)
+    }
+    fn watchable(&self, at: &Path) -> bool {
+        Std.watchable(at)
+    }
+    fn local_path(&self, at: &Path) -> Option<PathBuf> {
+        Std.local_path(at)
+    }
+}
+
+// DATA-4.
+/// With replace off, two downloads that place one path at the same moment (two versions of one album under one name
+/// template) do not overwrite each other: one places its file, the other finds the name taken and fails.
+#[test]
+fn two_downloads_placing_one_path_at_once_do_not_overwrite() {
+    let out = tempfile::tempdir().unwrap();
+    let root = out.path().to_path_buf();
+    szn_sys::vfs::mount(root.clone(), Arc::new(Together::default()));
+    // One album, two versions: the same paths, other audio.
+    let versions: Vec<(Release, Mem)> = [3, 4]
+        .into_iter()
+        .map(|sectors| {
+            let mut mem = Mem(HashMap::new());
+            let tracks = vec![track(&mut mem, 1, sectors, Some("01.flac"), "One")];
+            (cd_release("Artist", "Album", tracks, DiscLayout::Tracks), mem)
+        })
+        .collect();
+    let opts = Options { threads: 1, ..Options::default() };
+    let results: Vec<_> = std::thread::scope(|s| {
+        let runs: Vec<_> = versions
+            .iter()
+            .map(|(release, mem)| {
+                let (root, opts) = (&root, &opts);
+                s.spawn(move || {
+                    let analyzer = Analyzer::new(AudioConfig::default());
+                    rebuild(&analyzer, release, None, mem, &MemBlobStore::new(), root, opts)
+                })
+            })
+            .collect();
+        runs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    szn_sys::vfs::unmount(&root);
+    let done: Vec<usize> = (0..2).filter(|&i| results[i].is_ok()).collect();
+    eprintln!("{:?}", results.iter().map(|r| r.as_ref().map(|r| &r.written)).collect::<Vec<_>>());
+    assert_eq!(done.len(), 1, "one download places 01.flac, the other is refused");
+    let Err(refused) = &results[1 - done[0]] else { unreachable!() };
+    assert!(refused.to_string().contains("exist with other bytes"), "{refused}");
+    // The file is the one placed: written again, it is unchanged.
+    let (release, mem) = &versions[done[0]];
+    let analyzer = Analyzer::new(AudioConfig::default());
+    let again = rebuild(&analyzer, release, None, mem, &MemBlobStore::new(), &root, &opts).unwrap();
+    assert_eq!((again.written.len(), &again.unchanged), (0, &vec!["Artist - Album/01.flac".to_string()]));
+    let left: Vec<_> =
+        std::fs::read_dir(root.join("Artist - Album")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["01.flac"], "nothing else left");
 }

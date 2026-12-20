@@ -1289,7 +1289,8 @@ any order), 0 when `p2p_listen` is empty (any port), `null` for any other list.
 `POST /api/settings` changes one or several settings: `{<key>: <value>, …}` with the keys of the settings table and
 `p2p_port` (0 to 65535; it sets `p2p_listen` to the default list on that port, or empty for 0). Each value is checked
 (type, range, `upload_slots` at least 1, multiaddrs, the name template, the extras kinds); an unknown key, a bad value
-or an empty body is refused (400, the message starts with the key) and nothing is written. The keys given are
+or an empty body is refused (400, the message starts with the key) and nothing is written. `backup_dir: null`
+removes the setting. The keys given are
 written to the settings file the daemon was started with (made if missing; the file's other lines, comments
 included, are kept as they are; a value of several lines is replaced whole; nothing is written unless the file then
 reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`

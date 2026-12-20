@@ -142,6 +142,7 @@ pub fn change(node: &Node, body: &Value) -> Result<(Config, Config)> {
     let new: Config = serde_json::from_value(merged).map_err(|e| anyhow!("{e}"))?;
     check(&new)?;
     let table = toml::Table::try_from(&new).context("the settings")?;
+    let unset = serde_json::to_value(&new)?;
     let mut values = Vec::new();
     for k in &keys {
         let v = match k.as_str() {
@@ -149,9 +150,11 @@ pub fn change(node: &Node, body: &Value) -> Result<(Config, Config)> {
                 let d = new.download_dir.as_deref().expect("set above");
                 let t =
                     d.to_str().ok_or_else(|| anyhow!("{}: the settings file takes UTF-8 paths only", d.display()))?;
-                toml::Value::String(t.to_owned())
+                Some(toml::Value::String(t.to_owned()))
             }
-            k => table.get(k).cloned().ok_or_else(|| anyhow!("{k} cannot be written"))?,
+            // A setting that may be unset (`backup_dir`) given as null: its line goes.
+            k if unset[k].is_null() => None,
+            k => Some(table.get(k).cloned().ok_or_else(|| anyhow!("{k} cannot be written"))?),
         };
         values.push((k.as_str(), v));
     }
@@ -214,6 +217,33 @@ fn apply(node: &Node, old: &Config, new: &Config, new_dir: Option<PathBuf>) -> R
         tracing::info!("download folder: {}", dir.display());
     } else if old.download_dir_shared != new.download_dir_shared {
         add_download_dir(node)?;
+    }
+    Ok(())
+}
+
+/// At start: the download folder is made if missing, then added as a library folder ([`add_download_dir`]). One set
+/// in the settings is made only when its parent folder exists, so that one on a drive not plugged in is not made on
+/// the mount point instead; the default one is made with its parents. A folder that is missing and cannot be made,
+/// or whose folder access is gone (Android), is offline, its index kept, and the node runs, so that the app can
+/// change it or ask for it again (SPEC §10).
+pub fn start_download_dir(node: &Node) -> Result<()> {
+    let dir = node.download_dir();
+    if !vfs::is_dir(&dir) && !vfs::is_fenced(&dir) {
+        let made = match dir.parent() {
+            _ if node.settings().download_dir.is_none() => vfs::create_dir_all(&dir),
+            Some(parent) if vfs::is_dir(parent) => vfs::create_dir(&dir),
+            _ => Err(std::io::Error::new(std::io::ErrorKind::NotFound, "its parent folder is missing")),
+        };
+        if let Err(e) = made {
+            tracing::warn!("creating the download folder {}: {e}: the download folder is offline", dir.display());
+            return Ok(());
+        }
+    }
+    if let Err(e) = add_download_dir(node) {
+        if !vfs::is_fenced(&node.download_dir()) {
+            return Err(e);
+        }
+        tracing::warn!("{e:#}: the download folder is offline");
     }
     Ok(())
 }
@@ -318,10 +348,10 @@ fn value_lines(lines: &[&str]) -> usize {
 }
 
 /// Sets top-level keys of the settings file to values, keeping the rest of the file as it is (a key's old value is
-/// replaced where it was, over as many lines as it took; a new key goes at the end). The file written must read
-/// back as the settings it held with `change` made, else nothing is written.
+/// replaced where it was, over as many lines as it took; a new key goes at the end; a key without a value is removed).
+/// The file written must read back as the settings it held with `change` made, else nothing is written.
 #[allow(clippy::disallowed_methods, reason = "the settings file")]
-fn write_settings(file: &Path, values: &[(&str, toml::Value)], change: impl FnOnce(&mut Config)) -> Result<()> {
+fn write_settings(file: &Path, values: &[(&str, Option<toml::Value>)], change: impl FnOnce(&mut Config)) -> Result<()> {
     let old = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -337,7 +367,9 @@ fn write_settings(file: &Path, values: &[(&str, toml::Value)], change: impl FnOn
         match values.iter().position(|(k, _)| sets_key(src[i], k)) {
             Some(n) => {
                 if !done[n] {
-                    lines.push(format!("{} = {}", values[n].0, values[n].1));
+                    if let (k, Some(v)) = &values[n] {
+                        lines.push(format!("{k} = {v}"));
+                    }
                     done[n] = true;
                 }
                 i += value_lines(&src[i..]);
@@ -349,7 +381,9 @@ fn write_settings(file: &Path, values: &[(&str, toml::Value)], change: impl FnOn
         }
     }
     for (n, (k, v)) in values.iter().enumerate() {
-        if !done[n] {
+        if !done[n]
+            && let Some(v) = v
+        {
             lines.push(format!("{k} = {v}"));
         }
     }
@@ -398,7 +432,7 @@ mod tests {
     use super::*;
 
     fn set(f: &Path, v: &str) -> Result<()> {
-        write_settings(f, &[("download_dir", toml::Value::String(v.into()))], |c| c.download_dir = Some(v.into()))
+        write_settings(f, &[("download_dir", Some(toml::Value::String(v.into())))], |c| c.download_dir = Some(v.into()))
     }
 
     #[test]
@@ -438,9 +472,9 @@ mod tests {
         .unwrap();
         let listen = listen_for_port(4001);
         let values = [
-            ("p2p_listen", toml::Value::Array(listen.iter().map(|a| toml::Value::String(a.clone())).collect())),
-            ("upload_slots", toml::Value::Integer(5)),
-            ("upload_rate", toml::Value::Integer(1000)),
+            ("p2p_listen", Some(toml::Value::Array(listen.iter().map(|a| toml::Value::String(a.clone())).collect()))),
+            ("upload_slots", Some(toml::Value::Integer(5))),
+            ("upload_rate", Some(toml::Value::Integer(1000))),
         ];
         let l2 = listen.clone();
         write_settings(&f, &values, |c| {
@@ -457,6 +491,23 @@ mod tests {
         let text = std::fs::read_to_string(&f).unwrap();
         assert!(text.starts_with("mdns = false # mine\np2p_listen = ["), "{text}");
         assert!(!text.contains("tcp/1\""), "{text}");
+    }
+
+    /// DATA-36: a key without a value goes, whatever lines it took; the other lines stay.
+    #[test]
+    fn a_key_without_a_value_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("config.toml");
+        std::fs::write(&f, "# mine\nbackup_dir = \"/b\"\nbootstrap = [\n  \"x\",\n]\nmdns = false\n").unwrap();
+        write_settings(&f, &[("backup_dir", None), ("bootstrap", None)], |c| {
+            c.backup_dir = None;
+            c.bootstrap = Config::default().bootstrap;
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# mine\nmdns = false\n");
+        // A key the file does not set stays unset.
+        write_settings(&f, &[("backup_dir", None)], |c| c.backup_dir = None).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "# mine\nmdns = false\n");
     }
 
     #[test]

@@ -7,9 +7,12 @@ mod common;
 
 use common::fake::{Fake, cd_values, fake_file, noise, write, zip_stored};
 use common::{LogTrack, eac_log, rows};
+use std::collections::BTreeMap;
 use szn_model::audio::CdTrackPosition;
 use szn_model::release::{FileRole, ReleaseKind};
+
 use szn_rip::import::import;
+use szn_rip::tagedit::{self, set_one, shown};
 
 /// Three tracks of 10, 7 and 12 sectors after `htoa` sectors of hidden track one audio.
 const SECTORS: [u32; 3] = [10, 7, 12];
@@ -19,10 +22,11 @@ fn pcm(n: usize) -> Vec<u8> {
     noise(n as u32 + 1, SECTORS[n] as usize * 588)
 }
 
+// DATA-16.
 /// A track rip with an HTOA file (track 0) that carries no album tags, as EAC leaves a range copied by hand: the
-/// release title, artist, date and catalog must still come from the album's tracks, not from the folder name.
+/// release title, artist, date and catalog come from track 1's tags, not from the folder name, and a tag fix of
+/// track 1's ALBUM moves the release title along.
 #[test]
-#[ignore = "hunt: DATA-16"]
 fn htoa_file_does_not_hide_the_album_tags() {
     let mut e = Vec::new();
     let mut lba = HTOA;
@@ -63,14 +67,22 @@ fn htoa_file_does_not_hide_the_album_tags() {
     assert_eq!(
         (r.title.as_str(), r.artist.as_str(), r.date.as_deref(), r.catalog.as_deref()),
         ("Album", "Circle", Some("2019-05-06"), Some("CAT-9")),
-        "the release fields come from the HTOA file's (missing) tags, not track 1's"
+        "the release fields come from track 1's tags, not the HTOA file's (missing) ones"
     );
+    // A tag fix of the first numbered track's ALBUM: the release title, which came from it, follows.
+    let base = d.tags.clone().unwrap();
+    let path = r.discs[0].tracks[1].path.clone().unwrap();
+    let file = base.files.iter().find(|f| f.path.as_deref() == Some(&path)).unwrap();
+    let wanted = BTreeMap::from([(path, set_one(&shown(file), "ALBUM", "Album (Remaster)"))]);
+    let mut d = d;
+    tagedit::apply(&mut d, &base, &wanted).unwrap();
+    assert_eq!(d.release.title, "Album (Remaster)", "the title follows track 1's ALBUM");
 }
 
+// DATA-44.
 /// A release split into discs by DISCNUMBER tags (all files in one folder): a cover at the release's root belongs
 /// to the whole release, not to disc 1.
 #[test]
-#[ignore = "hunt: DATA-44"]
 fn root_files_of_tag_split_discs_belong_to_no_disc() {
     let a = fake_file(&["ALBUM=X", "DISCNUMBER=1", "TRACKNUMBER=1"], &noise(1, 600));
     let b = fake_file(&["ALBUM=X", "DISCNUMBER=2", "TRACKNUMBER=1"], &noise(2, 600));
@@ -93,11 +105,11 @@ fn root_files_of_tag_split_discs_belong_to_no_disc() {
     assert_eq!(discs, [(Some("cover.jpg"), None), (Some("notes.txt"), None)]);
 }
 
+// DATA-24.
 /// An image rip whose image was renamed after ripping ("Range.flac" to "Album.flac"; the cue still says
-/// `FILE "Range.wav"`): the folder's only cue, with one `FILE`, and the disc's only audio file. The cue is ignored,
-/// the review says the image has no cue sheet, and signing is blocked even as an "other" release.
+/// `FILE "Range.wav"`): the folder's only cue, with one `FILE`, slices the disc's only audio file, and the review
+/// says so.
 #[test]
-#[ignore = "hunt: DATA-24"]
 fn renamed_image_keeps_its_cue() {
     let mut e = Vec::new();
     let mut lba = 0;
@@ -136,4 +148,17 @@ fn renamed_image_keeps_its_cue() {
     assert!(!d.blocked(), "signing is blocked: {msgs:?}");
     assert_eq!(d.release.kind, ReleaseKind::Cd, "{msgs:?}");
     assert_eq!(d.release.discs[0].tracks.len(), 3);
+    assert!(
+        msgs.contains(&"Range.cue names Range.wav; it is used for Album.flac, the only audio file beside it."),
+        "{msgs:?}"
+    );
+    // With two cues beside the image, neither naming it, none is guessed.
+    let zip = zip_stored(&[
+        (b"Album/Range.log", true, &log),
+        (b"Album/Range.cue", true, cue.as_bytes()),
+        (b"Album/Other.cue", true, cue.as_bytes()),
+        (b"Album/Album.flac", true, &flac),
+    ]);
+    let d = import(&write(dir.path(), "Album2.zip", &zip), &Fake).unwrap();
+    assert!(d.blocked(), "{:?}", d.findings);
 }

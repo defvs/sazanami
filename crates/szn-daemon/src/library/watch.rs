@@ -150,7 +150,7 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
                         let skip = lib.state(r.id).no_first_scan.swap(false, Ordering::SeqCst);
                         if !first
                             && !skip
-                            && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], false, Some(stop))
+                            && let Err(e) = lib.scan_scopes(r, vec![super::Scope::all()], false, Some(stop))
                         {
                             tracing::warn!(root = %r.path.display(), "library scan failed: {e}");
                         }

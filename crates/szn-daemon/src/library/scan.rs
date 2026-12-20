@@ -211,6 +211,20 @@ struct Scan<'a> {
     st: &'a RootState,
     stop: Option<&'a AtomicBool>,
     rep: ScanReport,
+    /// The library folders inside this one ([`inner`]), as of [`Library::epoch`] `epoch`.
+    inner: Vec<(i64, PathBuf)>,
+    epoch: u64,
+}
+
+/// The library folders inside `root`, with their path relative to it, the deepest first.
+fn inner(roots: &[LibraryRoot], root: &LibraryRoot) -> Vec<(i64, PathBuf)> {
+    let mut out: Vec<(i64, PathBuf)> = roots
+        .iter()
+        .filter(|r| r.id != root.id && r.path != root.path)
+        .filter_map(|r| Some((r.id, r.path.strip_prefix(&root.path).ok()?.to_path_buf())))
+        .collect();
+    out.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+    out
 }
 
 impl Library {
@@ -219,7 +233,6 @@ impl Library {
     pub(crate) fn scan_scopes(
         &self,
         root: &LibraryRoot,
-        roots: &[LibraryRoot],
         scopes: Vec<Scope>,
         quick: bool,
         stop: Option<&AtomicBool>,
@@ -237,8 +250,9 @@ impl Library {
         st.done.store(0, Ordering::SeqCst);
         st.scanning.store(true, Ordering::SeqCst);
         let started = Instant::now();
-        let mut scan = Scan { lib: self, root, st: &st, stop, rep };
-        let res = scan.run(roots, &scopes, quick);
+        let epoch = self.epoch();
+        let mut scan = Scan { lib: self, root, st: &st, stop, rep, inner: Vec::new(), epoch };
+        let res = scan.run(&scopes, quick).and_then(|()| scan.hand_over(epoch));
         st.scanning.store(false, Ordering::SeqCst);
         let mut rep = scan.rep;
         rep.duration = started.elapsed();
@@ -272,19 +286,39 @@ impl Scan<'_> {
         self.st.done.fetch_add(n, Ordering::Relaxed);
     }
 
-    fn run(&mut self, roots: &[LibraryRoot], scopes: &[Scope], quick: bool) -> Result<()> {
+    /// Whether a file (relative) is in a library folder inside this one, maybe added while the scan runs: that
+    /// folder indexes it (SPEC §10), and this scan does not write it.
+    fn in_inner(&mut self, rel: &Path) -> Result<bool> {
+        let e = self.lib.epoch();
+        if e != self.epoch {
+            self.epoch = e;
+            self.inner = inner(&self.lib.store.roots()?, self.root);
+        }
+        Ok(self.inner.iter().any(|(_, d)| rel.starts_with(d)))
+    }
+
+    /// When library folders were added while the scan ran: what it wrote below one inside this folder before it saw
+    /// the folder is that folder's ([`Store::move_files`](szn_store::Store::move_files)).
+    fn hand_over(&mut self, epoch: u64) -> Result<()> {
+        if self.lib.epoch() == epoch {
+            return Ok(());
+        }
+        for (id, rel) in inner(&self.lib.store.roots()?, self.root) {
+            self.lib.store.move_files(self.root.id, &rel, id)?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, scopes: &[Scope], quick: bool) -> Result<()> {
         let store = self.lib.store.clone();
         let root_path = self.root.path.clone();
         let root_id = self.root.id;
-        let skip: Vec<PathBuf> = roots
-            .iter()
-            .filter(|r| r.id != root_id && r.path != root_path && r.path.starts_with(&root_path))
-            .map(|r| r.path.clone())
-            .collect();
-
-        // The library folders inside this one, relative to it: their files are theirs, not this folder's.
-        let inner: Vec<PathBuf> =
-            skip.iter().filter_map(|p| p.strip_prefix(&root_path).ok()).map(Path::to_path_buf).collect();
+        // The library folders inside this one, relative to it: their files are theirs, not this folder's. Read now
+        // (the list a scan of every folder started with may be old), and again when folders are added or removed.
+        self.epoch = self.lib.epoch();
+        self.inner = inner(&store.roots()?, self.root);
+        let inner: Vec<PathBuf> = self.inner.iter().map(|(_, d)| d.clone()).collect();
+        let skip: Vec<PathBuf> = inner.iter().map(|d| root_path.join(d)).collect();
 
         // What the index holds in the scopes.
         let mut plain: HashMap<PathBuf, (i64, LibraryFile)> = HashMap::new();
@@ -562,7 +596,7 @@ impl Scan<'_> {
                     rep: false,
                     read: false,
                 });
-            } else if (k.old.mtime_ms, &k.old.name) != (k.row.mtime_ms, &k.row.name) {
+            } else if (k.old.mtime_ms, &k.old.name) != (k.row.mtime_ms, &k.row.name) && !self.in_inner(&k.row.path)? {
                 let tracks = store.tracks(k.id)?;
                 let row = LibraryFile { blake3: k.old.blake3, audio_hash: k.old.audio_hash, ..k.row };
                 let id = store.put_file(&row, now_ms())?;
@@ -581,7 +615,7 @@ impl Scan<'_> {
             self.process(&mut units, &folders, &mut pending)?;
         }
         for z in pending {
-            if !z.failed && z.left == 0 {
+            if !z.failed && z.left == 0 && !self.in_inner(&z.row.path)? {
                 store.put_file(&z.row, now_ms())?;
             }
         }
@@ -856,18 +890,21 @@ impl Scan<'_> {
         Ok(n)
     }
 
-    /// Writes a unit's row and tracks.
+    /// Writes a unit's row and tracks (not below a library folder added inside this one meanwhile).
     fn write(&mut self, u: &Unit, pending: &mut [ZipPending]) -> Result<()> {
+        if let Some(z) = u.zip {
+            pending[z].left -= 1;
+        }
+        self.done(1);
+        if self.in_inner(&u.row.path)? {
+            return Ok(());
+        }
         let store = &self.lib.store;
         let id = store.put_file(&u.row, now_ms())?;
         let tracks = u.tracks.as_deref().unwrap_or(&[]);
         store.set_tracks(id, tracks)?;
         self.rep.indexed += 1;
         self.rep.tracks += tracks.len() as u64;
-        if let Some(z) = u.zip {
-            pending[z].left -= 1;
-        }
-        self.done(1);
         Ok(())
     }
 }

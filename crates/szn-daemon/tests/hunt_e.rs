@@ -85,12 +85,12 @@ fn wavpack_scanned_without_ffmpeg_is_read_again_once_it_runs() {
     assert_eq!(ids_where(&store, root, |_| true), rip_ids(&r), "the image is read again once ffmpeg runs");
 }
 
-/// DATA-7: a folder inside a publicly shared library folder, added as a library folder shared with nobody, keeps
-/// being served publicly: the outer folder's rows stay (with the outer folder's sharing) until the outer folder's
-/// next full scan (up to `rescan_minutes`, 60 by default), though SPEC §10 says the deepest folder decides.
+/// DATA-7: a folder inside a publicly shared library folder, added as a library folder shared with nobody, kept
+/// being served publicly: the outer folder's rows stayed (with the outer folder's sharing) until the outer folder's
+/// next full scan (up to `rescan_minutes`, 60 by default), though SPEC §10 says the deepest folder decides. Now the
+/// new folder takes them at once, with no decode, and gives them back when removed.
 #[test]
-#[ignore = "hunt: DATA-7"]
-fn hunt_unshared_folder_inside_shared_one_stays_public() {
+fn unshared_folder_inside_shared_one_is_private_at_once() {
     if !have("flac") {
         return;
     }
@@ -105,12 +105,26 @@ fn hunt_unshared_folder_inside_shared_one_stays_public() {
     let ids = rip_ids(&r);
     assert!(ids.iter().all(|p| store.holds_track_in(p, Shares::Public).unwrap()), "shared before");
 
-    // As the watcher does on `library add`: the new folder is scanned, not the outer one.
+    // Private as soon as it is added, before any scan.
     let inner_id = lib.add(&inner, false).unwrap();
-    lib.scan(inner_id).unwrap();
     assert_eq!(ids_where(&store, inner_id, |_| true), ids, "the inner folder holds the tracks");
     let public: Vec<_> = ids.iter().filter(|p| store.holds_track_in(p, Shares::Public).unwrap()).collect();
     assert!(public.is_empty(), "{} of {} tracks of the unshared folder are still public", public.len(), ids.len());
+    assert!(ids_where(&store, outer_id, |_| true).is_empty(), "the outer folder lists them no more");
+
+    // As the watcher does on `library add`: the new folder is scanned, not the outer one; nothing is decoded again.
+    let decodes = lib.decodes();
+    lib.scan(inner_id).unwrap();
+    assert_eq!(ids_where(&store, inner_id, |_| true), ids);
+    assert_eq!(lib.decodes(), decodes);
+
+    // Removed: the outer folder holds them again, shared, with no scan.
+    lib.remove(inner_id).unwrap();
+    assert_eq!(ids_where(&store, outer_id, |_| true), ids, "the outer folder holds them again");
+    assert!(ids.iter().all(|p| store.holds_track_in(p, Shares::Public).unwrap()), "shared again");
+    let rep = lib.scan(outer_id).unwrap();
+    assert_eq!((rep.indexed, rep.removed), (0, 0), "the outer folder's index was right");
+    assert_eq!(lib.decodes(), decodes);
 }
 
 /// DATA-14: removing a library folder stopped the watching of the library folders inside it (notify's inotify backend

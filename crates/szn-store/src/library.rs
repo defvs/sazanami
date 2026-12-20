@@ -169,18 +169,75 @@ pub(crate) fn blob_files(conn: &Connection, hash: &szn_model::BlobHash) -> Resul
     .collect()
 }
 
+/// Moves the files of folder `from` whose path lies below `below` to folder `to`, with their tracks: the rest of the
+/// path joined to `prefix`. A file `to` already holds at that place stays, and the moved one is dropped. Returns how
+/// many moved.
+fn move_files(conn: &Connection, from: i64, below: &Path, to: i64, prefix: &Path) -> Result<usize> {
+    // Bytes first (a superset: `a/bc` starts with the bytes of `a/b`), then by path components.
+    let start = path_bytes(below);
+    let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+        let mut st = conn
+            .prepare("SELECT id, path, member_key FROM library_files WHERE root = ?1 AND substr(path, 1, ?2) = ?3")
+            .db()?;
+        st.query_map(params![from, start.len() as i64, start], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .db()?
+            .collect::<rusqlite::Result<_>>()
+            .db()?
+    };
+    let mut n = 0;
+    for (id, path, key) in rows {
+        let Ok(rest) = bytes_path(&path).strip_prefix(below).map(|r| prefix.join(r)) else { continue };
+        let moved = path_bytes(&rest);
+        let taken = conn
+            .query_row(
+                "SELECT 1 FROM library_files WHERE root = ?1 AND path = ?2 AND member_key = ?3",
+                params![to, moved, key],
+                |_| Ok(()),
+            )
+            .optional()
+            .db()?
+            .is_some();
+        if taken {
+            conn.execute("DELETE FROM library_files WHERE id = ?1", [id]).db()?;
+        } else {
+            conn.execute("UPDATE library_files SET root = ?2, path = ?3 WHERE id = ?1", params![id, to, moved]).db()?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
 impl Store {
-    /// Adds a library folder (or changes whether it is shared) and returns its ID.
+    /// Adds a library folder (or changes whether it is shared) and returns its ID. A file is indexed once, under the
+    /// deepest library folder (SPEC §10): what the folders it is in held below it is now its own, with no decode.
     pub fn add_root(&self, path: &Path, shared: bool) -> Result<i64> {
         let g = self.lock();
-        g.conn
-            .execute(
-                "INSERT INTO library_roots (path, shared) VALUES (?1, ?2)
-                 ON CONFLICT (path) DO UPDATE SET shared = ?2",
-                params![path_bytes(path), shared],
-            )
-            .db()?;
-        g.conn.query_row("SELECT id FROM library_roots WHERE path = ?1", [path_bytes(path)], |r| r.get(0)).db()
+        let tx = g.conn.unchecked_transaction().db()?;
+        tx.execute(
+            "INSERT INTO library_roots (path, shared) VALUES (?1, ?2)
+             ON CONFLICT (path) DO UPDATE SET shared = ?2",
+            params![path_bytes(path), shared],
+        )
+        .db()?;
+        let id: i64 =
+            tx.query_row("SELECT id FROM library_roots WHERE path = ?1", [path_bytes(path)], |r| r.get(0)).db()?;
+        let mut outer: Vec<(i64, PathBuf)> = {
+            let mut st = tx.prepare("SELECT id, path FROM library_roots WHERE id != ?1").db()?;
+            st.query_map([id], |r| Ok((r.get(0)?, bytes_path(&r.get::<_, Vec<u8>>(1)?))))
+                .db()?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .db()?
+        };
+        outer.retain(|(_, p)| p != path && path.starts_with(p));
+        // The deepest first: where two held the same file, its row is the one kept.
+        outer.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+        for (o, p) in outer {
+            if let Ok(below) = path.strip_prefix(&p) {
+                move_files(&tx, o, below, id, Path::new(""))?;
+            }
+        }
+        tx.commit().db()?;
+        Ok(id)
     }
 
     /// The library folders.
@@ -198,6 +255,27 @@ impl Store {
     /// Removes a library folder with its files and tracks.
     pub fn remove_root(&self, id: i64) -> Result<()> {
         self.lock().conn.execute("DELETE FROM library_roots WHERE id = ?1", [id]).db().map(|_| ())
+    }
+
+    /// Removes a library folder that lies in folder `into`, at `prefix` (its path relative to `into`): its files and
+    /// tracks are now `into`'s, at `prefix` joined with their path, with no decode.
+    pub fn remove_root_into(&self, id: i64, into: i64, prefix: &Path) -> Result<()> {
+        let g = self.lock();
+        let tx = g.conn.unchecked_transaction().db()?;
+        move_files(&tx, id, Path::new(""), into, prefix)?;
+        tx.execute("DELETE FROM library_roots WHERE id = ?1", [id]).db()?;
+        tx.commit().db()
+    }
+
+    /// Moves the files of folder `from` whose path lies below `below` to folder `to`, at the rest of their path, with
+    /// their tracks: a library folder added inside another while that one was scanned takes what the scan wrote
+    /// there. A file `to` already holds at that place stays, and the moved one is dropped. Returns how many moved.
+    pub fn move_files(&self, from: i64, below: &Path, to: i64) -> Result<usize> {
+        let g = self.lock();
+        let tx = g.conn.unchecked_transaction().db()?;
+        let n = move_files(&tx, from, below, to, Path::new(""))?;
+        tx.commit().db()?;
+        Ok(n)
     }
 
     /// Adds or updates a file, marking it seen at `seen_ms`, and returns its ID. When its size, mtime or CRC-32

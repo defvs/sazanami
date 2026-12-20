@@ -126,8 +126,8 @@ fn retag_move_and_delete() {
     assert!(lib.scan_all().unwrap().is_empty());
 }
 
-/// A library folder added inside one already scanned takes its files over: the next scan of the outer folder drops
-/// them from its index, even when they were all it held (it does not look emptied, so its index is not kept).
+/// A library folder added inside one already scanned takes its files over at once, with no decode (DATA-7): the next
+/// scan of the outer folder finds nothing to drop, even when they were all it held (it does not look emptied).
 #[test]
 fn folder_added_inside_takes_its_files() {
     if !have("flac") {
@@ -144,9 +144,13 @@ fn folder_added_inside_takes_its_files() {
     assert!(n > 0);
 
     let inner = lib.add(&outer_dir.join("Albums"), true).unwrap();
+    assert!(store.files(outer).unwrap().is_empty());
+    assert_eq!(store.files(inner).unwrap().len(), n);
+    let decodes = lib.decodes();
     lib.scan(inner).unwrap();
+    assert_eq!(lib.decodes(), decodes);
     let rep = lib.scan(outer).unwrap();
-    assert_eq!(rep.removed, n as u64, "{rep:?}");
+    assert_eq!(rep.removed, 0, "{rep:?}");
     assert!(store.files(outer).unwrap().is_empty());
     let inner_dir = szn_sys::path::canonical(outer_dir.join("Albums")).unwrap();
     let pcm = ids_of(&store, row(&store, inner, &format!("Rip/{}", r.audio[0])).0)[0];

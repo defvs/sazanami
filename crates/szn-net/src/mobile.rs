@@ -514,3 +514,63 @@ mod tests {
         assert!(!off.is_on() && off.make.is_none() && !off.set(true), "its setting is off");
     }
 }
+
+/// Bug hunt (net): what a behaviour switched off leaves running.
+#[cfg(test)]
+mod hunt_lead {
+    use super::*;
+
+    /// Sockets this process holds.
+    fn sockets() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.to_string_lossy().starts_with("socket:")))
+            .count()
+    }
+
+    /// Polls the behaviour for a while, as the swarm does.
+    async fn run_for<B: NetworkBehaviour<ConnectionHandler = dummy::ConnectionHandler>>(
+        b: &mut Switchable<B>,
+        d: Duration,
+    ) {
+        let end = tokio::time::Instant::now() + d;
+        while tokio::time::Instant::now() < end {
+            std::future::poll_fn(|cx| {
+                while b.poll(cx).is_ready() {}
+                Poll::Ready(())
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// mDNS switched off (a phone leaves Wi-Fi, or `network_changed` restarts it) is dropped without draining, but
+    /// libp2p-mdns runs one detached task per interface, aborted only when the interface goes down: the tasks, their
+    /// sockets and their queries outlive the behaviour, one more set per restart. Run it where no other mDNS host
+    /// answers (an empty network namespace with one dummy interface: `unshare -rn`, see the hunt report), so the
+    /// tasks are not ended by a discovered peer.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "hunt: NET-10"]
+    async fn mdns_switched_off_stops_its_interface_tasks() {
+        let peer = PeerId::random();
+        let make: Make<libp2p::mdns::tokio::Behaviour> =
+            Box::new(move || libp2p::mdns::tokio::Behaviour::new(libp2p::mdns::Config::default(), peer));
+        let before = sockets();
+        let mut b = Switchable::new(Some(make), true, false);
+        run_for(&mut b, Duration::from_secs(2)).await;
+        let on = sockets();
+        assert!(on > before, "mDNS opened no socket: no interface with an IPv4 address other than loopback?");
+        for _ in 0..3 {
+            b.restart();
+            run_for(&mut b, Duration::from_secs(1)).await;
+        }
+        b.set(false);
+        run_for(&mut b, Duration::from_secs(2)).await;
+        let off = sockets();
+        assert_eq!(
+            off, before,
+            "sockets: {before} before mDNS, {on} with it, {off} after 3 restarts and switching it off"
+        );
+    }
+}

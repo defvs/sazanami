@@ -29,7 +29,6 @@ async fn finish(n: &TestNode, id: DownloadId, within: Duration) -> DownloadState
 /// download ("the record is wrong"), although an honest seeder of everything is there. The size is one byte short of
 /// the record's: the same number of 16 KiB blocks, so the outboard checks out against the root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-5"]
 async fn forged_outboard_size_does_not_fail_the_download() {
     init_log();
     let net = Net::Tcp4;

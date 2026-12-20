@@ -6,6 +6,10 @@
 //! A preview ([`DownloadSpec::preview`]) fetches its pieces in order instead, so that a track can be played while it
 //! arrives.
 //!
+//! An outboard that checks out under another size than the record's does not prove that size: its peer is asked for
+//! the last piece under it, and only when that piece checks out is the record blamed and the download failed; else
+//! the peer is dropped and the outboard fetched from another.
+//!
 //! A peer that sends data failing verification is dropped for the rest of the download. A request that times out
 //! goes to another peer that holds the same data when there is one, and backs its peer off: a quarter of the audio
 //! timeout, doubled after each further timeout, with fewer requests in flight to it; a peer whose requests time out
@@ -28,7 +32,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use libp2p::{Multiaddr, PeerId};
-use szn_model::{BlobHash, ContentId, PcmId, PieceAudio, TrackHolding, VersionId};
+use szn_model::{BlobHash, ContentId, PcmId, PieceAudio, PieceDecoder, TrackHolding, TrackShape, VersionId};
 use tokio::sync::{mpsc, watch};
 
 use crate::dstore::{ContentKind, DownloadId, DownloadSpec, DownloadState, DownloadStore};
@@ -228,6 +232,9 @@ struct ObFetch {
     peer: PeerId,
     size: Option<u64>,
     data: Vec<u8>,
+    /// The outboard checked out under `size`, not the record's size: the last piece under `size` is asked of `peer`
+    /// ([`Sched::prove_size`]).
+    proving: bool,
 }
 
 #[derive(Default)]
@@ -315,6 +322,17 @@ enum Ev {
     Verified(PeerId, usize, u32, Result<(u64, u64), Verdict>),
     Whole(PeerId, usize, Instant, Result<Response, RequestError>),
     WholeStored(PeerId, usize, Result<u64, Verdict>),
+    SizeProof(PeerId, usize, Proof),
+}
+
+/// What the last piece under the size an outboard claimed shows ([`Sched::prove_size`]).
+enum Proof {
+    /// It checks out: the size is right, the record wrong.
+    Proven,
+    /// It fails its checks: the peer lied.
+    Bad(String),
+    /// The peer gave no piece (`busy`, `not_found`, a refusal, a failed request).
+    NotNow(String),
 }
 
 enum Verdict {
@@ -695,7 +713,7 @@ impl Sched {
                 if self.avoid.contains(&(p, ci, OUTBOARD)) && self.other_holder(p, ci) {
                     continue;
                 }
-                self.contents[ci].ob_fetch = Some(ObFetch { peer: p, size: None, data: Vec::new() });
+                self.contents[ci].ob_fetch = Some(ObFetch { peer: p, size: None, data: Vec::new(), proving: false });
                 self.request_outboard(p, ci, 0);
             }
             // Small blobs, whole.
@@ -905,6 +923,7 @@ impl Sched {
             Ev::Verified(p, ci, k, r) => self.on_verified(p, ci, k, r),
             Ev::Whole(p, ci, sent, r) => self.on_whole(p, ci, sent, r),
             Ev::WholeStored(p, ci, r) => self.on_whole_stored(p, ci, r),
+            Ev::SizeProof(p, ci, proof) => self.on_size_proof(p, ci, proof),
         }
     }
 
@@ -1020,7 +1039,7 @@ impl Sched {
         if let Some(peer) = self.peers.get_mut(&p) {
             peer.audio_in_flight -= 1;
         }
-        let fetching_from_p = self.contents[ci].ob_fetch.as_ref().is_some_and(|f| f.peer == p);
+        let fetching_from_p = self.contents[ci].ob_fetch.as_ref().is_some_and(|f| f.peer == p && !f.proving);
         if !fetching_from_p {
             return;
         }
@@ -1098,16 +1117,10 @@ impl Sched {
             Ok(x) => x,
             Err(e) => return self.drop_peer(p, format!("bad outboard: {e}")),
         };
-        let c = &mut self.contents[ci];
-        if size != c.kind.size() {
-            // The outboard is right for the data: the record's size is wrong.
-            self.failed = Some(format!(
-                "the record is wrong: {} has {size} bytes, the record says {}",
-                hex8(&c.id),
-                c.kind.size()
-            ));
-            return;
+        if size != self.contents[ci].kind.size() {
+            return self.prove_size(p, ci, size, ob);
         }
+        let c = &mut self.contents[ci];
         let ob = Arc::new(ob);
         c.outboard = Some(ob.clone());
         let (id, ctx) = (c.id, self.ctx.clone());
@@ -1119,6 +1132,65 @@ impl Sched {
                 tracing::warn!("outboard store: {e}");
             }
         });
+    }
+
+    /// `p` sent outboard `ob` of content `ci`, which checks out under `size`, not the record's size. The outboard's
+    /// nodes do not prove `size` (SPEC §9): the last piece under it does, so `p` is asked for that piece, and nobody
+    /// is asked for the outboard meanwhile.
+    fn prove_size(&mut self, p: PeerId, ci: usize, size: u64, ob: Vec<u8>) {
+        if self.peers.get(&p).is_none_or(|x| x.dropped) {
+            return;
+        }
+        let c = &self.contents[ci];
+        let (id, kind, record, k) = (c.id, c.kind, c.kind.size(), piece_count(size) - 1);
+        let (req, alt) = match kind {
+            ContentKind::Track(shape) => {
+                let alt = TrackShape { frames: size.saturating_sub(16) / shape.format.frame_size(), ..shape };
+                if alt.s_len() != size || crate::pieces::check_shape(&alt).is_err() {
+                    let why = format!("claims {size} bytes where the record has {record}: no track of that format");
+                    return self.drop_peer(p, why);
+                }
+                (Request::Audio(AudioRequest::PieceAudio { pcm_id: Fixed(id), k }), Some(alt))
+            }
+            ContentKind::Blob(_) => (Request::Audio(AudioRequest::PieceBlob { hash: Fixed(id), k }), None),
+        };
+        self.contents[ci].ob_fetch = Some(ObFetch { peer: p, size: Some(size), data: Vec::new(), proving: true });
+        self.peers.get_mut(&p).unwrap().audio_in_flight += 1;
+        let (r, decoder) = (self.ctx.req.clone(), self.ctx.stores.decoder.clone());
+        self.push(async move {
+            let proof = match r.request(p, req).await {
+                Ok(Response::Audio(a)) => blocking(move || check_last_piece(&decoder, &id, alt, size, &ob, k, a))
+                    .await
+                    .unwrap_or_else(Proof::NotNow),
+                Ok(other) => Proof::Bad(format!("answer of another protocol: {other:?}")),
+                Err(e) => Proof::NotNow(e.to_string()),
+            };
+            Ev::SizeProof(p, ci, proof)
+        });
+    }
+
+    fn on_size_proof(&mut self, p: PeerId, ci: usize, proof: Proof) {
+        if let Some(peer) = self.peers.get_mut(&p) {
+            peer.audio_in_flight -= 1;
+        }
+        let c = &self.contents[ci];
+        let Some(size) = c.ob_fetch.as_ref().filter(|f| f.peer == p && f.proving).and_then(|f| f.size) else {
+            return;
+        };
+        let (id, record) = (hex8(&c.id), c.kind.size());
+        self.contents[ci].ob_fetch = None;
+        match proof {
+            Proof::Proven => {
+                self.failed = Some(format!("the record is wrong: {id} has {size} bytes, the record says {record}"));
+            }
+            Proof::Bad(e) => {
+                self.drop_peer(p, format!("claims {size} bytes where the record has {record}; the last piece: {e}"));
+            }
+            Proof::NotNow(e) => {
+                let why = format!("claims {size} bytes where the record has {record}, gave no piece to show it: {e}");
+                self.drop_until(p, why, Some(Instant::now() + self.ctx.dropped_retry));
+            }
+        }
     }
 
     fn on_piece(&mut self, p: PeerId, ci: usize, k: u32, sent: Instant, r: Result<Response, RequestError>) {
@@ -1371,6 +1443,39 @@ impl Content {
             whole,
             whole_in_flight: false,
         })
+    }
+}
+
+/// Checks `a`, the answer to a request for piece `k`, the last, of content `id` under `size` and the outboard `ob`
+/// that claims it (`alt`: the track's shape under `size`; `None` for a blob).
+fn check_last_piece(
+    decoder: &dyn PieceDecoder,
+    id: &[u8; 32],
+    alt: Option<TrackShape>,
+    size: u64,
+    ob: &[u8],
+    k: u32,
+    a: AudioResponse,
+) -> Proof {
+    let bytes = match (alt, a) {
+        (Some(alt), AudioResponse::PieceAudio { first_frame, flac }) => {
+            if flac.0.len() as u64 > AUDIO_DATA_MAX {
+                return Proof::Bad("PieceAudio over 4 MiB".into());
+            }
+            match decoder.decode_piece(&alt, k, &PieceAudio { first_frame, flac: flac.0 }) {
+                Ok(b) => b,
+                Err(e) => return Proof::Bad(e.to_string()),
+            }
+        }
+        (None, AudioResponse::PieceBlob { data }) => data.0,
+        (_, AudioResponse::Busy) => return Proof::NotNow("busy".into()),
+        (_, AudioResponse::NotFound) => return Proof::NotNow("not found".into()),
+        (_, AudioResponse::Refused(r)) => return Proof::NotNow(format!("refused: {r:?}")),
+        (_, other) => return Proof::Bad(format!("unexpected answer to a piece request: {other:?}")),
+    };
+    match outboard::verify_piece(id, size, ob, k, &bytes) {
+        Ok(()) => Proof::Proven,
+        Err(e) => Proof::Bad(e.to_string()),
     }
 }
 

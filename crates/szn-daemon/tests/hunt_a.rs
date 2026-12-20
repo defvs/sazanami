@@ -38,15 +38,22 @@ fn download_into_a_dot_named_album_folder_is_indexed() {
     assert!(row.is_some(), "{} is not indexed", rel.display());
 }
 
-/// DATA-28: `downloads.json` is replaced without a sync (`Jobs::save`: write, rename), so a power cut or a crash of
-/// the system can leave it empty or cut short; `Jobs::open` then fails, `Net::start` fails with it, and `szn daemon`
-/// does not start at all (run.rs `serve`: `spawn_blocking(start).await??`) until the file is deleted by hand.
+// DATA-28.
+/// An empty or cut-short `downloads.json` (a power cut or a crash of the system during a save) does not stop the node
+/// from starting (`Jobs::open` is what `Net::start` calls): the file is moved aside to `downloads.json.bad` and the
+/// jobs start empty.
 #[test]
-#[ignore = "hunt: DATA-28"]
 fn an_empty_downloads_json_does_not_stop_the_node() {
-    let t = tempfile::tempdir().unwrap();
-    let path = t.path().join("downloads.json");
-    std::fs::write(&path, b"").unwrap();
-    let r = szn_daemon::net::jobs::Jobs::open(path);
-    assert!(r.is_ok(), "{:#}", r.err().unwrap());
+    for bytes in [&b""[..], b"[{\"id\":1,\"download\":7,\"rec"] {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("downloads.json");
+        std::fs::write(&path, bytes).unwrap();
+        let r = szn_daemon::net::jobs::Jobs::open(path.clone());
+        let jobs = r.unwrap_or_else(|e| panic!("{bytes:?}: {e:#}"));
+        assert!(jobs.all().is_empty());
+        assert!(!path.exists(), "moved aside");
+        assert_eq!(std::fs::read(t.path().join("downloads.json.bad")).unwrap(), bytes);
+        assert_eq!(jobs.clear().unwrap(), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]", "saved again");
+    }
 }

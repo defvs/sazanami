@@ -174,11 +174,24 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
+    /// Loads `downloads.json` (finished jobs a previous version kept there are left out). A file that cannot be read
+    /// as jobs (cut short by a crash of the system) is moved aside to `downloads.json.bad`, and the jobs start empty.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut list: Vec<Job> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(list) => list,
+                Err(e) => {
+                    let aside = path.with_extension("json.bad");
+                    std::fs::rename(&path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
+                    tracing::warn!(
+                        "{} could not be read ({e}): moved to {}; the downloads it listed are not shown",
+                        path.display(),
+                        aside.display()
+                    );
+                    Vec::new()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
@@ -187,11 +200,16 @@ impl Jobs {
         Ok(Self { path, list: Mutex::new(list), next: next.into() })
     }
 
+    /// Writes the unfinished jobs: a temporary file, synced, then renamed over `downloads.json`.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
     fn save(&self, list: &[Job]) -> Result<()> {
+        use std::io::Write;
         let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&keep)?)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&keep)?)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }

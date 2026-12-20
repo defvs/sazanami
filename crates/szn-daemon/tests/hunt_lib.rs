@@ -41,7 +41,7 @@ fn one_release(d: &Daemon) -> String {
 /// the release stays indexed under the shared outer folder, so the page read again still says it is shared (and it is
 /// still served) until the outer folder's next scan.
 #[test]
-#[ignore = "hunt: APPS-7"]
+#[ignore = "hunt: APPS-7, fixed by DATA-7"]
 fn hunt_lib_stop_sharing_a_release_in_a_library_folder() {
     let d = Daemon::start("");
     let id = one_release(&d);

@@ -413,7 +413,9 @@ impl NetTransfers for Net {
     }
 
     fn clear(&self) -> Result<Value> {
-        Ok(json!({ "cleared": self.jobs.clear()? }))
+        let gone = self.jobs.clear()?;
+        self.free_failed(&gone);
+        Ok(json!({ "cleared": gone.len() }))
     }
 
     fn uploads(&self) -> Value {

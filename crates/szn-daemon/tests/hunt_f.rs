@@ -20,9 +20,9 @@ fn folder(d: &Daemon, path: &Path) -> Value {
     all["folders"].as_array().unwrap().iter().find(|f| f["path"] == json!(path)).cloned().unwrap_or(Value::Null)
 }
 
-/// A download folder made private with `szn library add <folder> --no-share` is shared again at the next start.
+/// DATA-6: a download folder made private with `szn library add <folder> --no-share` was shared again at the next
+/// start. The library folder's sharing is now written to `download_dir_shared`.
 #[test]
-#[ignore = "hunt: DATA-6"]
 fn hunt_unshared_download_folder_is_shared_again_at_start() {
     let mut d = Daemon::start("");
     let dl = szn_sys::path::canonical(d.tmp.path().join("downloads")).unwrap();
@@ -33,9 +33,9 @@ fn hunt_unshared_download_folder_is_shared_again_at_start() {
     assert_eq!(folder(&d, &dl)["shared"], false, "the folder was made private; a restart shares it again");
 }
 
-/// A private library folder chosen as the download folder is shared with everyone, without a word.
+/// DATA-6: a private library folder chosen as the download folder was shared with everyone, without a word. It now
+/// keeps its sharing, and `download_dir_shared` takes it.
 #[test]
-#[ignore = "hunt: DATA-6"]
 fn hunt_private_folder_made_download_folder_is_shared() {
     let d = Daemon::start("");
     let music = szn_sys::path::canonical(d.dir("music")).unwrap();

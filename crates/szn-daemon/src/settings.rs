@@ -125,6 +125,13 @@ pub fn change(node: &Node, body: &Value) -> Result<(Config, Config)> {
                 let p = x.as_str().ok_or_else(|| anyhow!("download_dir: give a folder"))?;
                 let dir = check_download_dir(node, Path::new(p))?;
                 merged["download_dir"] = json!(dir);
+                // A library folder already keeps its sharing: the setting takes it, unless given too.
+                if !obj.contains_key("download_dir_shared")
+                    && let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == dir)
+                {
+                    merged["download_dir_shared"] = json!(r.shared);
+                    keys.push("download_dir_shared".into());
+                }
                 new_dir = Some(dir);
                 keys.push(k.clone());
             }
@@ -177,6 +184,25 @@ pub fn change(node: &Node, body: &Value) -> Result<(Config, Config)> {
     node.set_settings(new.clone());
     apply(node, &old, &new, new_dir)?;
     Ok((old, new))
+}
+
+/// The download folder's sharing set as a library folder's (`POST /api/library/add`, `szn library add --share` or
+/// `--no-share`): written to the settings as `download_dir_shared`, so that the next start keeps it. `folder` is the
+/// canonical path of the library folder; another folder changes nothing.
+pub fn download_dir_shared_set(node: &Node, folder: &Path, shared: bool) -> Result<()> {
+    let _one = node.settings.lock().unwrap_or_else(|e| e.into_inner());
+    let old = node.settings();
+    let dl = node.download_dir();
+    if old.download_dir_shared == shared || szn_sys::path::canonical(&dl).unwrap_or(dl) != folder {
+        return Ok(());
+    }
+    let mut new = old.clone();
+    new.download_dir_shared = shared;
+    write_settings(&node.config_file, &[("download_dir_shared", Some(toml::Value::Boolean(shared)))], |c| {
+        c.download_dir_shared = shared
+    })?;
+    node.set_settings(new);
+    Ok(())
 }
 
 /// The checks of values beyond their types.

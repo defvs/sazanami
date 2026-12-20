@@ -1146,7 +1146,7 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan; on the download folder, `download_dir_shared` too); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
 - A file is indexed once, under the deepest library folder holding it. A scan of a library folder leaves out the
   library folders inside it, and drops what its index still holds below one of them (a folder added inside it since
@@ -1322,7 +1322,7 @@ many network moves were seen. A desktop node gets no report: everything stays on
 
 A new `download_dir` (an absolute path) is made if missing; it may not hold the data folder or be inside it
 (`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
-`download_dir_shared`), and the previous download folder stops being a library folder when it holds no files (it
+`download_dir_shared`; a folder already in the library keeps its sharing, and `download_dir_shared` takes it), and the previous download folder stops being a library folder when it holds no files (it
 stays on disk). The answer's `download_dir` and `download_dir_shared` (also at the top level, for `szn download-dir`)
 are the folder in use.
 

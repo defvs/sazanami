@@ -7,12 +7,14 @@
 #[path = "harness/common.rs"]
 mod common;
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::*;
-use szn_model::{BlobStore, ContentId, OutboardStore};
-use szn_net::{DownloadId, DownloadState, outboard};
+use szn_model::mem::{MemAnnounceSource, MemBlobStore, MemEntryStore};
+use szn_model::{BlobStore, ContentId, OutboardStore, PcmId, PieceAudio, PieceSource, TrackHolding};
+use szn_net::{DownloadId, DownloadState, Node, Stores, outboard};
 
 async fn finish(n: &TestNode, id: DownloadId, within: Duration) -> DownloadState {
     tokio::time::timeout(within, n.node.wait_download(id)).await.expect("the download ends in time").unwrap()
@@ -43,4 +45,44 @@ async fn forged_outboard_size_does_not_fail_the_download() {
         n.stop().await;
     }
     assert_eq!(st, DownloadState::Complete, "the liar was dropped for: {liar_dropped:?}");
+}
+
+/// A library whose reads fail.
+struct Unreadable;
+
+impl PieceSource for Unreadable {
+    fn holding(&self, _: &PcmId) -> szn_model::Result<Option<TrackHolding>> {
+        Err(szn_model::Error::Invalid("the library cannot be read".into()))
+    }
+    fn piece_audio(&self, _: &PcmId, _: u32) -> szn_model::Result<Option<PieceAudio>> {
+        Ok(None)
+    }
+}
+
+/// NET-20: a download whose scheduler cannot start (here the library cannot be read) fails, and its row in the download
+/// store says so. Before the fix the row stayed `running`, and the next start resumed it with no job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_that_cannot_start_is_failed_in_the_store() {
+    init_log();
+    let tmp = tempdir("dl5-d");
+    let mut cfg = TestNode::builder(Net::Tcp4, "dl5-d").cfg;
+    cfg.data_dir = tmp.path().to_path_buf();
+    let lib = Arc::new(FakeLibrary::default());
+    let stores = Stores {
+        entries: Arc::new(MemEntryStore::new(standin_meta)),
+        blobs: Arc::new(MemBlobStore::default()),
+        outboards: lib,
+        library: Arc::new(Unreadable),
+        decoder: Arc::new(FakeDecoder),
+        announces: Arc::new(MemAnnounceSource::default()),
+    };
+    let node = Node::start(cfg, stores).await.unwrap();
+    let r = Release::standard(43);
+    let id = node.download(r.spec(Vec::new())).await.unwrap();
+    let st = tokio::time::timeout(Duration::from_secs(30), node.wait_download(id)).await.unwrap().unwrap();
+    let row = node.downloads().await.unwrap().into_iter().find(|i| i.id == id).map(|i| i.state);
+    eprintln!("NET-20: the job ended {st:?}; the download store says {row:?}");
+    node.shutdown().await;
+    assert!(matches!(st, DownloadState::Failed(_)), "{st:?}");
+    assert_eq!(row, Some(st), "the download store says what the job said");
 }

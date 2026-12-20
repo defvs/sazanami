@@ -331,9 +331,15 @@ pub(crate) async fn run(
     stats: Arc<Mutex<DownloadStats>>,
     mut stop: watch::Receiver<Stop>,
 ) -> Option<DownloadState> {
+    let dstore = ctx.dstore.clone();
     let mut s = match Sched::new(ctx, id, spec, stats).await {
         Ok(s) => s,
-        Err(e) => return Some(DownloadState::Failed(e)),
+        Err(e) => {
+            // The store says so too: a row left `running` would be resumed at the next start.
+            let state = DownloadState::Failed(e);
+            let _ = dstore.set_state(id, &state);
+            return Some(state);
+        }
     };
     let state = tokio::select! {
         st = s.drive() => Some(st),

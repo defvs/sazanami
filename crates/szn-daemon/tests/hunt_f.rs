@@ -1,5 +1,5 @@
 //! Bug hunt (data area): settings, the download folder and backups, confirmed on a daemon run in this process
-//! without a network. Each test fails on dev a0ed1ff and is ignored until its finding is fixed.
+//! without a network. Each test failed on dev a0ed1ff.
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
@@ -46,11 +46,11 @@ fn hunt_private_folder_made_download_folder_is_shared() {
     assert_eq!(folder(&d, &music)["shared"], false, "a private folder became public by being picked for downloads");
 }
 
-/// A download folder on a drive that is not plugged in (its mount point not writable, as `/media/<user>` or a
-/// missing Windows drive letter) stops the daemon at start, so the app cannot even change the setting.
+/// DATA-23: a download folder on a drive that is not plugged in (its mount point not writable, as `/media/<user>` or
+/// a missing Windows drive letter) stopped the daemon at start, so the app could not even change the setting. It is
+/// now offline, and the daemon starts.
 #[cfg(unix)]
 #[test]
-#[ignore = "hunt: DATA-23"]
 fn hunt_download_folder_on_a_missing_drive_stops_the_daemon() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();

@@ -1324,7 +1324,8 @@ A new `download_dir` (an absolute path) is made if missing; it may not hold the 
 (`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
 `download_dir_shared`; a folder already in the library keeps its sharing, and `download_dir_shared` takes it), and the previous download folder stops being a library folder when it holds no files (it
 stays on disk). The answer's `download_dir` and `download_dir_shared` (also at the top level, for `szn download-dir`)
-are the folder in use.
+are the folder in use. At start, a `download_dir` that cannot be made, or one set in the settings whose parent folder
+is missing (a drive not plugged in), is offline and the node starts; the default folder is made with its parents.
 
 For the desktop app:
 - `GET /api/downloads` gives each job `size` (bytes of what is written: estimated from the record until the job is

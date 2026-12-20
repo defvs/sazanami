@@ -44,7 +44,7 @@ pub struct Arriving {
     pub store: Arc<DownloadStore>,
     /// Its shape, once a download of it has started.
     pub shape: Option<TrackShape>,
-    /// Why its preview failed.
+    /// Why its preview, or every download fetching it, failed.
     pub failed: Option<String>,
 }
 

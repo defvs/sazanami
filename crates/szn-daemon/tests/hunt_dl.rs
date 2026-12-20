@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use szn_daemon::client::Client;
 use szn_daemon::run::{ApiFile, Options};
 use szn_daemon::state::{Paths, RootSource};
-use szn_model::{BlobHash, VersionId};
+use szn_model::{BlobHash, PcmFormat, PcmId, TrackShape, VersionId};
 use szn_net::dstore::DownloadStore;
-use szn_net::{BlobSpec, DownloadSpec, DownloadState};
+use szn_net::{BlobSpec, DownloadSpec, DownloadState, TrackSpec};
 
 /// Where the data dirs go: `SZN_TEST_DIR` (local disk), else the system's temp folder.
 fn tempdir(name: &str) -> tempfile::TempDir {
@@ -171,6 +171,33 @@ fn a_failed_rebuild_does_not_keep_its_pieces_for_good() {
     assert!(after.is_empty(), "after a restart the failed rebuild's download is still listed: {after:#?}");
     assert!(left.is_empty(), "after a restart the download store still holds downloads {left:?}");
     assert_eq!(job["bytes_done"], job["bytes_total"], "every piece came: {job:#}");
+}
+
+/// NET-14: a track whose download failed plays as "waiting" or "arriving" for good: `/api/play` takes `failed` from
+/// previews only, so the app waits for pieces that never come. NET-7 for a download that fails on its own: after
+/// `clear`, it is listed `orphaned`.
+#[test]
+fn a_track_of_a_failed_download_plays_as_failed() {
+    let tmp = tempdir("dl2");
+    let pcm = PcmId([5; 32]);
+    let shape = TrackShape { pcm_id: pcm, format: PcmFormat { rate: 44_100, bits: 16, channels: 2 }, frames: 441_000 };
+    let spec = DownloadSpec { tracks: vec![TrackSpec { shape, orig_size: None }], blobs: Vec::new(), ..blob_spec() };
+    // A download that failed: its job, `running`, learns it at start.
+    let why = DownloadState::Failed("storing blobs: no space left on device".into());
+    let data = node_with_job(tmp.path(), &spec, why, json!({}));
+
+    let (thread, client) = launch(&data);
+    wait_failed(&client);
+    let state = client.get(&format!("/api/play/{}/state", pcm.to_hex())).unwrap();
+    client.post("/api/downloads/clear", &json!({})).unwrap();
+    let after = list(&client);
+    stop(thread, &client);
+    let left = left(&data);
+
+    assert_eq!(state["state"], "failed", "a track of the failed download: {state:#}");
+    assert!(state["error"].as_str().is_some_and(|e| e.contains("no space")), "{state:#}");
+    assert!(after.is_empty(), "after the failed job was cleared: {after:#?}");
+    assert!(left.is_empty(), "the download store still holds downloads {left:?}");
 }
 
 /// NET-7 (NODES-4): a failed job can be cancelled, and its pieces go. Before, `cancel` answered "download 1 is failed"

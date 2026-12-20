@@ -1388,8 +1388,8 @@ Playing:
   and the range is sent whole. A track not held that a preview or a download fetches gives the bytes that have
   arrived from `offset` on (the piece holding `offset` and the following ones verified, so fewer than `len`, at least
   1); when none have arrived it waits up to 5 s and answers 204. The header is always there. An `offset` at or past
-  the file's size is refused with 416, a track neither held nor fetched with 404, a preview that failed with 502
-  when nothing from `offset` on has arrived.
+  the file's size is refused with 416, a track neither held nor fetched with 404, a track whose preview failed, or
+  every download fetching it failed, with 502 when nothing from `offset` on has arrived.
 - `GET /api/play/{pcm_id}/state` gives `{held, size, ready, seconds, state, error}`: `size` is the WAV file's size,
   `ready` the bytes from the start that can be read now (the header and the pieces verified from the first on;
   `size` for a held track), `seconds` the track's length; `state` is `held` (in the library), `arriving` (some pieces

@@ -167,6 +167,8 @@ pub fn init(ctx: &Ctx, a: InitArgs) -> Result<()> {
         file.as_deref().map(|f| szn_daemon::backup::restore::open(f, k)).transpose()
     };
     let mut restored = None;
+    // The root key file written from the words now (not one that was there with the same key).
+    let mut written = None;
     let mut opened = None;
     let source = if let Some(p) = &root_key {
         let k = load_root(p)?;
@@ -176,7 +178,9 @@ pub fn init(ctx: &Ctx, a: InitArgs) -> Result<()> {
         let k = read_words()?;
         opened = check(&k)?;
         let out = root_out(root_key_out, default_root_out)?;
-        write_root(&out, &k, with_passphrase)?;
+        if write_root(&out, &k, with_passphrase)? {
+            written = Some(out.clone());
+        }
         restored = Some(out);
         RootSource::Existing(k)
     } else {
@@ -192,7 +196,27 @@ pub fn init(ctx: &Ctx, a: InitArgs) -> Result<()> {
         RootSource::New { .. } => None,
     };
     let joined = root_key.is_some();
-    let r = state::init(&paths, source, label)?;
+    // The setup and the restore of the backup into the new node are one step: when the restore fails, the node is
+    // taken away again, and so is the root key file written from the words, so that the command can be run again.
+    let made = state::init_then(&paths, source, label, |_| match (&opened, &root) {
+        (Some(o), Some(root)) => {
+            let config = ctx.config_file().ok_or_else(|| anyhow!("no folder for the settings file"))?;
+            let node = state::Node::open(paths.clone(), szn_daemon::config::Config::load(&config)?, config)?;
+            let opts = szn_daemon::backup::restore::RestoreOptions { settings: true, folders: true, revoke_old };
+            szn_daemon::backup::restore::restore_offline(&node, o, root, &opts).map(Some)
+        }
+        _ => Ok(None),
+    });
+    let (r, restored_report) = match made {
+        Ok(m) => m,
+        Err(e) => {
+            if let Some(f) = &written {
+                #[allow(clippy::disallowed_methods, reason = "the root key file this command wrote")]
+                let _ = std::fs::remove_file(f);
+            }
+            return Err(e);
+        }
+    };
     let mut v = json!({
         "identity": key_to_text(&r.identity, KeyRole::Identity),
         "fp": fingerprint(&r.identity, KeyRole::Identity),
@@ -203,11 +227,8 @@ pub fn init(ctx: &Ctx, a: InitArgs) -> Result<()> {
         "joined": joined,
         "recovered": recover,
     });
-    if let (Some(o), Some(root)) = (&opened, &root) {
-        let config = ctx.config_file().ok_or_else(|| anyhow!("no folder for the settings file"))?;
-        let node = state::Node::open(paths.clone(), szn_daemon::config::Config::load(&config)?, config)?;
-        let opts = szn_daemon::backup::restore::RestoreOptions { settings: true, folders: true, revoke_old };
-        v["restored"] = szn_daemon::backup::restore::restore_offline(&node, o, root, &opts)?;
+    if let Some(report) = restored_report {
+        v["restored"] = report;
     }
     ctx.print(&v, |v| {
         println!("Identity {}  ({})", v["identity"].as_str().unwrap_or_default(), v["fp"].as_str().unwrap_or_default());

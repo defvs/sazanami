@@ -229,7 +229,6 @@ mod hunt_plat {
     /// which takes a folder that holds a node for set up, goes to the node's start, which fails, with no way back
     /// to the setup short of clearing the app's storage.
     #[test]
-    #[ignore = "hunt: APPS-24"]
     fn a_failed_setup_leaves_no_half_made_node() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("node");

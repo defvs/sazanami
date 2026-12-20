@@ -27,6 +27,9 @@ const STATE_META: &str = "backup_auto";
 /// Test knob: copies every this many seconds, changes taken at once (the multi-node checks).
 const TEST_ENV: &str = "SZN_TEST_BACKUP_SECS";
 
+/// Why no copy can be made with `backup_auto` on and no `backup_dir`; also `POST /api/settings`'s refusal.
+pub const NO_DIR: &str = "backup_auto: choose the folder first (backup_dir)";
+
 /// The timing in use.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -293,7 +296,8 @@ pub fn status(node: &Node, system: Option<&System>) -> Result<Json> {
         "dir": cfg.backup_dir,
         "keep": cfg.backup_keep,
         "last": made(&s.last),
-        "error": s.error,
+        // Copies on without a folder (a settings file edited by hand; the API refuses it): none can be made.
+        "error": s.error.clone().or_else(|| (cfg.backup_auto && cfg.backup_dir.is_none()).then(|| NO_DIR.to_owned())),
         "copies": s.made.iter().filter(|m| vfs::is_file(&m.path)).map(|m| &m.path).collect::<Vec<_>>(),
         "system": system.map(|sys| json!({
             "path": sys.path,

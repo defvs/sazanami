@@ -183,7 +183,7 @@ fn check(c: &Config) -> Result<()> {
         bail!("upload_slots: at least 1");
     }
     if c.backup_auto && c.backup_dir.is_none() {
-        bail!("backup_auto: choose the folder first (backup_dir)");
+        bail!(crate::backup::auto::NO_DIR);
     }
     for (what, list) in [("p2p_listen", &c.p2p_listen), ("p2p_external", &c.p2p_external), ("bootstrap", &c.bootstrap)]
     {

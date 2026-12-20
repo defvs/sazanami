@@ -1717,7 +1717,8 @@ copy every n seconds and a second after a change settles.
 
 Local API:
 - `GET /api/backup`: `{auto, dir, keep, last, error, copies, system}`: the three settings, the last copy
-  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed (null), the paths of the copies
+  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed or, with `backup_auto` on and no
+  `backup_dir` (a settings file edited by hand), that the folder is missing (else null), the paths of the copies
   the daemon keeps, and in the Android app `system: {path, last, error, max}` (null elsewhere).
 - `GET /api/backup/file?blobs=` (default true): the backup of the node now, as `application/octet-stream`, its name
   in `Content-Disposition`. `POST /api/backup/save {path, blobs}` writes it to `path` (absolute) and answers `{path,

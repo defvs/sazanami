@@ -85,10 +85,9 @@ fn hunt_download_folder_on_a_missing_drive_stops_the_daemon() {
     assert!(!stopped, "the daemon stopped at start: {:?}", res.err());
 }
 
-/// `backup_auto = true` without `backup_dir` in the settings file is taken as it is: no copy is ever made, and the
-/// status names no error. `POST /api/settings` refuses the same settings.
+/// DATA-35: `backup_auto = true` without `backup_dir` in the settings file was taken as it is: no copy was ever made,
+/// and the status named no error (`POST /api/settings` refuses the same settings). The status now says why.
 #[test]
-#[ignore = "hunt: DATA-35"]
 fn hunt_backup_auto_without_folder_is_accepted_from_the_file() {
     let d = Daemon::start("backup_auto = true\n");
     let s = d.get("/api/backup");

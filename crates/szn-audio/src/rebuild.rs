@@ -411,10 +411,13 @@ fn flac_path(path: &str) -> String {
     format!("{dir}{stem}.flac")
 }
 
-/// `<prefix><name><suffix>` as one path component, `name` mapped by the rules of SPEC §10 and shortened so that
-/// the whole fits in 255 bytes.
+/// `<prefix><name><suffix>` as one path component, `name` mapped by the rules of SPEC §10 (its first `.` made full
+/// width when it starts the component, see [`unhide`]) and shortened so that the whole fits in 255 bytes.
 pub(crate) fn component(prefix: &str, name: &str, suffix: &str) -> String {
     let mut name = map_name(name);
+    if prefix.is_empty() {
+        name = unhide(&name);
+    }
     let room = 255usize.saturating_sub(prefix.len() + suffix.len());
     if name.len() > room {
         let mut end = room;
@@ -424,6 +427,16 @@ pub(crate) fn component(prefix: &str, name: &str, suffix: &str) -> String {
         name.truncate(end);
     }
     map_name(&format!("{prefix}{name}{suffix}"))
+}
+
+/// A mapped name with a leading `.` made full width (`．`, "...And Justice for All" to "．..And Justice for All"):
+/// a name the download makes is never hidden, as the library skips hidden names (SPEC §10).
+pub(crate) fn unhide(name: &str) -> String {
+    match name.strip_prefix('.') {
+        // Mapped again: `．` takes three bytes.
+        Some(rest) => map_name(&format!("\u{ff0e}{rest}")),
+        None => name.to_string(),
+    }
 }
 
 fn comment_key(c: &[u8]) -> Vec<u8> {
@@ -793,7 +806,7 @@ fn plan<'r>(
 
     // The album folder: the original folder, or the deepest folder the template puts every track in.
     let (folder, own) = match template {
-        _ if opts.zip => (release.container.as_ref().map(|c| c.zip.clone()).unwrap_or_default(), true),
+        _ if opts.zip => (release.container.as_ref().map(|c| unhide(&c.zip)).unwrap_or_default(), true),
         Some(_) => {
             let mut common: Option<Vec<(String, bool)>> = None;
             for r in renders.values() {
@@ -813,7 +826,7 @@ fn plan<'r>(
         None => {
             let folder = if release.folder.is_empty() { fallback_folder(release) } else { release.folder.clone() };
             check_component(&folder).map_err(|e| invalid(format!("folder: {e}")))?;
-            (folder, true)
+            (unhide(&folder), true)
         }
     };
     for f in &release.files {

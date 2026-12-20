@@ -10,19 +10,19 @@ use std::path::{Path, PathBuf};
 use common::{have, library, rip, store_in};
 use szn_daemon::library::LibraryConfig;
 
-/// DATA-15 (half 2): a download written to `<library>/Queens of the Stone Age/...Like Clockwork/` (what the template
-/// `%artist%/%album%/...` gives, see szn-audio/tests/hunt_a.rs) is scanned the way `rebuild_now` scans it (one file of
-/// each folder written) and never indexed: the job says done, the release is not in the library, not shared, and is
-/// offered for download again.
+// DATA-15 (half 2).
+/// A download with the template `%artist%/%album%/...` of the album "...Like Clockwork" is written to
+/// `<library>/Queens of the Stone Age/．..Like Clockwork/` (its first `.` made full width, see szn-audio/tests/hunt_a.rs:
+/// a folder `...Like Clockwork` is hidden, and the library never indexes it), and scanned the way `rebuild_now` scans
+/// it (one file of each folder written): it is indexed.
 #[test]
-#[ignore = "hunt: DATA-15"]
 fn download_into_a_dot_named_album_folder_is_indexed() {
     if !have("flac") {
         return;
     }
     let t = tempfile::tempdir().unwrap();
     let lib_dir = t.path().join("lib");
-    let album = lib_dir.join("Queens of the Stone Age").join("...Like Clockwork");
+    let album = lib_dir.join("Queens of the Stone Age").join("\u{ff0e}..Like Clockwork");
     let r = rip(&album, "tracks-flac8-eac");
     let store = store_in(t.path());
     let lib = library(store.clone(), LibraryConfig::default());
@@ -33,7 +33,7 @@ fn download_into_a_dot_named_album_folder_is_indexed() {
     let scan: Vec<PathBuf> = vec![album.join(&r.audio[0])];
     let rep = lib.scan_paths(&scan).unwrap();
     eprintln!("scan_paths: {rep:?}");
-    let rel: PathBuf = Path::new("Queens of the Stone Age").join("...Like Clockwork").join(&r.audio[0]);
+    let rel: PathBuf = Path::new("Queens of the Stone Age").join("\u{ff0e}..Like Clockwork").join(&r.audio[0]);
     let row = store.file(root, &rel, None).unwrap();
     assert!(row.is_some(), "{} is not indexed", rel.display());
 }

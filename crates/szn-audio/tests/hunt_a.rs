@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::io::Read;
 
 use szn_audio::naming::Template;
-use szn_audio::rebuild::{Options, TrackAudio, plan_files, rebuild};
+use szn_audio::rebuild::{Layout, Options, TrackAudio, plan_files, rebuild};
 use szn_audio::{Analyzer, AudioConfig, pcm};
 use szn_model::mem::MemBlobStore;
 use szn_model::{CdDisc, Disc, DiscLayout, PcmFormat, PcmId, Release, ReleaseKind, TocEntry, Track, TrackShape};
@@ -113,24 +113,55 @@ fn image_disc_not_in_flac_is_written_with_the_flac_extension() {
     assert_eq!(r.written, ["Artist - Album/CDImage.flac"], "a FLAC stream written as {written:?}");
 }
 
-/// DATA-15 (half 1): a name template gives a folder or file name that starts with `.` when the album, artist or
-/// title does ("...And Justice for All", "...Like Clockwork", ".38 Special", ".5: The Gray Chapter"). The library
-/// treats such names as hidden and never indexes them (see szn-daemon/tests/hunt_a.rs for the other half).
+// DATA-15 (half 1).
+/// The names a download makes never start with `.`, which the library skips as hidden (see szn-daemon/tests/hunt_a.rs
+/// for the other half): a template's folder or file name from an album, artist or title that starts with `.`
+/// ("...And Justice for All", "...Like Clockwork", ".38 Special") has that first `.` made full width (`．`), and so
+/// have the album folder of the default layout, the folder `<artist> - <title>`, the ZIP's name and the image of
+/// `--layout image`. A folder name of dots only is still dropped.
 #[test]
-#[ignore = "hunt: DATA-15"]
-fn template_names_never_start_with_a_dot() {
+fn download_names_never_start_with_a_dot() {
     let mut mem = Mem(HashMap::new());
-    let tracks = vec![track(&mut mem, 1, 3, Some("01.flac"), "Keep Your Eyes Peeled")];
+    let tracks = vec![track(&mut mem, 1, 3, Some("01.flac"), ".38 Special")];
     let release = cd_release("Queens of the Stone Age", "...Like Clockwork", tracks, DiscLayout::Tracks);
-    let name = Template::parse("%artist%/%album%/%tracknum%. %track%").unwrap();
-    let opts = Options { name: Some(name), ..Options::default() };
-    let planned = plan_files(&release, None, &opts).unwrap();
-    let path = &planned.files[0].path;
-    eprintln!("planned folder {:?}, file {path:?}", planned.folder);
-    assert!(
-        path.split('/').all(|c| !c.starts_with('.')),
-        "{path:?} has a component starting with '.', which the library skips as hidden"
-    );
+    let template = |t: &str| Options { name: Some(Template::parse(t).unwrap()), ..Options::default() };
+    let planned = plan_files(&release, None, &template("%artist%/%album%/%track%")).unwrap();
+    assert_eq!(planned.files[0].path, "Queens of the Stone Age/\u{ff0e}..Like Clockwork/\u{ff0e}38 Special.flac");
+    let mut dots = release.clone();
+    dots.title = "...".into();
+    let planned = plan_files(&dots, None, &template("%artist%/%album%/%tracknum%")).unwrap();
+    assert_eq!(planned.files[0].path, "Queens of the Stone Age/01.flac", "a folder of dots only is dropped");
+
+    // The default layout: the record's folder, else `<artist> - <title>`; the paths below it as published.
+    let mut justice = release.clone();
+    justice.folder = "...And Justice for All".into();
+    let planned = plan_files(&justice, None, &Options::default()).unwrap();
+    assert_eq!(planned.folder, "\u{ff0e}..And Justice for All");
+    assert_eq!(planned.files[0].path, "\u{ff0e}..And Justice for All/01.flac");
+    let mut no_folder = release.clone();
+    (no_folder.folder, no_folder.artist) = (String::new(), ".38 Special".into());
+    let planned = plan_files(&no_folder, None, &Options::default()).unwrap();
+    assert_eq!(planned.folder, "\u{ff0e}38 Special - ...Like Clockwork");
+
+    // A ZIP: `<folder>.zip`.
+    let planned = plan_files(&justice, None, &Options { zip: true, ..Options::default() }).unwrap();
+    assert_eq!(planned.folder, "\u{ff0e}..And Justice for All.zip");
+
+    // `--layout image`: `<artist> - <title>.flac` and its cue.
+    let mut band = release.clone();
+    (band.folder, band.artist) = ("Album".into(), ".38 Special".into());
+    let planned = plan_files(&band, None, &Options { layout: Layout::Image, ..Options::default() }).unwrap();
+    let paths: Vec<&str> = planned.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"Album/\u{ff0e}38 Special - ...Like Clockwork.flac"), "{paths:?}");
+    assert!(paths.contains(&"Album/\u{ff0e}38 Special - ...Like Clockwork.cue"), "{paths:?}");
+
+    // Written so.
+    let out = tempfile::tempdir().unwrap();
+    let analyzer = Analyzer::new(AudioConfig::default());
+    let opts = Options { threads: 1, ..Options::default() };
+    let r = rebuild(&analyzer, &justice, None, &mem, &MemBlobStore::new(), out.path(), &opts).unwrap();
+    assert_eq!(r.path, out.path().join("\u{ff0e}..And Justice for All"));
+    assert!(r.path.join("01.flac").is_file());
 }
 
 // DATA-22.

@@ -952,7 +952,8 @@ once.
   - `[...]` is an optional part: it is left out when a placeholder directly inside it is empty, so
     `[%label%/]%artist% - %album%/…` leaves no folder when there is no label. Outside brackets an empty value is an
     empty string. Folder names left empty (or only dots and spaces) are dropped; a file name left empty becomes
-    `Track NN`.
+    `Track NN`. A name that starts with `.` has that `.` made full width (`．`), as the library skips hidden names;
+    so have the album folder `<folder>` (or `<artist> - <title>`), the ZIP's name and the image of `--layout image`.
   - Every path is checked by the path rules below, and two files at one path (after case folding) are refused, before
     anything is fetched; for two tracks the message suggests `%disc%` or `%tracknum%`.
 - The **album folder** is the original folder in the default layout, and otherwise the deepest folder that the

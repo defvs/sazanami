@@ -263,7 +263,8 @@ impl qobject::Backend {
     fn request(self: Pin<&mut Self>, id: i32, path: &QString, body: &QString) {
         let thread = self.qt_thread();
         let (path, body) = (path.to_string(), body.to_string());
-        crate::pool::run(move || {
+        let lane = path.clone();
+        crate::pool::request(&lane, move || {
             let conn = crate::conn();
             let a = conn.request(&path, if body.is_empty() { None } else { Some(&body) });
             let text = a.body.to_string();

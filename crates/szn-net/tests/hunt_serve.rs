@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use szn_model::{BlobStore, EntryStore, PublicKey};
-use szn_net::wire::{BlobRequest, BlobResponse, Fixed};
+use szn_net::wire::{AudioRequest, AudioResponse, BlobRequest, BlobResponse, Fixed, HaveRequest, HaveResponse};
 use szn_net::{Request, Response};
 
 /// NET-6: the upload rate holds back `/szn/feed/1` answers too (SPEC §9: it applies to `/szn/audio/1`), and without
@@ -51,4 +51,35 @@ async fn upload_rate_does_not_starve_feed_sync() {
     assert_eq!(r.stored, 1_000);
     c.stop().await;
     s.stop().await;
+}
+
+/// NET-13: the serve log keeps of a `Have` only the tracks and blobs this node holds. Before the fix it kept every
+/// asked ID (up to 10,000 tracks and 10,000 blobs an ask, 8 asks per peer ID, any number of peer IDs) for 10 minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_log_keeps_only_held_ids() {
+    init_log();
+    let s = TestNode::start(Net::Tcp4, "sv5-seeder").await;
+    let r = Release::new(75, &[600_000], 2 << 20);
+    r.seed(&s);
+    let c = TestNode::start(Net::Tcp4, "sv5-asker").await;
+    c.connect(&s).await;
+    let pcm = r.tracks[0].shape.pcm_id.0;
+    let made_up = |i: u32| Fixed(*blake3::hash(&i.to_le_bytes()).as_bytes());
+    let mut pcm_ids = vec![Fixed(pcm)];
+    pcm_ids.extend((0..9_999).map(made_up));
+    let blobs = (10_000..20_000).map(made_up).collect();
+    let rq = c.node.requester();
+    let have = HaveRequest::Have { version: Some(Fixed(r.version.0)), pcm_ids, blobs: Some(blobs) };
+    let a = rq.request(s.id(), Request::Have(have)).await;
+    assert!(matches!(a, Ok(Response::Have(HaveResponse::Have { .. }))), "{a:?}");
+    let a = rq.request(s.id(), Request::Audio(AudioRequest::PieceAudio { pcm_id: Fixed(pcm), k: 0 })).await;
+    assert!(matches!(a, Ok(Response::Audio(AudioResponse::PieceAudio { .. }))), "{a:?}");
+    let ups = s.node.uploads(Duration::from_secs(60));
+    let up = ups.iter().find(|u| u.peer == c.id()).expect("an upload to the asker").clone();
+    let (tracks, blobs) = (up.tracks.len(), up.blobs.len());
+    eprintln!("NET-13: `Have` of 10,000 tracks and 10,000 blobs, one held; log kept {tracks} tracks, {blobs} blobs");
+    c.stop().await;
+    s.stop().await;
+    assert_eq!(up.version, Some(r.version));
+    assert_eq!((up.tracks, up.blobs.len()), (vec![pcm], 0), "only what the node holds");
 }

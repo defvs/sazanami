@@ -688,9 +688,11 @@ impl Server {
 
     fn have(&self, peer: PeerId, r: HaveRequest) -> HaveResponse {
         let HaveRequest::Have { version, pcm_ids, blobs } = r;
+        // The serve log keeps of the ask what this node holds: the peer fetches pieces of nothing else here.
+        let (mut held_tracks, mut held_blobs) = (Vec::new(), Vec::new());
         let mut tracks = Vec::with_capacity(pcm_ids.len());
         for id in &pcm_ids {
-            tracks.push(match self.holding(&PcmId(id.0)) {
+            let h = match self.holding(&PcmId(id.0)) {
                 Ok(Some(TrackHolding::Complete)) => WireHolding::Complete,
                 Ok(Some(TrackHolding::Partial(b))) => WireHolding::Partial { pieces: b.pieces, bits: Bytes(b.bits) },
                 Ok(None) => WireHolding::None,
@@ -698,16 +700,22 @@ impl Server {
                     tracing::warn!("have: {e}");
                     return HaveResponse::Refused(Refusal::Internal);
                 }
-            });
+            };
+            if !matches!(h, WireHolding::None) {
+                held_tracks.push(id.0);
+            }
+            tracks.push(h);
         }
         let mut held = Vec::new();
-        let blobs = blobs.unwrap_or_default();
-        let held_ids: Vec<[u8; 32]> = blobs.iter().map(|h| h.0).collect();
-        for h in blobs {
-            let h = BlobHash(h.0);
-            held.push(matches!(self.stores.blobs.size(&h), Ok(Some(_))) || self.dstore.has_blob(&h).unwrap_or(false));
+        for h in blobs.unwrap_or_default() {
+            let b = BlobHash(h.0);
+            let has = matches!(self.stores.blobs.size(&b), Ok(Some(_))) || self.dstore.has_blob(&b).unwrap_or(false);
+            if has {
+                held_blobs.push(h.0);
+            }
+            held.push(has);
         }
-        self.log.asked(peer, version.map(|v| VersionId(v.0)), pcm_ids.iter().map(|i| i.0).collect(), held_ids);
+        self.log.asked(peer, version.map(|v| VersionId(v.0)), held_tracks, held_blobs);
         let mut peers = Vec::new();
         if let Some(v) = version {
             let v = VersionId(v.0);

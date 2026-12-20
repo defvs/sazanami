@@ -1358,12 +1358,14 @@ For the desktop app:
 - `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
   up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
   peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a
-  version), newest first. `tracks` and `files` count the tracks and files the peers asked for (by `Have`, else those
-  they fetched pieces of); `what` is `release` when that is every track of the release; `size` is their size as
-  `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload bytes sent;
-  `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after its last
-  piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets a
-  peer's counts 10 minutes after its last piece or request.
+  version), newest first. `tracks` and `files` count the tracks and files the peers asked for that this node holds (by
+  `Have`, else those they fetched pieces of); `what` is `release` when that is every track of the release; `size` is
+  their size as `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload
+  bytes sent; `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after
+  its last piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets
+  a peer's counts 10 minutes after its last piece or request, and keeps what `Have` requests named of at most 100,000
+  tracks and files, all peers together, forgetting the oldest requests first (pieces of what they named then count as
+  asked without a version).
 - `GET /api/status` adds `down_rate` (all downloads and previews), `up_rate` (all uploads) and `jobs: {running,
   paused, done, failed, cancelled, uploading}` (`running` counts `rebuilding` jobs; `uploading` the rows of `GET
   /api/uploads` that are `uploading`); without a network the rates and `uploading` are 0. `download_name`,

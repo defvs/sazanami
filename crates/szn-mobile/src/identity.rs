@@ -218,3 +218,27 @@ mod tests {
         assert!(matches!(e, SznError::BadKeyFile(_)), "{e:?}");
     }
 }
+
+#[cfg(all(test, unix))]
+mod hunt_plat {
+    use super::*;
+    use crate::fd::tests::for_writing;
+
+    /// APPS-24: a setup that fails part way (here the database cannot be made, as on a full disk) leaves `identities/`
+    /// behind: the folder "holds a node" from then on, so every new try is refused (`AlreadySetUp`), and the app,
+    /// which takes a folder that holds a node for set up, goes to the node's start, which fails, with no way back
+    /// to the setup short of clearing the app's storage.
+    #[test]
+    #[ignore = "hunt: APPS-24"]
+    fn a_failed_setup_leaves_no_half_made_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("node");
+        std::fs::create_dir_all(Paths::new(&data).store()).unwrap();
+        assert!(create(&data, for_writing(&tmp.path().join("root.key")), None, None).is_err());
+        assert!(!Paths::new(&data).holds_node(), "a failed setup left a node behind");
+        // What the user sees next: the space is back, they try again.
+        std::fs::remove_dir(Paths::new(&data).store()).unwrap();
+        let again = create(&data, for_writing(&tmp.path().join("root2.key")), None, None);
+        assert!(again.is_ok(), "{:?}", again.err());
+    }
+}

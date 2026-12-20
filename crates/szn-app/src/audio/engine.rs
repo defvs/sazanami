@@ -775,3 +775,36 @@ impl Run {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hunt_qt {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::audio::PlayState;
+    use crate::audio::output::NullOpts;
+    use crate::audio::testing::{Harness, MemSource, id, noise_wav};
+
+    /// A device that fails while a track plays is not tried again until the next track (or a pause of 30 s): the rest
+    /// of the track goes to the null sink, silent, even once a device is there again (headphones plugged back, or
+    /// the system's default device now the speakers).
+    #[test]
+    #[ignore = "hunt: APPS-13"]
+    fn hunt_qt_device_back_mid_track_is_used_again() {
+        let src = MemSource::new();
+        src.add_held(&id('a'), noise_wav(44_100, 60.0, 7));
+        let gone = Arc::new(AtomicU8::new(0));
+        // About real time: DEVICE_RETRY is wall-clock (60 s of track: about 30 s here).
+        let opts = NullOpts { speed: 2.0, fake_device: Some(gone.clone()), ..Default::default() };
+        let mut h = Harness::start_with(src, opts);
+        h.engine.open(&id('a'));
+        h.until(5.0, |s, _| s.state == PlayState::Playing && s.position > 0.5 && s.has_output);
+        gone.store(1, Ordering::Relaxed);
+        h.until(5.0, |s, _| !s.has_output);
+        // A device is there again.
+        gone.store(0, Ordering::Relaxed);
+        // Well past DEVICE_RETRY (10 s), the track still playing.
+        h.until(20.0, |s, _| s.has_output);
+        assert_eq!(h.last.state, PlayState::Playing);
+    }
+}

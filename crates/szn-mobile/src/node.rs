@@ -672,3 +672,77 @@ pub(crate) mod tests {
         assert_eq!(n.stop(60_000), NodeState::Stopped);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod hunt_plat {
+    use super::tests::node;
+    use super::*;
+    use crate::fd::tests::{for_reading, for_writing};
+
+    /// APPS-20: `start()` says it returns at once, but while the last run is still stopping it joins that run's
+    /// thread on the caller's thread. The app calls it on the main thread (SznApplication's ON_START, NodeKeeper),
+    /// so coming back to the app while the node stops (a picker, a quick app switch) freezes the UI for the rest of
+    /// the shutdown.
+    #[test]
+    #[ignore = "hunt: APPS-20"]
+    fn start_while_stopping_returns_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let n = node(tmp.path());
+        n.start().unwrap();
+        assert!(matches!(n.wait_running(60_000), NodeState::Running { .. }));
+        // The keeper's stop is under way (as after its 5 s grace) when the app comes back.
+        assert_eq!(n.stop(0), NodeState::Stopping);
+        let t = Instant::now();
+        n.start().unwrap();
+        let took = t.elapsed();
+        let after = n.wait_running(60_000);
+        assert_eq!(n.stop(60_000), NodeState::Stopped);
+        assert!(matches!(after, NodeState::Running { .. }), "{after:?}");
+        assert!(took < Duration::from_millis(50), "start() held its caller {took:?} while the last run stopped");
+    }
+
+    /// The descriptor `/proc/self/fd/{fd}` names, while it is open.
+    fn open_as(fd: i32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+
+    /// APPS-23: the calls that take a detached descriptor (they "close it") leave it open when they fail before using
+    /// it: the node not running (Settings' Add an identity, Revoke, Save a backup… right after their pickers), or a
+    /// folder set up already.
+    #[test]
+    #[ignore = "hunt: APPS-23"]
+    fn descriptors_handed_over_are_closed_on_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let n = node(tmp.path());
+        let mut left_open = Vec::new();
+        let mut check = |what: &str, path: &std::path::Path, fd: i32| {
+            if open_as(fd).as_deref() == Some(path) {
+                left_open.push(what.to_owned());
+            }
+        };
+        // The node is set up and stopped.
+        let p = tmp.path().join("new.key");
+        let fd = for_writing(&p);
+        assert!(matches!(n.add_new_identity(fd, None, None), Err(SznError::NotRunning(_))));
+        check("add_new_identity", &p, fd);
+        let p = tmp.path().join("root.key");
+        let fd = for_reading(&p);
+        assert!(matches!(n.add_identity_from_key_file(fd, None, None), Err(SznError::NotRunning(_))));
+        check("add_identity_from_key_file", &p, fd);
+        let fd = for_reading(&p);
+        assert!(matches!(n.revoke_device("x".into(), "y".into(), fd, None), Err(SznError::NotRunning(_))));
+        check("revoke_device", &p, fd);
+        let b = tmp.path().join("b.szbackup");
+        let fd = for_writing(&b);
+        assert!(matches!(n.backup_save(fd, true), Err(SznError::NotRunning(_))));
+        check("backup_save", &b, fd);
+        let again = tmp.path().join("again.key");
+        let fd = for_writing(&again);
+        assert!(matches!(n.create_identity(fd, None, None), Err(SznError::AlreadySetUp(_))));
+        check("create_identity (set up already)", &again, fd);
+        let fd = for_reading(&p);
+        assert!(matches!(n.restore_from_key_file(fd, None, None), Err(SznError::AlreadySetUp(_))));
+        check("restore_from_key_file (set up already)", &p, fd);
+        assert!(left_open.is_empty(), "descriptors left open by: {left_open:?}");
+    }
+}

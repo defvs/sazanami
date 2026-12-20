@@ -533,13 +533,14 @@ fn fallback_folder(release: &Release) -> String {
 }
 
 /// The release as `opts.zip` writes it: with a container for a ZIP (`<folder>.zip` with the top folder `<folder>`
-/// when it had none), without one for files (in the folder `<folder>`, else the ZIP's top folder, else its name).
+/// when it had none; a folder name too long for `.zip` is shortened in the ZIP's name), without one for files (in
+/// the folder `<folder>`, else the ZIP's top folder, else its name).
 fn as_written(r: &Release, zip: bool) -> Release {
     let mut r = r.clone();
     if zip {
         if r.container.is_none() {
             let name = if r.folder.is_empty() { fallback_folder(&r) } else { r.folder.clone() };
-            r.container = Some(Container { zip: format!("{name}.zip"), root: Some(name) });
+            r.container = Some(Container { zip: component("", &name, ".zip"), root: Some(name) });
         }
     } else if let Some(c) = r.container.take()
         && r.folder.is_empty()

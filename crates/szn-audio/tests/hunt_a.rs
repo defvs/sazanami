@@ -133,11 +133,11 @@ fn template_names_never_start_with_a_dot() {
     );
 }
 
-/// DATA-22: a ZIP download of a release whose folder name is valid but long (252 to 255 bytes: 85 CJK characters,
-/// common in doujin folder names) gets the name `<folder>.zip`, over the 255-byte limit of a name: refused, where the
-/// folder download of the same release works.
+// DATA-22.
+/// A ZIP download of a release whose folder name is valid but long (252 to 255 bytes: 85 CJK characters, common in
+/// doujin folder names) is written: the ZIP's name is the folder name shortened to fit `.zip`, as the folder download
+/// of the same release is.
 #[test]
-#[ignore = "hunt: DATA-22"]
 fn a_zip_of_a_release_with_a_long_folder_name_can_be_written() {
     let mut mem = Mem(HashMap::new());
     let tracks = vec![track(&mut mem, 1, 3, Some("01.flac"), "One")];
@@ -147,8 +147,17 @@ fn a_zip_of_a_release_with_a_long_folder_name_can_be_written() {
     let folder = plan_files(&release, None, &Options::default());
     assert!(folder.is_ok(), "folder download: {:?}", folder.err());
     let zip = plan_files(&release, None, &Options { zip: true, ..Options::default() });
+    let name = format!("{}.zip", "あ".repeat(83));
     match zip {
-        Ok(p) => assert!(p.folder.len() <= 255, "the ZIP's name is {} bytes", p.folder.len()),
+        Ok(p) => assert_eq!(p.folder, name, "the ZIP's name"),
         Err(e) => panic!("ZIP download refused: {e}"),
     }
+    let out = tempfile::tempdir().unwrap();
+    let analyzer = Analyzer::new(AudioConfig::default());
+    let opts = Options { zip: true, threads: 1, ..Options::default() };
+    let r = rebuild(&analyzer, &release, None, &mem, &MemBlobStore::new(), out.path(), &opts).unwrap();
+    assert_eq!(r.path, out.path().join(&name));
+    let zip = std::fs::read(&r.path).unwrap();
+    let top = format!("{}/", release.folder);
+    assert!(zip.windows(top.len()).any(|w| w == top.as_bytes()), "the top folder keeps the whole folder name");
 }

@@ -924,9 +924,9 @@ once.
   missing.
 - `get` writes a folder, also of a release published as a ZIP; `--to <dir>` writes elsewhere than the download dir.
   `--zip` writes the release as one ZIP, as published: `<container.zip>` with its top folder `container.root` (or
-  none), or for a folder release `<folder>.zip` with the top folder `<folder>`. A ZIP is written whole: `--zip` with
-  a name template, a choice of tracks, `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the
-  `download_*` settings do not apply to it.
+  none), or for a folder release `<folder>.zip` (the folder name cut at a character boundary to fit in 255 bytes)
+  with the top folder `<folder>`. A ZIP is written whole: `--zip` with a name template, a choice of tracks,
+  `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the `download_*` settings do not apply to it.
 - The default layout is the original one: the folder `<folder>` (a ZIP release: the record's `folder`, the ZIP's
   name without `.zip`) with the release's paths and file names.
 - `--name '<template>'` (default: the `download_name` setting; `--name ''` gives the original layout) lays the tracks

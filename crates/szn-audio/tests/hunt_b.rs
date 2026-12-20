@@ -152,12 +152,12 @@ fn b1_wav_info_item_not_utf8_is_kept_when_another_tag_is_written() {
     assert!(back.contains(&b"GENRE=Pop".to_vec()), "{back:?}");
 }
 
-/// DATA-5: a compressed ID3v2 frame in a WAV (or AIFF, or before WavPack/APE/TAK/TTA audio) is inflated without
-/// bound when its tags are read: here a 128 KiB file takes the reader past 128 MiB; a file of a few MiB takes the
-/// node down. lofty reads every frame with `read_to_end` on a zlib decoder; `id3keep::frame` does the same.
+/// DATA-5: a compressed ID3v2 frame in a WAV (or AIFF, or before WavPack/APE/TAK/TTA audio) was inflated without
+/// bound when its tags were read: a 128 KiB file took the reader past 128 MiB; a file of a few MiB took the node
+/// down. lofty reads every frame with `read_to_end` on a zlib decoder; `id3keep::frame` did the same. A tag whose
+/// frames inflate past a bound is now not read.
 #[test]
-#[ignore = "hunt: DATA-5"]
-fn b2_compressed_id3_frame_inflates_without_bound() {
+fn b2_compressed_id3_frame_inflates_within_a_bound() {
     let a = Analyzer::new(AudioConfig::default());
     let dir = tempfile::tempdir().unwrap();
     let tag = id3_with_compressed_priv(128 * MIB);

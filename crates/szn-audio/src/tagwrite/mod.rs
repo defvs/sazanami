@@ -13,6 +13,7 @@ mod apev2;
 mod flac;
 mod id3keep;
 pub(crate) mod iff;
+pub(crate) mod inflate;
 mod native;
 
 use std::fs::File;

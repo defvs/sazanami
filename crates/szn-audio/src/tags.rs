@@ -319,8 +319,10 @@ pub(crate) fn mp4_name(ident: &lofty::mp4::AtomIdent<'_>) -> Option<String> {
     })
 }
 
-/// Reads an ID3v2 tag held in memory, by handing it to lofty inside a minimal WAV file.
+/// Reads an ID3v2 tag held in memory, by handing it to lofty inside a minimal WAV file. A tag whose compressed
+/// frames would inflate past a bound is not read ([`crate::tagwrite::inflate::check`]).
 pub(crate) fn parse_id3_bytes(tag: &[u8]) -> Result<Option<Id3v2Tag>> {
+    crate::tagwrite::inflate::check(tag)?;
     let mut wav = Vec::with_capacity(tag.len() + 64);
     let body = 4 + 8 + 16 + 8 + 8 + tag.len() + (tag.len() & 1);
     wav.extend_from_slice(b"RIFF");

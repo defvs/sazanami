@@ -1,9 +1,8 @@
-//! WAV, AIFF and MP4, through lofty, on a copy of the file: the items of the changed names are taken out of every
-//! tag of the file, and their new values go into one of them (where the name was, else the file's ID3v2 tag, else
-//! the RIFF INFO list or AIFF text chunks when the name has a place there, else a new ID3v2 tag). Items of other
-//! names keep their values; lofty writes each tag anew (ID3v2 as version 2.4).
+//! MP4 through lofty, on a copy of the file: the atoms of the changed names are taken out of `ilst` and their new
+//! values put in; lofty writes `ilst` anew. And the ID3v2 frames of a name, taken out and put in, for the WAV and
+//! AIFF writer (`super::iff`).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 
 use lofty::TextEncoding;
@@ -13,28 +12,17 @@ use lofty::id3::v2::{
     CommentFrame, ExtendedTextFrame, Frame, FrameId, Id3v2Tag, TextInformationFrame, TimestampFrame,
     UnsynchronizedTextFrame,
 };
-use lofty::iff::aiff::{AiffFile, AiffTextChunks};
-use lofty::iff::wav::{RiffInfoList, WavFile};
 use lofty::mp4::{Atom, AtomData, AtomIdent, DataType, Ilst, Mp4File};
 use lofty::tag::items::Timestamp;
 use szn_model::Result;
 
 use super::text;
 use crate::decode::Kind;
-use crate::tags::{id3_name, mp4_name, riff_info_name};
+use crate::tags::{id3_name, mp4_name};
 use crate::{enc, invalid, unsupported};
 
-type Set = [(String, Vec<Vec<u8>>)];
-
-/// `r` reads the file from its start.
-pub(super) fn check_wav(r: &mut dyn Read) -> std::result::Result<(), String> {
-    let mut h = [0u8; 4];
-    r.read_exact(&mut h).map_err(|e| e.to_string())?;
-    if &h != b"RIFF" {
-        return Err("Tags are written into RIFF WAV files only, and this one is not.".into());
-    }
-    Ok(())
-}
+/// For each changed name: its spelling and its new values (none: the name goes).
+pub(super) type Set = [(String, Vec<Vec<u8>>)];
 
 fn options() -> ParseOptions {
     ParseOptions::new().read_properties(false).parsing_mode(ParsingMode::BestAttempt)
@@ -44,32 +32,11 @@ fn lofty_err(e: impl std::fmt::Display) -> szn_model::Error {
     enc(format!("tags: {e}"))
 }
 
-/// Writes the tags in place; [`szn_model::Error::Unsupported`] (a plain sentence) for an edit the file cannot hold.
+/// Writes the tags of an MP4 file in place; [`szn_model::Error::Unsupported`] (a plain sentence) for an edit the file
+/// cannot hold.
 pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
     let mut file = szn_sys::vfs::open_rw(path)?;
     match kind {
-        Kind::Wav => {
-            let mut wav = WavFile::read_from(&mut file, options()).map_err(lofty_err)?;
-            if let Some(t) = wav.id3v2_mut() {
-                id3_plain(t);
-            }
-            for (spelled, values) in set {
-                wav_set(&mut wav, spelled, values)?;
-            }
-            file.seek(SeekFrom::Start(0))?;
-            wav.save_to(&mut file, WriteOptions::default()).map_err(lofty_err)?;
-        }
-        Kind::Aiff => {
-            let mut aiff = AiffFile::read_from(&mut file, options()).map_err(lofty_err)?;
-            if let Some(t) = aiff.id3v2_mut() {
-                id3_plain(t);
-            }
-            for (spelled, values) in set {
-                aiff_set(&mut aiff, spelled, values)?;
-            }
-            file.seek(SeekFrom::Start(0))?;
-            aiff.save_to(&mut file, WriteOptions::default()).map_err(lofty_err)?;
-        }
         Kind::Mp4 => {
             let mut mp4 = Mp4File::read_from(&mut file, options()).map_err(lofty_err)?;
             if mp4.ilst().is_none() {
@@ -86,7 +53,7 @@ pub(super) fn write(kind: Kind, path: &Path, set: &Set) -> Result<()> {
 }
 
 /// The RIFF INFO key for a name that is new to the list.
-fn info_key(upper: &str) -> Option<&'static str> {
+pub(super) fn info_key(upper: &str) -> Option<&'static str> {
     Some(match upper {
         "TITLE" => "INAM",
         "ARTIST" => "IART",
@@ -99,55 +66,12 @@ fn info_key(upper: &str) -> Option<&'static str> {
     })
 }
 
-fn wav_set(wav: &mut WavFile, spelled: &str, values: &[Vec<u8>]) -> Result<()> {
-    let upper = spelled.to_uppercase();
-    let info_had: Option<String> =
-        wav.riff_info().and_then(|i| i.into_iter().find(|(k, _)| riff_info_name(k) == upper).map(|(k, _)| k.clone()));
-    if let Some(info) = wav.riff_info_mut() {
-        info_remove(info, &upper);
-    }
-    let removed = match wav.id3v2_mut() {
-        Some(t) => id3_remove(t, &upper),
-        None => Vec::new(),
-    };
-    if values.is_empty() {
-        return Ok(());
-    }
-    let key = info_had.clone().or_else(|| info_key(&upper).map(str::to_owned));
-    let to_info = values.len() == 1
-        && key.is_some()
-        && (info_had.is_some() || (removed.is_empty() && wav.id3v2().is_none() && wav.riff_info().is_some()));
-    if to_info {
-        let info = match wav.riff_info_mut() {
-            Some(i) => i,
-            None => {
-                wav.set_riff_info(RiffInfoList::new());
-                wav.riff_info_mut().expect("set above")
-            }
-        };
-        info.insert(key.expect("checked above"), text(&values[0]));
-        return Ok(());
-    }
-    if wav.id3v2().is_none() {
-        wav.set_id3v2(Id3v2Tag::new());
-    }
-    id3_insert(wav.id3v2_mut().expect("set above"), spelled, values, &removed)
-}
-
-fn info_remove(info: &mut RiffInfoList, upper: &str) {
-    let keys: Vec<String> =
-        (&*info).into_iter().filter(|(k, _)| riff_info_name(k) == upper).map(|(k, _)| k.clone()).collect();
-    for k in keys {
-        while info.remove(&k).is_some() {}
-    }
-}
-
 /// lofty keeps the flags that say how a frame was stored (compressed, unsynchronised, with a data length indicator)
 /// and the tag's unsynchronisation flag, but writes every frame plain: with the flags left, the frames would not read
 /// back as they were. An encrypted frame keeps its flags (lofty does not read it; it would be found lost). lofty also
 /// writes a WXXX frame's URL in the encoding of its description, where it must be Latin-1: a UTF-16 one is written
 /// in UTF-8, the same bytes as Latin-1 for an ASCII URL (any other is found lost).
-fn id3_plain(tag: &mut Id3v2Tag) {
+pub(super) fn id3_plain(tag: &mut Id3v2Tag) {
     let mut flags = *tag.flags();
     flags.unsynchronisation = false;
     tag.set_flags(flags);
@@ -169,7 +93,7 @@ fn id3_plain(tag: &mut Id3v2Tag) {
 }
 
 /// Takes the frames of a name out of an ID3v2 tag and gives them back, in order.
-fn id3_remove(tag: &mut Id3v2Tag, upper: &str) -> Vec<Frame<'static>> {
+pub(super) fn id3_remove(tag: &mut Id3v2Tag, upper: &str) -> Vec<Frame<'static>> {
     let out: Vec<Frame<'static>> = tag.iter().filter(|f| id3_name(f).as_deref() == Some(upper)).cloned().collect();
     tag.retain(|f| id3_name(f).as_deref() != Some(upper));
     out
@@ -203,7 +127,12 @@ fn date_frame(id: FrameId<'static>, joined: String) -> Frame<'static> {
 }
 
 /// Puts the values of a name into an ID3v2 tag as one frame, of the kind the name's old frame was.
-fn id3_insert(tag: &mut Id3v2Tag, spelled: &str, values: &[Vec<u8>], removed: &[Frame<'static>]) -> Result<()> {
+pub(super) fn id3_insert(
+    tag: &mut Id3v2Tag,
+    spelled: &str,
+    values: &[Vec<u8>],
+    removed: &[Frame<'static>],
+) -> Result<()> {
     let upper = spelled.to_uppercase();
     let joined = values.iter().map(|v| text(v)).collect::<Vec<_>>().join("\0");
     let utf8 = TextEncoding::UTF8;
@@ -234,55 +163,6 @@ fn id3_insert(tag: &mut Id3v2Tag, spelled: &str, values: &[Vec<u8>], removed: &[
     };
     tag.insert(frame);
     Ok(())
-}
-
-fn aiff_set(aiff: &mut AiffFile, spelled: &str, values: &[Vec<u8>]) -> Result<()> {
-    let upper = spelled.to_uppercase();
-    let field = matches!(upper.as_str(), "TITLE" | "ARTIST" | "COPYRIGHT" | "COMMENT");
-    let in_text = aiff.text_chunks().is_some_and(|c| match upper.as_str() {
-        "TITLE" => c.name.is_some(),
-        "ARTIST" => c.author.is_some(),
-        "COPYRIGHT" => c.copyright().is_some(),
-        "COMMENT" => c.annotations.as_ref().is_some_and(|a| !a.is_empty()),
-        _ => false,
-    });
-    if let Some(c) = aiff.text_chunks_mut() {
-        match upper.as_str() {
-            "TITLE" => c.name = None,
-            "ARTIST" => c.author = None,
-            "COPYRIGHT" => c.remove_copyright(),
-            "COMMENT" => c.annotations = None,
-            _ => {}
-        }
-    }
-    let removed = match aiff.id3v2_mut() {
-        Some(t) => id3_remove(t, &upper),
-        None => Vec::new(),
-    };
-    if values.is_empty() {
-        return Ok(());
-    }
-    let to_text = field
-        && (values.len() == 1 || upper == "COMMENT")
-        && (in_text || (removed.is_empty() && aiff.id3v2().is_none() && aiff.text_chunks().is_some()));
-    if to_text {
-        if aiff.text_chunks().is_none() {
-            aiff.set_text_chunks(AiffTextChunks::new());
-        }
-        let c = aiff.text_chunks_mut().expect("set above");
-        let one = text(&values[0]);
-        match upper.as_str() {
-            "TITLE" => c.name = Some(one),
-            "ARTIST" => c.author = Some(one),
-            "COPYRIGHT" => c.set_copyright(one),
-            _ => c.annotations = Some(values.iter().map(|v| text(v)).collect()),
-        }
-        return Ok(());
-    }
-    if aiff.id3v2().is_none() {
-        aiff.set_id3v2(Id3v2Tag::new());
-    }
-    id3_insert(aiff.id3v2_mut().expect("set above"), spelled, values, &removed)
 }
 
 /// The `ilst` atom for a name that is new to it.

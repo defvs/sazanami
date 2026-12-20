@@ -127,13 +127,12 @@ fn id3_with_compressed_priv(inflated: u64) -> Vec<u8> {
     tag
 }
 
-/// DATA-2: a RIFF INFO item whose text is not UTF-8 (the Windows code page, as many Windows taggers write it) is
-/// dropped from the file when any tag of the file is fixed. lofty skips such an item on reading (ParsingMode::
-/// BestAttempt) and writes the INFO list anew from what it read; the read-back check cannot see the loss, since the
-/// review never showed the item either.
+/// DATA-2: a RIFF INFO item whose text is not UTF-8 (the Windows code page, as many Windows taggers write it) was
+/// dropped from the file when any tag of the file was fixed: lofty skipped such an item on reading and wrote the
+/// INFO list anew from what it read, and the read-back check could not see the loss, since the review never showed
+/// the item either. The INFO items of the names not edited now keep their bytes.
 #[test]
-#[ignore = "hunt: DATA-2"]
-fn b1_wav_info_item_not_utf8_is_lost_when_another_tag_is_written() {
+fn b1_wav_info_item_not_utf8_is_kept_when_another_tag_is_written() {
     let a = Analyzer::new(AudioConfig::default());
     let dir = tempfile::tempdir().unwrap();
     // IART "Björk" in Windows-1252; INAM plain ASCII.
@@ -149,6 +148,8 @@ fn b1_wav_info_item_not_utf8_is_lost_when_another_tag_is_written() {
     assert_eq!(tagwrite::write(&a, &src, &dst, &new).unwrap(), Written::Copy);
     let out = std::fs::read(&dst).unwrap();
     assert!(contains(&out, b"Bj\xF6rk"), "the IART item (Windows-1252 \"Bj\\xF6rk\") is gone from the rewritten WAV");
+    let back = read_tags(&a, &FileRef::Path(dst)).unwrap().file.comments;
+    assert!(back.contains(&b"GENRE=Pop".to_vec()), "{back:?}");
 }
 
 /// DATA-5: a compressed ID3v2 frame in a WAV (or AIFF, or before WavPack/APE/TAK/TTA audio) is inflated without
@@ -169,12 +170,12 @@ fn b2_compressed_id3_frame_inflates_without_bound() {
     assert!(grew < 32 * MIB, "reading the tags of a {size}-byte WAV took {} MiB more memory", grew / MIB);
 }
 
-/// DATA-26: writing the tags of a WAV, AIFF or MP4 file holds the whole file in memory (lofty's writers read the
-/// file into a Vec and splice it), so memory grows with the file: a 24-bit/96 kHz disc image of 2 GB needs 2 GB or
-/// more. Here a 96 MiB WAV with a RIFF INFO title.
+/// DATA-26: writing the tags of a WAV, AIFF or MP4 file held the whole file in memory (lofty's writers read the
+/// file into a Vec and splice it), so memory grew with the file: a 24-bit/96 kHz disc image of 2 GB needed 2 GB or
+/// more. WAV and AIFF files are now copied through in one pass (MP4 files still go through lofty). Here a 96 MiB WAV
+/// with a RIFF INFO title.
 #[test]
-#[ignore = "hunt: DATA-26"]
-fn b3_writing_wav_tags_holds_the_whole_file_in_memory() {
+fn b3_writing_wav_tags_does_not_hold_the_file_in_memory() {
     let a = Analyzer::new(AudioConfig::default());
     let dir = tempfile::tempdir().unwrap();
     let frames = (96 * MIB / 4) as usize;
@@ -249,17 +250,20 @@ fn aiff(chunks: &[Vec<u8>], frames: u32) -> Vec<u8> {
 }
 
 /// DATA-10: an AIFF file whose NAME, AUTH, ANNO or `(c) ` chunk is not UTF-8 (Mac Roman, as classic Mac software
-/// wrote it) cannot be read at all: lofty fails the whole file on that chunk, so the scan, the import and the
-/// review all fail on a file whose audio is fine.
+/// wrote it) could not be read at all: lofty failed the whole file on that chunk, so the scan, the import and the
+/// review all failed on a file whose audio is fine. Such a chunk is now left out of the tags read.
 #[test]
-#[ignore = "hunt: DATA-10"]
-fn b4_aiff_text_chunk_not_utf8_makes_the_file_unreadable() {
+fn b4_aiff_text_chunk_not_utf8_is_read_past() {
     let a = Analyzer::new(AudioConfig::default());
     let dir = tempfile::tempdir().unwrap();
     // NAME "Café" in Mac Roman (é = 0x8E).
     let src = put(dir.path(), "t.aiff", &aiff(&[chunk(b"NAME", b"Caf\x8E", false)], 4410));
-    let probed = a.probe(&FileRef::Path(src));
+    let probed = a.probe(&FileRef::Path(src.clone()));
     assert!(probed.is_ok(), "an AIFF with a Mac Roman NAME chunk: {:?}", probed.err());
+    // A tag fix keeps the chunk as it is.
+    let dst = dir.path().join("t.fixed.aiff");
+    assert_eq!(tagwrite::write(&a, &src, &dst, &with_added(&a, &src, b"ARTIST=Someone")).unwrap(), Written::Copy);
+    assert!(contains(&std::fs::read(&dst).unwrap(), b"NAME\0\0\0\x04Caf\x8E"));
 }
 
 /// An ID3v2.4 tag of these frames, each with its content as stored.

@@ -93,12 +93,13 @@ fn fill<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 /// name edited, in a small file of that format holding nothing else: the IDs of the frames lost.
 pub(super) fn trial(kind: Kind, tags: &[Vec<u8>]) -> Result<Vec<String>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join(if kind == Kind::Wav { "trial.wav" } else { "trial.aiff" });
+    let ext = if kind == Kind::Wav { "wav" } else { "aiff" };
+    let (path, out) = (dir.path().join(format!("trial.{ext}")), dir.path().join(format!("written.{ext}")));
     // In the system's temporary folder (the node's own on Android, `TMPDIR`).
     #[allow(clippy::disallowed_methods)]
     std::fs::write(&path, small(kind, tags))?;
-    super::native::write(kind, &path, &[])?;
-    Ok(lost(tags, &tags_at(kind, &path)?, &[]))
+    super::iff::write(kind, &path, &out, &[])?;
+    Ok(lost(tags, &tags_at(kind, &out)?, &[]))
 }
 
 /// Whether these tags written anew keep every frame (and none, trivially); a tag lofty cannot read or write through

@@ -2,15 +2,17 @@
 //!
 //! [`write`] makes a copy of a file with some of its tags changed: only the names whose values differ from the
 //! file's present tags. Every other tag, the pictures and the audio bytes stay as they were. FLAC (its
-//! VORBIS_COMMENT block) and the APEv2 tag of WavPack, APE, TAK and TTA files are rewritten here; WAV (RIFF INFO and
-//! ID3v2), AIFF (text chunks and ID3v2) and MP4 (`ilst`) through lofty. The copy is read back before it is kept: its
-//! tags must be the ones asked for, and its pictures the old ones; a WAV or AIFF file's ID3v2 tags must keep every
-//! frame outside the names edited, or the file takes no tags ([`Written::NotWritable`]). Checking the audio (its PCM
-//! hash) is the caller's part, since only the caller knows the tracks cut from the file.
+//! VORBIS_COMMENT block), the APEv2 tag of WavPack, APE, TAK and TTA files, and the chunks of WAV (RIFF INFO and
+//! ID3v2) and AIFF (text chunks and ID3v2) files are rewritten here, the ID3v2 tag written by lofty; MP4 (`ilst`)
+//! through lofty. The copy is read back before it is kept: its tags must be the ones asked for, and its pictures the
+//! old ones; a WAV or AIFF file's ID3v2 tags must keep every frame outside the names edited, or the file takes no
+//! tags ([`Written::NotWritable`]). Checking the audio (its PCM hash) is the caller's part, since only the caller
+//! knows the tracks cut from the file.
 
 mod apev2;
 mod flac;
 mod id3keep;
+pub(crate) mod iff;
 mod native;
 
 use std::fs::File;
@@ -38,8 +40,16 @@ pub fn writable(analyzer: &Analyzer, file: &FileRef) -> std::result::Result<(), 
         // This looks at the start of the file only: a deflated ZIP member is inflated as far as that.
         Kind::Flac => source::read_with(file, |r| Ok(flac::check(r))).map_err(unreadable)?,
         Kind::Wav | Kind::Aiff => {
-            if kind == Kind::Wav {
-                source::read_with(file, |r| Ok(native::check_wav(r))).map_err(unreadable)??;
+            // A plain file or a stored ZIP member is looked at whole; a deflated member, its header only (the rest
+            // on writing).
+            match source::open_seekable(file).map_err(unreadable)? {
+                Some((mut r, _)) => iff::check(&mut r, kind).map_err(unreadable)??,
+                None => source::read_with(file, |r| {
+                    let mut head = [0u8; 12];
+                    let n = if r.read_exact(&mut head).is_ok() { 12 } else { 0 };
+                    Ok(iff::check_head(&head[..n], kind))
+                })
+                .map_err(unreadable)??,
             }
             // Its ID3v2 tags are written anew on their own first, to see that lofty keeps every frame (a tag lofty
             // cannot read or write through loses them too).
@@ -58,8 +68,8 @@ pub fn writable(analyzer: &Analyzer, file: &FileRef) -> std::result::Result<(), 
 fn check(kind: Kind, f: &mut File, len: u64) -> std::result::Result<(), String> {
     match kind {
         Kind::Flac => flac::check(&mut BufReader::new(f)),
-        Kind::Wav => native::check_wav(f),
-        Kind::Aiff | Kind::Mp4 => Ok(()),
+        // `iff::write` looks at WAV and AIFF files.
+        Kind::Wav | Kind::Aiff | Kind::Mp4 => Ok(()),
         Kind::WavPack | Kind::Ape | Kind::Tak | Kind::Tta => apev2::check(f, len),
     }
 }
@@ -70,8 +80,9 @@ pub enum Written {
     /// `dst` holds the copy.
     Copy,
     /// Nothing (`dst` does not exist): the file takes no tags, for the reason given as [`writable`] gives it. Found
-    /// on writing: an ID3v2 tag rewritten would lose frames outside the names edited, or an edit the format cannot
-    /// hold (a value for a name held in an ID3v2 link frame, an MP4 track number that is not a number).
+    /// on writing: an ID3v2 tag rewritten would lose frames outside the names edited, a WAV or AIFF file whose chunks
+    /// are not as the writer takes them, or an edit the format cannot hold (a value for a name held in an ID3v2 link
+    /// frame, an MP4 track number that is not a number).
     NotWritable(String),
 }
 
@@ -95,15 +106,19 @@ pub fn write(analyzer: &Analyzer, src: &Path, dst: &Path, new: &[Vec<u8>]) -> Re
             Kind::Flac => flac::write(src, dst, &set)?,
             Kind::WavPack | Kind::Ape | Kind::Tak | Kind::Tta => apev2::write(src, dst, &set)?,
             Kind::Wav | Kind::Aiff | Kind::Mp4 => {
-                copy_new(src, dst)?;
-                if let Err(e) = native::write(kind, dst, &set) {
+                let written = if kind == Kind::Mp4 {
+                    copy_new(src, dst).and_then(|()| native::write(kind, dst, &set))
+                } else {
+                    iff::write(kind, src, dst, &set)
+                };
+                if let Err(e) = written {
+                    // A file or an edit the writer does not take: this file is left as it is.
+                    if let szn_model::Error::Unsupported(why) = e {
+                        return Ok(Written::NotWritable(why));
+                    }
                     // An ID3v2 tag lofty cannot write through: the file takes no tags, as `writable` finds.
                     if kind != Kind::Mp4 && !id3keep::keeps(kind, &id3keep::tags_at(kind, src)?) {
                         return Ok(Written::NotWritable(id3keep::LOST.into()));
-                    }
-                    // An edit the format cannot hold: this file is left as it is.
-                    if let szn_model::Error::Unsupported(why) = e {
-                        return Ok(Written::NotWritable(why));
                     }
                     return Err(e);
                 }

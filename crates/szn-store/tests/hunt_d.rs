@@ -100,11 +100,10 @@ fn bad_body(signer: &SecretKey, author: &PublicKey, ts: u64) -> SignedEntry {
     signer.sign_entry_bytes(cbor::encode(&m))
 }
 
-/// SPEC §5 rule 7: a retract of another author's entry is invalid. Stored after its target it is; stored before a
-/// target whose body is invalid, it stays valid: `insert_in` returns early on a body error and never re-checks the
-/// retracts that wait for that ID. The result depends on arrival order, so nodes disagree.
+/// DATA-34: SPEC §5 rule 7: a retract of another author's entry is invalid. Stored after its target it was; stored
+/// before a target whose body is invalid, it stayed valid: `insert_in` returned early on a body error and never
+/// re-checked the retracts that wait for that ID. The result depended on arrival order, so nodes disagreed.
 #[test]
-#[ignore = "hunt: DATA-34"]
 fn retract_of_invalid_target_depends_on_order() {
     let (a, b) = (user(), key3());
     let target = bad_body(&b.device, &b.key(), T0 + 1);

@@ -375,6 +375,8 @@ fn insert_in(
             };
             let row = NewRow { id, env, signed: e, status: Status::Invalid, reason: Some(&err.0), now, cached };
             insert_row(conn, row)?;
+            // An invalid target settles its waiting retracts too, as when it arrives first.
+            recheck_retracts(conn, keys, id, now)?;
             return Ok(InsertOutcome::Invalid(err.0));
         }
     };
@@ -393,7 +395,13 @@ fn insert_in(
     };
     let rowid = insert_row(conn, NewRow { id, env, signed: e, status, reason: reason.as_deref(), now, cached })?;
     changed(conn, keys, rowid, id, &entry, None, status, now)?;
-    // Retracts that arrived before their target are checked again now (rule 7).
+    recheck_retracts(conn, keys, id, now)?;
+    Ok(outcome(status, reason))
+}
+
+/// Checks again the retracts that arrived before their target `id`, now stored (rule 7), whether the target is valid
+/// or not, so that the order of arrival does not change their status.
+fn recheck_retracts(conn: &Connection, keys: &mut Keys, id: &EntryId, now: u64) -> Result<()> {
     let retracts: Vec<i64> = conn
         .prepare_cached("SELECT entry FROM retracts WHERE target = ?1")
         .db()?
@@ -404,7 +412,7 @@ fn insert_in(
     for r in retracts {
         reevaluate(conn, keys, r, now)?;
     }
-    Ok(outcome(status, reason))
+    Ok(())
 }
 
 /// Updates the derived tables after an entry's status went from `old` to `new`, and re-checks the entries that

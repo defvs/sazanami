@@ -109,14 +109,30 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
             epoch = Some(e);
             match lib.store.roots() {
                 Ok(roots) => {
+                    let mut unwatched = false;
                     watched.retain(|id, (path, state)| {
                         let keep =
                             roots.iter().any(|r| r.id == *id && &r.path == path) && Arc::ptr_eq(state, &lib.state(*id));
                         if !keep && let Some(w) = watcher.as_mut() {
                             let _ = w.unwatch(path);
+                            unwatched = true;
                         }
                         keep
                     });
+                    // Unwatching a folder drops every watch below it, also those a library folder inside it, or the
+                    // one it is in, needs: watch the folders left again.
+                    if unwatched && let Some(w) = watcher.as_mut() {
+                        for (id, (path, _)) in &watched {
+                            if !szn_sys::vfs::watchable(path) {
+                                continue;
+                            }
+                            let err = w.watch(path, RecursiveMode::Recursive).err().map(|e| e.to_string());
+                            if let Some(e) = &err {
+                                tracing::warn!(root = %path.display(), "cannot watch the library folder: {e}");
+                            }
+                            *lib.state(*id).watch_error.lock().unwrap() = err;
+                        }
+                    }
                     for r in &roots {
                         if watched.contains_key(&r.id) {
                             continue;

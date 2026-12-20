@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use szn_model::{PcmFormat, Result};
+use szn_model::{Error, PcmFormat, Result};
 
 use super::Sink;
 use crate::config::AudioConfig;
@@ -29,6 +29,12 @@ pub struct FfProbe {
     pub bits_per_raw_sample: Option<u32>,
 }
 
+/// A tool that cannot be started (missing, not executable) gives an I/O error, not [`Error::Unsupported`]: the file is
+/// not refused, and the library reads it again once the tool runs. The text stays "unsupported: cannot run ...".
+fn cannot_run(tool: &str, e: &std::io::Error) -> Error {
+    Error::Io(std::io::Error::other(unsupported(format!("cannot run {tool}: {e}"))))
+}
+
 fn file_arg(path: &Path) -> OsString {
     let mut s = OsString::from("file:");
     s.push(path.as_os_str());
@@ -44,7 +50,7 @@ pub fn probe(cfg: &AudioConfig, path: &Path) -> Result<FfProbe> {
         .arg(file_arg(path))
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| unsupported(format!("cannot run ffprobe: {e}")))?;
+        .map_err(|e| cannot_run("ffprobe", &e))?;
     if !out.status.success() {
         return Err(enc(format!("ffprobe: {}", String::from_utf8_lossy(&out.stderr).trim())));
     }
@@ -77,7 +83,7 @@ pub fn decode(cfg: &AudioConfig, path: &Path, format: PcmFormat, sink: &mut dyn 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| unsupported(format!("cannot run ffmpeg: {e}")))?;
+        .map_err(|e| cannot_run("ffmpeg", &e))?;
     let mut stderr = child.stderr.take().unwrap();
     let err_thread = std::thread::spawn(move || {
         let mut s = Vec::new();

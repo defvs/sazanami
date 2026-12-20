@@ -53,11 +53,11 @@ fn tracks(lib: &Library) -> u64 {
     lib.status().unwrap().iter().map(|s| s.tracks).sum()
 }
 
-/// DATA-13: a WavPack (or APE, TAK, TTA) file scanned while ffmpeg/ffprobe cannot run is indexed with no tracks,
-/// and is never read again once the tools are there (the file did not change).
+/// DATA-13: a WavPack (or APE, TAK, TTA) file scanned while ffmpeg/ffprobe cannot run was indexed with no tracks,
+/// and never read again once the tools were there (the file did not change). It is now left out of the index and
+/// read again at the next scan.
 #[test]
-#[ignore = "hunt: DATA-13"]
-fn hunt_wavpack_scanned_without_ffmpeg_is_never_read_again() {
+fn wavpack_scanned_without_ffmpeg_is_read_again_once_it_runs() {
     if !have("wavpack") || !have_ff("ffmpeg") || !have_ff("ffprobe") {
         return;
     }
@@ -113,12 +113,11 @@ fn hunt_unshared_folder_inside_shared_one_stays_public() {
     assert!(public.is_empty(), "{} of {} tracks of the unshared folder are still public", public.len(), ids.len());
 }
 
-/// DATA-14: removing a library folder stops the watching of the library folders inside it (notify's inotify backend
-/// removes every watch below the removed path): files copied into the inner folder are not seen until the next full
+/// DATA-14: removing a library folder stopped the watching of the library folders inside it (notify's inotify backend
+/// removes every watch below the removed path): files copied into the inner folder were not seen until the next full
 /// scan.
 #[test]
-#[ignore = "hunt: DATA-14"]
-fn hunt_removing_outer_folder_stops_watching_inner_one() {
+fn removing_outer_folder_keeps_watching_inner_one() {
     if !have("flac") {
         return;
     }

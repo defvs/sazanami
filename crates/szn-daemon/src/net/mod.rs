@@ -665,7 +665,16 @@ impl Net {
             j.rebuild_starts += 1;
         })?;
         let p2p = self.job_p2p(&job)?;
-        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel)?;
+        // Tracks held when the download was planned and gone since are fetched first; that download goes once the
+        // rebuild is over.
+        let refetch = jobs::fetch_gone(&self.node, &self.rt, &p2p, &job, &cancel)?;
+        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel);
+        if let Some(did) = refetch
+            && let Err(e) = self.rt.block_on(p2p.cancel(did))
+        {
+            tracing::warn!("freeing download {did}: {e}");
+        }
+        let rebuilt = rebuilt?;
         // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
         let scan: Vec<PathBuf> = if job.zip {
             vec![rebuilt.path.clone()]

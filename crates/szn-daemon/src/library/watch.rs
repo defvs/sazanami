@@ -92,7 +92,11 @@ impl Drop for Watcher {
 }
 
 fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
-    let interval = lib.cfg.rescan_interval.max(Duration::from_millis(100));
+    let interval = match lib.cfg.rescan_interval {
+        // 0: never (`rescan_minutes`); only the scan at the start.
+        Duration::ZERO => Duration::from_secs(100 * 365 * 24 * 3600),
+        every => every.max(Duration::from_millis(100)),
+    };
     let debounce = lib.cfg.debounce;
     let max_delay = (debounce * 10).max(Duration::from_secs(10));
     let stop = &sh.stop;

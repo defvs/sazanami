@@ -109,7 +109,6 @@ fn hunt_lib_download_folder_unshared_from_the_folders_pane_stays_unshared_after_
 /// `rescan_minutes = 0`, as config.rs documents it. The watcher takes 0 as 100 ms (library/watch.rs): every library
 /// folder is scanned again and again, for ever.
 #[test]
-#[ignore = "hunt: APPS-19"]
 fn hunt_lib_rescan_never_does_not_rescan() {
     let d = Daemon::start("rescan_minutes = 0\nwatch = false\n");
     one_release(&d);

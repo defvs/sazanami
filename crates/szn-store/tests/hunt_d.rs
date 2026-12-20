@@ -62,10 +62,9 @@ fn group() -> Group {
     Group { store, _clock: clock, scope, id, founder, _dir: dir }
 }
 
-/// SPEC §13 validity 6: "Entries of a removed member stay stored, and count again if the identity is admitted again."
-/// The 10-minute prune (`drop_unreplicated`) counts only current members as replicated, so it deletes them.
+/// DATA-1: SPEC §13 validity 6: "Entries of a removed member stay stored, and count again if the identity is admitted
+/// again." The 10-minute prune (`drop_unreplicated`) counted only current members as replicated, so it deleted them.
 #[test]
-#[ignore = "hunt: DATA-1"]
 fn removed_members_group_entries_stay_stored() {
     let g = group();
     let a = ident(11);

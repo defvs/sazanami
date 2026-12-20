@@ -1,5 +1,4 @@
-//! Bug hunt, part D (the store and the data model): confirming tests, each ignored with its finding's ID.
-//! Run with `cargo test -p szn-store --test hunt_d -- --ignored`.
+//! Bug hunt, part D (the store and the data model). Each test failed on dev a0ed1ff.
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
@@ -153,4 +152,29 @@ fn a_failed_commit_leaves_no_device_key_behind() {
     // The device entry is not stored, so another entry of that device waits too.
     let second = a.sign(T0 + 30, release(digital("Two", &[2])));
     assert_eq!(store.insert(&second).unwrap(), unknown, "the rolled-back device entry still counts");
+}
+
+/// DATA-3: the cache prune deleted an evicted entry's small blobs as soon as no `small_blobs` row named them, but
+/// only valid entries have such rows: a log that a waiting release of the node's own identity also names went with
+/// the cached release, and that release lacked it once valid.
+#[test]
+fn evicting_a_cached_release_keeps_a_log_a_waiting_release_names() {
+    let s = TestStore::new();
+    let me = ident(13);
+    s.set_identity(&me.key()).unwrap();
+    let other = ident(14);
+    let log = b"Exact Audio Copy extraction logfile\n".to_vec();
+    let hash = s.put(&log).unwrap();
+    let files = [(FileRole::Log, hash, log.len() as u64)];
+    // A cached release (its author is not replicated) and one of the node's own that waits for its device entry.
+    s.add(&other.device_entry(T0));
+    s.add(&other.sign(T0 + 20, release(szn_model::conformance::test_release("Old", &pcm(&[1]), None, &files))));
+    let mine = me.sign(T0 + 30, release(szn_model::conformance::test_release("New", &pcm(&[2]), None, &files)));
+    assert_eq!(s.insert(&mine).unwrap(), InsertOutcome::Pending(PendingReason::UnknownDevice));
+    s.set_cache_limit(0).unwrap();
+    let p = s.prune_cache().unwrap();
+    assert!(p.entries >= 1, "the cached release goes: {p:?}");
+    s.add(&me.device_entry(T0));
+    assert_eq!(s.state(&id_of(&mine)).unwrap(), EntryState::Held);
+    assert_eq!(s.size(&hash).unwrap(), Some(log.len() as u64), "the log the node's own release names was deleted");
 }

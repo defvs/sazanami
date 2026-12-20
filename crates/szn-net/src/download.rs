@@ -1159,7 +1159,7 @@ impl Sched {
         let (r, decoder) = (self.ctx.req.clone(), self.ctx.stores.decoder.clone());
         self.push(async move {
             let proof = match r.request(p, req).await {
-                Ok(Response::Audio(a)) => blocking(move || check_last_piece(&decoder, &id, alt, size, &ob, k, a))
+                Ok(Response::Audio(a)) => blocking(move || check_last_piece(&*decoder, &id, alt, size, &ob, k, a))
                     .await
                     .unwrap_or_else(Proof::NotNow),
                 Ok(other) => Proof::Bad(format!("answer of another protocol: {other:?}")),

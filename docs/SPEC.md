@@ -1804,7 +1804,8 @@ be decoded again.
   - The files, with `write_tag_fixes` on: signing first writes the fixes into the files. Only the changed names are
     written: the pictures, the other tags, the FLAC vendor string and cue sheet, and the audio bytes stay as they
     were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
-    skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
+    skip; `<name>` is cut at a character boundary to keep the whole name within 255 bytes),
+    read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
     track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
     the copies renamed over the originals (on Android by the swap of §10, Rebuilding the release); otherwise the
     copies are deleted and nothing is signed. A file whose tags changed on disk since the import is refused (import

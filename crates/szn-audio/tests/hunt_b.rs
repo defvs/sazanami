@@ -1,7 +1,7 @@
-//! Bug hunt, data area, reviewer B (audio readers, tag writing, ZIP rewriting). Each test shows one finding; those
-//! not fixed yet are ignored so that the suite stays green:
+//! Bug hunt, data area, reviewer B (audio readers, tag writing, ZIP rewriting). Each test shows one finding, and
+//! that it is fixed:
 //!
-//! `cargo test -p szn-audio --test hunt_b -- --include-ignored --test-threads=1`
+//! `cargo test -p szn-audio --test hunt_b -- --test-threads=1`
 //!
 //! The memory tests read the process's peak RSS (VmHWM), reset first through `/proc/self/clear_refs`: run them one
 //! at a time (`--test-threads=1`). Linux only.
@@ -209,13 +209,13 @@ fn id3_text(frames: &[(&[u8; 4], &str)]) -> Vec<u8> {
 }
 
 /// DATA-17: a fixed WAV (likewise AIFF and MP4: lofty puts a frame or atom written anew last) does not read back
-/// in the order of the comments the record asked for, so `tagfix::needs_write`, which compares the lists exactly,
-/// takes a file an earlier signing already wrote for one changed since the import: a signing that failed after its
-/// renames (a later rename, the blob check, publishing) cannot be done again ("its tags changed since the import;
-/// import it again"), though SPEC §12 says such a file "is only checked".
+/// in the order of the comments the record asked for, so `tagfix::needs_write`, which compared the lists exactly,
+/// took a file an earlier signing already wrote for one changed since the import: a signing that failed after its
+/// renames (a later rename, the blob check, publishing) could not be done again ("its tags changed since the import;
+/// import it again"), though SPEC §12 says such a file "is only checked". It now compares the values of each name
+/// (`comments::same_values`), which a fixed file reads back with.
 #[test]
-#[ignore = "hunt: DATA-17"]
-fn b5_fixed_wav_reads_back_in_another_order_than_asked() {
+fn b5_fixed_wav_reads_back_with_the_values_asked() {
     let a = Analyzer::new(AudioConfig::default());
     let dir = tempfile::tempdir().unwrap();
     let tag = id3_text(&[(b"TIT2", "Song"), (b"TPE1", "Old"), (b"TALB", "Album")]);
@@ -227,7 +227,12 @@ fn b5_fixed_wav_reads_back_in_another_order_than_asked() {
     assert_eq!(tagwrite::write(&a, &src, &dst, &want).unwrap(), Written::Copy);
     let now = read_tags(&a, &FileRef::Path(dst)).unwrap().file.comments;
     let show = |l: &[Vec<u8>]| l.iter().map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>();
-    assert_eq!(show(&now), show(&want), "the rewritten file's tags (left) are not the list asked for (right)");
+    assert!(
+        szn_audio::comments::same_values(&now, &want),
+        "the rewritten file's tags {:?} are not the values asked for {:?}",
+        show(&now),
+        show(&want)
+    );
 }
 
 /// An AIFF file (2 channels, 44100 Hz, 16 bits) of these chunks after `COMM` and before `SSND`.

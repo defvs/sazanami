@@ -7,6 +7,8 @@
 //!   written into the files themselves, through a temporary file beside each one (beside the ZIP for a ZIP member)
 //!   that is renamed over it once every rewritten track's audio is checked to be unchanged. A file that turns out
 //!   to take no tags on writing (an ID3v2 tag that would lose frames) is left as it is and marked not writable.
+//!   What a signing that never ended left (the node killed before the renames) is deleted at the next signing and
+//!   as the node starts ([`sweep_left`]).
 //!
 //! Dropping the files' part is dropping its call in `imports::Imports::sign`.
 //!
@@ -15,12 +17,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use szn_audio::{analyzer, source, tagwrite, ziprewrite};
+use szn_audio::{analyzer, comments, source, tagwrite, ziprewrite};
 use szn_model::release::{FileRole, OrigFile, TagsSnapshot};
 use szn_model::{
     AudioAnalyzer, BlobStore, EmbeddedChecksum, EntryBody, EntryId, FileAnalysis, FileRef, FindingKind, PcmId,
@@ -407,10 +411,16 @@ struct Staged {
     target: PathBuf,
 }
 
-/// A name for a temporary file beside `p`, hidden from library scans.
+/// A name for a temporary file beside `p`, hidden from library scans: `.<name>.<8 hex digits>.szn-tmp`, the file's
+/// name cut short at a character so that the whole stays within the 255 bytes most file systems take.
 fn temp_beside(p: &Path) -> Result<PathBuf> {
     let name = p.file_name().ok_or_else(|| anyhow!("{} is not a file", p.display()))?.to_string_lossy();
-    Ok(p.with_file_name(format!(".{name}.{}.szn-tmp", crate::state::random_hex(4)?)))
+    // 18 bytes go round it: `.`, then `.` and 8 hex digits, then `.szn-tmp`.
+    let mut cut = name.len().min(255 - 18);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Ok(p.with_file_name(format!(".{}.{}.szn-tmp", &name[..cut], crate::state::random_hex(4)?)))
 }
 
 /// Checks a rewritten copy's audio against the tracks of the import.
@@ -437,10 +447,16 @@ fn check_audio(p: &Planned, a: &FileAnalysis) -> Result<()> {
 /// Whether the file still has the tags it was imported with (`Ok(true)`), already has the ones wanted
 /// (`Ok(false)`: an earlier signing wrote them), or neither (an error).
 fn needs_write(node: &Node, p: &Planned) -> Result<bool> {
-    let now = analyzer::read_tags(&node.analyzer, &p.file)?.file.comments;
-    if now == p.want {
+    tags_state(p, &analyzer::read_tags(&node.analyzer, &p.file)?.file.comments)
+}
+
+/// [`needs_write`] for a file whose comments are now `now`. The values of each name count, not the order of the
+/// names: a file written reads back with the names written anew where its format puts them (lofty puts a new ID3v2
+/// frame or MP4 atom last).
+fn tags_state(p: &Planned, now: &[Vec<u8>]) -> Result<bool> {
+    if comments::same_values(now, &p.want) {
         Ok(false)
-    } else if now == p.base {
+    } else if comments::same_values(now, &p.base) {
         Ok(true)
     } else {
         bail!("{}: its tags changed since the import; import it again", p.path)
@@ -460,32 +476,145 @@ pub struct Written {
 /// the fixed members), whose audio is checked against the import; once every copy is checked, the copies are renamed
 /// over the originals. Nothing is renamed when anything fails.
 pub fn write_files(node: &Node, plans: &[Planned]) -> Result<Written> {
+    let tmp = node.paths.tmp();
+    sweep(&tmp);
+    // Dropped on every way out: the copies not renamed and the work folder go with it.
+    let mut journal = Journal::new(&tmp)?;
     let mut staged = Vec::new();
-    let work = node.paths.tmp().join(format!("tagfix-{}", crate::state::random_hex(8)?));
-    let res = stage(node, plans, &work, &mut staged);
-    #[allow(clippy::disallowed_methods, reason = "the work folder, in the data folder")]
-    let _ = fs::remove_dir_all(&work);
-    let done = match res {
-        Ok(o) => o,
-        Err(e) => {
-            for s in &staged {
-                let _ = vfs::remove_file(&s.temp);
-            }
-            return Err(e);
-        }
-    };
-    for (i, s) in staged.iter().enumerate() {
-        if let Err(e) = vfs::rename(&s.temp, &s.target) {
-            for later in &staged[i..] {
-                let _ = vfs::remove_file(&later.temp);
-            }
-            return Err(anyhow!("{}: {e}", s.target.display()));
-        }
+    let done = stage(node, plans, &mut journal, &mut staged)?;
+    for s in &staged {
+        vfs::rename(&s.temp, &s.target).map_err(|e| anyhow!("{}: {e}", s.target.display()))?;
     }
     Ok(done)
 }
 
-fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) -> Result<Written> {
+/// The signings under way in this process, by their journal's id: [`sweep`] leaves their files alone.
+static LIVE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// What one signing leaves should it never end (the daemon killed, the power cut): its work folder
+/// `tmp/tagfix-<id>` and its hidden copies beside the files, each listed in `tmp/tagfix-<id>.pending` before it is
+/// made. When the signing ends, the copies not renamed over their files are deleted, then the list and the work
+/// folder; [`sweep_left`] deletes those of a signing that did not end.
+struct Journal {
+    id: String,
+    tmp: PathBuf,
+    list: Option<fs::File>,
+    temps: Vec<PathBuf>,
+}
+
+impl Journal {
+    fn new(tmp: &Path) -> Result<Journal> {
+        let id = crate::state::random_hex(8)?;
+        LIVE.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone());
+        let mut j = Journal { id, tmp: tmp.to_path_buf(), list: None, temps: Vec::new() };
+        #[allow(clippy::disallowed_methods, reason = "in the data folder")]
+        let list = fs::File::create_new(j.list_path())?;
+        j.list = Some(list);
+        Ok(j)
+    }
+
+    /// The work folder, made when needed.
+    fn work(&self) -> PathBuf {
+        self.tmp.join(format!("tagfix-{}", self.id))
+    }
+
+    fn list_path(&self) -> PathBuf {
+        self.tmp.join(format!("tagfix-{}.pending", self.id))
+    }
+
+    /// Lists a hidden copy before it is made.
+    fn add(&mut self, temp: &Path) -> Result<()> {
+        let list = self.list.as_mut().ok_or_else(|| anyhow!("the list of hidden copies is not open"))?;
+        list.write_all(format!("{}\n", hex::encode(szn_sys::path::to_bytes(temp.as_os_str()))).as_bytes())?;
+        list.sync_data()?;
+        self.temps.push(temp.to_path_buf());
+        Ok(())
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        #[allow(clippy::disallowed_methods, reason = "the work folder, in the data folder")]
+        let _ = fs::remove_dir_all(self.work());
+        // The copies renamed over their files are not there any more. Every copy is tried.
+        let mut all = true;
+        for t in &self.temps {
+            all &= remove_temp(t);
+        }
+        if all {
+            self.list = None;
+            #[allow(clippy::disallowed_methods, reason = "in the data folder")]
+            let _ = fs::remove_file(self.list_path());
+        }
+        LIVE.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.id);
+    }
+}
+
+/// Deletes a hidden copy if it is there; `false` when it is there and could not be deleted.
+fn remove_temp(t: &Path) -> bool {
+    match vfs::remove_file(t) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether a path has the form of a hidden copy: `.<name>.<8 hex digits>.szn-tmp`.
+fn is_temp(p: &Path) -> bool {
+    let Some(name) = p.file_name() else { return false };
+    let b = szn_sys::path::to_bytes(name);
+    let Some(rest) = b.strip_suffix(b".szn-tmp") else { return false };
+    b.first() == Some(&b'.')
+        && rest.len() > 10
+        && rest[rest.len() - 9] == b'.'
+        && rest[rest.len() - 8..].iter().all(u8::is_ascii_hexdigit)
+}
+
+/// Deletes what the signings of an earlier run of the node left (see [`Journal`]); called as the node starts.
+pub fn sweep_left(node: &Node) {
+    sweep(&node.paths.tmp());
+}
+
+/// Deletes what signings that never ended left in the node's `tmp` folder: their work folders, the hidden copies
+/// their lists name (only paths of that form, each on a whole line), then the lists. Signings under way in this
+/// process are left alone.
+fn sweep(tmp: &Path) {
+    // Held throughout: a signing that starts meanwhile waits to be listed.
+    let live = LIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    #[allow(clippy::disallowed_methods, reason = "the node's tmp folder")]
+    let Ok(entries) = fs::read_dir(tmp) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("tagfix-")) else { continue };
+        let (id, is_list) = rest.strip_suffix(".pending").map_or((rest, false), |id| (id, true));
+        if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) || live.contains(id) {
+            continue;
+        }
+        let path = e.path();
+        if !is_list {
+            #[allow(clippy::disallowed_methods, reason = "a work folder, in the node's tmp folder")]
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        #[allow(clippy::disallowed_methods, reason = "the node's tmp folder")]
+        let Ok(text) = fs::read(&path) else { continue };
+        let mut all = true;
+        // A line cut short by the end of the run has no newline.
+        for line in text.split_inclusive(|&b| b == b'\n').filter_map(|l| l.strip_suffix(b"\n")) {
+            let Ok(bytes) = hex::decode(line) else { continue };
+            let t = szn_sys::path::from_bytes(&bytes);
+            if is_temp(&t) {
+                all &= remove_temp(&t);
+            }
+        }
+        if all {
+            #[allow(clippy::disallowed_methods, reason = "the node's tmp folder")]
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn stage(node: &Node, plans: &[Planned], journal: &mut Journal, staged: &mut Vec<Staged>) -> Result<Written> {
+    let work = &journal.work();
     let mut done = Written::default();
     let mut zips: BTreeMap<PathBuf, Vec<(&Planned, Vec<u8>)>> = BTreeMap::new();
     for p in plans {
@@ -493,6 +622,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
         match &p.file {
             FileRef::Path(src) if write => {
                 let temp = temp_beside(src)?;
+                journal.add(&temp)?;
                 if let tagwrite::Written::NotWritable(why) =
                     tagwrite::write(&node.analyzer, src, &temp, &p.want).with_context(|| p.path.clone())?
                 {
@@ -535,6 +665,7 @@ fn stage(node: &Node, plans: &[Planned], work: &Path, staged: &mut Vec<Staged>) 
             continue;
         }
         let temp = temp_beside(&zip)?;
+        journal.add(&temp)?;
         staged.push(Staged { temp: temp.clone(), target: zip.clone() });
         ziprewrite::rewrite(&zip, &temp, &replace).with_context(|| zip.display().to_string())?;
         vfs::copy_permissions(&zip, &temp)?;
@@ -557,5 +688,163 @@ pub fn set_orig(release: &mut Release, origs: &[(String, OrigFile)]) {
         if let Some((_, o)) = origs.iter().find(|(p, _)| t.path.as_ref() == Some(p)) {
             t.orig = Some(*o);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "a test's own temporary folder")]
+mod tests {
+    use super::*;
+
+    // DATA-17: a fixed file reads back with the names written anew last (lofty puts a new ID3v2 frame or MP4 atom
+    // at the end), not in the order the record's comments have them; it is still the file an earlier signing wrote.
+    #[test]
+    fn a_file_written_earlier_reads_as_written_in_any_order_of_names() {
+        let c = |s: &str| s.as_bytes().to_vec();
+        let p = Planned {
+            path: "t.wav".into(),
+            file: FileRef::Path("t.wav".into()),
+            base: vec![c("TITLE=Song"), c("ARTIST=Old"), c("ALBUM=Album")],
+            want: vec![c("TITLE=Song"), c("ARTIST=New"), c("ALBUM=Album")],
+            tracks: Vec::new(),
+        };
+        assert!(!tags_state(&p, &[c("TITLE=Song"), c("ALBUM=Album"), c("ARTIST=New")]).unwrap());
+        assert!(tags_state(&p, &[c("ALBUM=Album"), c("TITLE=Song"), c("ARTIST=Old")]).unwrap());
+        assert!(tags_state(&p, &[c("TITLE=Song"), c("ARTIST=Other"), c("ALBUM=Album")]).is_err());
+        // The values of one name keep their order.
+        let two = Planned { want: vec![c("ARTIST=A"), c("ARTIST=B")], ..p };
+        assert!(tags_state(&two, &[c("ARTIST=B"), c("ARTIST=A")]).is_err());
+    }
+
+    /// A new node in `dir`, as the integration tests make one.
+    fn node_in(dir: &Path) -> std::sync::Arc<Node> {
+        use crate::state::{self, Paths, RootSource};
+        let data = dir.join("data");
+        state::init(&Paths::new(&data), RootSource::New { out: dir.join("root.key"), passphrase: None }, None).unwrap();
+        let config = data.join("config.toml");
+        fs::write(&config, "accuraterip = false\nmdns = false\nupnp = false\nwatch = false\n").unwrap();
+        Node::open(Paths::new(&data), crate::config::Config::load(&config).unwrap(), config).unwrap()
+    }
+
+    /// A WAV file (2 channels, 44100 Hz, 16 bits) of a tenth of a second, its title in RIFF INFO.
+    fn wav(title: &str) -> Vec<u8> {
+        let chunk = |id: &[u8], d: &[u8]| {
+            let mut c = [id, &(d.len() as u32).to_le_bytes(), d].concat();
+            if d.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let fmt = [1, 0, 2, 0, 0x44, 0xAC, 0, 0, 0x10, 0xB1, 2, 0, 4, 0, 16, 0];
+        let pcm: Vec<u8> = (0..8820u32).flat_map(|i| (((i * 7919) % 20000) as i16 - 10000).to_le_bytes()).collect();
+        let info = chunk(b"LIST", &[&b"INFO"[..], &chunk(b"INAM", &[title.as_bytes(), b"\0"].concat())].concat());
+        let body = [&b"WAVE"[..], &chunk(b"fmt ", &fmt), &info, &chunk(b"data", &pcm)].concat();
+        [&b"RIFF"[..], &(body.len() as u32).to_le_bytes(), &body].concat()
+    }
+
+    // A copy whose audio would not be the import's is not renamed over the file: the file keeps its bytes, and no
+    // copy or work folder is left.
+    #[test]
+    fn a_copy_whose_audio_differs_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = node_in(dir.path());
+        let music = dir.path().join("music");
+        fs::create_dir_all(&music).unwrap();
+        let src = music.join("t.wav");
+        let bytes = wav("Old");
+        fs::write(&src, &bytes).unwrap();
+        let file = FileRef::Path(src.clone());
+        let slice = TrackSlice { start: 0, end: None, cd: false, ar_position: None };
+        let pcm = node.analyzer.analyze(&file, &[slice]).unwrap().tracks[0].pcm_id;
+        let base = analyzer::read_tags(&node.analyzer, &file).unwrap().file.comments;
+        let want = comments::replace(&base, &[("TITLE".into(), vec![b"New".to_vec()])]);
+        let plan = |pcm: PcmId| Planned {
+            path: "t.wav".into(),
+            file: file.clone(),
+            base: base.clone(),
+            want: want.clone(),
+            tracks: vec![(slice, pcm)],
+        };
+        let left = || {
+            let names = |d: PathBuf| -> Vec<String> {
+                let entries = fs::read_dir(d).into_iter().flatten().flatten();
+                entries.map(|e| e.file_name().to_string_lossy().into_owned()).collect()
+            };
+            let mut all = names(music.clone());
+            all.extend(names(node.paths.tmp()).into_iter().filter(|n| n.starts_with("tagfix-")));
+            all
+        };
+        let mut wrong = pcm.0;
+        wrong[0] ^= 1;
+        let e = write_files(&node, &[plan(PcmId(wrong))]).err().expect("a copy of other audio is refused").to_string();
+        assert!(e.contains("would change its audio"), "{e}");
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        assert_eq!(left(), ["t.wav"]);
+        // With the import's hash, the copy is renamed over the file.
+        let done = write_files(&node, &[plan(pcm)]).unwrap();
+        assert_eq!((done.origs.len(), done.not_writable.len()), (1, 0));
+        let now = analyzer::read_tags(&node.analyzer, &file).unwrap().file.comments;
+        assert!(comments::same_values(&now, &want), "{now:?}");
+        assert_eq!(left(), ["t.wav"]);
+    }
+
+    // DATA-40: the hidden copy's name adds 18 bytes to the file's; a file name near the 255-byte limit of most file
+    // systems would make a copy that cannot be created.
+    #[test]
+    fn temp_name_fits_in_255_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(format!("{}.flac", "\u{3042}".repeat(80)));
+        vfs::create_new(&p).unwrap();
+        let t = temp_beside(&p).unwrap();
+        let n = t.file_name().unwrap().to_str().unwrap();
+        assert!(n.len() <= 255 && n.starts_with(".\u{3042}") && n.ends_with(".szn-tmp"), "{} bytes: {n}", n.len());
+        vfs::create_new(&t).unwrap();
+        let short = temp_beside(&dir.path().join("a.flac")).unwrap();
+        let n = short.file_name().unwrap().to_str().unwrap();
+        assert!(n.starts_with(".a.flac.") && n.len() == ".a.flac.".len() + 8 + ".szn-tmp".len(), "{n}");
+    }
+
+    // DATA-29: a signing that never ended (the daemon killed between making the hidden copies and renaming them)
+    // left its copies beside the files and its work folder in `tmp`, and nothing deleted them.
+    #[test]
+    fn sweep_deletes_what_an_ended_run_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tmp, music) = (dir.path().join("tmp"), dir.path().join("music"));
+        fs::create_dir_all(&tmp).unwrap();
+        fs::create_dir_all(&music).unwrap();
+        let put = |p: &Path| fs::write(p, b"x").unwrap();
+        let line = |p: &Path| format!("{}\n", hex::encode(szn_sys::path::to_bytes(p.as_os_str())));
+        let left = music.join(".a.flac.0123abcd.szn-tmp");
+        let unlisted = music.join(".b.flac.89abcdef.szn-tmp");
+        let not_temp = music.join("a.flac");
+        let cut = music.join(".c.flac.00112233.szn-tmp");
+        for p in [&left, &unlisted, &not_temp, &cut] {
+            put(p);
+        }
+        let id = "00112233aabbccdd";
+        let list = tmp.join(format!("tagfix-{id}.pending"));
+        // The last line was cut short by the crash.
+        let cut_line = line(&cut);
+        fs::write(&list, [line(&left), line(&not_temp), cut_line[..cut_line.len() - 1].to_owned()].concat()).unwrap();
+        let work = tmp.join(format!("tagfix-{id}"));
+        fs::create_dir_all(&work).unwrap();
+        put(&work.join("0-member.flac"));
+        let other = tmp.join("ffmpeg-123.wav");
+        put(&other);
+        // A signing under way.
+        let mut j = Journal::new(&tmp).unwrap();
+        let live = music.join(".d.flac.44556677.szn-tmp");
+        j.add(&live).unwrap();
+        put(&live);
+        fs::create_dir_all(j.work()).unwrap();
+
+        sweep(&tmp);
+        assert!(!left.exists() && !list.exists() && !work.exists());
+        assert!(unlisted.exists() && not_temp.exists() && cut.exists() && other.exists());
+        assert!(live.exists() && j.work().exists() && j.list_path().exists());
+        // A signing that ends deletes its copies not renamed, its list and its work folder.
+        let (work, list) = (j.work(), j.list_path());
+        drop(j);
+        assert!(!live.exists() && !work.exists() && !list.exists());
     }
 }

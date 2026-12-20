@@ -363,7 +363,8 @@ pub fn record_facts(blobs: &dyn BlobStore, release: &Release, ar: Option<&ArCach
 
 /// Whether AccurateRip matches every track of every disc of a CD record; `None` when not known yet: a lookup failed
 /// or was not made (none is for a while after one failed), or `ar` is `None` (lookups off) while one could be made.
-/// A disc known not to match decides, whatever the other discs give.
+/// A disc known not to match decides, whatever the other discs give; a track without AccurateRip values does not
+/// match.
 pub fn accurate_rip(release: &Release, ar: Option<&ArCache>) -> Option<bool> {
     if release.kind != ReleaseKind::Cd || release.discs.iter().any(|d| d.cd.is_none()) {
         return Some(false);
@@ -372,7 +373,10 @@ pub fn accurate_rip(release: &Release, ar: Option<&ArCache>) -> Option<bool> {
     let mut known = true;
     for d in &release.discs {
         match ar.disc(release, d.n) {
-            Some(r) if !r.iter().all(|t| t.accurate) => return Some(false),
+            // `disc` gives only the tracks with values.
+            Some(r) if r.len() != d.tracks.iter().filter(|t| t.n >= 1).count() || !r.iter().all(|t| t.accurate) => {
+                return Some(false);
+            }
             Some(_) => {}
             None => known = false,
         }
@@ -796,6 +800,29 @@ mod tests {
         assert_eq!(accurate_rip(&test_release("d", &[PcmId([8; 32])], None, &[]), Some(&ar)), Some(false));
         r.discs[0].cd = None;
         assert_eq!(accurate_rip(&r, None), Some(false));
+    }
+
+    // DATA-49.
+    /// A CD record with no AccurateRip values, or values on some tracks only, counted as a match on every track
+    /// whenever a lookup worked, even for a disc not in the database.
+    #[test]
+    fn a_track_without_accuraterip_values_does_not_match() {
+        fn found(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            let entry = accuraterip::ArEntry { confidence: 5, crc: 1, frame450: 0 };
+            Ok(Lookup::Found(vec![accuraterip::ArRecord { id1: 0, id2: 0, cddb: 0, tracks: vec![entry; 2] }]))
+        }
+        fn not_found(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            Ok(Lookup::NotFound)
+        }
+        let mut r = test_release("two", &[PcmId([7; 32]), PcmId([8; 32])], Some(&[0, 500]), &[]);
+        let not_in_db = ArCache::with_lookup(not_found, AR_RETRY);
+        assert_eq!(accurate_rip(&r, Some(&not_in_db)), Some(false), "not in the database, no values");
+        let ar = ArCache::with_lookup(found, AR_RETRY);
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(false), "no values");
+        (r.discs[0].tracks[0].ar1, r.discs[0].tracks[0].ar2) = (Some(1), Some(1));
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(false), "values on track 1 only");
+        (r.discs[0].tracks[1].ar1, r.discs[0].tracks[1].ar2) = (Some(1), Some(1));
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(true));
     }
 
     /// Security review H9: a record during which the daemon died (twice) is not checked a third time.

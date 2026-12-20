@@ -83,10 +83,9 @@ fn group_ports(d: &Daemon, id: &str) -> Vec<u16> {
 
 /// NET-8: leaving a group while one of its downloads runs. The download's waiter holds the group node, so `stop`
 /// gives up after 5 s ("did not stop cleanly") and the node keeps running after `leave` answered: it still listens,
-/// keeps the download going and keeps its connections, with its folder removed under it. SPEC §13: leaving stops the
-/// group's node.
+/// keeps the download going and keeps its connections, with its folder removed under it, and the download reads
+/// `running` for good. SPEC §13: leaving stops the group's node.
 #[test]
-#[ignore = "hunt: NET-8"]
 fn leave_stops_the_group_node_during_a_download() {
     use szn_fixtures::{Codec, Layout, RipSpec, sample_disc, write_rip};
 
@@ -127,8 +126,11 @@ fn leave_stops_the_group_node_during_a_download() {
     let open =
         |p: u16| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], p).into(), Duration::from_secs(2)).is_ok();
     let closed = wait_for(Duration::from_secs(20), || !ports.iter().any(|p| open(*p)));
-    eprintln!("NET-8: after leave, the download reads {:#}", job_of());
+    let after = job_of();
+    eprintln!("NET-8: after leave, the download reads {after:#}");
     assert!(closed.is_some(), "A's group node still listens on {ports:?} after leaving the group");
+    // The group's download ends with its node.
+    assert_eq!(after["state"], "failed", "the download of the group left: {after:#}");
 }
 
 /// NET-12: anyone who can reach a group's node gets its entries stored before anything is checked. `Join` (and

@@ -554,6 +554,12 @@ impl Net {
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
+            // A group's node stopped under the download: this node was removed from the group.
+            let stopped = job.group.as_ref().filter(|_| !me.job_p2p(&job).is_ok_and(|n| Arc::ptr_eq(&n, &p2p)));
+            let st = match stopped {
+                Some(g) => Err(anyhow!("the node of the group {} stopped", g.name)),
+                None => st.map_err(|e| anyhow!("{e}")),
+            };
             match st {
                 Ok(DownloadState::Complete) => {
                     let _ = me.jobs.update(id, |j| {
@@ -1018,6 +1024,20 @@ impl NetApi for Net {
     }
 
     fn group_stop(&self, id: &GroupId) {
+        // The node leaves the group: its downloads end, their pieces going with the group's folder.
+        for j in self.jobs.all().into_iter().filter(|j| j.group_id() == Some(*id) && !j.finished()) {
+            let _ = self.jobs.update(j.id, |j| {
+                if !j.finished() {
+                    let name = j.group.as_ref().map(|g| g.name.as_str()).unwrap_or_default();
+                    j.error = Some(format!("this node left the group {name}"));
+                    j.state = "failed".into();
+                    j.finished_ms = Some(now_ms());
+                }
+            });
+            if let Some(cancel) = self.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).get(&j.id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
         self.groups.stop(id);
     }
 
@@ -1034,7 +1054,8 @@ impl NetApi for Net {
     }
 
     fn shutdown(&self) {
-        self.groups.stop_all();
+        // The tasks waiting on downloads go before the nodes stop: a download stopped by a stop is not a failure, and
+        // its job is picked up at the next start.
         let _ = self.stop.send(true);
         for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
@@ -1049,6 +1070,7 @@ impl NetApi for Net {
                 }
             });
         }
+        self.groups.stop_all();
         let Some(mut p2p) = self.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
         // Tasks just aborted may still hold the node for a moment.
         for _ in 0..50 {

@@ -61,6 +61,10 @@ class ProfileEditor(private val api: SznApi, private val asKey: String?) {
     var chosen by mutableStateOf<String?>(null)
         private set
 
+    /** Whether the last picture picked could not be read (said under the picture). */
+    var unreadable by mutableStateOf(false)
+        private set
+
     private var saved = Profile()
     var loaded by mutableStateOf(false)
         private set
@@ -82,14 +86,22 @@ class ProfileEditor(private val api: SznApi, private val asKey: String?) {
         about = saved.about ?: ""
         avatar = saved.avatar
         chosen = null
+        unreadable = false
     }
 
     fun choose(path: String) {
         chosen = path
+        unreadable = false
+    }
+
+    /** Takes the picture picked ([uri]): a small JPEG of it is chosen. */
+    suspend fun takePicture(context: Context, uri: Uri) {
+        pictureFile(context, uri).onSuccess { choose(it.path) }.onFailure { unreadable = true }
     }
 
     fun removePicture() {
         chosen = ""
+        unreadable = false
     }
 
     /** Publishes what changed (nothing when nothing did); answers the node's refusal, or null. */
@@ -117,11 +129,7 @@ class ProfileEditor(private val api: SznApi, private val asKey: String?) {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val pick = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-            if (uri != null) {
-                scope.launch {
-                    pictureFile(context, uri).onSuccess { choose(it.path) }
-                }
-            }
+            if (uri != null) scope.launch { takePicture(context, uri) }
         }
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -147,6 +155,7 @@ class ProfileEditor(private val api: SznApi, private val asKey: String?) {
                     }
                 }
             }
+            if (unreadable) ErrorLine(stringResource(R.string.set_picture_unreadable))
             OutlinedTextField(
                 value = name,
                 onValueChange = { name = it },

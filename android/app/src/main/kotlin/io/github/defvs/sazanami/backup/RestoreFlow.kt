@@ -61,6 +61,7 @@ import io.github.defvs.sazanami.setup.displayName
 import io.github.defvs.sazanami.setup.keyFileLocked
 import io.github.defvs.sazanami.setup.openDocument
 import io.github.defvs.sazanami.setup.rememberOpenKeyFile
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -77,8 +78,12 @@ import kotlinx.serialization.json.JsonPrimitive
  * Cancel or Skip; [onDone]: after the report (its button shows busy meanwhile).
  */
 @Composable
-fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) {
-    val backups = LocalAppServices.current.backup
+fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) =
+    RestoreFlow(LocalAppServices.current.backup, firstStart, uri, onLeave, onDone)
+
+/** [RestoreFlow] on [backups] (the app's, or a test's). */
+@Composable
+internal fun RestoreFlow(backups: Backups, firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) {
     val report by backups.lastRestore.collectAsStateWithLifecycle()
     // Set once this restore is made: the report shows (kept across a rotation; the report stays in Backups).
     var done by rememberSaveable { mutableStateOf(false) }
@@ -89,13 +94,17 @@ fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: 
         if (firstStart) backups.dropBroughtBack()
         onLeave()
     }
-    if (firstStart) BackHandler {} else BackHandler(enabled = !done) { leave() }
+    // While the restore runs (from the press of Restore), Back does nothing: it would drop the file the restore reads,
+    // which waits for the restore to end, on the main thread. Read from Backups when Back comes: a handler enabled at
+    // the next frame would miss a Back right after the press, and a page made again (a rotation) keeps no flag of its
+    // own.
+    if (firstStart) BackHandler {} else BackHandler(enabled = !done) { if (!backups.restoring.value) leave() }
     val r = report
     val c = backups.contents
     when {
         done && r != null -> ReportPage(r, firstStart, onDone)
-        c != null && opened -> ContentsPage(c, firstStart, onLeave = leave) { done = true }
-        else -> FilePage(firstStart, uri, onLeave = leave) { opened = true }
+        c != null && opened -> ContentsPage(backups, c, firstStart, onLeave = leave) { done = true }
+        else -> FilePage(backups, firstStart, uri, onLeave = leave) { opened = true }
     }
 }
 
@@ -104,8 +113,7 @@ fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: 
  * file. With the root key in hand the file is opened at once: when it was made shows here too.
  */
 @Composable
-private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onOpened: () -> Unit) {
-    val backups = LocalAppServices.current.backup
+private fun FilePage(backups: Backups, firstStart: Boolean, uri: String?, onLeave: () -> Unit, onOpened: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val picked = backups.picked
@@ -262,14 +270,20 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onO
 
 /** What the file holds, and what to put back. */
 @Composable
-private fun ContentsPage(c: BackupContents, firstStart: Boolean, onLeave: () -> Unit, onRestored: () -> Unit) {
-    val backups = LocalAppServices.current.backup
+private fun ContentsPage(
+    backups: Backups,
+    c: BackupContents,
+    firstStart: Boolean,
+    onLeave: () -> Unit,
+    onRestored: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var settings by rememberSaveable { mutableStateOf(false) }
     var folders by rememberSaveable { mutableStateOf(false) }
     var revoke by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    // The restore runs (its buttons are disabled, Back does nothing).
+    val busy by backups.restoring.collectAsStateWithLifecycle()
     StepPage(buttons = {
         StepButtons(
             left = stringResource(if (firstStart) R.string.setup_skip else R.string.set_cancel),
@@ -277,15 +291,16 @@ private fun ContentsPage(c: BackupContents, firstStart: Boolean, onLeave: () -> 
             primary = stringResource(R.string.setup_restore),
             busy = busy,
             onPrimary = {
-                busy = true
-                error = null
-                scope.launch {
-                    // At the first start the node is new: its settings, folders and the app's preferences come back.
-                    val all = firstStart
-                    backups.restore(all || settings, all || folders, revoke, prefs = all || settings)
-                        .onSuccess { onRestored() }
-                        .onFailure { error = it.message }
-                    busy = false
+                if (!backups.restoring.value) {
+                    error = null
+                    // Started at once: the restore is under way (for Back) before this press returns.
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        // At the first start the node is new: its settings, folders and the app's preferences come back.
+                        val all = firstStart
+                        backups.restore(all || settings, all || folders, revoke, prefs = all || settings)
+                            .onSuccess { onRestored() }
+                            .onFailure { error = it.message }
+                    }
                 }
             },
         )
@@ -551,4 +566,7 @@ private fun CheckLine(label: String, checked: Boolean, onChange: (Boolean) -> Un
 /** "2026-12-17 14:05, Android, Sazanami 0.4.0" (the system named as the desktop app names it). */
 @Composable
 fun madeLine(ms: Long, platform: String, app: String): String =
-    stringResource(R.string.bak_made_line, Fmt.stamp(ms), backupSystemName(platform), app)
+    stringResource(R.string.bak_made_line, Fmt.stamp(ms), systemNameOf(platform), app)
+
+/** The system's name in [madeLine], the node's (tests, without the native library, put another). */
+internal var systemNameOf: (String) -> String = { backupSystemName(it) }

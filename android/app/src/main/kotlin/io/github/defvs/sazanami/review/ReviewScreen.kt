@@ -109,12 +109,15 @@ fun ReviewScreen(nav: Navigator, id: String) {
     val title = vm.fieldNow("title").ifEmpty { v?.path?.let(::baseName).orEmpty() }.ifEmpty { stringResource(R.string.rev_title) }
     val signedText = signedMessage()
     val res = LocalResources.current
+    // Signing runs in the view model: a rotation meanwhile does not cut it short; the screen then shows it and leaves.
     val sign: () -> Unit = {
-        scope.launch {
-            val path = vm.v?.path
-            val s = vm.sign() ?: return@launch
+        val path = vm.v?.path
+        vm.signHere { path?.let { PickedImports.ended(services.api, services.folders, it) } }
+    }
+    vm.signed?.let { s ->
+        LaunchedEffect(s) {
             Toast.makeText(context, signedText(s), Toast.LENGTH_LONG).show()
-            path?.let { PickedImports.ended(services.api, services.folders, it) }
+            vm.signedShown()
             nav.back()
         }
     }

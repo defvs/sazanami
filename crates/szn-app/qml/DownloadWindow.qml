@@ -177,10 +177,18 @@ Win {
         const ids = releaseIds.slice();
         let left = ids.length;
         let failed = "";
+        const started = [];
         const one = () => {
             if (--left > 0) return;
             w.busy = false;
-            if (failed) { w.error = failed; return; }
+            if (failed) {
+                // The releases that started are unticked: Download again starts the others only.
+                const m = Object.assign({}, tracks.checked);
+                for (const t of all) if (started.includes(t.release ? t.release.id : rid)) delete m[t.pcm_id];
+                tracks.checked = m;
+                w.error = failed;
+                return;
+            }
             Nav.changed();
             w.close();
         };
@@ -194,7 +202,7 @@ Win {
                 b.extras = extrasValue();
                 b.embed_cover = embed.checked;
             }
-            App.send("/api/get", b, () => one(), (m) => {
+            App.send("/api/get", b, () => { started.push(id); one(); }, (m) => {
                 const rel = w.rels[id];
                 failed = (failed ? failed + "\n" : "") + (ids.length > 1 && rel ? rel.title + ": " : "") + m;
                 one();

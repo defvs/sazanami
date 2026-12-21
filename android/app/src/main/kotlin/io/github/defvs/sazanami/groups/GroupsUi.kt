@@ -44,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.background
 import io.github.defvs.sazanami.R
+import io.github.defvs.sazanami.api.ApiJson
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.core.LocalAppServices
@@ -559,12 +561,24 @@ fun GroupJoinDialog(nav: Navigator, link: String) {
     }
 }
 
+/** An invite as saved state (its JSON). */
+private val InviteSaver = Saver<Invite?, String>(
+    save = { it?.let { i -> ApiJson.encodeToString(Invite.serializer(), i) } },
+    restore = { ApiJson.decodeFromString(Invite.serializer(), it) },
+)
+
 /** Invite someone: whom it is for (the name members see until they have their own), then the link to hand over. */
 @Composable
 fun GroupInviteDialog(nav: Navigator, id: String) {
-    val api = LocalAppServices.current.api
+    InviteSteps(LocalAppServices.current.api, id, onClose = { nav.back() })
+}
+
+/** [GroupInviteDialog]'s steps for the group [id]; [onClose] leaves them. */
+@Composable
+internal fun InviteSteps(api: SznApi, id: String, onClose: () -> Unit) {
     val group = rememberPolled(id, everyMs = 0) { api.get<GroupDetail>("/api/groups/" + Uri.encode(id)) }
-    var made by remember { mutableStateOf<Invite?>(null) }
+    // Saved: the activity made again (a turn of the phone) still shows the link, and no second invite is made.
+    var made by rememberSaveable(stateSaver = InviteSaver) { mutableStateOf<Invite?>(null) }
     val name = group.value?.name ?: ""
     val m = made
     if (m == null) {
@@ -572,7 +586,7 @@ fun GroupInviteDialog(nav: Navigator, id: String) {
             title = stringResource(R.string.grp_invite_title, name),
             label = stringResource(R.string.grp_their_name),
             action = stringResource(R.string.grp_make_link),
-            onCancel = { nav.back() },
+            onCancel = { onClose() },
         ) { who ->
             when (val r = api.post<Invite, InviteBody>("/api/groups/${Uri.encode(id)}/invite", InviteBody(who))) {
                 is ApiResult.Ok -> {
@@ -584,10 +598,10 @@ fun GroupInviteDialog(nav: Navigator, id: String) {
         }
     } else {
         DialogFrame(stringResource(R.string.grp_invite_title, name), buttons = {
-            Button(onClick = { nav.back() }) { Text(stringResource(R.string.grp_done)) }
+            Button(onClick = { onClose() }) { Text(stringResource(R.string.grp_done)) }
         }) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                InviteLinkBox(api, id, m, name) { nav.back() }
+                InviteLinkBox(api, id, m, name) { onClose() }
             }
         }
     }

@@ -51,6 +51,12 @@ def words_of(t, file, passphrase=None):
     return szn(t, "identity", "words", file, passphrase=passphrase)["words"].split()
 
 
+def words_in(words, text):
+    """Whether a run of three of the words is in this text. Single words are not enough: a fixed text can hold one
+    of the 2048 by chance ("this")."""
+    return any(" ".join(words[i:i + 3]) in text for i in range(len(words) - 2))
+
+
 def encrypted(file):
     with open(file, "rb") as f:
         return f.read(len(AGE_MAGIC)) == AGE_MAGIC
@@ -541,8 +547,7 @@ def check_setup_words(t):
     skip_backup(app)
     app.wait("the error", "const e = d.find('setup-error'); return !!e && e.text !== '';", 30)
     need(app.js("return Backend.state;") == "no-node" and not root.exists(), "something was made from 23 words")
-    for w in seed["words"]:
-        need(w not in error_text(app).split(), "a word is in the error")
+    need(not words_in(seed["words"], error_text(app)), "words are in the error")
     app.fill("recovery-input", " ".join(seed["words"]))
     app.fill("passphrase", PASS_RESTORED)
     app.fill("passphrase-again", PASS_RESTORED)

@@ -75,19 +75,32 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
     val lines = mutableStateListOf<TagLine>()
     var error by mutableStateOf("")
         private set
+    /** The file's tags were read: until then the editor takes no edits (what it sends replaces the file's tags). */
     var loaded by mutableStateOf(false)
         private set
+    private var loading = false
     private var dirty = false
     private var timer: Job? = null
     private val queue = Mutex()
 
     init {
+        load()
+    }
+
+    /** Reads the file's tags (again, after a failure: Try again). */
+    fun load() {
+        if (loaded || loading) return
+        loading = true
+        error = ""
         viewModelScope.launch {
             when (val r = api.get<TagsView>("/api/import/$id/tags")) {
-                is ApiResult.Ok -> took(r.value, replace = true)
+                is ApiResult.Ok -> {
+                    took(r.value, replace = true)
+                    loaded = true
+                }
                 is ApiResult.Failure -> error = r.message
             }
-            loaded = true
+            loading = false
         }
     }
 
@@ -112,19 +125,20 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
     }
 
     fun set(i: Int, name: String? = null, value: String? = null) {
-        if (i !in lines.indices) return
+        if (!loaded || i !in lines.indices) return
         val t = lines[i]
         lines[i] = TagLine(name ?: t.name, value ?: t.value)
         changed()
     }
 
     fun add() {
+        if (!loaded) return
         lines += TagLine("", "")
         changed()
     }
 
     fun remove(i: Int) {
-        if (i !in lines.indices) return
+        if (!loaded || i !in lines.indices) return
         lines.removeAt(i)
         changed()
     }
@@ -140,7 +154,7 @@ class TagEditVm(private val api: SznApi, val id: String, val path: String) : Vie
 
     private suspend fun send(all: Tag?): Boolean {
         return queue.withLock {
-            if (!dirty && all == null) return@withLock true
+            if (!loaded || (!dirty && all == null)) return@withLock true
             val body = TagsPost(files = if (dirty) listOf(TagsPostFile(path, sent())) else emptyList(), all = all)
             dirty = false
             when (val r = api.post<TagsView, TagsPost>("/api/import/$id/tags", body)) {
@@ -240,6 +254,11 @@ fun TagEditorScreen(nav: Navigator, id: String, path: String) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (vm.error.isNotEmpty()) {
                         Text(vm.error, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("tag-error"))
+                    }
+                    if (!vm.loaded && vm.error.isNotEmpty()) {
+                        OutlinedButton(onClick = vm::load, modifier = Modifier.testTag("tag-retry")) {
+                            Text(stringResource(R.string.setup_try_again))
+                        }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = {

@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -42,6 +43,7 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.getOrNull
 import io.github.defvs.sazanami.api.NodeController
+import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.api.isSetUp
 import io.github.defvs.sazanami.backup.PickAgain
 import io.github.defvs.sazanami.backup.RestoreReport
@@ -62,6 +64,7 @@ import io.github.defvs.sazanami.settings.rememberFolderPicker
 import io.github.defvs.sazanami.settings.SettingsAnswer
 import io.github.defvs.sazanami.settings.shownPath
 import io.github.defvs.sazanami.settings.setDownloadDir
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
@@ -201,20 +204,33 @@ private fun NodeStep(nav: Navigator) {
     }
 }
 
+/** The name step's profile editor, read from the node; a name typed stays through a rotation. */
+@Composable
+internal fun rememberSetupProfile(api: SznApi): ProfileEditor {
+    val profile = remember { ProfileEditor(api, null) }
+    // The editor is made again after a rotation and reads the node's name again: the name typed goes back over it.
+    var typed by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(profile) {
+        profile.load()
+        typed?.let { profile.name = it }
+        snapshotFlow { profile.name }.drop(1).collect { typed = it }
+    }
+    return profile
+}
+
 /** Name, picture and download folder. */
 @Composable
 private fun NameStep(nav: Navigator) {
     val services = LocalAppServices.current
     val api = services.api
     val scope = rememberCoroutineScope()
-    val profile = remember { ProfileEditor(api, null) }
+    val profile = rememberSetupProfile(api)
     var folder by rememberSaveable { mutableStateOf<String?>(null) }
     // The node's download folder now, shown until another is picked (as the desktop's field).
     var dirWas by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        profile.load()
         if (dirWas == null) dirWas = api.get<SettingsAnswer>("/api/settings").getOrNull()?.downloadDir
     }
     val pick = rememberFolderPicker { r ->

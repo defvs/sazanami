@@ -65,6 +65,22 @@ class QueueShuffleOrderTest {
         assertEquals(listOf(1, 3, 2, 0), o.toList())
     }
 
+    /** APPS-32: a queue resumed by the system plays in the order it had; any other queue starts afresh. */
+    @Test
+    fun aResumedQueueKeepsItsOrder() {
+        val saved = listOf(5, 2, 7, 0, 3, 6, 1, 4)
+        val resumed = QueueShuffleOrder.resuming(saved, 0, Random(1))
+        assertEquals(0, resumed.length)
+        assertEquals(saved, (resumed.cloneAndSet(8, 0) as QueueShuffleOrder).toList())
+        // Another queue: another length, or played from another track.
+        assertEquals(3, resumed.cloneAndSet(9, 3).firstIndex)
+        assertEquals(9, resumed.cloneAndSet(9, 3).length)
+        assertEquals(4, resumed.cloneAndSet(8, 4).firstIndex)
+        // Taken once: the queue set after it is shuffled anew.
+        val next = (resumed.cloneAndSet(8, 0) as QueueShuffleOrder).cloneAndClear().cloneAndSet(8, 0) as QueueShuffleOrder
+        assertEquals(0, next.firstIndex)
+    }
+
     @Test
     fun clearing() {
         assertEquals(0, order(1, 0).cloneAndClear().length)

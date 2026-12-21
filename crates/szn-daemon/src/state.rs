@@ -6,6 +6,7 @@
 //! |---|---|
 //! | `store.sqlite` | entries, blobs, library index, follows, caches (szn-store) |
 //! | `identities/<szn1…>.key` | this node's device key for each identity it holds (private: 0600, or an owner-only access list on Windows) |
+//! | `identities.new/` | `identities/` while `szn init` makes the node; one left behind (a setup cut short) is removed by the next init, with the store it made ([`init_then`]) |
 //! | `api.token` | the local API token (private) |
 //! | `api.json` | the running daemon's API address and PID, for the CLI |
 //! | `daemon.lock` | held while a daemon runs |
@@ -59,7 +60,7 @@ impl Paths {
     }
     /// `identities/<szn1…>.key`: this node's device key for an identity.
     pub fn device_key(&self, identity: &PublicKey) -> PathBuf {
-        self.identities().join(format!("{}.key", key_to_text(identity, KeyRole::Identity)))
+        self.identities().join(key_file_name(identity))
     }
     /// Whether the data dir holds a node (`szn init` ran).
     pub fn holds_node(&self) -> bool {
@@ -158,16 +159,54 @@ pub fn sign_root(root: &SecretKey, body: EntryBody) -> Result<SignedEntry> {
 }
 
 /// `szn init`: creates the data dir, this computer's device key, the API token and the store, and authorises the
-/// device with the root key (a new one, written to its own file, or an existing identity's).
+/// device with the root key (a new one, written to its own file, or an existing identity's). All or nothing, as
+/// [`init_then`].
 pub fn init(paths: &Paths, root: RootSource, label: Option<String>) -> Result<InitReport> {
+    init_then(paths, root, label, |_| Ok(())).map(|(r, ())| r)
+}
+
+/// [`init`], then `then` on the new node (`szn init --backup` restores the backup into it), all or nothing: when a
+/// step of either fails, what they made is removed again (the data dir's new files and folders, the data dir itself
+/// when it made it, a new identity's root key file), so that the data dir is as it was and can be set up again. The
+/// node is in place only at the end of init, when `identities.new/` becomes `identities/` (the folder that says the
+/// data dir holds a node): a setup cut short before that (the process killed) leaves no node, and the next init
+/// removes what it made.
+pub fn init_then<T>(
+    paths: &Paths,
+    root: RootSource,
+    label: Option<String>,
+    then: impl FnOnce(&InitReport) -> Result<T>,
+) -> Result<(InitReport, T)> {
+    let mut undo = Undo { data: paths.data.clone(), made_dir: !paths.data.exists(), before: None, root_file: None };
     make_dir_private(&paths.data)?;
+    let r = init_steps(paths, root, label, then, &mut undo);
+    if r.is_ok() {
+        undo.made_dir = false;
+        undo.before = None;
+        undo.root_file = None;
+    }
+    r
+}
+
+fn init_steps<T>(
+    paths: &Paths,
+    root: RootSource,
+    label: Option<String>,
+    then: impl FnOnce(&InitReport) -> Result<T>,
+    undo: &mut Undo,
+) -> Result<(InitReport, T)> {
     crate::fsck::check_local(&paths.data)?;
     if paths.holds_node() {
         bail!("{} already holds a node", paths.data.display());
     }
+    clear_cut_short(paths)?;
+    undo.before = Some(names(&paths.data)?);
     let (root_key, root_file) = match root {
         RootSource::New { out, passphrase } => {
             let k = SecretKey::generate()?;
+            if std::fs::symlink_metadata(&out).is_err() {
+                undo.root_file = Some(out.clone());
+            }
             keys::save_root(&out, &k, passphrase.as_deref())?;
             (k, Some(out))
         }
@@ -175,20 +214,119 @@ pub fn init(paths: &Paths, root: RootSource, label: Option<String>) -> Result<In
     };
     let words = root_file.as_ref().map(|_| szn_model::phrase::to_words(&root_key.seed()));
     let device = SecretKey::generate()?;
-    make_dir_private(&paths.identities())?;
-    keys::save_device(&paths.device_key(&root_key.public()), &device)?;
+    let staging = staging(paths);
+    make_dir_private(&staging)?;
+    if std::fs::symlink_metadata(paths.store()).is_err() {
+        keys::write_private(&staging.join(STORE_MADE), b"")?;
+    }
+    keys::save_device(&staging.join(key_file_name(&root_key.public())), &device)?;
     if !paths.token().exists() {
         keys::write_private(&paths.token(), random_hex(32)?.as_bytes())?;
     }
-    let store = Store::open(&paths.store())?;
-    store.set_identity(&root_key.public())?;
-    let entry = sign_root(&root_key, EntryBody::Device(Device { key: device.public(), label }))?;
-    match store.insert(&entry)? {
-        InsertOutcome::Stored | InsertOutcome::Known => {}
-        other => bail!("the device entry was not stored: {other:?}"),
+    {
+        let store = Store::open(&paths.store())?;
+        store.set_identity(&root_key.public())?;
+        let entry = sign_root(&root_key, EntryBody::Device(Device { key: device.public(), label }))?;
+        match store.insert(&entry)? {
+            InsertOutcome::Stored | InsertOutcome::Known => {}
+            other => bail!("the device entry was not stored: {other:?}"),
+        }
+        store.keep(&entry_id(&entry.entry_bytes))?;
     }
-    store.keep(&entry_id(&entry.entry_bytes))?;
-    Ok(InitReport { identity: root_key.public(), device: device.public(), root_file, words })
+    std::fs::rename(&staging, paths.identities())
+        .with_context(|| format!("renaming {} to {}", staging.display(), paths.identities().display()))?;
+    // Left behind (the process killed just now), it is a stray file that nothing reads.
+    let _ = std::fs::remove_file(paths.identities().join(STORE_MADE));
+    let report = InitReport { identity: root_key.public(), device: device.public(), root_file, words };
+    let t = then(&report)?;
+    Ok((report, t))
+}
+
+/// `identities.new/`: `identities/` while init makes the node.
+fn staging(paths: &Paths) -> PathBuf {
+    paths.data.join("identities.new")
+}
+
+/// A file in `identities.new/`: the init made `store.sqlite` (there was none).
+const STORE_MADE: &str = "store.made";
+
+/// The name of the device key file of `identity` in `identities/`.
+fn key_file_name(identity: &PublicKey) -> String {
+    format!("{}.key", key_to_text(identity, KeyRole::Identity))
+}
+
+/// The names in a folder.
+fn names(dir: &Path) -> Result<std::collections::HashSet<std::ffi::OsString>> {
+    let list = std::fs::read_dir(dir).and_then(|l| l.map(|e| e.map(|e| e.file_name())).collect());
+    list.with_context(|| format!("listing {}", dir.display()))
+}
+
+/// A setup cut short (`identities.new/` without `identities/`): removes the store it made, then its
+/// `identities.new/`. The API token stays (the new node takes it).
+fn clear_cut_short(paths: &Paths) -> Result<()> {
+    let staging = staging(paths);
+    if std::fs::symlink_metadata(&staging).is_err() {
+        return Ok(());
+    }
+    tracing::warn!("{}: a setup was cut short there; removing what it made", paths.data.display());
+    if std::fs::symlink_metadata(staging.join(STORE_MADE)).is_ok() {
+        let store = paths.store().into_os_string();
+        for end in ["", "-wal", "-shm", "-journal"] {
+            let mut f = store.clone();
+            f.push(end);
+            match std::fs::remove_file(&f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", Path::new(&f).display()));
+                }
+                _ => {}
+            }
+        }
+    }
+    std::fs::remove_dir_all(&staging).with_context(|| format!("removing {}", staging.display()))
+}
+
+/// What a failed init removes when dropped: the data dir's files and folders that were not in it before (`before`,
+/// once known), the root key file it wrote, and the data dir when it made it (empty by then).
+struct Undo {
+    data: PathBuf,
+    made_dir: bool,
+    before: Option<std::collections::HashSet<std::ffi::OsString>>,
+    root_file: Option<PathBuf>,
+}
+
+impl Drop for Undo {
+    fn drop(&mut self) {
+        let failed = |what: &Path, e: std::io::Error| {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("removing {} after a failed setup: {e}", what.display());
+            }
+        };
+        if let Some(before) = &self.before {
+            match std::fs::read_dir(&self.data) {
+                Ok(list) => {
+                    for e in list.flatten().filter(|e| !before.contains(&e.file_name())) {
+                        let p = e.path();
+                        let r = match e.file_type() {
+                            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&p),
+                            _ => std::fs::remove_file(&p),
+                        };
+                        if let Err(e) = r {
+                            failed(&p, e);
+                        }
+                    }
+                }
+                Err(e) => failed(&self.data, e),
+            }
+        }
+        if let Some(f) = &self.root_file
+            && let Err(e) = std::fs::remove_file(f)
+        {
+            failed(f, e);
+        }
+        if self.made_dir {
+            let _ = std::fs::remove_dir(&self.data);
+        }
+    }
 }
 
 /// One identity the node holds, with this node's device key for it.

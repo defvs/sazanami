@@ -14,9 +14,10 @@ fun interface PlayPost {
 /**
  * The previews the player asks for (SPEC §10, `POST /api/preview`): before a track not held here plays, the node
  * fetches it and the next tracks of its release in the play order, each from its start, so that they arrive while
- * the first plays (as the desktop player does). A new run replaces the previews asked before (`replace`); a track of
- * the last run that the node dropped (a preview not read for 2 minutes, a node restarted) is asked again without
- * replacing.
+ * the first plays (as the desktop player does). A new run for the track that plays replaces the previews asked before
+ * (`replace`); a track of the last run that the node dropped (a preview not read for 2 minutes, a node restarted), or
+ * another track a loader reads ahead (the next release's first track, preloaded while the current one plays), is
+ * asked without replacing, so that the playing track's preview stays.
  *
  * Thread-safe: [setOrder] from the player's thread, [request] from loader threads, [ensure] from any background
  * thread. Requests block.
@@ -30,10 +31,16 @@ class Previews(private val post: PlayPost) : PreviewRequester {
     /** The tracks of the last preview asked for. */
     private var lastRun: List<String> = emptyList()
 
+    /** The track [ensure] asked for last: the one playing. */
+    private var playing: String? = null
+
     fun setOrder(tracks: List<PlayerTrack>) = synchronized(lock) { order = tracks }
 
     /** Forgets the last run (the queue was stopped); the node's previews end on their own or by [stopAll]. */
-    fun forget() = synchronized(lock) { lastRun = emptyList() }
+    fun forget() = synchronized(lock) {
+        lastRun = emptyList()
+        playing = null
+    }
 
     /**
      * Before [pcmId] plays: a preview of it and the following tracks of its release, unless they are held or the
@@ -55,6 +62,7 @@ class Previews(private val post: PlayPost) : PreviewRequester {
             val i = order.indexOfFirst { it.pcmId == pcmId }
             val track = order.getOrNull(i) ?: PlayerTrack(pcmId)
             if (track.held) return null
+            if (!again) playing = pcmId
             val inLast = pcmId in lastRun
             if (inLast && !again) return null
             val run = if (i < 0) {
@@ -62,7 +70,7 @@ class Previews(private val post: PlayPost) : PreviewRequester {
             } else {
                 runFrom(order, i)
             }
-            val replace = !inLast
+            val replace = !inLast && pcmId == playing
             lastRun = if (replace) run else (lastRun + run).distinct()
             Triple(run, recordOf(track), replace)
         }

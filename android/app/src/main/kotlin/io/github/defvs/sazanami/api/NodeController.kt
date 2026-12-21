@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -118,6 +119,7 @@ class NodeController(
     }
 
     // ---- ui-set: identities added to the running node, devices revoked (Settings, Identity) ----------------------
+    // Each first waits for the node to run: they come right after a picker, which may have stopped it.
 
     /** Adds a new identity to the running node; its root key file goes to [rootKeyFile] (opened "w"). */
     suspend fun addNewIdentity(
@@ -125,6 +127,7 @@ class NodeController(
         passphrase: String? = null,
         label: String? = deviceLabel(),
     ): Result<NewIdentity> = withContext(io) {
+        running()
         catching { node.addNewIdentity(rootKeyFile.detachFd(), passphrase.orNullIfEmpty(), label) }
     }
 
@@ -135,6 +138,7 @@ class NodeController(
         passphrase: String? = null,
         label: String? = deviceLabel(),
     ): Result<Identity> = withContext(io) {
+        running()
         catching { node.addIdentityFromWords(words, rootKeyFile?.detachFd(), passphrase.orNullIfEmpty(), label) }
     }
 
@@ -144,6 +148,7 @@ class NodeController(
         passphrase: String? = null,
         label: String? = deviceLabel(),
     ): Result<Identity> = withContext(io) {
+        running()
         catching { node.addIdentityFromKeyFile(rootKeyFile.detachFd(), passphrase.orNullIfEmpty(), label) }
     }
 
@@ -154,7 +159,16 @@ class NodeController(
         rootKeyFile: ParcelFileDescriptor,
         passphrase: String? = null,
     ): Result<Long> = withContext(io) {
+        running()
         catching { node.revokeDevice(identity, device, rootKeyFile.detachFd(), passphrase.orNullIfEmpty()).toLong() }
+    }
+
+    /**
+     * Waits until the node runs, for a minute at most (as the backup's calls): it stops while a picker covers the app
+     * (NodeKeeper) and starts again when the app comes back, as the picker's answer arrives.
+     */
+    private suspend fun running() {
+        withTimeoutOrNull(1.minutes) { state.first { it is NodeState.Running } }
     }
 
     // ---- backup: the copy for Android's backup, save, and a restore in steps (crates/szn-mobile backup.rs) ------

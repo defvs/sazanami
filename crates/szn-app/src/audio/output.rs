@@ -91,25 +91,27 @@ impl Output {
     /// Opens the output for a track at `rate`: the default device (at that rate when it takes it) unless
     /// `device` is false, else the null sink.
     pub fn open(choice: &Choice, rate: u32, device: bool) -> Output {
+        if device && let Some(o) = Self::device(choice, rate) {
+            return o;
+        }
         let null = match choice {
-            Choice::Null(o) => {
-                #[cfg(test)]
-                {
-                    if device && let Some(gone) = &o.fake_device {
-                        return Self::fake_device(rate, o, gone.clone());
-                    }
-                }
-                o.clone()
-            }
-            Choice::Device => {
-                if device && let Ok(o) = open_device(rate) {
-                    return o;
-                }
-                NullOpts::default()
-            }
+            Choice::Null(o) => o.clone(),
+            Choice::Device => NullOpts::default(),
         };
         let ring = Arc::new(Ring::new(null.rate.unwrap_or(rate), null.channels.max(1), RING_SECS));
         Self::null(ring, &null)
+    }
+
+    /// The default device for a track at `rate`, when it opens (none with the null sink chosen).
+    pub fn device(choice: &Choice, rate: u32) -> Option<Output> {
+        match choice {
+            #[cfg(test)]
+            Choice::Null(o @ NullOpts { fake_device: Some(gone), .. }) => {
+                Some(Self::fake_device(rate, o, gone.clone()))
+            }
+            Choice::Null(_) => None,
+            Choice::Device => open_device(rate).ok(),
+        }
     }
 
     fn null(ring: Arc<Ring>, o: &NullOpts) -> Output {

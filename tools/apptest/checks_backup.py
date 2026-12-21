@@ -14,7 +14,7 @@ import shutil
 import time
 from pathlib import Path
 
-from checks_setup import Setup, failing, seg_pick, words_of
+from checks_setup import Setup, failing, seg_pick, words_in, words_of
 from driver import need
 from helpers import js_str, own_node, szn
 
@@ -312,8 +312,7 @@ def check_backup_first_start_skip(t):
         need(part in err, f"the error for {f.name}: {err!r}")
         need(app.js("return Backend.state;") == "no-node" and not root.exists() and not (s.dir / "identities").exists(),
              f"something was made with {f.name}")
-        for w in b["words"]:
-            need(w not in err.split(), "a word is in the error")
+        need(not words_in(b["words"], err), "words are in the error")
         refused.append(err)
         if len(refused) == 1:
             t.guard(app)

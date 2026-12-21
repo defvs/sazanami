@@ -57,7 +57,7 @@ fn an_empty_downloads_json_does_not_stop_the_node() {
         assert!(jobs.all().is_empty());
         assert!(!path.exists(), "moved aside");
         assert_eq!(std::fs::read(t.path().join("downloads.json.bad")).unwrap(), bytes);
-        assert_eq!(jobs.clear().unwrap(), 0);
+        assert!(jobs.clear().unwrap().is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), b"[]", "saved again");
     }
 }

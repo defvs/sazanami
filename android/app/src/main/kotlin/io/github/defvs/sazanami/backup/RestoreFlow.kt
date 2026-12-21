@@ -77,8 +77,12 @@ import kotlinx.serialization.json.JsonPrimitive
  * Cancel or Skip; [onDone]: after the report (its button shows busy meanwhile).
  */
 @Composable
-fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) {
-    val backups = LocalAppServices.current.backup
+fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) =
+    RestoreFlow(LocalAppServices.current.backup, firstStart, uri, onLeave, onDone)
+
+/** [RestoreFlow] on [backups] (the app's, or a test's). */
+@Composable
+internal fun RestoreFlow(backups: Backups, firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: suspend () -> Unit) {
     val report by backups.lastRestore.collectAsStateWithLifecycle()
     // Set once this restore is made: the report shows (kept across a rotation; the report stays in Backups).
     var done by rememberSaveable { mutableStateOf(false) }
@@ -94,8 +98,8 @@ fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: 
     val c = backups.contents
     when {
         done && r != null -> ReportPage(r, firstStart, onDone)
-        c != null && opened -> ContentsPage(c, firstStart, onLeave = leave) { done = true }
-        else -> FilePage(firstStart, uri, onLeave = leave) { opened = true }
+        c != null && opened -> ContentsPage(backups, c, firstStart, onLeave = leave) { done = true }
+        else -> FilePage(backups, firstStart, uri, onLeave = leave) { opened = true }
     }
 }
 
@@ -104,8 +108,7 @@ fun RestoreFlow(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onDone: 
  * file. With the root key in hand the file is opened at once: when it was made shows here too.
  */
 @Composable
-private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onOpened: () -> Unit) {
-    val backups = LocalAppServices.current.backup
+private fun FilePage(backups: Backups, firstStart: Boolean, uri: String?, onLeave: () -> Unit, onOpened: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val picked = backups.picked
@@ -262,14 +265,16 @@ private fun FilePage(firstStart: Boolean, uri: String?, onLeave: () -> Unit, onO
 
 /** What the file holds, and what to put back. */
 @Composable
-private fun ContentsPage(c: BackupContents, firstStart: Boolean, onLeave: () -> Unit, onRestored: () -> Unit) {
-    val backups = LocalAppServices.current.backup
+private fun ContentsPage(backups: Backups, c: BackupContents, firstStart: Boolean, onLeave: () -> Unit, onRestored: () -> Unit) {
     val scope = rememberCoroutineScope()
     var settings by rememberSaveable { mutableStateOf(false) }
     var folders by rememberSaveable { mutableStateOf(false) }
     var revoke by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    // Not left while the restore runs (its buttons are disabled): Back would drop the file the restore reads, which
+    // waits for the restore to end, on the main thread.
+    BackHandler(enabled = busy) {}
     StepPage(buttons = {
         StepButtons(
             left = stringResource(if (firstStart) R.string.setup_skip else R.string.set_cancel),
@@ -551,4 +556,7 @@ private fun CheckLine(label: String, checked: Boolean, onChange: (Boolean) -> Un
 /** "2026-12-17 14:05, Android, Sazanami 0.4.0" (the system named as the desktop app names it). */
 @Composable
 fun madeLine(ms: Long, platform: String, app: String): String =
-    stringResource(R.string.bak_made_line, Fmt.stamp(ms), backupSystemName(platform), app)
+    stringResource(R.string.bak_made_line, Fmt.stamp(ms), systemNameOf(platform), app)
+
+/** The system's name in [madeLine], the node's (tests, without the native library, put another). */
+internal var systemNameOf: (String) -> String = { backupSystemName(it) }

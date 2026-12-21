@@ -1983,8 +1983,9 @@ The daemon runs the public node as before and, for each group it is in, one more
   was opened before the peer was admitted, and the dialer opens a new one. A peer whose identity was removed is
   answered `Refused {reason: "removed", entries}` with the `unmember` entry (the identity of the `peer` entry held
   for the peer, else of the one it presents, checked but not stored: a removed member's entries are not kept);
-  any other failure `Refused {reason}`, and
-  the connection is closed. A node dialling a group peer sends `Admit` once connected.
+  any other failure `Refused {reason}`.
+  10 s after a `Refused` answer went out (time for the peer to read it), the node closes the peer's connections
+  unless it admitted the peer meanwhile. A node dialling a group peer sends `Admit` once connected.
 - `/szn/group/1` is a request-response protocol (CBOR, as §9) that runs only on direct connections, like the others;
   requests of at most 1 MiB, answers of at most 1 MiB, 30 s timeout. Its messages:
   `Join {group, token, entries}`, `Admit {group, entries}`; answers `Joined {entries}`, `Admitted {fresh}`,

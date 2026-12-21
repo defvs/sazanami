@@ -117,6 +117,9 @@ const STUCK_MARGIN: Duration = Duration::from_secs(60);
 /// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
 /// hole-punched connection does.
 const PUNCH_TWIN: Duration = Duration::from_secs(reach::PUNCH_TWIN_SECS);
+/// How long after a `/szn/group/1` refusal went out the peer's connections close (SPEC §13, Admission): the peer
+/// reads the answer first. A close that reaches the peer with the answer can drop it unread, as on a busy machine.
+const REFUSED_CLOSE: Duration = Duration::from_secs(10);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -632,6 +635,8 @@ enum Command {
         addr: Multiaddr,
     },
     Disconnect(PeerId),
+    /// Closes the connections of a peer refused over `/szn/group/1`, unless the gate admits it by now.
+    CloseRefused(PeerId),
     ListenAddrs(oneshot::Sender<Vec<Multiaddr>>),
     Connected(oneshot::Sender<Vec<PeerInfo>>),
     RoutingPeers(oneshot::Sender<usize>),
@@ -701,6 +706,8 @@ struct Task {
     unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
     unsent_bytes: u64,
     unsent_budget: u64,
+    /// The `/szn/group/1` refusals whose answer is on its way: the peer's connections close once it went out.
+    refusing: HashMap<(Proto, InboundRequestId), PeerId>,
     audio_timeout: Duration,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
     /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
@@ -1197,6 +1204,11 @@ impl Task {
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
+            Command::CloseRefused(peer) => {
+                if self.gate.as_ref().is_some_and(|g| !g.admits(&peer)) {
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                }
+            }
             Command::ListenAddrs(reply) => {
                 let _ = reply.send(self.swarm.listeners().cloned().collect());
             }
@@ -1263,6 +1275,9 @@ impl Task {
                     self.server.stats.unsent_peak.fetch_max(self.unsent_bytes, Ordering::Relaxed);
                 }
                 self.count(conn, &resp, false);
+                if matches!(resp, Response::Group(GroupResponse::Refused { .. })) {
+                    self.refusing.insert(id, peer);
+                }
                 if !self.respond(chan, resp) {
                     self.answered(id);
                 }
@@ -1536,6 +1551,15 @@ impl Task {
 
     /// libp2p reported the answer to an inbound request sent, or the request failed.
     fn answered(&mut self, id: (Proto, InboundRequestId)) {
+        if let Some(peer) = self.refusing.remove(&id) {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(REFUSED_CLOSE).await;
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(Command::CloseRefused(peer));
+                }
+            });
+        }
         let Some((peer, bytes)) = self.unsent.remove(&id) else { return };
         self.unsent_bytes = self.unsent_bytes.saturating_sub(bytes);
         if let Some(n) = self.held.get_mut(&peer) {
@@ -2506,6 +2530,7 @@ impl Node {
             unsent: HashMap::new(),
             unsent_bytes: 0,
             unsent_budget: cfg.unsent_budget,
+            refusing: HashMap::new(),
             audio_timeout: cfg.audio_timeout,
             conns: HashMap::new(),
             origins: origins.clone(),

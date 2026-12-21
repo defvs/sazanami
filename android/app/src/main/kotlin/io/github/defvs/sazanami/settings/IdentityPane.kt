@@ -47,9 +47,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.NodeController
+import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.api.getOrNull
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.ffi.Identity
@@ -71,6 +75,7 @@ import io.github.defvs.sazanami.setup.displayName
 import io.github.defvs.sazanami.setup.keyFileLocked
 import io.github.defvs.sazanami.setup.openDocument
 import io.github.defvs.sazanami.setup.rememberOpenKeyFile
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
@@ -332,11 +337,9 @@ fun ProfilePage(nav: Navigator, key: String?) {
     val scope = rememberCoroutineScope()
     val ids = rememberPolled(everyMs = 0) { api.get<IdentitiesAnswer>("/api/identities") }
     val me = ids.value?.identities?.let { l -> l.firstOrNull { it.key == key } ?: l.firstOrNull { it.main } }
-    val asKey = me?.key?.takeIf { !me.main }
-    val profile = remember(me?.key) { ProfileEditor(api, asKey) }
+    val profile = rememberProfileEditor(api, me)
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    LaunchedEffect(profile) { if (me != null) profile.load() }
     Scaffold(topBar = { SznTopBar(stringResource(R.string.set_profile), nav, subtitle = me?.let { Fmt.groups(it.fp) }) }) { padding ->
         Column(
             Modifier
@@ -371,6 +374,25 @@ fun ProfilePage(nav: Navigator, key: String?) {
     }
 }
 
+/** A profile being edited, kept through a configuration change (the activity made again): read once. */
+internal class ProfileModel(api: SznApi, asKey: String?) : ViewModel() {
+    val editor = ProfileEditor(api, asKey)
+    private var reading: Job? = null
+
+    fun start() {
+        if (reading == null) reading = viewModelScope.launch { editor.load() }
+    }
+}
+
+/** The profile editor of [me] (null while the identities load), read once. */
+@Composable
+internal fun rememberProfileEditor(api: SznApi, me: IdentityRow?): ProfileEditor {
+    val asKey = me?.key?.takeIf { !me.main }
+    val model = viewModel(key = "profile:" + me?.key) { ProfileModel(api, asKey) }
+    LaunchedEffect(model) { if (me != null) model.start() }
+    return model.editor
+}
+
 /** Settings' identity actions: they add an identity to the running node. */
 private fun adding(node: NodeController) = object : IdentityActions {
     override suspend fun create(file: ParcelFileDescriptor, passphrase: String?): Result<NewIdentity> =
@@ -390,12 +412,23 @@ private fun adding(node: NodeController) = object : IdentityActions {
 @Composable
 fun AddIdentityFlow(nav: Navigator) {
     val services = LocalAppServices.current
-    val api = services.api
-    val scope = rememberCoroutineScope()
     val actions = remember { adding(services.node) }
-    // choice, new, have, words, name. The words are not saved: a process death after "new" shows "words gone".
+    AddIdentityPages(services.api, actions, onClose = { nav.back() })
+}
+
+/** What [AddIdentityPages] keeps while its screen is on the stack: the new identity's words, shown once. */
+internal class AddIdentityVm : ViewModel() {
+    var words by mutableStateOf<String?>(null)
+}
+
+/** [AddIdentityFlow]'s steps, with the node's [actions]; [onClose] leaves them. */
+@Composable
+internal fun AddIdentityPages(api: SznApi, actions: IdentityActions, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    // choice, new, have, words, name. The words are kept through a configuration change (the activity made again),
+    // never saved: a process death after "new" shows "words gone".
     var step by rememberSaveable { mutableStateOf("choice") }
-    var words by remember { mutableStateOf<String?>(null) }
+    val kept = viewModel { AddIdentityVm() }
     var fileName by rememberSaveable { mutableStateOf<String?>(null) }
     var key by rememberSaveable { mutableStateOf<String?>(null) }
     var fp by rememberSaveable { mutableStateOf("") }
@@ -413,7 +446,7 @@ fun AddIdentityFlow(nav: Navigator) {
         when (step) {
             "new", "have" -> step = "choice"
             "words", "name" -> {}
-            else -> nav.back()
+            else -> onClose()
         }
     }
     LaunchedEffect(step, key) {
@@ -436,7 +469,7 @@ fun AddIdentityFlow(nav: Navigator) {
                 )
                 "new" -> NewIdentityForm(actions, onBack = { step = "choice" }) { m, f ->
                     made(m.identity)
-                    words = m.words
+                    kept.words = m.words
                     fileName = f
                     step = "words"
                 }
@@ -444,14 +477,14 @@ fun AddIdentityFlow(nav: Navigator) {
                     made(it)
                     step = "name"
                 }
-                "words" -> RecoveryWordsPage(words, fileName) {
-                    words = null
+                "words" -> RecoveryWordsPage(kept.words, fileName) {
+                    kept.words = null
                     step = "name"
                 }
                 else -> StepPage(buttons = {
                     StepButtons(
                         left = stringResource(R.string.setup_skip),
-                        onLeft = { nav.back() },
+                        onLeft = { onClose() },
                         primary = stringResource(R.string.set_save),
                         enabled = name.isNotBlank() && name.trim() != nameWas,
                         busy = busy,
@@ -462,7 +495,7 @@ fun AddIdentityFlow(nav: Navigator) {
                                 val r = api.post<JsonObject, ProfileBody>("/api/profile", ProfileBody(name = name.trim(), asKey = key))
                                 busy = false
                                 when (r) {
-                                    is ApiResult.Ok -> nav.back()
+                                    is ApiResult.Ok -> onClose()
                                     is ApiResult.Failure -> error = r.message
                                 }
                             }

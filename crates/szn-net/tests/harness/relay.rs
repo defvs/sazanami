@@ -117,7 +117,7 @@ async fn relay_only_scenario(net: Net) {
     let e = hidden.node.request(a.id(), have()).await.unwrap_err();
     assert!(matches!(e, RequestError::RelayOnly), "the hidden node to A: {e:?}");
     let e = a.node.sync_feed(hidden.id(), vec![szn_model::PublicKey([7; 32])]).await.unwrap_err();
-    assert!(matches!(e, SyncError::RelayOnly), "feed sync: {e:?}");
+    assert!(matches!(e.error, SyncError::RelayOnly), "feed sync: {e:?}");
     assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
     // The relayed connection stays for introductions.
     let conns = a.node.connected().await.unwrap();

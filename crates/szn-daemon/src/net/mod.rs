@@ -104,26 +104,7 @@ async fn sync_peer(
     peer: PeerId,
     sessions: Vec<(Vec<PublicKey>, Option<Vec<String>>)>,
 ) -> Value {
-    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-    for (authors, types) in sessions {
-        match p2p.sync_feed_typed(peer, authors, types).await {
-            Ok(r) => {
-                for (k, n) in [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)] {
-                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
-                }
-                if r.cut.is_some() {
-                    out["more"] = json!(true);
-                }
-            }
-            Err(e) => {
-                if matches!(e, szn_net::feed::SyncError::RelayOnly) {
-                    out["relay_only"] = json!(true);
-                }
-                out["error"] = json!(e.to_string());
-                break;
-            }
-        }
-    }
+    let out = rounds::peer_sessions(&peer, sessions, |authors, types| p2p.sync_feed_typed(peer, authors, types)).await;
     let stored = out["stored"].as_u64().unwrap_or(0);
     if stored > 0 {
         p2p.announce_now();
@@ -240,6 +221,7 @@ impl Net {
             tracing::warn!("download {}: {}", j.id, j.error.as_deref().unwrap_or_default());
             jobs::remove_staging(&j);
         }
+        net.remove_unknown_downloads();
         for j in net.jobs.all() {
             match j.state.as_str() {
                 "running" if j.download.is_some() => net.clone().spawn_waiter(j.id),
@@ -593,6 +575,11 @@ impl Net {
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
+            // A group's node stopped under the download: this node left the group.
+            let st = match me.left_group(&job, &p2p) {
+                Some(why) => Err(anyhow!(why)),
+                None => st.map_err(|e| anyhow!("{e}")),
+            };
             match st {
                 Ok(DownloadState::Complete) => {
                     let _ = me.jobs.update(id, |j| {
@@ -636,6 +623,14 @@ impl Net {
                 }
             }
         });
+    }
+
+    /// Why the node of a group's job is not `p2p` any more: this node left the group (or was removed from it), which
+    /// stopped the group's node.
+    fn left_group(&self, job: &jobs::Job, p2p: &Arc<szn_net::Node>) -> Option<String> {
+        let g = job.group.as_ref()?;
+        let same = self.job_p2p(job).is_ok_and(|n| Arc::ptr_eq(&n, p2p));
+        (!same).then(|| format!("this node left the group {}", g.name))
     }
 
     /// Keeps a download's counters in its job (they go when the download store forgets it).
@@ -736,6 +731,9 @@ impl Net {
                 tracing::warn!("freeing download {did}: {e}");
             }
         }
+        // The pieces failed jobs of the release kept are not needed any more (this one used them).
+        let same = |o: &jobs::Job| o.version == job.version && o.group_id() == job.group_id();
+        self.free_failed(&self.jobs.all().into_iter().filter(same).collect::<Vec<_>>());
         self.jobs.update(id, |j| {
             j.state = "done".into();
             j.output = Some(rebuilt.path.clone());
@@ -978,6 +976,15 @@ impl NetApi for Net {
                 job.bytes_total = spec.estimate();
                 let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
                 job.download = Some(did);
+                // This node left the group while the job was prepared: the download it started on the group's
+                // stopped node goes, and the job fails as the group's other downloads did.
+                if let Some(why) = self.left_group(&job, &p2p) {
+                    self.free(&p2p, did);
+                    job.download = None;
+                    job.state = "failed".into();
+                    job.error = Some(why);
+                    job.finished_ms = Some(now_ms());
+                }
                 let job = self.jobs.add(job)?;
                 self.keep_record(&job);
                 me.spawn_waiter(job.id);
@@ -1004,9 +1011,9 @@ impl NetApi for Net {
                 v
             })
             .collect();
-        // Downloads `szn-net` has that no job knows (a lost downloads.json).
-        let known: HashSet<(Option<GroupId>, i64)> =
-            self.jobs.all().iter().filter_map(|j| Some((j.group_id(), j.download?))).collect();
+        // Downloads `szn-net` has that no job knows (a `get` fetching tags or pictures before it starts; those left
+        // from before the start are removed then).
+        let known = self.known_downloads();
         for (key, v) in live {
             if !known.contains(&key) {
                 let mut v = v.clone();
@@ -1024,6 +1031,12 @@ impl NetApi for Net {
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
         match job.state.as_str() {
             "running" | "paused" | "rebuilding" => {}
+            // The pieces it kept go.
+            "failed" => {
+                self.free_failed(std::slice::from_ref(&job));
+                self.jobs.update(id, |j| j.state = "cancelled".into())?;
+                return Ok(json!({ "cancelled": id }));
+            }
             s => bail!("download {id} is {s}"),
         }
         let job = self.jobs.update(id, |j| {
@@ -1066,6 +1079,20 @@ impl NetApi for Net {
     }
 
     fn group_stop(&self, id: &GroupId) {
+        // The node leaves the group: its downloads end, their pieces going with the group's folder.
+        for j in self.jobs.all().into_iter().filter(|j| j.group_id() == Some(*id) && !j.finished()) {
+            let _ = self.jobs.update(j.id, |j| {
+                if !j.finished() {
+                    let name = j.group.as_ref().map(|g| g.name.as_str()).unwrap_or_default();
+                    j.error = Some(format!("this node left the group {name}"));
+                    j.state = "failed".into();
+                    j.finished_ms = Some(now_ms());
+                }
+            });
+            if let Some(cancel) = self.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).get(&j.id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
         self.groups.stop(id);
     }
 
@@ -1082,7 +1109,8 @@ impl NetApi for Net {
     }
 
     fn shutdown(&self) {
-        self.groups.stop_all();
+        // The tasks waiting on downloads go before the nodes stop: a download stopped by a stop is not a failure, and
+        // its job is picked up at the next start.
         let _ = self.stop.send(true);
         for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
@@ -1097,6 +1125,7 @@ impl NetApi for Net {
                 }
             });
         }
+        self.groups.stop_all();
         let Some(mut p2p) = self.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
         // Tasks just aborted may still hold the node for a moment.
         for _ in 0..50 {
@@ -1118,6 +1147,61 @@ impl NetApi for Net {
 impl Net {
     fn self_arc(&self) -> Result<Arc<Self>> {
         self.me.get().and_then(|w| w.upgrade()).ok_or_else(|| anyhow!("the network has stopped"))
+    }
+
+    /// The downloads the jobs know, by node (`None`: the public one).
+    fn known_downloads(&self) -> HashSet<(Option<GroupId>, i64)> {
+        self.jobs.all().iter().filter_map(|j| Some((j.group_id(), j.download?))).collect()
+    }
+
+    /// Deletes a download and its pieces (those another download shares stay).
+    fn free(&self, p2p: &szn_net::Node, did: i64) {
+        if let Err(e) = self.rt.block_on(p2p.cancel(did)) {
+            tracing::warn!("freeing download {did}: {e}");
+        }
+    }
+
+    /// At start: deletes the downloads of every node that no job knows (SPEC §10), those of jobs that ended before
+    /// the stop (finished jobs are not kept) or whose job was lost; `szn-net` removes previews itself.
+    fn remove_unknown_downloads(&self) {
+        let known = self.known_downloads();
+        for (group, p2p) in self.all_p2p() {
+            let store = p2p.download_store().clone();
+            let ids = match store.ids(None) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::warn!("listing the downloads: {e}");
+                    continue;
+                }
+            };
+            for did in ids.into_iter().filter(|d| !known.contains(&(group, *d))) {
+                if store.spec(did).ok().flatten().is_some_and(|s| s.preview) {
+                    continue;
+                }
+                tracing::info!("download {did}: no job has it; its pieces are deleted");
+                self.free(&p2p, did);
+            }
+        }
+    }
+
+    /// Deletes the downloads the `failed` jobs kept: a failed job keeps its pieces while it is listed (SPEC §10: a new
+    /// `get` of the release uses them), until it is cleared or cancelled, or a new `get` of the release is done. A
+    /// download another job has stays. Runs on a blocking thread.
+    fn free_failed(&self, failed: &[jobs::Job]) {
+        let all = self.jobs.all();
+        for j in failed.iter().filter(|j| j.state == "failed") {
+            let Some(did) = j.download else { continue };
+            if all.iter().any(|o| o.id != j.id && o.group_id() == j.group_id() && o.download == Some(did)) {
+                continue;
+            }
+            // A group left took its downloads with its folder.
+            let Ok(p2p) = self.job_p2p(j) else { continue };
+            // The job's own download: the node of a group joined again numbers its downloads anew.
+            let spec = p2p.download_store().spec(did).ok().flatten();
+            if spec.is_some_and(|s| !s.preview && s.version.is_some_and(|v| v.to_hex() == j.version)) {
+                self.free(&p2p, did);
+            }
+        }
     }
 
     /// Marks the record a download starts from as acted on by the user: it stays when its author leaves the

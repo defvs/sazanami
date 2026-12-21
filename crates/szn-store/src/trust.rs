@@ -614,6 +614,25 @@ impl Store {
         Ok(uses.into_iter().find(|u| u.author == *key))
     }
 
+    /// The entries held of an author on each UTC day by `ts`, as [`QuotaUse::busiest_day`] counts them: by day number
+    /// (`ts / 86,400,000`), the days with none left out.
+    pub fn held_per_day(&self, author: &PublicKey) -> Result<HashMap<u64, u64>> {
+        let g = self.reader()?;
+        let mut st = g
+            .prepare_cached(&format!(
+                "SELECT ts / 86400000, count(*) FROM entries WHERE author = ?1 AND {HELD} AND ts >= 0
+                 GROUP BY ts / 86400000"
+            ))
+            .db()?;
+        let rows = st.query_map([author.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).db()?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (day, n) = row.db()?;
+            out.insert(u(day), u(n));
+        }
+        Ok(out)
+    }
+
     /// The replicated authors not at or over a quota: those whose every entry is synced ([`SyncScope::All`]).
     pub fn sync_authors(&self) -> Result<Vec<PublicKey>> {
         Ok(self.replicated()?.into_iter().filter(|q| !q.full()).map(|q| q.author).collect())

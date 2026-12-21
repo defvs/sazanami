@@ -130,6 +130,14 @@ pub trait EntryStore: Send + Sync {
     /// first.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome>;
 
+    /// [`EntryStore::insert`] for an entry received with `blob_bytes` bytes of small blobs it references that the
+    /// node lacks, stored after it if it is stored (SPEC §9): a store with feed quotas counts them (SPEC §6). The
+    /// default ignores them.
+    fn insert_with_blobs(&self, entry: &SignedEntry, blob_bytes: u64) -> Result<InsertOutcome> {
+        let _ = blob_bytes;
+        self.insert(entry)
+    }
+
     /// The reconciliation set for these authors (SPEC §9): every held entry by them that passed the signature and
     /// encoding checks, except those invalid by revocation, waiting for a keep-list blob, or not yet valid by the
     /// clock rule. Entries signed by a device key with no known `device` entry are left out too: they cannot be

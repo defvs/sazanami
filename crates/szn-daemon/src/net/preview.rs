@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use szn_model::{EntryId, GroupId, PcmFormat, PcmId, TrackShape, version_id};
+use szn_net::dstore::DownloadStore;
 use szn_net::{DownloadSpec, DownloadState, TrackSpec};
 use tokio::sync::watch;
 
@@ -184,7 +185,8 @@ impl Net {
             let store = p2p.download_store().clone();
             let shape = store.track_shape(pcm).ok().flatten();
             if shape.is_some() {
-                return Some(Arriving { store, shape, failed: previewed.flatten() });
+                let failed = previewed.flatten().or_else(|| fetch_failed(&store, pcm));
+                return Some(Arriving { store, shape, failed });
             }
             first.get_or_insert(store);
         }
@@ -212,4 +214,28 @@ impl Net {
             }
         }
     }
+}
+
+/// Why a track's pieces will not come: every download of `store` that fetches it failed (a failed job keeps its
+/// download until it is cleared); `None` while one of them runs, is paused or is complete.
+fn fetch_failed(store: &DownloadStore, pcm: &PcmId) -> Option<String> {
+    let failed = store.ids(Some(&DownloadState::Failed(String::new()))).ok()?;
+    if failed.is_empty() {
+        return None;
+    }
+    let mut why = None;
+    for id in store.ids(None).ok()? {
+        if !store.spec(id).ok().flatten().is_some_and(|s| s.tracks.iter().any(|t| t.shape.pcm_id == *pcm)) {
+            continue;
+        }
+        if !failed.contains(&id) {
+            return None;
+        }
+        if why.is_none()
+            && let Some(DownloadState::Failed(e)) = store.info(id).ok().flatten().map(|i| i.state)
+        {
+            why = Some(e);
+        }
+    }
+    why
 }

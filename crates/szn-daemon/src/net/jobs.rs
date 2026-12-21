@@ -4,7 +4,9 @@
 //!
 //! Unfinished jobs (running, paused, rebuilding) are kept in `<data dir>/downloads.json`, so that a restarted daemon
 //! picks up the downloads `szn-net` resumes (a paused one stays paused); finished ones (done, failed, cancelled) are
-//! kept in memory only, until `POST /api/downloads/clear` or the next start.
+//! kept in memory only, until `POST /api/downloads/clear` or the next start. A failed job keeps its download's pieces
+//! (a new `get` of the release uses them) until then, or until it is cancelled or a new `get` of the release is done;
+//! the daemon deletes the downloads no job knows when it starts.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -224,14 +226,13 @@ impl Jobs {
         Ok(job)
     }
 
-    /// Drops the finished jobs; returns how many.
-    pub fn clear(&self) -> Result<usize> {
+    /// Drops the finished jobs; returns them.
+    pub fn clear(&self) -> Result<Vec<Job>> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        let before = list.len();
-        list.retain(|j| !j.finished());
-        let n = before - list.len();
+        let (gone, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *list).into_iter().partition(Job::finished);
+        *list = kept;
         self.save(&list)?;
-        Ok(n)
+        Ok(gone)
     }
 
     /// Changes a job.
@@ -842,6 +843,8 @@ pub fn rebuild(
 
 /// A job as the API shows it. `live` adds the progress of a running download.
 pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
+    // Every piece came (a failed job too, when its rebuild failed).
+    let fetched = matches!(j.state.as_str(), "rebuilding" | "done") || j.fetched_ms.is_some();
     let mut v = json!({
         "id": j.id, "title": j.title, "record": j.record, "version": j.version, "state": j.state,
         "output": j.output, "out_dir": j.out_dir, "error": j.error, "missing": j.missing, "notes": j.notes,
@@ -849,7 +852,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
         "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
-        "bytes_total": j.bytes_total, "bytes_done": if matches!(j.state.as_str(), "rebuilding" | "done") { j.bytes_total } else { 0 },
+        "bytes_total": j.bytes_total, "bytes_done": if fetched { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
         "resumed_pieces": j.resumed_pieces, "download": j.download,
         "sources": j.sources.iter().map(|(p, (pieces, bytes))| json!({ "peer": p, "pieces": pieces, "bytes": bytes }))

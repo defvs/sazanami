@@ -1018,10 +1018,11 @@ once.
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
 - Audio is written as FLAC with the snapshot's vendor string, comments in order, pictures and CUESHEET block
-  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track whose path
-  does not end in `.flac` (a WAV or WavPack rip) is written as FLAC at that path with the extension `.flac`, and the
-  user is told. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER,
-  ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
+  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track or image
+  file whose path does not end in `.flac` (a WAV, APE or WavPack rip) is written as FLAC at that path with the
+  extension `.flac`, and the user is told; an image's cue sheet is written as published, so it still names the old
+  file. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER, ALBUM,
+  ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
 - The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
   `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
 - Pictures embedded in a FLAC file are held whole while it is written. A picture is embedded only when its PICTURE

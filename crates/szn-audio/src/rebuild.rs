@@ -644,6 +644,8 @@ fn plan<'r>(
     let mut taken: HashSet<String> = release_paths(release).into_iter().map(collision_key).collect();
     let multi = release.discs.len() > 1;
     let mut out = Vec::new();
+    // Images written under a name of their own: (the record's path, the path written).
+    let mut images: Vec<(String, String)> = Vec::new();
     for disc in &release.discs {
         if disc.tracks.is_empty() {
             continue;
@@ -684,7 +686,7 @@ fn plan<'r>(
                 return Err(invalid(format!("the tracks of image disc {} have different paths", disc.n)));
             }
             let written = match path {
-                Some(p) => p.to_string(),
+                Some(p) => flac_path(p),
                 None => format!("{disc_dir}{}", image_name(&taken, &disc_dir).0),
             };
             let snap = snapshot(path, disc.n, None);
@@ -695,6 +697,11 @@ fn plan<'r>(
                 render(disc.n, t, &tags.comments, true);
             }
             if opts.tracks.is_empty() {
+                if let Some(p) = path
+                    && written != p
+                {
+                    images.push((p.to_string(), written.clone()));
+                }
                 if !from_snapshot {
                     notes.push(format!("{written}: no tags in the snapshot; tags made from the record"));
                 }
@@ -720,7 +727,11 @@ fn plan<'r>(
                 }
                 let title = t.title.clone().unwrap_or_else(|| format!("Track {:02}", t.n));
                 let p = format!("{dir}{}", component(&format!("{:02}. ", t.n), &title, ".flac"));
-                notes.push(format!("track {} of the image {written} written as a file of its own", t.n));
+                notes.push(format!(
+                    "track {} of the image {} written as a file of its own",
+                    t.n,
+                    path.unwrap_or(&written)
+                ));
                 let embed = embed(&own);
                 let content = Content::Audio(AudioFile { format, tracks: vec![t], tags: own, embed });
                 out.push(Item { path: p, content, place: Place::Track(disc.n, t.n) });
@@ -841,6 +852,17 @@ fn plan<'r>(
         if wanted && !opts.skip.iter().any(|s| naming::skip_matches(s, p)) {
             out.push(Item { path: p.clone(), content: Content::Blob(f.blob, f.size, f.role), place: Place::Release });
         }
+    }
+    // A cue is written as published: next to an image saved under a new name, it still names the old one.
+    for (p, written) in images {
+        let (dir, name) = split_dir(&p);
+        let cue =
+            out.iter().any(|i| matches!(i.content, Content::Blob(_, _, FileRole::Cue)) && split_dir(&i.path).0 == dir);
+        notes.push(if cue {
+            format!("{p} was saved as {written}; its cue still names {name}.")
+        } else {
+            format!("{p} was saved as {written}.")
+        });
     }
     let prefix = match &release.container {
         Some(c) if opts.zip => {

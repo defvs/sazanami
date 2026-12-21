@@ -14,7 +14,10 @@ use szn_audio::naming::Template;
 use szn_audio::rebuild::{Layout, Options, TrackAudio, plan_files, rebuild};
 use szn_audio::{Analyzer, AudioConfig, pcm};
 use szn_model::mem::MemBlobStore;
-use szn_model::{CdDisc, Disc, DiscLayout, PcmFormat, PcmId, Release, ReleaseKind, TocEntry, Track, TrackShape};
+use szn_model::{
+    BlobStore, CdDisc, Disc, DiscLayout, FileRole, PcmFormat, PcmId, Release, ReleaseFile, ReleaseKind, TocEntry,
+    Track, TrackShape,
+};
 use szn_sys::vfs::{Backend, Entry, Metadata, Std};
 
 const CD: PcmFormat = PcmFormat::CD;
@@ -92,30 +95,45 @@ fn cd_release(artist: &str, title: &str, tracks: Vec<Track>, layout: DiscLayout)
 }
 
 /// DATA-8: an image rip whose image is not FLAC (`CDImage.wav`, or APE, WavPack, TAK, TTA, which import accepts) is
-/// rebuilt as FLAC bytes under the image's own name. SPEC §10: "A track whose path does not end in `.flac` (a WAV or
-/// WavPack rip) is written as FLAC at that path with the extension `.flac`, and the user is told." Track rips get
-/// this (`flac_path`); image discs keep the path as it is.
+/// written as FLAC under its name with the extension `.flac`, as a track rip is (SPEC §10), and the user is told; a
+/// cue next to it is written as published, so the note says that it still names the old file.
 #[test]
-#[ignore = "hunt: DATA-8"]
 fn image_disc_not_in_flac_is_written_with_the_flac_extension() {
     let mut mem = Mem(HashMap::new());
     let tracks =
         vec![track(&mut mem, 1, 3, Some("CDImage.wav"), "One"), track(&mut mem, 2, 2, Some("CDImage.wav"), "Two")];
-    let release = cd_release("Artist", "Album", tracks, DiscLayout::Image);
+    let mut release = cd_release("Artist", "Album", tracks, DiscLayout::Image);
     let opts = Options { threads: 1, ..Options::default() };
 
     let planned = plan_files(&release, None, &opts).unwrap();
     let audio: Vec<&str> = planned.files.iter().filter(|f| !f.tracks.is_empty()).map(|f| f.path.as_str()).collect();
-
-    let out = tempfile::tempdir().unwrap();
-    let analyzer = Analyzer::new(AudioConfig::default());
-    let r = rebuild(&analyzer, &release, None, &mem, &MemBlobStore::new(), out.path(), &opts).unwrap();
-    let written = out.path().join(&r.written[0]);
-    let head = std::fs::read(&written).unwrap()[..4].to_vec();
-    eprintln!("planned {audio:?}; written {:?} starting with {:?}", r.written, String::from_utf8_lossy(&head));
-    assert_eq!(&head, b"fLaC");
     assert_eq!(audio, ["Artist - Album/CDImage.flac"], "planned name");
-    assert_eq!(r.written, ["Artist - Album/CDImage.flac"], "a FLAC stream written as {written:?}");
+
+    let analyzer = Analyzer::new(AudioConfig::default());
+    let blobs = MemBlobStore::new();
+    let out = tempfile::tempdir().unwrap();
+    let r = rebuild(&analyzer, &release, None, &mem, &blobs, out.path(), &opts).unwrap();
+    assert_eq!(r.written, ["Artist - Album/CDImage.flac"]);
+    assert_eq!(&std::fs::read(out.path().join(&r.written[0])).unwrap()[..4], b"fLaC");
+    assert!(r.notes.iter().any(|n| n == "CDImage.wav was saved as CDImage.flac."), "{:?}", r.notes);
+
+    // With its cue, written byte for byte: it still names the WAV.
+    let cue = b"FILE \"CDImage.wav\" WAVE\r\n  TRACK 01 AUDIO\r\n    INDEX 01 00:00:00\r\n  TRACK 02 AUDIO\r\n    INDEX 01 00:00:03\r\n";
+    let blob = blobs.put(cue).unwrap();
+    let size = cue.len() as u64;
+    release.files.push(ReleaseFile {
+        path: Some("CDImage.cue".into()),
+        role: FileRole::Cue,
+        disc: Some(1),
+        blob,
+        size,
+    });
+    let out = tempfile::tempdir().unwrap();
+    let r = rebuild(&analyzer, &release, None, &mem, &blobs, out.path(), &opts).unwrap();
+    assert_eq!(r.written, ["Artist - Album/CDImage.cue", "Artist - Album/CDImage.flac"]);
+    assert_eq!(std::fs::read(out.path().join("Artist - Album/CDImage.cue")).unwrap(), cue);
+    let note = "CDImage.wav was saved as CDImage.flac; its cue still names CDImage.wav.";
+    assert!(r.notes.iter().any(|n| n == note), "{:?}", r.notes);
 }
 
 // DATA-15 (half 1).

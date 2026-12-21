@@ -1150,9 +1150,10 @@ Details:
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
   scan; on the download folder, `download_dir_shared` too); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
-- A file is indexed once, under the deepest library folder holding it. A scan of a library folder leaves out the
-  library folders inside it, and drops what its index still holds below one of them (a folder added inside it since
-  its last scan), even when nothing else is left in it.
+- A file is indexed once, under the deepest library folder holding it. A library folder added inside another takes
+  the index of what it holds at once, with no scan, and a library folder removed gives its index to the folder it is
+  in (unless it sits in a hidden folder there). A scan of a library folder leaves out the library folders inside it,
+  and drops what its index still holds below one of them, even when nothing else is left in it.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
   not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder

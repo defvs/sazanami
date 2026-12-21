@@ -49,14 +49,25 @@ object LibState {
     }
 }
 
+/** A row's key in the library's lists (their lazy items are keyed by it): a row read twice is listed once. */
+fun rowKey(row: Any?): Any? = when (row) {
+    is ReleaseRow -> "r:" + row.id
+    is TrackRow -> "t:" + row.key
+    is UserRow -> "u:" + row.key
+    is ArtistRow -> "a:" + row.name
+    else -> row
+}
+
 /**
  * A list read a page at a time from `GET /api/browse` ([path] with its query, without `offset` and `limit`), kept
- * in place when read again (the library changed).
+ * in place when read again (the library changed). [key]: a row's key in the list; a row already listed is not added
+ * again.
  */
 class Pager<T>(
     private val api: SznApi,
     private val serializer: KSerializer<BrowsePage<T>>,
     val pageSize: Int,
+    private val key: (T) -> Any? = ::rowKey,
     private val onPage: (BrowsePage<T>) -> Unit,
 ) {
     val items = mutableStateListOf<T>()
@@ -72,6 +83,9 @@ class Pager<T>(
     private var path: String? = null
     private var gen = 0
 
+    /** To read again once the page loading is in: asked meanwhile, or a page brought rows already listed. */
+    private var stale = false
+
     val hasMore: Boolean get() = next != null
 
     /** Starts over with [path] (null: nothing to read). */
@@ -84,6 +98,7 @@ class Pager<T>(
         ready = path == null
         error = null
         loading = false
+        stale = false
         if (path != null) more()
     }
 
@@ -101,7 +116,12 @@ class Pager<T>(
             is ApiResult.Ok -> {
                 val v = r.value
                 if (at == 0) items.clear()
-                items.addAll(v.items)
+                // The node pages by offset over the catalog as it is now: after a change (a scan, a sync), a page can
+                // start with rows already listed. They are left out, and the list is read again in place.
+                val listed = items.mapTo(HashSet()) { key(it) }
+                val rows = v.items.filter { listed.add(key(it)) }
+                if (rows.size < v.items.size) stale = true
+                items.addAll(rows)
                 total = v.total
                 next = v.next
                 ready = true
@@ -110,12 +130,17 @@ class Pager<T>(
             }
             is ApiResult.Failure -> error = r.message
         }
+        if (stale) refresh()
     }
 
     /** Reads what is shown again, in place. */
     suspend fun refresh() {
         val p = path ?: return
-        if (loading) return
+        if (loading) {
+            stale = true
+            return
+        }
+        stale = false
         val g = gen
         val want = maxOf(pageSize, items.size)
         val fresh = mutableListOf<T>()
@@ -134,14 +159,18 @@ class Pager<T>(
         }
         loading = false
         val v = last ?: return
-        if (fresh != items.toList()) {
+        val listed = HashSet<Any?>()
+        val rows = fresh.filter { listed.add(key(it)) }
+        if (rows != items.toList()) {
             items.clear()
-            items.addAll(fresh)
+            items.addAll(rows)
         }
         total = v.total
         next = v.next
         ready = true
+        error = null
         onPage(v)
+        if (stale) refresh()
     }
 
     private companion object {
@@ -181,10 +210,13 @@ class LibraryModel(private val api: SznApi, private val prefs: LibPrefs?) : View
     var allError by mutableStateOf<String?>(null)
         private set
 
-    val releases = Pager(api, serializer<BrowsePage<ReleaseRow>>(), 60, ::found)
-    val tracks = Pager(api, serializer<BrowsePage<TrackRow>>(), 200, ::found)
-    val users = Pager(api, serializer<BrowsePage<UserRow>>(), 60, ::found)
-    val artists = Pager(api, serializer<BrowsePage<ArtistRow>>(), 60, ::found)
+    val releases = Pager(api, serializer<BrowsePage<ReleaseRow>>(), 60, onPage = ::found)
+    val tracks = Pager(api, serializer<BrowsePage<TrackRow>>(), 200) { page ->
+        found(page)
+        prunePicks()
+    }
+    val users = Pager(api, serializer<BrowsePage<UserRow>>(), 60, onPage = ::found)
+    val artists = Pager(api, serializer<BrowsePage<ArtistRow>>(), 60, onPage = ::found)
 
     /** Tracks picked (long press in Tracks), by their key. */
     val picked = mutableStateMapOf<String, TrackRow>()
@@ -298,6 +330,7 @@ class LibraryModel(private val api: SznApi, private val prefs: LibPrefs?) : View
         } else {
             val p = pager(c) ?: return
             p.reset(if (nothing) null else withQuery("/api/browse", listOf("kind" to c.kind) + base))
+            if (c == Category.Tracks) prunePicks()
         }
     }
 
@@ -366,4 +399,11 @@ class LibraryModel(private val api: SznApi, private val prefs: LibPrefs?) : View
 
     /** The picked tracks in list order. */
     fun pickedInOrder(): List<TrackRow> = tracks.items.filter { it.key in picked }
+
+    /** Drops the picks the list no longer shows, or shows held (read again, or for another search). */
+    private fun prunePicks() {
+        if (picked.isEmpty()) return
+        val pickable = tracks.items.filterNot { it.held }.mapTo(HashSet()) { it.key }
+        for (k in picked.keys.toList()) if (k !in pickable) picked.remove(k)
+    }
 }

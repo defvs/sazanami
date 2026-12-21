@@ -5,9 +5,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.platform.LocalContext
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
-import io.github.defvs.sazanami.core.LocalAppServices
+import io.github.defvs.sazanami.core.AppServices
 import io.github.defvs.sazanami.storage.FolderGrants
 import io.github.defvs.sazanami.storage.Pickers
 import kotlinx.serialization.json.JsonObject
@@ -19,12 +20,14 @@ import kotlinx.serialization.json.JsonObject
  */
 @Composable
 fun rememberFolderPicker(onPicked: (Result<String>) -> Unit): (String?) -> Unit {
-    val folders = LocalAppServices.current.folders
+    // The grants are read when the picker opens and answers, not while drawing: a page drawn outside the app's shell (a
+    // test's) has no app services.
+    val context = LocalContext.current
     val picked by rememberUpdatedState(onPicked)
     val launcher = rememberLauncherForActivityResult(Pickers.folder) { uri ->
-        if (uri != null) picked(folders.accept(uri).map { it.path })
+        if (uri != null) picked(AppServices.of(context).folders.accept(uri).map { it.path })
     }
-    return { path -> launcher.launch(path?.let { folders.initialUri(it) }) }
+    return { path -> launcher.launch(path?.let { AppServices.of(context).folders.initialUri(it) }) }
 }
 
 /** Whether a node folder lies on the device's shared storage or an SD card and no working grant covers it. */

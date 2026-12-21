@@ -72,6 +72,14 @@ class Backups(context: Context, private val node: NodeController, private val th
     /** The last restore's report, while the app runs: its folders to pick again stay on the Backup page. */
     val lastRestore: StateFlow<RestoreReport?> = report.asStateFlow()
 
+    private val restoringNow = MutableStateFlow(false)
+
+    /**
+     * Set while a restore runs, whichever page started it: a page made again (a rotation) still sees it, and it ends
+     * with the node's call even when that page is gone.
+     */
+    val restoring: StateFlow<Boolean> = restoringNow.asStateFlow()
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val library: SharedPreferences = app.getSharedPreferences(LIBRARY_PREFS, Context.MODE_PRIVATE)
     private val libraryChanged = MutableStateFlow(0)
@@ -216,17 +224,22 @@ class Backups(context: Context, private val node: NodeController, private val th
 
     /** Restores the opened file; [prefs]: the app's preferences too. The key and the file are wiped once done. */
     suspend fun restore(settings: Boolean, folders: Boolean, revokeOld: Boolean, prefs: Boolean): Result<RestoreReport> {
-        running()
-        val r = node.backupRestore(settings, folders, revokeOld).mapCatching { RestoreReport.parse(it) }
-        r.onSuccess {
-            restored(it, prefs)
-            picked = null
-            contents = null
-            // The first start's restore step is done: the node writes its own copy for Android's backup again.
-            if (brought.value) dropBroughtBack()
+        restoringNow.value = true
+        try {
+            running()
+            val r = node.backupRestore(settings, folders, revokeOld).mapCatching { RestoreReport.parse(it) }
+            r.onSuccess {
+                restored(it, prefs)
+                picked = null
+                contents = null
+                // The first start's restore step is done: the node writes its own copy for Android's backup again.
+                if (brought.value) dropBroughtBack()
+            }
+            held()
+            return r
+        } finally {
+            restoringNow.value = false
         }
-        held()
-        return r
     }
 
     /** Drops the restore under way: the root key and the file are wiped. */

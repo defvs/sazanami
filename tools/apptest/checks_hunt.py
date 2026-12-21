@@ -25,6 +25,9 @@ from helpers import js_str, szn
 
 ORDER = 98
 STEPS = ["hunt_6", "hunt_16", "hunt_18", "hunt_26", "hunt_30", "hunt_33"]
+# They need the world just as seeded (Long Crossing and Collected Tides not held, the review not opened yet): run only
+# when `--only` names them.
+NAMED_ONLY = True
 
 # Seconds the slow `szn` waits before it runs: a restore or revoke stays busy that long.
 SLOW = 6

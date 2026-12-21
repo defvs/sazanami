@@ -2,7 +2,7 @@
 //! polling) neither block the GUI nor start a thread each.
 
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -61,11 +61,34 @@ fn waits(path: &str) -> bool {
 /// Runs the request for `path` with `f`: on a worker thread, or on a thread of its own for a route the node may hold
 /// for minutes, so that those never take the workers the other requests need.
 pub fn request(path: &str, f: impl FnOnce() + Send + 'static) {
-    if waits(path) {
-        let _ = std::thread::Builder::new().name("szn-request-long".into()).spawn(f);
-    } else {
+    request_on(path, Box::new(f), |job| {
+        std::thread::Builder::new().name("szn-request-long".into()).spawn(job).map(drop)
+    });
+}
+
+/// `request`, `spawn` starting the thread of a route that waits.
+fn request_on(path: &str, f: Job, spawn: impl FnOnce(Job) -> std::io::Result<()>) {
+    if !waits(path) {
+        return run(f);
+    }
+    // The job waits here for its thread: when none can be started, it runs on a worker, as before, rather than
+    // leaving the request without an answer.
+    let slot = Arc::new(Mutex::new(Some(f)));
+    let theirs = slot.clone();
+    let started = spawn(Box::new(move || {
+        if let Some(f) = take(&theirs) {
+            f();
+        }
+    }));
+    if started.is_err()
+        && let Some(f) = take(&slot)
+    {
         run(f);
     }
+}
+
+fn take(slot: &Mutex<Option<Job>>) -> Option<Job> {
+    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 #[cfg(test)]
@@ -74,7 +97,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use super::{WORKERS, request, waits};
+    use super::{WORKERS, request, request_on, waits};
 
     /// Requests the node holds for minutes (downloads of releases whose peers don't deliver) leave the workers to the
     /// others: the status, pages, reconnecting.
@@ -95,6 +118,18 @@ mod tests {
         let fast = answered.recv_timeout(Duration::from_secs(5)).is_ok();
         drop(hold);
         assert!(fast, "a status request waited behind {} downloads", WORKERS + 2);
+    }
+
+    /// A request whose thread cannot be started is still answered: on a worker, as before.
+    #[test]
+    fn a_request_without_its_thread_is_still_answered() {
+        let (done, answered) = channel();
+        let job = Box::new(move || {
+            let _ = done.send(());
+        });
+        request_on("/api/get", job, |_| Err(std::io::Error::other("no thread (a test)")));
+        let ran = answered.recv_timeout(Duration::from_secs(5)).is_ok();
+        assert!(ran, "a request was dropped when its thread could not be started");
     }
 
     #[test]

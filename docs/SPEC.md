@@ -1830,8 +1830,10 @@ be decoded again.
     written in UTF-8.
   - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
     WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
-    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
-    record takes the fixes.
+    Wave64) or an AIFF file that is not AIFF or AIFF-C; a WAV or AIFF file over 4 GiB, whose chunk sizes do not
+    match its length, or without exactly one audio chunk (`data` in WAV, `SSND` in AIFF); a WAV or AIFF file whose
+    ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the record takes the fixes. For a
+    compressed WAV or AIFF member of a ZIP, the review checks its header only, and the rest on writing.
   - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
     IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
     unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
@@ -1855,7 +1857,8 @@ be decoded again.
 Other keys keep their name upper-cased. Values are written as UTF-8. A field of several values (NUL-separated in
 ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: MusicBrainz Picard's `TXXX:ARTISTS`,
 APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
-`ALBUMARTISTS`).
+`ALBUMARTISTS`). RIFF INFO items and AIFF text chunks that are not UTF-8 are not read; a tag fix that does not
+edit their name keeps their bytes.
 
 ## 13. Private groups
 

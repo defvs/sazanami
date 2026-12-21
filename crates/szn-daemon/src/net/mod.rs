@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use libp2p::futures::stream::{FuturesUnordered, StreamExt};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use serde_json::{Value, json};
@@ -46,6 +47,12 @@ const FEED_PROVIDERS: usize = 3;
 const FEED_LOOKUPS: usize = 16;
 /// Mirrors asked in an orphan lookup (SPEC §8).
 const MIRRORS: usize = 5;
+/// Connected peers asked at once in an orphan lookup (SPEC §8).
+const PEER_FINDS: usize = 8;
+/// Once every track is found, how long an orphan lookup still waits for the peers already asked, whose answers may
+/// hold other records of the same tracks (SPEC §8). A `Find` took 10 to 80 ms between 16 nodes, a whole lookup at
+/// most 0.5 s; a peer still silent after this is paused or gone.
+const PEER_GRACE: Duration = Duration::from_secs(1);
 /// `Find` pages read from one peer.
 const FIND_PAGES: usize = 10;
 /// How long a provider lookup may take.
@@ -494,12 +501,42 @@ impl Net {
         }
         let me = p2p.peer_id();
         let mut asked: HashSet<PeerId> = HashSet::new();
+        // Directly connected peers first: one connected only through a relay answers once hole punching opened a
+        // direct connection, if ever.
+        let mut peers = p2p.connected().await?;
+        peers.sort_by_key(|p| p.relayed_only);
         for chunk in pcm_ids.chunks(1000) {
-            for p in p2p.connected().await?.into_iter().map(|p| p.peer) {
+            if self.unknown_tracks(chunk) == 0 {
+                continue;
+            }
+            // A few peers at a time, until every track is found: a peer slow to answer (paused, far away, behind a
+            // relay) holds up neither the others nor the answer. The peers already asked then get a short grace, as
+            // their answers may hold other records of the same tracks.
+            let ask = |p: PeerId| {
+                let (p2p, first) = (&p2p, &first);
+                async move { (p, self.find_from(p2p, p, FindKeys::Tracks(chunk.to_vec()), first).await) }
+            };
+            let mut rest = peers.iter().map(|p| p.peer);
+            let mut finds: FuturesUnordered<_> = rest.by_ref().take(PEER_FINDS).map(&ask).collect();
+            let mut grace = None;
+            loop {
+                let answer = match grace {
+                    None => finds.next().await,
+                    Some(end) => tokio::time::timeout_at(end, finds.next()).await.unwrap_or(None),
+                };
+                let Some((p, mut v)) = answer else { break };
                 asked.insert(p);
-                let mut v = self.find_from(&p2p, p, FindKeys::Tracks(chunk.to_vec()), &first).await;
+                let stored = v["stored"].as_u64().is_some_and(|n| n > 0);
                 v["via"] = json!("peer");
                 steps.push(v);
+                if grace.is_some() {
+                    continue;
+                }
+                if stored && self.unknown_tracks(chunk) == 0 {
+                    grace = Some(tokio::time::Instant::now() + PEER_GRACE);
+                } else if let Some(p) = rest.next() {
+                    finds.push(ask(p));
+                }
             }
         }
         if self.unknown_tracks(&pcm_ids) > 0 {
@@ -515,12 +552,14 @@ impl Net {
                 }
             }
         }
-        for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
-            let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
-            for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
-                let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
-                v["via"] = json!("toc");
-                steps.push(v);
+        if self.unknown_tracks(&pcm_ids) > 0 {
+            for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
+                let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
+                for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
+                    let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
+                    v["via"] = json!("toc");
+                    steps.push(v);
+                }
             }
         }
         let after = self.unknown_tracks(&pcm_ids);

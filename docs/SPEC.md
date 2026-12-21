@@ -522,8 +522,10 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 **Lookups**:
 - Use disjoint query paths and do not stop at the first 20 providers.
 - Peers learned from `Have` responses (§9) are used alongside the DHT.
-- **Orphan lookups**: local database, then connected peers (`Find`), then up to 5 providers of `szn/v1/mirror`
-  (`Find`), then providers of `szn/v1/toc` when a TOC is known.
+- **Orphan lookups**: local database, then connected peers (`Find`, 8 at a time, directly connected ones first;
+  once every track is found, no more peers are asked and the peers already asked get up to 1 s to answer), then up
+  to 5 providers of `szn/v1/mirror` (`Find`), then providers of `szn/v1/toc` when a TOC is known. Each step after the
+  connected peers runs only while a track is still unknown.
 - Single orphan tracks are not announced.
 
 **Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. The built-in list
@@ -547,6 +549,9 @@ reachable nodes:
   address of it unreachable and none is confirmed, else *unknown*.
 - Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
   LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
+- With `assume_reachable`, the node's listen addresses are confirmed from the start, but not relay circuits, nor
+  loopback addresses unless `p2p_listen` names a loopback address (a node for this machine only, as in tests): a
+  listener on every interface gets the loopback addresses too, and a peer elsewhere that dials one reaches itself.
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
 - A node with no public IPv4 address or DNS name confirmed listens through up to 2 connected peers that offer a
   relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes. It stops
@@ -585,7 +590,8 @@ reachable nodes:
 **Addresses peers report** (identify, provider records): public addresses, DNS names and relay circuits are kept;
 private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
 machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
-never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
+never. An address left out is never dialled (libp2p identify's own cache of reported addresses is off). Relay
+circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
 count against the relay's address (the record store limits above).
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a

@@ -41,14 +41,27 @@ async fn relay_reserved_again_after_a_network_change() {
     let first = reserved(&hidden, Duration::from_secs(30)).await.expect("a first reservation");
 
     hidden.node.network_changed();
-    // The old reservation goes first.
+    // The relay address goes with the old network. Commands are answered in order, so this one after the change, and
+    // before a new reservation could be accepted (a round trip to the relay away). The old reservation is not watched
+    // going: its listener closes, and a new one through the same relay is accepted, within a few milliseconds, which a
+    // poll of `relays` misses.
+    let circuit = |st: &szn_net::NetStatus| st.external_addrs.iter().any(|a| a.contains("p2p-circuit"));
+    let st = hidden.node.net_status().await.unwrap();
+    assert!(!circuit(&st), "the old relay address stays: {:?}", st.external_addrs);
+    // The relay client confirms a circuit address again only for a new reservation (not for a renewal of the old
+    // one), and the node asks for one through that relay only once the old listener has closed. REACH_TICK is 10 s:
+    // a reservation is back within a few ticks.
     let t0 = Instant::now();
-    while hidden.node.net_status().await.unwrap().relays.iter().any(|r| r.reserved) {
-        assert!(t0.elapsed() < Duration::from_secs(10), "the old reservation stays");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    // REACH_TICK is 10 s: a reservation is back within a few ticks.
-    let again = reserved(&hidden, Duration::from_secs(45)).await;
+    let again = loop {
+        let st = hidden.node.net_status().await.unwrap();
+        if circuit(&st) && st.relays.iter().any(|r| r.reserved) {
+            break Ok(t0.elapsed());
+        }
+        if t0.elapsed() > Duration::from_secs(45) {
+            break Err(format!("{:?}, external {:?}", st.relays, st.external_addrs));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     hidden.stop().await;
     relay.stop().await;
     let again = again.unwrap_or_else(|relays| panic!("no reservation 45 s after a network change: {relays}"));

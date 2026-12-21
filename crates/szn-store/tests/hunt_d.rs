@@ -86,6 +86,41 @@ fn removed_members_group_entries_stay_stored() {
     );
 }
 
+/// DATA-1 with the leaving rule (SPEC §6): a removed member's group entries stay, but its public feed goes once the
+/// user stops replicating it, as anyone's. DATA-1's fix counted every key a founder ever certified as replicated, so
+/// a removed member the user had followed kept its whole public feed after an unfollow (the desktop apptest's
+/// `unfollow_clean` after `groups_remove`).
+#[test]
+fn removed_members_public_feed_goes_when_unfollowed() {
+    let g = group();
+    let a = ident(11);
+    g.store.follow(&a.key()).unwrap();
+    let device = a.device_entry(T0);
+    put(&g.scope, &device);
+    let public = a.sign(T0 + 15, release(digital("Public", &[2])));
+    assert_eq!(g.store.insert(&public).unwrap(), InsertOutcome::Stored);
+    put(&g.scope, &g.founder.sign_in(T0 + 20, EntryBody::Member(Member { key: a.key(), name: None }), Some(&g.id)));
+    let rel = a.sign_in(T0 + 30, release(digital("Shared", &[1])), Some(&g.id));
+    put(&g.scope, &rel);
+    put(&g.scope, &g.founder.sign_in(T0 + 40, EntryBody::Unmember(KeyTarget { key: a.key() }), Some(&g.id)));
+    assert_eq!(g.store.drop_unreplicated().unwrap(), szn_store::Left::default(), "followed: everything stays");
+
+    g.store.unfollow(&a.key()).unwrap();
+    let left = g.store.drop_unreplicated().unwrap();
+    let states = |g: &Group| [&public, &rel, &device].map(|e| g.store.state(&id_of(e)).unwrap());
+    assert_eq!(
+        states(&g),
+        [EntryState::Unknown, EntryState::Held, EntryState::Held],
+        "unfollowed: the public release goes, the group release and the key that signs it stay: {left:?}"
+    );
+    assert_eq!(left, szn_store::Left { authors: 1, entries: 1, ..Default::default() });
+    assert_eq!(g.store.drop_unreplicated().unwrap(), szn_store::Left::default(), "left once");
+
+    // Admitted again: the group release counts again.
+    put(&g.scope, &g.founder.sign_in(T0 + 50, EntryBody::Member(Member { key: a.key(), name: None }), Some(&g.id)));
+    assert_eq!(g.store.group_record_count(&g.id).unwrap(), 1);
+}
+
 /// An entry whose body does not decode (a `release` with a body of one unknown field), signed by `signer`.
 fn bad_body(signer: &SecretKey, author: &PublicKey, ts: u64) -> SignedEntry {
     let m = Value::Map(vec![

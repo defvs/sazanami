@@ -410,7 +410,10 @@ releases supersede one record and are themselves not superseded, all of them are
   whatever its status. An author still replicated another way (followed, or trusted by the user or another followed
   key) keeps everything; the node's identities are always replicated, and so, for this rule and the unknown-author
   cache, are the members of every private group the node is in or was in (§13), whose entries come through the
-  group's node and are stored in their feeds. The node keeps what the user acted on: the
+  group's node and are stored in their feeds. A removed member is replicated only as anyone is (followed or
+  trusted): when it is not, its public feed goes like anyone's, while its group entries stay (§13, validity 6) with
+  its `device` and `revoke` entries, which move to the unknown-author cache and stay there while its group entries
+  do. The node keeps what the user acted on: the
   author's records the user downloads (from the moment the download starts) or holds a track of (in a library folder
   or the download store), with what they need to stay valid and shown: the author's `device` and `revoke` entries,
   active `profile` and `retract`s of those records. They stay from then on, whatever the trust sets (the user acted on

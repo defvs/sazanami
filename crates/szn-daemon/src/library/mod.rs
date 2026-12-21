@@ -466,11 +466,16 @@ impl Library {
     }
 
     pub(crate) fn scan_paths_until(&self, paths: &[PathBuf], stop: Option<&AtomicBool>) -> Result<ScanReport> {
-        let roots = self.store.roots()?;
+        self.scan_paths_in(&self.store.roots()?, paths, stop)
+    }
+
+    /// [`Library::scan_paths_until`] over these folders. When one folder's scan fails, the others are scanned all
+    /// the same (the watcher does not keep the paths), and the first error is returned.
+    fn scan_paths_in(&self, roots: &[LibraryRoot], paths: &[PathBuf], stop: Option<&AtomicBool>) -> Result<ScanReport> {
         let mut by_root: HashMap<i64, Vec<Scope>> = HashMap::new();
         for p in paths {
             let p = absolute(p);
-            let Some((root, rel)) = owner(&roots, &p) else { continue };
+            let Some((root, rel)) = owner(roots, &p) else { continue };
             if walk::hidden_path(&rel) {
                 continue;
             }
@@ -488,6 +493,7 @@ impl Library {
             }
         }
         let mut report = ScanReport::default();
+        let mut failed = None;
         let mut ids: Vec<i64> = by_root.keys().copied().collect();
         ids.sort();
         for id in ids {
@@ -496,9 +502,14 @@ impl Library {
             }
             let Some(r) = roots.iter().find(|r| r.id == id) else { continue };
             let scopes = walk::merge(by_root.remove(&id).unwrap_or_default());
-            report.absorb(self.scan_scopes(r, scopes, false, stop)?);
+            match self.scan_scopes(r, scopes, false, stop) {
+                Ok(rep) => report.absorb(rep),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
-        Ok(report)
+        failed.map_or(Ok(report), Err)
     }
 
     /// The state of every folder.

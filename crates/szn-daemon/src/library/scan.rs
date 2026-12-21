@@ -998,4 +998,30 @@ mod tests {
         assert!(lib.state(ids[1]).last.lock().unwrap().is_some(), "the next folder is scanned");
         assert_eq!(store.files(ids[1]).unwrap().len(), 1);
     }
+
+    /// A scan of changed paths stopped at the first folder whose scan failed, and the watcher had taken the paths:
+    /// the changes in the next folders waited for their next full scan. They are scanned all the same now.
+    #[test]
+    fn failed_scan_of_paths_scans_the_next_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let mut paths = Vec::new();
+        let ids: Vec<i64> = ["a", "b"]
+            .iter()
+            .map(|d| {
+                let dir = t.path().join(d);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("notes.txt"), d).unwrap();
+                paths.push(dir.join("notes.txt"));
+                lib.add(&dir, true).unwrap()
+            })
+            .collect();
+        let roots = store.roots().unwrap();
+        // The first folder's row is gone from under the scan, so writing its files fails.
+        store.remove_root(ids[0]).unwrap();
+        let res = lib.scan_paths_in(&roots, &paths, None);
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(store.files(ids[1]).unwrap().len(), 1, "the next folder is scanned");
+    }
 }

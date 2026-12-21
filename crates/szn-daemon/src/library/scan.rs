@@ -356,10 +356,17 @@ impl Scan<'_> {
             }
         };
         let last = quick.then(|| self.st.dirs.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let opts = walk::WalkOpts { skip: &skip, quick: last.as_ref(), seen: &count };
+        let stop = self.stop;
+        let stopped = || st.cancel.load(Ordering::SeqCst) || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+        let opts = walk::WalkOpts { skip: &skip, quick: last.as_ref(), seen: &count, stop: &stopped };
         for s in scopes {
             let mut one = Walk::default();
             walk::walk(&root_path, s, &opts, &mut one);
+            if one.stopped {
+                // What was not listed is not gone: nothing leaves the index.
+                self.rep.cancelled = true;
+                return Ok(());
+            }
             if one.missing && s.dir.as_os_str().is_empty() {
                 self.err(&(root_path.clone(), None), "the library folder is missing; its index is kept");
                 return Ok(());
@@ -369,6 +376,7 @@ impl Scan<'_> {
             w.kept.extend(one.kept);
             w.dirs.extend(one.dirs);
             w.errors.extend(one.errors);
+            w.empty.extend(one.empty);
         }
         for (rel, msg) in std::mem::take(&mut w.errors) {
             self.err(&(root_path.join(rel), None), msg);
@@ -380,6 +388,22 @@ impl Scan<'_> {
                 self.rep.removed += 1;
             }
             return Ok(());
+        }
+        // A folder found empty (or gone, below one found empty) that has not changed since its files were indexed: a
+        // mount point not mounted, say. Its index is kept. One emptied by the user changed, and loses its index.
+        for (rel, mtime) in std::mem::take(&mut w.empty) {
+            let ids: Vec<i64> = plain
+                .iter()
+                .filter(|(p, _)| p.starts_with(&rel))
+                .map(|(_, (id, _))| *id)
+                .chain(zips.iter().filter(|(p, _)| p.starts_with(&rel)).flat_map(|(_, z)| {
+                    z.container.iter().map(|(id, _)| *id).chain(z.members.values().map(|(id, _)| *id))
+                }))
+                .collect();
+            if mtime != 0 && !ids.is_empty() && mtime < store.last_seen(&ids)? {
+                self.err(&(root_path.join(&rel), None), "the folder is empty; its index is kept");
+                w.unreadable.push(rel);
+            }
         }
         // Below a folder that could not be listed, or that a quick scan did not list again, the index is kept.
         let mut unreadable = std::mem::take(&mut w.unreadable);
@@ -461,6 +485,10 @@ impl Scan<'_> {
 
         // ZIP files.
         for f in zip_files {
+            if self.cancelled() {
+                self.rep.cancelled = true;
+                break;
+            }
             let rows = zips.remove(&f.rel).unwrap_or_default();
             if let Some((_, c)) = &rows.container
                 && (c.size, c.mtime_ms) == (f.size, f.mtime_ms)
@@ -906,5 +934,35 @@ impl Scan<'_> {
         self.rep.indexed += 1;
         self.rep.tracks += tracks.len() as u64;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::LibraryConfig;
+    use szn_audio::Analyzer;
+    use szn_store::Store;
+
+    /// DATA-27: a scan stopped while it lists the folder stops there (the listing looked at no stop flag, so
+    /// `library remove`, a shutdown or the watcher's drop waited for the whole listing).
+    #[test]
+    fn stopped_scan_stops_listing() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("lib");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("notes.txt"), d).unwrap();
+        }
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let id = lib.add(&dir, true).unwrap();
+        let roots = store.roots().unwrap();
+        let root = roots.iter().find(|r| r.id == id).unwrap();
+        let stop = AtomicBool::new(true);
+        let rep = lib.scan_scopes(root, vec![Scope::all()], false, Some(&stop)).unwrap();
+        assert!(rep.cancelled);
+        assert_eq!(rep.seen, 0, "nothing is listed once stopped");
+        assert!(store.files(id).unwrap().is_empty());
     }
 }

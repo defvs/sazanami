@@ -485,9 +485,9 @@ fn quick_scan() {
     let (_, in_place) = store.file(root, &rel("B/Three/notes.txt"), None).unwrap().unwrap();
     assert_eq!(in_place.size, 7, "kept as it was");
 
-    // A file removed (the folder's time changes) leaves the index on a quick scan.
+    // A file removed (the folder's time changes, to now) leaves the index on a quick scan. A time put back into the
+    // past would read as a folder offline since its files were indexed (DATA-46).
     std::fs::remove_file(lib_dir.join("A/One/notes.txt")).unwrap();
-    touch(&lib_dir.join("A/One"), 3);
     let rep = lib.scan_quick(root).unwrap();
     assert_eq!((rep.indexed, rep.removed, rep.folders_kept), (0, 1, 3), "{rep:?}");
 

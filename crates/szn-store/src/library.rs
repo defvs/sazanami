@@ -356,6 +356,20 @@ impl Store {
         st.query_map([root], file_from_row).db()?.collect::<rusqlite::Result<_>>().db()
     }
 
+    /// When the latest of these files was written ([`Store::put_file`]'s `seen_ms`; an unchanged file is not written
+    /// again), 0 for none.
+    pub fn last_seen(&self, ids: &[i64]) -> Result<u64> {
+        let g = self.reader()?;
+        let mut st = g.prepare_cached("SELECT seen FROM library_files WHERE id = ?1").db()?;
+        let mut last = 0;
+        for id in ids {
+            if let Some(s) = st.query_row([id], |r| r.get::<_, i64>(0)).optional().db()? {
+                last = last.max(u(s));
+            }
+        }
+        Ok(last)
+    }
+
     /// Removes a file and its tracks.
     pub fn remove_file(&self, id: i64) -> Result<()> {
         self.lock().conn.execute("DELETE FROM library_files WHERE id = ?1", [id]).db().map(|_| ())

@@ -260,3 +260,90 @@ fn local_image_release_shows_edited_cue_titles() {
     let after = local_titles(&node);
     assert!(after.iter().any(|t| t == "Tone (Fixed)"), "the edited cue title is shown: {after:?}");
 }
+
+/// DATA-48: a file the listing finds but whose details cannot be read (here: in a folder that can be listed but not
+/// entered) lost its index row, so it was decoded again once readable. Its row is now kept, with an error.
+#[cfg(unix)]
+#[test]
+fn file_whose_details_cannot_be_read_keeps_its_row() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have("flac") {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let lib_dir = t.path().join("lib");
+    let album = lib_dir.join("Album");
+    let r = rip(&album, "tracks-flac8-eac");
+    std::fs::create_dir_all(lib_dir.join("Other")).unwrap();
+    std::fs::copy(album.join(&r.audio[0]), lib_dir.join("Other/x.flac")).unwrap();
+    let store = store_in(t.path());
+    let lib = library(store.clone(), LibraryConfig::default());
+    let root = lib.add(&lib_dir, true).unwrap();
+    lib.scan(root).unwrap();
+    let before = store.files(root).unwrap();
+
+    // Listed (read), not entered (no search): each name is found, its details are refused.
+    std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = std::fs::metadata(album.join(&r.audio[0])).is_err();
+    let rep = lib.scan(root);
+    std::fs::set_permissions(&album, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !refused {
+        eprintln!("skipped: the file's details can still be read (running as root?)");
+        return;
+    }
+    let rep = rep.unwrap();
+    eprintln!("removed {}, errors {:?}", rep.removed, rep.errors);
+    assert_eq!(store.files(root).unwrap(), before, "the rows of the files whose details cannot be read are kept");
+    assert!(rep.errors.iter().any(|e| e.path.starts_with(&album)), "an error says why");
+
+    let rep = lib.scan(root).unwrap();
+    assert_eq!((rep.decoded, rep.indexed), (0, 0), "nothing is read again once the details can be read");
+}
+
+/// DATA-46: below a folder of a library folder that lists nothing at all and did not change since its files were
+/// indexed (a drive or share mounted there and not mounted now), the index rows were dropped, so every file was
+/// decoded again when it came back. They are now kept, with an error; a folder emptied by deleting its files (it
+/// changes) still loses them.
+#[test]
+fn unmounted_subfolder_keeps_its_rows() {
+    if !have("flac") {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let lib_dir = t.path().join("lib");
+    let nas = lib_dir.join("NAS");
+    let r = rip(&nas.join("Album"), "tracks-flac8-eac");
+    let other = lib_dir.join("Other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(nas.join("Album").join(&r.audio[0]), other.join("x.flac")).unwrap();
+    let store = store_in(t.path());
+    let lib = library(store.clone(), LibraryConfig::default());
+    let root = lib.add(&lib_dir, true).unwrap();
+    lib.scan(root).unwrap();
+    let on_nas = |f: &szn_store::LibraryFile| f.path.starts_with("NAS");
+    let held = ids_where(&store, root, on_nas);
+    assert_eq!(held, rip_ids(&r));
+
+    // Not mounted: the share's files are gone and the folder it was mounted on is there, empty, as it was before.
+    let away = t.path().join("away");
+    std::fs::rename(&nas, &away).unwrap();
+    std::fs::create_dir(&nas).unwrap();
+    let before = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::open(&nas).unwrap().set_modified(before).unwrap();
+    let rep = lib.scan(root).unwrap();
+    eprintln!("not mounted: removed {}, errors {:?}", rep.removed, rep.errors);
+    assert_eq!(ids_where(&store, root, on_nas), held, "the rows below the empty folder are kept");
+    assert!(rep.errors.iter().any(|e| e.path == nas), "an error says why");
+
+    // Mounted again: nothing is decoded.
+    std::fs::remove_dir(&nas).unwrap();
+    std::fs::rename(&away, &nas).unwrap();
+    let rep = lib.scan(root).unwrap();
+    assert_eq!(rep.decoded, 0, "{rep:?}");
+
+    // A folder emptied by hand changes: its rows go.
+    std::fs::remove_file(other.join("x.flac")).unwrap();
+    let rep = lib.scan(root).unwrap();
+    assert_eq!(rep.removed, 1, "{:?}", rep.errors);
+    assert!(store.files(root).unwrap().iter().all(|(_, f)| !f.path.starts_with("Other")));
+}

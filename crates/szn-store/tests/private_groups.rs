@@ -255,7 +255,8 @@ fn invite(f: &Fixture, token: u8, expires: u64) -> Invite {
 fn invites_work_once() {
     let f = fixture();
     let now = T0 + 3_600_000;
-    let (x, y) = (ident(11).key(), ident(12).key());
+    let (xi, yi) = (ident(11), ident(12));
+    let (x, y) = (xi.key(), yi.key());
     let i1 = invite(&f, 1, now + INVITE_LIFETIME_MS);
     f.store.add_group_invite(&i1, Some("Sam"), now).unwrap();
     f.store.add_group_invite(&invite(&f, 2, now + INVITE_LIFETIME_MS), None, now + 1).unwrap();
@@ -263,7 +264,11 @@ fn invites_work_once() {
     assert_eq!(f.store.claim_group_invite(&f.id, &[9; 16], &x).unwrap(), Err(InviteRefusal::Unknown));
     assert_eq!(f.store.claim_group_invite(&GroupId([9; 32]), &[1; 16], &x).unwrap(), Err(InviteRefusal::Unknown));
     assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &x).unwrap(), Ok(Some("Sam".into())));
+    // Taken again by x while x is a member (its answer may have been lost), not once x was removed.
+    put(&f.scope, &member(&f.founder, &f.id, T0 + 20, &xi, "Sam"));
     assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &x).unwrap(), Ok(Some("Sam".into())), "again by x");
+    put(&f.scope, &unmember(&f.founder, &f.id, T0 + 21, &xi));
+    assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &x).unwrap(), Err(InviteRefusal::Used), "x removed");
     assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &y).unwrap(), Err(InviteRefusal::Used));
     assert!(!f.store.cancel_group_invite(&f.id, &[1; 16]).unwrap());
     assert!(f.store.cancel_group_invite(&f.id, &[2; 16]).unwrap());
@@ -279,6 +284,11 @@ fn invites_work_once() {
     // A claim given back is open again.
     f.store.release_group_invite(&[1; 16]).unwrap();
     assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &y).unwrap(), Ok(Some("Sam".into())));
+    // Past its expiry, a used token is not taken again, even by its member.
+    put(&f.scope, &member(&f.founder, &f.id, T0 + 22, &yi, "Sam"));
+    assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &y).unwrap(), Ok(Some("Sam".into())));
+    f.set_now(now + INVITE_LIFETIME_MS + 1);
+    assert_eq!(f.store.claim_group_invite(&f.id, &[1; 16], &y).unwrap(), Err(InviteRefusal::Expired));
 }
 
 #[test]

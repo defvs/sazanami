@@ -1963,7 +1963,8 @@ invite = {
 
 - One invite per person: an invite admits one identity, once. The founder's node keeps its open invites (the token,
   the name given, when it was made and expires) and refuses a token used before, cancelled, unknown or past
-  `expires`.
+  `expires`. Only the identity a token admitted may present it again, while it is a member and before `expires` (its
+  `Joined` answer may have been lost): a removed member does not come back with its old link.
 - The link is at most 2,048 characters; the CLI and the API also take `<data>` alone. Unknown keys are ignored. A link
   that does not decode, or whose `v` is not 1, is refused.
 - Only the founder makes invites. Members cannot.
@@ -1974,17 +1975,19 @@ invite = {
    peer key. It signs its `peer` entry for the group.
 2. It dials the founder's group node (`peer` and `addrs` of the invite) and, over a direct connection, sends
    `Join {group, token, entries}`: its `peer` entry and its identity's `device` and `revoke` entries.
-3. The founder's node, if the token is open and the identity is not a member, signs a `member` entry for the
-   invitee's identity (with the invite's name), marks the invite used, and answers `Joined {entries}`: the charter,
-   the new certificate, the founder's own `peer` entries, and the founder's `device` and `revoke` entries. It stores
-   the invitee's `peer` entry.
+3. The founder's node checks the entries without storing them (signatures, scope, a `peer` entry that names the
+   node that asks), then the token. If the token is open and the identity is not a member, it stores the invitee's
+   `peer` entry and its identity's `device` and `revoke` entries, signs a `member` entry for the invitee's identity
+   (with the invite's name), marks the invite used, and answers `Joined {entries}`: the charter, the new
+   certificate, the founder's own `peer` entries, and the founder's `device` and `revoke` entries. A refused `Join`
+   stores nothing. A fault on the founder's side (its store cannot write) is answered `Busy`.
 4. The invitee checks that the charter's ID is the group's, its author the founder of the link, the certificate is
    by the founder for its own identity; stores them; the group is `joined`. Both ends then sync the group's entries
    (below), which tells the invitee every member, and the other members the newcomer.
 
-While the founder's node cannot be reached, the invitee's node tries again: after 30 s, doubling to 5 minutes, until
-the invite expires. A refusal (`used`, `expired`, `unknown`, `cancelled`), or the invite expiring, ends the attempt:
-the group stays listed as `refused`, with the reason in `error`, until the user leaves it.
+While the founder's node cannot be reached or answers `Busy`, the invitee's node tries again: after 30 s, doubling to
+5 minutes, until the invite expires. A refusal (`used`, `expired`, `unknown`, `cancelled`), or the invite expiring,
+ends the attempt: the group stays listed as `refused`, with the reason in `error`, until the user leaves it.
 
 ### Group nodes
 
@@ -2003,11 +2006,15 @@ The daemon runs the public node as before and, for each group it is in, one more
   entry for that peer ID that counts (validity 5: the author is a member, the signer a valid device of the author).
   Every other peer gets only identify, ping, hole punching and `/szn/group/1`, over which it may present its
   credentials: `Admit {group, entries}` with its certificate and `peer` entry (and the charter, the founder's `peer`
-  entries and the `device` and `revoke` entries they need). The node stores them if they check out and answers
-  `Admitted {fresh}`; `fresh: true` means the connection was opened before the peer was admitted, and the dialer
-  opens a new one. A peer whose identity was removed is answered `Refused {reason: "removed", entries}` with the
-  `unmember` entry; any other failure `Refused {reason}`, and the connection is closed. A node dialling a group peer
-  sends `Admit` once connected.
+  entries and the `device` and `revoke` entries they need). The node checks them before it stores any; if they
+  make the peer's identity a member, it stores the certificate, the `peer` entry and the `device` and `revoke`
+  entries they need (nothing of a peer it refuses) and answers `Admitted {fresh}`; `fresh: true` means the connection
+  was opened before the peer was admitted, and the dialer opens a new one. A peer whose identity was removed is
+  answered `Refused {reason: "removed", entries}` with the `unmember` entry (the identity of the `peer` entry held
+  for the peer, else of the one it presents, checked but not stored: a removed member's entries are not kept);
+  any other failure `Refused {reason}`.
+  10 s after a `Refused` answer went out (time for the peer to read it), the node closes the peer's connections
+  unless it admitted the peer meanwhile. A node dialling a group peer sends `Admit` once connected.
 - `/szn/group/1` is a request-response protocol (CBOR, as §9) that runs only on direct connections, like the others;
   requests of at most 1 MiB, answers of at most 1 MiB, 30 s timeout. Its messages:
   `Join {group, token, entries}`, `Admit {group, entries}`; answers `Joined {entries}`, `Admitted {fresh}`,

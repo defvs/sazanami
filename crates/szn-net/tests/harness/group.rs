@@ -54,8 +54,9 @@ fn admit() -> Request {
     Request::Group(GroupRequest::Admit { group: Fixed([1; 32]), entries: vec![] })
 }
 
+/// Until `a` has no connection to `b` (a refused peer's close 10 s after the answer).
 async fn disconnected(a: &TestNode, b: PeerId) {
-    until("disconnected", Duration::from_secs(10), || async {
+    until("disconnected", Duration::from_secs(30), || async {
         !a.node.connected().await.unwrap().iter().any(|p| p.peer == b)
     })
     .await;
@@ -87,12 +88,14 @@ async fn gate_scenario(net: Net) {
     let r = nb.node.request(ia, have()).await;
     assert!(matches!(r, Ok(Response::Have(HaveResponse::Have { .. }))), "{r:?}");
 
-    // A peer A does not admit: no peer protocol, only `/szn/group/1`.
+    // A peer A does not admit: no peer protocol, only `/szn/group/1`; once refused, A closes its connection.
     c.connect(&a).await;
     let r = c.node.request(ia, have()).await;
     assert!(matches!(r, Err(RequestError::Unsupported)), "{r:?}");
     let r = c.node.request(ia, admit()).await;
     assert!(matches!(r, Ok(Response::Group(GroupResponse::Refused { reason: GroupRefusal::NotMember, .. }))), "{r:?}");
+    disconnected(&c, ia).await;
+    c.connect(&a).await;
     let r = c
         .node
         .request(
@@ -101,8 +104,10 @@ async fn gate_scenario(net: Net) {
         )
         .await;
     assert!(matches!(r, Ok(Response::Group(GroupResponse::Refused { reason: GroupRefusal::Used, .. }))), "{r:?}");
+    disconnected(&c, ia).await;
 
     // Admitted over a connection opened before: a new one is needed, and then the protocols run.
+    c.connect(&a).await;
     ha.accept.store(true, Ordering::Relaxed);
     let r = c.node.request(ia, admit()).await;
     assert!(matches!(r, Ok(Response::Group(GroupResponse::Admitted { fresh: true }))), "{r:?}");

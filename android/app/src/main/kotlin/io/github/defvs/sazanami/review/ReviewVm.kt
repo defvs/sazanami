@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.SznApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -98,6 +99,9 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
     private var libFolders by mutableStateOf<List<LibFolder>>(emptyList())
     /** Field values typed and not sent yet, by key. */
     val pending = mutableStateMapOf<String, String>()
+
+    /** Field values sent and not answered yet: the fields show them meanwhile. */
+    private val sending = mutableStateMapOf<String, String>()
     /** The draft as it first became ready, for "Sign replacement" (which needs a change). */
     private var snap by mutableStateOf<String?>(null)
     private var readyOnce = false
@@ -154,7 +158,7 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
     fun tagFile(path: String?): TagFile? = tv?.files?.firstOrNull { it.path == path }
     val writeFixes: Boolean get() = tv?.writeTagFixes != false
 
-    fun fieldNow(key: String): String = pending[key] ?: v?.release?.field(key).orEmpty()
+    fun fieldNow(key: String): String = pending[key] ?: sending[key] ?: v?.release?.field(key).orEmpty()
 
     /** The cover: the import's cover file, else the replaced record's. */
     val cover: String?
@@ -277,18 +281,27 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
     private suspend fun postFields(): Boolean {
         if (pending.isEmpty()) return true
         val set = pending.toMap()
+        sending.putAll(set)
         set.keys.forEach { pending.remove(it) }
-        return when (val r = api.post<ImportView, EditPost>("/api/import/$id/edit", EditPost(set = set))) {
-            is ApiResult.Ok -> {
-                actError = ""
-                took(r.value)
-                true
+        try {
+            return when (val r = api.post<ImportView, EditPost>("/api/import/$id/edit", EditPost(set = set))) {
+                is ApiResult.Ok -> {
+                    actError = ""
+                    took(r.value)
+                    true
+                }
+                is ApiResult.Failure -> {
+                    actError = r.message
+                    set.forEach { (k, t) -> if (k !in pending) pending[k] = t }
+                    false
+                }
             }
-            is ApiResult.Failure -> {
-                actError = r.message
-                set.forEach { (k, t) -> if (k !in pending) pending[k] = t }
-                false
-            }
+        } catch (e: CancellationException) {
+            // Cut short: not known to be taken, so still typed.
+            set.forEach { (k, t) -> if (k !in pending) pending[k] = t }
+            throw e
+        } finally {
+            set.keys.forEach { sending.remove(it) }
         }
     }
 
@@ -330,7 +343,15 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
             `as` = if (editing || signAs.isEmpty() || signFor.isNotEmpty()) null else signAs,
             group = signFor.ifEmpty { null },
         )
-        val out = queue.withLock {
+        try {
+            return signLocked(body, share, editing)
+        } finally {
+            signing = false
+        }
+    }
+
+    private suspend fun signLocked(body: SignPost, share: LibraryAdd?, editing: Boolean): Signed? =
+        queue.withLock {
             if (!postFields()) return@withLock null
             val title = fieldNow("title").ifEmpty { v?.release?.title.orEmpty() }
             // The files whose fixes signing writes; one found then to take no tags is left as it is.
@@ -350,8 +371,27 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
                 }
             }
         }
-        signing = false
-        return out
+
+    /** A signing that worked and that the screen has not shown yet ([signedShown]). */
+    var signed by mutableStateOf<Signed?>(null)
+        private set
+
+    /**
+     * [sign] in the view model's scope, which a rotation does not cut short (the screen's does): then [after], and
+     * [signed] set for the screen to show it and leave.
+     */
+    fun signHere(after: suspend () -> Unit = {}) {
+        if (signing) return
+        viewModelScope.launch {
+            val s = sign() ?: return@launch
+            after()
+            signed = s
+        }
+    }
+
+    fun signedShown() {
+        signed = null
+        signedPlain = false
     }
 
     /** The setup's signing: no share question (the music folder's was asked), as the node's main identity. */
@@ -359,17 +399,29 @@ class ReviewVm(private val api: SznApi, val id: String) : ViewModel() {
         if (!ready || signing || blocked) return false
         actError = ""
         signing = true
-        val ok = queue.withLock {
-            when (val r = api.post<SignAnswer, SignPost>("/api/import/$id/sign", SignPost())) {
-                is ApiResult.Ok -> true
-                is ApiResult.Failure -> {
-                    actError = r.message
-                    false
+        try {
+            return queue.withLock {
+                when (val r = api.post<SignAnswer, SignPost>("/api/import/$id/sign", SignPost())) {
+                    is ApiResult.Ok -> true
+                    is ApiResult.Failure -> {
+                        actError = r.message
+                        false
+                    }
                 }
             }
+        } finally {
+            signing = false
         }
-        signing = false
-        return ok
+    }
+
+    /** The setup's signing worked and the screen has not moved on yet ([signedShown]). */
+    var signedPlain by mutableStateOf(false)
+        private set
+
+    /** [signPlain] in the view model's scope, as [signHere]. */
+    fun signPlainHere() {
+        if (signing) return
+        viewModelScope.launch { if (signPlain()) signedPlain = true }
     }
 
     /** Sets fields at once (the setup's editor); false when the node refused them. */

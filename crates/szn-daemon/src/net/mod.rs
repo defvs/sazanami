@@ -536,10 +536,9 @@ impl Net {
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
-            // A group's node stopped under the download: this node was removed from the group.
-            let stopped = job.group.as_ref().filter(|_| !me.job_p2p(&job).is_ok_and(|n| Arc::ptr_eq(&n, &p2p)));
-            let st = match stopped {
-                Some(g) => Err(anyhow!("the node of the group {} stopped", g.name)),
+            // A group's node stopped under the download: this node left the group.
+            let st = match me.left_group(&job, &p2p) {
+                Some(why) => Err(anyhow!(why)),
                 None => st.map_err(|e| anyhow!("{e}")),
             };
             match st {
@@ -585,6 +584,14 @@ impl Net {
                 }
             }
         });
+    }
+
+    /// Why the node of a group's job is not `p2p` any more: this node left the group (or was removed from it), which
+    /// stopped the group's node.
+    fn left_group(&self, job: &jobs::Job, p2p: &Arc<szn_net::Node>) -> Option<String> {
+        let g = job.group.as_ref()?;
+        let same = self.job_p2p(job).is_ok_and(|n| Arc::ptr_eq(&n, p2p));
+        (!same).then(|| format!("this node left the group {}", g.name))
     }
 
     /// Keeps a download's counters in its job (they go when the download store forgets it).
@@ -921,6 +928,15 @@ impl NetApi for Net {
                 job.bytes_total = spec.estimate();
                 let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
                 job.download = Some(did);
+                // This node left the group while the job was prepared: the download it started on the group's
+                // stopped node goes, and the job fails as the group's other downloads did.
+                if let Some(why) = self.left_group(&job, &p2p) {
+                    self.free(&p2p, did);
+                    job.download = None;
+                    job.state = "failed".into();
+                    job.error = Some(why);
+                    job.finished_ms = Some(now_ms());
+                }
                 let job = self.jobs.add(job)?;
                 self.keep_record(&job);
                 me.spawn_waiter(job.id);

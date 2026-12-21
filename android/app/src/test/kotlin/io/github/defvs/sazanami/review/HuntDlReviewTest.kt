@@ -22,7 +22,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Ignore
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -47,7 +46,6 @@ class HuntDlReviewTest {
      * title ends up "Old 2", "Deluxe" lost.
      */
     @Test
-    @Ignore("hunt: APPS-10")
     fun hunt_APPS10_aFieldKeepsWhatWasTypedWhileItIsSent() = runTest(main) {
         var title = "Old"
         var shownDuringSend: String? = null
@@ -88,7 +86,6 @@ class HuntDlReviewTest {
      * comes back with every control disabled and a spinner on Sign that never stops, and no word that it was signed.
      */
     @Test
-    @Ignore("hunt: APPS-21")
     fun hunt_APPS21_aSigningCutShortDoesNotLeaveTheReviewSigning() = runTest(main) {
         var screen: Job? = null
         var signed = 0
@@ -114,5 +111,71 @@ class HuntDlReviewTest {
         advanceUntilIdle()
         assertEquals(1, signed)
         assertFalse("the review is left signing", vm.signing)
+    }
+
+    /** APPS-21, the first start's review: the same with its signing, which keeps Sign and Skip disabled for good. */
+    @Test
+    fun hunt_APPS21_aSetupSigningCutShortDoesNotLeaveTheReviewSigning() = runTest(main) {
+        var screen: Job? = null
+        var signed = 0
+        val t = ApiTransport { method, path, _, _ ->
+            ok(
+                when {
+                    method == "POST" && path == "/api/import/1/sign" -> {
+                        signed++
+                        screen?.cancel()
+                        """{"entry":"${"e".repeat(64)}","rewritten":[]}"""
+                    }
+                    path == "/api/import/1" -> view("Old")
+                    path == "/api/import/1/tags" -> """{"files":[]}"""
+                    else -> "{}"
+                },
+            )
+        }
+        val vm = ReviewVm(SznApi(t, io = StandardTestDispatcher(testScheduler)), "1")
+        advanceUntilIdle()
+        screen = launch { vm.signPlain() }
+        advanceUntilIdle()
+        assertEquals(1, signed)
+        assertFalse("the review is left signing", vm.signing)
+    }
+
+    /** APPS-21: the screens sign in the view model, which a rotation leaves running; the screen then shows the outcome. */
+    @Test
+    fun aSigningRunsInTheViewModel() = runTest(main) {
+        var signed = 0
+        val t = ApiTransport { method, path, _, _ ->
+            ok(
+                when {
+                    method == "POST" && path == "/api/import/1/sign" -> {
+                        signed++
+                        """{"entry":"${"e".repeat(64)}","rewritten":[]}"""
+                    }
+                    path == "/api/import/1" -> view("Old")
+                    path == "/api/import/1/tags" -> """{"files":[]}"""
+                    else -> "{}"
+                },
+            )
+        }
+        val vm = ReviewVm(SznApi(t, io = StandardTestDispatcher(testScheduler)), "1")
+        advanceUntilIdle()
+        var after = 0
+        vm.signHere { after++ }
+        vm.signHere { after++ }
+        advanceUntilIdle()
+        assertEquals(1, signed)
+        assertEquals(1, after)
+        assertEquals("Old", vm.signed?.title)
+        assertFalse(vm.signing)
+        vm.signedShown()
+        assertEquals(null, vm.signed)
+
+        val setup = ReviewVm(SznApi(t, io = StandardTestDispatcher(testScheduler)), "1")
+        advanceUntilIdle()
+        setup.signPlainHere()
+        advanceUntilIdle()
+        assertEquals(2, signed)
+        assertTrue(setup.signedPlain)
+        assertFalse(setup.signing)
     }
 }

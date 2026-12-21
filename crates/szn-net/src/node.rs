@@ -3073,7 +3073,9 @@ impl Node {
     }
 
     /// Stops the node: downloads stop (their state stays for a resume), the peer cache is saved, connections close.
-    pub async fn shutdown(self) {
+    /// Others holding the node may still call it: waiting on a download it stopped ends, and calls that need its
+    /// connections fail; its stores close when the last of them lets it go.
+    pub async fn shutdown(&self) {
         let running: Vec<Running> = self.inner.downloads.lock().unwrap().drain().map(|(_, r)| r).collect();
         for mut r in running {
             let _ = r.cancel.send(Stop::Cancel);

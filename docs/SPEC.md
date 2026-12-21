@@ -935,8 +935,11 @@ once.
   `failed`, with an error that says so, its staging folder is removed and its pieces are left as for any failed job.
   When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
   download's pieces are deleted. Only unfinished jobs (`running`, `paused`, `rebuilding`) are written to
-  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Job numbers
-  keep counting up while the daemon runs and start again after the highest unfinished one.
+  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. A failed job's
+  pieces stay in the download store while it is listed (a new `get` of the release uses them); they are deleted when
+  a new `get` of the release is done, when the job is cancelled (a failed job can be) or cleared, and at start the
+  daemon deletes every download no job has (those of jobs that ended before the stop). Job numbers keep counting up
+  while the daemon runs and start again after the highest unfinished one.
 - The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
   fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
   fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the
@@ -1349,10 +1352,11 @@ For the desktop app:
   (bytes per second), `uploaded` (bytes of the job's tracks and blobs sent to peers since the daemon started), `peers`
   (how many sent pieces), `eta_secs`, `added_ms`, `what` (`release`, or `tracks` with `chosen`) and `waiting`.
   `bytes_done` counts the pieces verified (each once), blobs fetched whole, and tracks and blobs the node holds
-  already; it is at most `bytes_total`, and equal to it once the job is `rebuilding` or `done`. `waiting` says why a
-  running job fetches nothing when no request has been out for 10 s: `no_peers` (no peer answered `Have`: none found
-  or none reached; for a group's job, no member connected), `not_held` (the peers that answered hold none of what is
-  missing; for a group's job, no member shares it with the group), `busy` (the peers holding it answer busy),
+  already; it is at most `bytes_total`, and equal to it once every piece has come (the job `rebuilding`, `done`, or
+  `failed` in its rebuild). `waiting` says why a running job fetches nothing when no request has been out for 10 s:
+  `no_peers` (no peer answered `Have`: none found or none reached; for a group's job, no member connected),
+  `not_held` (the peers that answered hold none of what is missing; for a group's job, no member shares it with the
+  group), `busy` (the peers holding it answer busy),
   `not_answering` (they time out, are dropped for timeouts, or went away) or `metered` (downloads are held on a
   metered network: Network, above; at once, not after 10 s); else `null`. The job goes on by itself when
   that changes: a download asks `Have` again every 5 s of each peer that lacks some of what is missing. Rates are
@@ -1369,9 +1373,10 @@ For the desktop app:
   character per piece of 1 MiB of what the job fetches, in the order fetched (tracks, then files): `H` held, `A`
   arriving (asked for; a paused job has none), `M` missing.
 - `POST /api/downloads/{id}/pause` and `/resume` answer the job; pausing a paused job or resuming a running one does
-  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`, `paused`
-  or `rebuilding` job (§10, Downloads) and answers `{cancelled: id}`; a finished job is refused. `POST
-  /api/downloads/clear` drops the finished jobs and answers `{cleared: n}`.
+  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`,
+  `paused`, `rebuilding` or `failed` job (§10, Downloads; a failed job's kept pieces are deleted) and answers
+  `{cancelled: id}`; a job `done` or `cancelled` is refused. `POST /api/downloads/clear` drops the finished jobs,
+  deleting the pieces failed ones kept, and answers `{cleared: n}`.
 - `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
   up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
   peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a
@@ -1405,8 +1410,8 @@ Playing:
   and the range is sent whole. A track not held that a preview or a download fetches gives the bytes that have
   arrived from `offset` on (the piece holding `offset` and the following ones verified, so fewer than `len`, at least
   1); when none have arrived it waits up to 5 s and answers 204. The header is always there. An `offset` at or past
-  the file's size is refused with 416, a track neither held nor fetched with 404, a preview that failed with 502
-  when nothing from `offset` on has arrived.
+  the file's size is refused with 416, a track neither held nor fetched with 404, a track whose preview failed, or
+  every download fetching it failed, with 502 when nothing from `offset` on has arrived.
 - `GET /api/play/{pcm_id}/state` gives `{held, size, ready, seconds, state, error}`: `size` is the WAV file's size,
   `ready` the bytes from the start that can be read now (the header and the pieces verified from the first on;
   `size` for a held track), `seconds` the track's length; `state` is `held` (in the library), `arriving` (some pieces
@@ -2055,8 +2060,9 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
 | a group node's peer key, peer cache, listen ports and download store | `groups/<group ID in hex>/net/` (private folder) |
 | a group's downloads | the group folder |
 
-Leaving a group (`POST /api/groups/{id}/leave`) stops its node, removes its `groups/<group>/` folder, its rows and its
-entries; the group folder stays a library folder shared with nobody, its files untouched.
+Leaving a group (`POST /api/groups/{id}/leave`) stops its node (its downloads not ended become `failed`), removes its
+`groups/<group>/` folder, its rows and its entries; the group folder stays a library folder shared with nobody, its
+files untouched. A node removed from a group stops the group's node too; the downloads it was running fail.
 
 ### Local API
 

@@ -954,21 +954,19 @@ impl GroupNets {
         for t in net.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
         }
-        let Some(mut p2p) = net.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let Some(p2p) = net.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        // Stopped also while others hold it (a task waiting on one of its downloads, a rebuild, a `get`): its
+        // downloads stop, and they let it go.
+        self.rt.block_on(p2p.shutdown());
+        tracing::info!("group {}: node stopped", id.to_hex());
+        // Its files close with the last holder.
         for _ in 0..50 {
-            match Arc::try_unwrap(p2p) {
-                Ok(n) => {
-                    self.rt.block_on(n.shutdown());
-                    tracing::info!("group {}: node stopped", id.to_hex());
-                    return;
-                }
-                Err(back) => {
-                    p2p = back;
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+            if Arc::strong_count(&p2p) == 1 {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        tracing::warn!("group {}: the node did not stop cleanly", id.to_hex());
+        tracing::warn!("group {}: the stopped node is still held, its files open", id.to_hex());
     }
 
     /// Stops every group node.

@@ -256,7 +256,7 @@ pub enum Chunk {
     Past(u64),
     /// The track is neither held nor fetched.
     Unknown,
-    /// Its preview failed, and nothing has arrived from the offset on.
+    /// Its preview, or every download fetching it, failed, and nothing has arrived from the offset on.
     Failed(String),
 }
 

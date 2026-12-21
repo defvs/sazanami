@@ -1,6 +1,6 @@
 //! Orphan lookups across daemons on 127.0.0.1 (SPEC §8): the connected peers are asked together, so that peers slow
-//! to answer (paused, far away, reachable only through a relay) do not hold up the answer, and the lookup ends once
-//! every track is found, without asking the providers of a TOC.
+//! to answer (paused, far away, reachable only through a relay) do not hold up the answer, and the lookup ends soon
+//! after every track is found, with the records of every peer that answered, without asking the providers of a TOC.
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
@@ -184,4 +184,30 @@ fn no_toc_step_once_every_track_is_found() {
     let steps = v["lookup"]["steps"].as_array().unwrap();
     eprintln!("lookup: {took:?}, steps {steps:?}");
     assert!(steps.iter().all(|s| s["via"] == "peer"), "only connected peers are asked: {steps:#?}");
+}
+
+/// Many-node hunt NODES-1, follow-up: two peers hold different records of one release (each signed its own copy of
+/// the same CD). They are asked together, and the lookup returns both records, not only the first answer that
+/// covered every track.
+#[test]
+fn every_holders_record_is_returned() {
+    let a = Daemon::start_net("");
+    let b = Daemon::start_net("");
+    let c = Daemon::start_net("");
+    let (rip, from_b) = sign_release(&b, 43);
+    let (rip_c, from_c) = sign_release(&c, 43);
+    assert_eq!(track_ids(&rip_c), track_ids(&rip), "one release");
+    assert_ne!(from_b, from_c, "two records");
+    connect(&a, &p2p_addr(&b));
+    connect(&a, &p2p_addr(&c));
+    assert!(wait_for(LONG, || a.get("/api/status")["net"]["connected"] == 2).is_some(), "A connects to B and C");
+
+    let (v, took) = lookup(&a, &track_ids(&rip));
+    eprintln!("lookup with two holders: {took:?}, steps {}", v["lookup"]["steps"]);
+    let mut got: Vec<&str> = v["records"].as_array().unwrap().iter().map(|r| r["entry"].as_str().unwrap()).collect();
+    got.sort_unstable();
+    let mut want = [from_b.as_str(), from_c.as_str()];
+    want.sort_unstable();
+    assert_eq!(got, want, "both records: {v:#}");
+    assert_eq!(v["lookup"]["unknown_after"], 0, "{v:#}");
 }

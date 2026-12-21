@@ -283,7 +283,8 @@ pub fn add_download_dir(node: &Node) -> Result<()> {
     let dir = szn_sys::path::canonical(&dir)?;
     node.set_download_dir(dir.clone());
     let shared = node.settings().download_dir_shared;
-    match node.store.roots()?.into_iter().find(|r| r.path == dir) {
+    let roots = node.store.roots()?;
+    match roots.iter().find(|r| r.path == dir) {
         Some(r) if r.shared == shared => {}
         Some(_) => {
             // Only the flag changes: the index stays.
@@ -294,6 +295,10 @@ pub fn add_download_dir(node: &Node) -> Result<()> {
         }
         None => {
             node.library.add(&dir, shared)?;
+            // Inside another library folder, what that one shared below it is now this one's (SPEC §10).
+            if !shared && roots.iter().any(|r| dir.starts_with(&r.path)) {
+                crate::librarian::sweep(node);
+            }
         }
     }
     Ok(())

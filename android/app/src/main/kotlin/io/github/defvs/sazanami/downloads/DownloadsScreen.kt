@@ -96,19 +96,20 @@ class DownloadsVm(private val api: SznApi) : ViewModel() {
     /** Covers by release version (null: none, or not found). */
     val thumbs = mutableStateMapOf<String, String?>()
 
+    /** The uploads last read. */
+    private var uploads: List<Upload> = emptyList()
+
+    /** Reads the downloads and uploads; a failed read (a busy node) keeps the rows shown, and the selection with them. */
     suspend fun refresh() {
         val d = api.get<DownloadsAnswer>("/api/downloads")
-        val u = api.get<UploadsAnswer>("/api/uploads")
+        api.get<UploadsAnswer>("/api/uploads").getOrNull()?.let { uploads = it.uploads }
         status = api.get<TransferStatus>("/api/status").getOrNull()
         when (d) {
             is ApiResult.Ok -> {
-                rows = TransferRow.all(d.value.downloads, u.getOrNull()?.uploads.orEmpty())
+                rows = TransferRow.all(d.value.downloads, uploads)
                 error = null
             }
-            is ApiResult.Failure -> {
-                rows = emptyList()
-                error = d.message
-            }
+            is ApiResult.Failure -> error = d.message
         }
         loaded = true
         for (v in rows.mapNotNull { it.release }.distinct()) {

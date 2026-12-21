@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use libp2p::futures::stream::{self, StreamExt};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use serde_json::{Value, json};
@@ -46,6 +47,8 @@ const FEED_PROVIDERS: usize = 3;
 const FEED_LOOKUPS: usize = 16;
 /// Mirrors asked in an orphan lookup (SPEC §8).
 const MIRRORS: usize = 5;
+/// Connected peers asked at once in an orphan lookup (SPEC §8).
+const PEER_FINDS: usize = 8;
 /// `Find` pages read from one peer.
 const FIND_PAGES: usize = 10;
 /// How long a provider lookup may take.
@@ -494,12 +497,29 @@ impl Net {
         }
         let me = p2p.peer_id();
         let mut asked: HashSet<PeerId> = HashSet::new();
+        // Directly connected peers first: one connected only through a relay answers once hole punching opened a
+        // direct connection, if ever.
+        let mut peers = p2p.connected().await?;
+        peers.sort_by_key(|p| p.relayed_only);
         for chunk in pcm_ids.chunks(1000) {
-            for p in p2p.connected().await?.into_iter().map(|p| p.peer) {
+            if self.unknown_tracks(chunk) == 0 {
+                continue;
+            }
+            // A few peers at a time, until every track is found: a peer slow to answer (paused, far away, behind a
+            // relay) holds up neither the others nor the answer.
+            let finds = stream::iter(peers.iter().map(|p| p.peer)).map(|p| {
+                let (p2p, first) = (&p2p, &first);
+                async move { (p, self.find_from(p2p, p, FindKeys::Tracks(chunk.to_vec()), first).await) }
+            });
+            let mut finds = finds.buffer_unordered(PEER_FINDS);
+            while let Some((p, mut v)) = finds.next().await {
                 asked.insert(p);
-                let mut v = self.find_from(&p2p, p, FindKeys::Tracks(chunk.to_vec()), &first).await;
+                let stored = v["stored"].as_u64().is_some_and(|n| n > 0);
                 v["via"] = json!("peer");
                 steps.push(v);
+                if stored && self.unknown_tracks(chunk) == 0 {
+                    break;
+                }
             }
         }
         if self.unknown_tracks(&pcm_ids) > 0 {

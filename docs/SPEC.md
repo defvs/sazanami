@@ -668,7 +668,12 @@ is undecodable: the receiver resets the stream. Semantics:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
     - The receiver fetches the whole outboard from one peer and checks its root against `id` with that `size`.
     - It then checks `size` against the record (`16 + frames·fs`) or the blob's `size`.
-    - A size mismatch means the record is wrong, not the peer.
+    - The outboard's nodes do not prove `size`, so on a mismatch the receiver asks that peer for the last piece of
+      data of that `size` (of a track of `(size − 16) / fs` frames). If the piece checks out against the outboard,
+      the record is wrong and the download fails. If it fails its checks, or `size` fits no track of the record's
+      format, the peer is dropped for the rest of the download and the outboard is fetched from another. If the
+      peer gives no piece (`busy`, `not_found`, a refusal, a failed request), it is dropped and asked again 5
+      minutes later.
   - `PieceAudio {pcm_id, k}` returns `{first_frame, flac}`, a complete FLAC stream such that:
     - `f0 − 65535 ≤ first_frame ≤ f0`;
     - the stream decodes to m frames with `f1 ≤ first_frame + m ≤ f1 + 65535`;
@@ -701,14 +706,18 @@ is undecodable: the receiver resets the stream. Semantics:
   restarted download gives dropped peers a new chance. A request still unanswered a minute past its timeout (one
   waiting for a connection that never comes) fails as a timeout. Requests go only over a direct connection that
   carries the protocol (a group's node: one the group lets it on).
-- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
-  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
-- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
-  first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
-  address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
-  private ones (peers on one LAN find each other through mDNS). An address goes into the address book only for a
-  peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and then 2 a
-  second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the download.
+- The upload rate holds back only `/szn/audio/1` and `/szn/blob/1` answers; answers of the other protocols go at once
+  and do not count against it. An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests
+  `busy` at once while the answers already waiting for the rate take more than 30 s, and when an answer would go out
+  only after its request's timeout (counted from the request's arrival) once those and its own bytes are sent, so that
+  askers hear `busy` rather than time out.
+- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download (those it
+  dropped included), and the first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through
+  a relay at a public address; loopback ones only when the answering peer is connected directly over loopback (this
+  machine); never private ones (peers on one LAN find each other through mDNS). An address goes into the address book
+  only for a peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and
+  then 2 a second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the
+  download.
 
 **Limits** (fixed, not settings):
 
@@ -720,8 +729,8 @@ is undecodable: the receiver resets the stream. Semantics:
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
 | timeout rounds in a row before a peer is dropped for a download | 3; asked again 5 minutes later |
-| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
-| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
+| answers waiting for the upload rate | 30 s of sending; past it, or when an answer would go out past its request's timeout, `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download (dropped ones included) |
 | first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |
 | inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
@@ -1360,12 +1369,14 @@ For the desktop app:
 - `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
   up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
   peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a
-  version), newest first. `tracks` and `files` count the tracks and files the peers asked for (by `Have`, else those
-  they fetched pieces of); `what` is `release` when that is every track of the release; `size` is their size as
-  `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload bytes sent;
-  `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after its last
-  piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets a
-  peer's counts 10 minutes after its last piece or request.
+  version), newest first. `tracks` and `files` count the tracks and files the peers asked for that this node holds (by
+  `Have`, else those they fetched pieces of); `what` is `release` when that is every track of the release; `size` is
+  their size as `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload
+  bytes sent; `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after
+  its last piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets
+  a peer's counts 10 minutes after its last piece or request, and keeps what `Have` requests named of at most 100,000
+  tracks and files, all peers together, forgetting the oldest requests first (pieces of what they named then count as
+  asked without a version).
 - `GET /api/status` adds `down_rate` (all downloads and previews), `up_rate` (all uploads) and `jobs: {running,
   paused, done, failed, cancelled, uploading}` (`running` counts `rebuilding` jobs; `uploading` the rows of `GET
   /api/uploads` that are `uploading`); without a network the rates and `uploading` are 0. `download_name`,

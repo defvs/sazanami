@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -90,6 +91,17 @@ class Notifications(private val context: Context) {
         manager.cancel(id)
     }
 
+    /**
+     * Takes down the running and paused downloads' notifications that show, but [keep]: an earlier process's, killed
+     * under a download (the summary is the downloads job's or service's own, and finished downloads' stay).
+     */
+    fun cancelDownloadsBut(keep: Set<Int>) {
+        val shown = context.getSystemService(NotificationManager::class.java).activeNotifications
+        for (s in shown) {
+            if (s.id != ID_DOWNLOADS && s.id !in keep && s.notification.channelId == CH_DOWNLOADS) cancel(s.id)
+        }
+    }
+
     private fun drainLocked() {
         val first = waiting.entries.firstOrNull() ?: return
         waiting.remove(first.key)
@@ -129,22 +141,32 @@ class Notifications(private val context: Context) {
         ).joinToString("|")
     }
 
-    /** Opens the app; [extras] tell [Platform.handleIntent] where to go and what to do. */
-    fun openApp(requestCode: Int = 0, extras: Intent.() -> Unit = {}): PendingIntent = PendingIntent.getActivity(
+    /**
+     * Opens the app; [extras] tell [Platform.handleIntent] where to go and what to do. [key] (a download's) sets the
+     * intent apart from the other notifications' ones: the system tells PendingIntents apart by their intent without
+     * its extras, and the request codes, made from job ids, may meet.
+     */
+    fun openApp(requestCode: Int = 0, key: Uri? = null, extras: Intent.() -> Unit = {}): PendingIntent = PendingIntent.getActivity(
         context,
         requestCode,
         Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            data = key
             extras()
         },
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** An action handled by [ActionReceiver]. */
+    /** An action handled by [ActionReceiver] (on [job]: set apart from other jobs' as [openApp] does). */
     fun action(action: String, requestCode: Int, job: String? = null): PendingIntent = PendingIntent.getBroadcast(
         context,
         requestCode,
-        Intent(context, ActionReceiver::class.java).setAction(action).apply { job?.let { putExtra(ActionReceiver.EXTRA_JOB, it) } },
+        Intent(context, ActionReceiver::class.java).setAction(action).apply {
+            job?.let {
+                data = keyOf(it, "action")
+                putExtra(ActionReceiver.EXTRA_JOB, it)
+            }
+        },
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -199,12 +221,12 @@ class Notifications(private val context: Context) {
             .setShowWhen(false)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setProgress(100, percent ?: 0, percent == null && !paused)
-            .setContentIntent(openApp(rc) { putExtra(EXTRA_OPEN, OPEN_JOB); putExtra(EXTRA_JOB, job) })
+            .setContentIntent(openApp(rc, keyOf(job, "open")) { putExtra(EXTRA_OPEN, OPEN_JOB); putExtra(EXTRA_JOB, job) })
         if (paused) {
             val resume = if (resumeInPlace) {
                 action(ActionReceiver.RESUME, rc + 1, job)
             } else {
-                openApp(rc + 1) {
+                openApp(rc + 1, keyOf(job, "resume")) {
                     putExtra(EXTRA_OPEN, OPEN_JOB)
                     putExtra(EXTRA_JOB, job)
                     putExtra(EXTRA_RESUME, true)
@@ -226,11 +248,11 @@ class Notifications(private val context: Context) {
             .setContentText(text)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_STATUS)
-            .setContentIntent(openApp(job.hashCode() + 3) { putExtra(EXTRA_OPEN, OPEN_JOB); putExtra(EXTRA_JOB, job) })
+            .setContentIntent(openApp(job.hashCode() + 3, keyOf(job, "ended")) { putExtra(EXTRA_OPEN, OPEN_JOB); putExtra(EXTRA_JOB, job) })
             .build()
 
     /** Cancel from a notification: the app opens on Downloads and asks first (prototype `sys-dl-cancel`). */
-    private fun cancelAsk(job: String, title: String, rc: Int): PendingIntent = openApp(rc) {
+    private fun cancelAsk(job: String, title: String, rc: Int): PendingIntent = openApp(rc, keyOf(job, "cancel")) {
         putExtra(EXTRA_OPEN, OPEN_DOWNLOADS)
         putExtra(EXTRA_CANCEL, job)
         putExtra(EXTRA_TITLE, title)
@@ -247,6 +269,10 @@ class Notifications(private val context: Context) {
 
         /** The downloads group's summary (the downloads job's or service's). */
         const val ID_DOWNLOADS = 2
+
+        /** What sets a download's intent of [kind] apart (`sazanami-notif://job/<job>/<kind>`); nothing reads it. */
+        fun keyOf(job: String, kind: String): Uri =
+            Uri.Builder().scheme("sazanami-notif").authority("job").appendPath(job).appendPath(kind).build()
 
         /** A download's notification id: running and finished ones apart. */
         fun idOf(job: String, ended: Boolean = false): Int = 1000 + (job.hashCode() and 0xffffff) * 2 + if (ended) 1 else 0

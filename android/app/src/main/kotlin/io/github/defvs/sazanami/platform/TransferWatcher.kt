@@ -92,6 +92,9 @@ class TransferWatcher(private val platform: Platform) {
     private val posted = mutableSetOf<Long>()
     private val wake = WakeBudget(context)
 
+    /** The download notifications an earlier process left were taken down (at the first list read). */
+    private var swept = false
+
     fun install() {
         val running = platform.node.state.map { it is NodeState.Running }.distinctUntilChanged()
         platform.scope.launch {
@@ -123,7 +126,8 @@ class TransferWatcher(private val platform: Platform) {
     private suspend fun poll() {
         val api = platform.node.api
         val status = (api.get<PlatStatus>("/api/status") as? ApiResult.Ok)?.value?.net
-        val downloads = (api.get<DownloadList>("/api/downloads") as? ApiResult.Ok)?.value?.downloads ?: emptyList()
+        val read = (api.get<DownloadList>("/api/downloads") as? ApiResult.Ok)?.value?.downloads
+        val downloads = read ?: emptyList()
         val up = (api.get<UploadList>("/api/uploads") as? ApiResult.Ok)?.value?.uploads.orEmpty().sumOf { it.upRate }
         val t = Transfers(
             running = status?.running ?: false,
@@ -134,15 +138,22 @@ class TransferWatcher(private val platform: Platform) {
             downloads = downloads,
         )
         mutable.value = t
-        apply(t)
+        apply(t, listed = read != null)
     }
 
     /** The node stopped: no rates, no holds; paused downloads keep their notification, running ones show paused. */
     private fun idle() {
         val last = mutable.value
-        mutable.value = Transfers(downloads = last.downloads.map { if (it.busy) it.copy(state = "paused", downRate = 0) else it })
+        val now = Transfers(downloads = last.downloads.map { if (it.busy) it.copy(state = "paused", downRate = 0, waiting = null) else it })
+        mutable.value = now
         platform.keeper.release(Hold.DOWNLOADS)
         wake.release()
+        if (!platform.quitting) {
+            val n = platform.notifications
+            for (d in now.downloads.filter { it.active && it.id in posted }) {
+                n.post(Notifications.idOf(d.id.toString()), n.download(d.id.toString(), d.title, downloadText(d), percentOf(d), paused = true, resumeInPlace = platform.sharing.value))
+            }
+        }
         platform.updateNodeNotification()
     }
 
@@ -157,7 +168,8 @@ class TransferWatcher(private val platform: Platform) {
         wake.release()
     }
 
-    private fun apply(t: Transfers) {
+    /** Shows [t]; [listed]: its downloads are the node's list (read), not an empty one for a failed read. */
+    private fun apply(t: Transfers, listed: Boolean) {
         if (platform.quitting) return
         val n = platform.notifications
         val busy = t.busyDownloads
@@ -183,6 +195,11 @@ class TransferWatcher(private val platform: Platform) {
         posted.filter { it !in ids }.forEach {
             posted -= it
             n.cancel(Notifications.idOf(it.toString()))
+        }
+        // An earlier process's (killed under a download): those of jobs no longer active.
+        if (listed && !swept) {
+            swept = true
+            n.cancelDownloadsBut(posted.map { Notifications.idOf(it.toString()) }.toSet())
         }
         platform.downloadsSummary.value = if (active.isEmpty()) null else n.downloadsSummary(summaryText(t, active))
         platform.downloadsSummary.value?.let { n.post(Notifications.ID_DOWNLOADS, it) }

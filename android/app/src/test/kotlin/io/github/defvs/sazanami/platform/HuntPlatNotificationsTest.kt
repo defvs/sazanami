@@ -5,7 +5,6 @@ import android.app.Notification
 import android.app.PendingIntent
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertTrue
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -31,7 +30,6 @@ class HuntPlatNotificationsTest {
      * intent (MainActivity; extras do not count), FLAG_UPDATE_CURRENT: the notifications share one PendingIntent and
      * the last one built sets what it does for all of them.
      */
-    @Ignore("hunt: APPS-8")
     @Test
     fun eachDownloadKeepsItsOwnTapsAndButtons() {
         val wrong = mutableListOf<String>()

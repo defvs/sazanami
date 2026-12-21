@@ -101,6 +101,23 @@ pub fn keep_reported(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
     }
 }
 
+/// Whether a node assumed reachable claims one of its listen addresses as an external address: not a relay circuit,
+/// and a loopback address only on a node whose settings name a loopback listen address (`on_loopback`,
+/// [`listens_on_loopback`]: a node for this machine, such as the local test nodes). A listener on every interface
+/// (`0.0.0.0`, `::`) gets the loopback addresses too, and a peer elsewhere that dials one reaches itself.
+pub fn claims_listen(addr: &Multiaddr, on_loopback: bool) -> bool {
+    match scope(addr) {
+        Scope::Relayed => false,
+        Scope::Loopback => on_loopback,
+        _ => true,
+    }
+}
+
+/// Whether listen settings name a loopback address.
+pub fn listens_on_loopback(listen: &[Multiaddr]) -> bool {
+    listen.iter().any(|a| scope(a) == Scope::Loopback)
+}
+
 /// Whether an address goes into the Kademlia routing table: a direct address [`keep_reported`] keeps. Peers
 /// reachable only through a relay are left out of the routing table (Kademlia traffic does not go through relays).
 pub fn kad_worthy(addr: &Multiaddr, via: Option<&Multiaddr>) -> bool {
@@ -306,6 +323,25 @@ mod tests {
             ),
         ] {
             assert_eq!(scope(&m(a)), s, "{a}");
+        }
+    }
+
+    /// Many-node hunt NODES-3: a node assumed reachable that listens on every interface does not claim the loopback
+    /// addresses its listeners get (a peer elsewhere dialling one reaches itself); one that listens on loopback by its
+    /// settings (the local tests) does.
+    #[test]
+    fn listen_addresses_claimed() {
+        let any = [m("/ip4/0.0.0.0/udp/4001/quic-v1"), m("/ip6/::/tcp/4001")];
+        assert!(!listens_on_loopback(&any));
+        assert!(listens_on_loopback(&[m("/ip4/127.0.0.1/tcp/0")]));
+        assert!(listens_on_loopback(&[m("/ip6/::1/udp/0/quic-v1")]));
+        let circuit = m("/ip4/82.1.2.3/tcp/1/p2p/12D3KooWGzBVTm2QLzEJmvxKSVYKxhSuBtrnNpbcHPPuwSFaAopn/p2p-circuit");
+        for on_loopback in [false, true] {
+            assert!(claims_listen(&m("/ip4/10.231.0.15/udp/4001/quic-v1"), on_loopback));
+            assert!(claims_listen(&m("/ip4/82.1.2.3/tcp/4001"), on_loopback));
+            assert!(!claims_listen(&circuit, on_loopback));
+            assert_eq!(claims_listen(&m("/ip4/127.0.0.1/udp/4001/quic-v1"), on_loopback), on_loopback);
+            assert_eq!(claims_listen(&m("/ip6/::1/tcp/4001"), on_loopback), on_loopback);
         }
     }
 

@@ -59,7 +59,7 @@ use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
-use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
+use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of};
 use crate::served::{ServeLog, Upload};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, Codec, FeedRequest, FeedResponse, Fixed,
@@ -813,6 +813,8 @@ struct ReachState {
     traffic: HashMap<PathKind, Traffic>,
     /// Every listener, so that a stopping node can close them (and remove its UPnP mappings).
     listeners: Vec<ListenerId>,
+    /// The settings name a loopback listen address ([`reach::listens_on_loopback`]).
+    on_loopback: bool,
 }
 
 impl ReachState {
@@ -839,6 +841,7 @@ impl ReachState {
             relay_circuits: 0,
             traffic: HashMap::new(),
             listeners: Vec::new(),
+            on_loopback: reach::listens_on_loopback(&cfg.listen),
         }
     }
 
@@ -1668,7 +1671,7 @@ impl Task {
                 if let Some(l) = self.reach.relay_listeners.get_mut(&listener_id) {
                     l.addr = address;
                     l.reserved = true;
-                } else if self.assume_reachable && !is_relayed(&address) {
+                } else if self.assume_reachable && reach::claims_listen(&address, self.reach.on_loopback) {
                     self.swarm.add_external_address(address);
                 }
             }
@@ -2272,11 +2275,14 @@ fn build_swarm(
                 limits: connection_limits::Behaviour::new(limits),
                 relay_client,
                 relay_server: relay_server.into(),
+                // No address cache: identify would hand every address a peer reports to every dial of that peer,
+                // the ones `reach::keep_reported` leaves out included (`on_identify` keeps the others).
                 identify: identify::Behaviour::new(
                     identify::Config::new("/szn/id/1".into(), key.public())
                         .with_agent_version(AGENT.into())
                         .with_interval(timers.identify)
-                        .with_push_listen_addr_updates(timers.identify_push),
+                        .with_push_listen_addr_updates(timers.identify_push)
+                        .with_cache_size(0),
                 ),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(timers.ping)),
                 mdns,

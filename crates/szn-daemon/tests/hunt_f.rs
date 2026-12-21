@@ -138,3 +138,33 @@ fn a_restore_leaves_out_an_invite_it_cannot_read() {
     assert_eq!(r["invites"], 1, "{r:#}");
     assert!(r["entries"]["stored"].as_u64().unwrap() + r["entries"]["known"].as_u64().unwrap() > 0, "{r:#}");
 }
+
+/// DATA-29: what a signing cut short left (its work folder in `tmp`, its hidden copies beside the files, named in its
+/// list) stayed for good. `tagfix::sweep_left` deletes it, and the daemon calls it as it starts.
+#[cfg(unix)]
+#[test]
+fn a_cut_short_signing_is_cleared_at_start() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut left = Vec::new();
+    let mut file = None;
+    let d = Daemon::start_with("", |data| {
+        let tmp = Paths::new(data).tmp();
+        let work = tmp.join("tagfix-0123456789abcdef");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("t.wav"), "work").unwrap();
+        let music = data.parent().unwrap().join("music");
+        std::fs::create_dir_all(&music).unwrap();
+        let copy = music.join(".t.wav.0123abcd.szn-tmp");
+        std::fs::write(&copy, "copy").unwrap();
+        std::fs::write(music.join("t.wav"), "file").unwrap();
+        let list = tmp.join("tagfix-0123456789abcdef.pending");
+        std::fs::write(&list, format!("{}\n", hex::encode(copy.as_os_str().as_bytes()))).unwrap();
+        left = vec![work, list, copy];
+        file = Some(music.join("t.wav"));
+    });
+    for p in &left {
+        assert!(!p.exists(), "{} is still there after the start", p.display());
+    }
+    assert_eq!(std::fs::read_to_string(file.unwrap()).unwrap(), "file");
+    d.stop();
+}

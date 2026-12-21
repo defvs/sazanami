@@ -100,6 +100,8 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
     crate::settings::start_download_dir(&node)?;
     // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
     node.drop_unreplicated();
+    // What signings cut short by the end of the last run left: their hidden copies beside the files.
+    crate::tagfix::sweep_left(&node);
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
     let system = opts.system_backup.map(|path| crate::backup::auto::System { path });

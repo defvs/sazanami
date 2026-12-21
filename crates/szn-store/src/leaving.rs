@@ -32,14 +32,21 @@ pub struct Left {
 }
 
 /// The authors whose feeds the node keeps: the replicated authors of SPEC §6 (the node's identities, the keys the user
-/// follows and the keys they trust), and the members of every private group the node is in or was in (SPEC §13).
-/// Every rule that drops entries because their author is not replicated (leaving the feeds, the unknown-author cache)
-/// reads this set.
+/// follows and the keys they trust), and the members of every private group the node is in or was in (SPEC §13),
+/// removed members included: "entries of a removed member stay stored, and count again if the identity is admitted
+/// again" (§13 validity 6), so every key a group's founder ever certified counts. Every rule that drops entries
+/// because their author is not replicated (leaving the feeds, the unknown-author cache) reads this set.
 pub(crate) fn replicated(conn: &Connection) -> Result<HashSet<PublicKey>> {
     let t: TrustSets = sets(conn)?;
     let mut keep: HashSet<PublicKey> = t.trusted.iter().chain(&t.local).copied().collect();
-    let mut st =
-        conn.prepare_cached("SELECT DISTINCT m.key FROM group_members m JOIN my_groups g ON g.id = m.grp").db()?;
+    let mut st = conn
+        .prepare_cached(
+            "SELECT m.key FROM group_members m JOIN my_groups g ON g.id = m.grp
+             UNION
+             SELECT c.key FROM group_certs c JOIN my_groups g ON g.id = c.grp
+               JOIN group_founders f ON f.grp = c.grp AND f.key = c.author",
+        )
+        .db()?;
     for k in st.query_map([], |r| r.get::<_, Vec<u8>>(0)).db()? {
         keep.insert(PublicKey(b32(&k.db()?)?));
     }

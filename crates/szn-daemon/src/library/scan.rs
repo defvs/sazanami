@@ -211,6 +211,20 @@ struct Scan<'a> {
     st: &'a RootState,
     stop: Option<&'a AtomicBool>,
     rep: ScanReport,
+    /// The library folders inside this one ([`inner`]), as of [`Library::epoch`] `epoch`.
+    inner: Vec<(i64, PathBuf)>,
+    epoch: u64,
+}
+
+/// The library folders inside `root`, with their path relative to it, the deepest first.
+fn inner(roots: &[LibraryRoot], root: &LibraryRoot) -> Vec<(i64, PathBuf)> {
+    let mut out: Vec<(i64, PathBuf)> = roots
+        .iter()
+        .filter(|r| r.id != root.id && r.path != root.path)
+        .filter_map(|r| Some((r.id, r.path.strip_prefix(&root.path).ok()?.to_path_buf())))
+        .collect();
+    out.sort_by_key(|(_, p)| std::cmp::Reverse(p.components().count()));
+    out
 }
 
 impl Library {
@@ -219,7 +233,6 @@ impl Library {
     pub(crate) fn scan_scopes(
         &self,
         root: &LibraryRoot,
-        roots: &[LibraryRoot],
         scopes: Vec<Scope>,
         quick: bool,
         stop: Option<&AtomicBool>,
@@ -237,12 +250,16 @@ impl Library {
         st.done.store(0, Ordering::SeqCst);
         st.scanning.store(true, Ordering::SeqCst);
         let started = Instant::now();
-        let mut scan = Scan { lib: self, root, st: &st, stop, rep };
-        let res = scan.run(roots, &scopes, quick);
+        let epoch = self.epoch();
+        let mut scan = Scan { lib: self, root, st: &st, stop, rep, inner: Vec::new(), epoch };
+        let res = scan.run(&scopes, quick).and_then(|()| scan.hand_over(epoch));
         st.scanning.store(false, Ordering::SeqCst);
         let mut rep = scan.rep;
         rep.duration = started.elapsed();
-        res?;
+        // A scan that failed has its report too, with the error: what waits for the folder's report ends.
+        if let Err(e) = &res {
+            rep.errors.push(ScanError { path: root.path.clone(), member: None, message: e.to_string() });
+        }
         {
             let mut errors = st.errors.lock().unwrap();
             errors.retain(|e| {
@@ -255,7 +272,7 @@ impl Library {
         if !rep.errors.is_empty() {
             tracing::debug!(root = %root.path.display(), errors = rep.errors.len(), "library scan problems");
         }
-        Ok(rep)
+        res.map(|()| rep)
     }
 }
 
@@ -272,19 +289,39 @@ impl Scan<'_> {
         self.st.done.fetch_add(n, Ordering::Relaxed);
     }
 
-    fn run(&mut self, roots: &[LibraryRoot], scopes: &[Scope], quick: bool) -> Result<()> {
+    /// Whether a file (relative) is in a library folder inside this one, maybe added while the scan runs: that
+    /// folder indexes it (SPEC §10), and this scan does not write it.
+    fn in_inner(&mut self, rel: &Path) -> Result<bool> {
+        let e = self.lib.epoch();
+        if e != self.epoch {
+            self.epoch = e;
+            self.inner = inner(&self.lib.store.roots()?, self.root);
+        }
+        Ok(self.inner.iter().any(|(_, d)| rel.starts_with(d)))
+    }
+
+    /// When library folders were added while the scan ran: what it wrote below one inside this folder before it saw
+    /// the folder is that folder's ([`Store::move_files`](szn_store::Store::move_files)).
+    fn hand_over(&mut self, epoch: u64) -> Result<()> {
+        if self.lib.epoch() == epoch {
+            return Ok(());
+        }
+        for (id, rel) in inner(&self.lib.store.roots()?, self.root) {
+            self.lib.store.move_files(self.root.id, &rel, id)?;
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, scopes: &[Scope], quick: bool) -> Result<()> {
         let store = self.lib.store.clone();
         let root_path = self.root.path.clone();
         let root_id = self.root.id;
-        let skip: Vec<PathBuf> = roots
-            .iter()
-            .filter(|r| r.id != root_id && r.path != root_path && r.path.starts_with(&root_path))
-            .map(|r| r.path.clone())
-            .collect();
-
-        // The library folders inside this one, relative to it: their files are theirs, not this folder's.
-        let inner: Vec<PathBuf> =
-            skip.iter().filter_map(|p| p.strip_prefix(&root_path).ok()).map(Path::to_path_buf).collect();
+        // The library folders inside this one, relative to it: their files are theirs, not this folder's. Read now
+        // (the list a scan of every folder started with may be old), and again when folders are added or removed.
+        self.epoch = self.lib.epoch();
+        self.inner = inner(&store.roots()?, self.root);
+        let inner: Vec<PathBuf> = self.inner.iter().map(|(_, d)| d.clone()).collect();
+        let skip: Vec<PathBuf> = inner.iter().map(|d| root_path.join(d)).collect();
 
         // What the index holds in the scopes.
         let mut plain: HashMap<PathBuf, (i64, LibraryFile)> = HashMap::new();
@@ -322,10 +359,17 @@ impl Scan<'_> {
             }
         };
         let last = quick.then(|| self.st.dirs.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let opts = walk::WalkOpts { skip: &skip, quick: last.as_ref(), seen: &count };
+        let stop = self.stop;
+        let stopped = || st.cancel.load(Ordering::SeqCst) || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+        let opts = walk::WalkOpts { skip: &skip, quick: last.as_ref(), seen: &count, stop: &stopped };
         for s in scopes {
             let mut one = Walk::default();
             walk::walk(&root_path, s, &opts, &mut one);
+            if one.stopped {
+                // What was not listed is not gone: nothing leaves the index.
+                self.rep.cancelled = true;
+                return Ok(());
+            }
             if one.missing && s.dir.as_os_str().is_empty() {
                 self.err(&(root_path.clone(), None), "the library folder is missing; its index is kept");
                 return Ok(());
@@ -335,6 +379,7 @@ impl Scan<'_> {
             w.kept.extend(one.kept);
             w.dirs.extend(one.dirs);
             w.errors.extend(one.errors);
+            w.empty.extend(one.empty);
         }
         for (rel, msg) in std::mem::take(&mut w.errors) {
             self.err(&(root_path.join(rel), None), msg);
@@ -346,6 +391,22 @@ impl Scan<'_> {
                 self.rep.removed += 1;
             }
             return Ok(());
+        }
+        // A folder found empty (or gone, below one found empty) that has not changed since its files were indexed: a
+        // mount point not mounted, say. Its index is kept. One emptied by the user changed, and loses its index.
+        for (rel, mtime) in std::mem::take(&mut w.empty) {
+            let ids: Vec<i64> = plain
+                .iter()
+                .filter(|(p, _)| p.starts_with(&rel))
+                .map(|(_, (id, _))| *id)
+                .chain(zips.iter().filter(|(p, _)| p.starts_with(&rel)).flat_map(|(_, z)| {
+                    z.container.iter().map(|(id, _)| *id).chain(z.members.values().map(|(id, _)| *id))
+                }))
+                .collect();
+            if mtime != 0 && !ids.is_empty() && mtime < store.last_seen(&ids)? {
+                self.err(&(root_path.join(&rel), None), "the folder is empty; its index is kept");
+                w.unreadable.push(rel);
+            }
         }
         // Below a folder that could not be listed, or that a quick scan did not list again, the index is kept.
         let mut unreadable = std::mem::take(&mut w.unreadable);
@@ -427,6 +488,10 @@ impl Scan<'_> {
 
         // ZIP files.
         for f in zip_files {
+            if self.cancelled() {
+                self.rep.cancelled = true;
+                break;
+            }
             let rows = zips.remove(&f.rel).unwrap_or_default();
             if let Some((_, c)) = &rows.container
                 && (c.size, c.mtime_ms) == (f.size, f.mtime_ms)
@@ -562,7 +627,7 @@ impl Scan<'_> {
                     rep: false,
                     read: false,
                 });
-            } else if (k.old.mtime_ms, &k.old.name) != (k.row.mtime_ms, &k.row.name) {
+            } else if (k.old.mtime_ms, &k.old.name) != (k.row.mtime_ms, &k.row.name) && !self.in_inner(&k.row.path)? {
                 let tracks = store.tracks(k.id)?;
                 let row = LibraryFile { blake3: k.old.blake3, audio_hash: k.old.audio_hash, ..k.row };
                 let id = store.put_file(&row, now_ms())?;
@@ -581,7 +646,7 @@ impl Scan<'_> {
             self.process(&mut units, &folders, &mut pending)?;
         }
         for z in pending {
-            if !z.failed && z.left == 0 {
+            if !z.failed && z.left == 0 && !self.in_inner(&z.row.path)? {
                 store.put_file(&z.row, now_ms())?;
             }
         }
@@ -856,18 +921,107 @@ impl Scan<'_> {
         Ok(n)
     }
 
-    /// Writes a unit's row and tracks.
+    /// Writes a unit's row and tracks (not below a library folder added inside this one meanwhile).
     fn write(&mut self, u: &Unit, pending: &mut [ZipPending]) -> Result<()> {
+        if let Some(z) = u.zip {
+            pending[z].left -= 1;
+        }
+        self.done(1);
+        if self.in_inner(&u.row.path)? {
+            return Ok(());
+        }
         let store = &self.lib.store;
         let id = store.put_file(&u.row, now_ms())?;
         let tracks = u.tracks.as_deref().unwrap_or(&[]);
         store.set_tracks(id, tracks)?;
         self.rep.indexed += 1;
         self.rep.tracks += tracks.len() as u64;
-        if let Some(z) = u.zip {
-            pending[z].left -= 1;
-        }
-        self.done(1);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::LibraryConfig;
+    use szn_audio::Analyzer;
+    use szn_store::Store;
+
+    /// DATA-27: a scan stopped while it lists the folder stops there (the listing looked at no stop flag, so
+    /// `library remove`, a shutdown or the watcher's drop waited for the whole listing).
+    #[test]
+    fn stopped_scan_stops_listing() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("lib");
+        for d in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("notes.txt"), d).unwrap();
+        }
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let id = lib.add(&dir, true).unwrap();
+        let roots = store.roots().unwrap();
+        let root = roots.iter().find(|r| r.id == id).unwrap();
+        let stop = AtomicBool::new(true);
+        let rep = lib.scan_scopes(root, vec![Scope::all()], false, Some(&stop)).unwrap();
+        assert!(rep.cancelled);
+        assert_eq!(rep.seen, 0, "nothing is listed once stopped");
+        assert!(store.files(id).unwrap().is_empty());
+    }
+
+    /// DATA-50: a scan that failed stored no report, so what waits for the folder's report (the Android first-start
+    /// rips step) waited for good, and a scan of every folder stopped there. It now stores one, with the error, and
+    /// the next folders are scanned.
+    #[test]
+    fn failed_scan_stores_its_report() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let ids: Vec<i64> = ["a", "b"]
+            .iter()
+            .map(|d| {
+                let dir = t.path().join(d);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("notes.txt"), d).unwrap();
+                lib.add(&dir, true).unwrap()
+            })
+            .collect();
+        let all = store.roots().unwrap();
+        let roots: Vec<LibraryRoot> = ids.iter().map(|id| all.iter().find(|r| r.id == *id).unwrap().clone()).collect();
+        // The first folder's row is gone from under the scan, so writing its files fails.
+        store.remove_root(ids[0]).unwrap();
+        let res = lib.scan_each(&roots, false, None);
+        assert!(res.is_err(), "{res:?}");
+        let last = lib.state(ids[0]).last.lock().unwrap().clone();
+        let (_, rep) = last.expect("a failed scan stores its report");
+        assert!(!rep.errors.is_empty());
+        assert!(lib.state(ids[1]).last.lock().unwrap().is_some(), "the next folder is scanned");
+        assert_eq!(store.files(ids[1]).unwrap().len(), 1);
+    }
+
+    /// A scan of changed paths stopped at the first folder whose scan failed, and the watcher had taken the paths:
+    /// the changes in the next folders waited for their next full scan. They are scanned all the same now.
+    #[test]
+    fn failed_scan_of_paths_scans_the_next_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let mut paths = Vec::new();
+        let ids: Vec<i64> = ["a", "b"]
+            .iter()
+            .map(|d| {
+                let dir = t.path().join(d);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("notes.txt"), d).unwrap();
+                paths.push(dir.join("notes.txt"));
+                lib.add(&dir, true).unwrap()
+            })
+            .collect();
+        let roots = store.roots().unwrap();
+        // The first folder's row is gone from under the scan, so writing its files fails.
+        store.remove_root(ids[0]).unwrap();
+        let res = lib.scan_paths_in(&roots, &paths, None);
+        assert!(res.is_err(), "{res:?}");
+        assert_eq!(store.files(ids[1]).unwrap().len(), 1, "the next folder is scanned");
     }
 }

@@ -220,6 +220,12 @@ def check_backup_settings(t):
     app.click("set-backup_auto")
     app.wait("off", "return !d.find('set-backup_auto').checked;", 10)
     app.wait("no error with the copies off", "return !d.find('backup-last-error');", 10)
+    # The folder emptied: the setting is gone (DATA-36), and the copies cannot be turned on.
+    app.fill("set-backup_dir", "")
+    app.key("Return")
+    app.wait("no folder", "return d.find('settings-tab').value('backup_dir') === null;", 15)
+    need(api("/api/settings")["settings"]["backup_dir"] is None, "the folder is still set")
+    need(not app.js("return d.find('set-backup_auto').enabled;"), "the automatic copy can be turned on without a folder")
     app.fill("set-backup_dir", str(later))
     app.key("Return")
     app.wait("the folder", f"return d.find('settings-tab').value('backup_dir') === {js_str(str(later))};", 15)

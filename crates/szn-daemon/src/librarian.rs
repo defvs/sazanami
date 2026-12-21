@@ -92,7 +92,8 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
 /// whether anything `changed` (a new folder, or its sharing).
 pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[GroupId]>, scan: bool) -> Result<Value> {
     let p = folder(path)?;
-    if let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == p) {
+    let roots = node.store.roots()?;
+    if let Some(r) = roots.iter().find(|r| r.path == p).cloned() {
         let before = crate::private_groups::groups_of_root(node, r.id)?;
         let shared = shared.unwrap_or(r.shared);
         let mut changed = r.shared != shared;
@@ -126,6 +127,10 @@ pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[G
     let id = node.library.add_with(&p, shared, scan)?;
     let groups = groups.unwrap_or_default();
     node.store.set_root_groups(id, groups)?;
+    // Inside another library folder: what that one shared below it is now this one's (SPEC §10).
+    if roots.iter().any(|r| p.starts_with(&r.path)) {
+        sweep(node);
+    }
     Ok(json!({ "id": id, "path": p, "shared": shared, "groups": hexes(groups), "scanning": scan, "added": true,
                "changed": true }))
 }

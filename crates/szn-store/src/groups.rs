@@ -71,6 +71,9 @@ pub struct GroupMember {
 pub struct RecordFacts {
     /// AccurateRip match on every track.
     pub accurate_rip: bool,
+    /// AccurateRip not known yet (the lookup failed, or lookups were off): read as not accurate, and `accurate_rip`
+    /// is then false. The node asks again later ([`Store::records_ar_unknown`]); it never leaves the node.
+    pub ar_unknown: bool,
     /// The score of the record's log, when the log binds to the record.
     pub log_score: Option<u32>,
 }
@@ -79,6 +82,18 @@ impl RecordFacts {
     /// Verified accurate: AccurateRip match on every track, or a bound log scoring 100.
     pub fn verified(&self) -> bool {
         self.accurate_rip || self.log_score == Some(100)
+    }
+
+    /// The `accurate` column: 1 accurate, 0 not, 2 not known yet.
+    fn accurate_column(&self) -> i64 {
+        if self.ar_unknown { 2 } else { i64::from(self.accurate_rip) }
+    }
+
+    /// From an `accurate, log_score` row; every read of the `accurate` column goes through it, so that 2 (not known
+    /// yet) reads as not accurate.
+    pub(crate) fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let accurate: i64 = r.get(0)?;
+        Ok(Self { accurate_rip: accurate == 1, ar_unknown: accurate == 2, log_score: r.get(1)? })
     }
 }
 
@@ -406,7 +421,7 @@ fn key_notes(conn: &Connection, key: &PublicKey) -> Result<KeyNotes> {
 fn facts(conn: &Connection, table: &str, column: &str, key: &[u8; 32]) -> Result<Option<RecordFacts>> {
     conn.prepare_cached(&format!("SELECT accurate, log_score FROM {table} WHERE {column} = ?1"))
         .db()?
-        .query_row([key], |r| Ok(RecordFacts { accurate_rip: r.get(0)?, log_score: r.get(1)? }))
+        .query_row([key], RecordFacts::from_row)
         .optional()
         .db()
 }
@@ -501,7 +516,20 @@ impl Store {
             .execute(
                 "INSERT INTO record_facts (entry, accurate, log_score) VALUES (?1, ?2, ?3)
                  ON CONFLICT (entry) DO UPDATE SET accurate = ?2, log_score = ?3",
-                params![record.0, facts.accurate_rip, facts.log_score],
+                params![record.0, facts.accurate_column(), facts.log_score],
+            )
+            .db()?;
+        Ok(())
+    }
+
+    /// Sets the AccurateRip result of a record whose result was not known yet ([`RecordFacts::ar_unknown`]); a known
+    /// result is left as it is.
+    pub fn set_record_ar(&self, record: &EntryId, accurate_rip: bool) -> Result<()> {
+        let g = self.lock();
+        g.conn
+            .execute(
+                "UPDATE record_facts SET accurate = ?2 WHERE entry = ?1 AND accurate = 2",
+                params![record.0, i64::from(accurate_rip)],
             )
             .db()?;
         Ok(())
@@ -515,7 +543,7 @@ impl Store {
             Some(f) => g.conn.execute(
                 "INSERT INTO version_facts (version, accurate, log_score) VALUES (?1, ?2, ?3)
                  ON CONFLICT (version) DO UPDATE SET accurate = ?2, log_score = ?3",
-                params![version.0, f.accurate_rip, f.log_score],
+                params![version.0, f.accurate_column(), f.log_score],
             ),
             None => g.conn.execute("DELETE FROM version_facts WHERE version = ?1", [version.0]),
         }

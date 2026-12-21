@@ -9,8 +9,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -174,11 +175,24 @@ pub struct Jobs {
 }
 
 impl Jobs {
-    /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
+    /// Loads `downloads.json` (finished jobs a previous version kept there are left out). A file that cannot be read
+    /// as jobs (cut short by a crash of the system) is moved aside to `downloads.json.bad`, and the jobs start empty.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut list: Vec<Job> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(list) => list,
+                Err(e) => {
+                    let aside = path.with_extension("json.bad");
+                    std::fs::rename(&path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
+                    tracing::warn!(
+                        "{} could not be read ({e}): moved to {}; the downloads it listed are not shown",
+                        path.display(),
+                        aside.display()
+                    );
+                    Vec::new()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
@@ -187,11 +201,16 @@ impl Jobs {
         Ok(Self { path, list: Mutex::new(list), next: next.into() })
     }
 
+    /// Writes the unfinished jobs: a temporary file, synced, then renamed over `downloads.json`.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
     fn save(&self, list: &[Job]) -> Result<()> {
+        use std::io::Write;
         let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&keep)?)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&keep)?)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
@@ -715,6 +734,79 @@ pub fn record_extras(node: &Node, release: &Release, tags: Option<&TagsSnapshot>
     let planned = szn_audio::rebuild::plan_files(release, tags, opts)?;
     let extras: Vec<([u8; 32], u64)> = planned.files.iter().filter_map(|f| f.blob).map(|(h, s)| (h.0, s)).collect();
     Ok(node.store.add_download_extras(&extras)?)
+}
+
+/// The tracks a job's rebuild reads from the library that the library no longer holds (a file moved or deleted since
+/// the job was planned, when it held them): a download of them, or `None`.
+pub fn gone_tracks(node: &Node, job: &Job, downloads: &DownloadStore) -> Result<Option<DownloadSpec>> {
+    let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
+    let (_, _, release) = show::release(node, &record)?.ok_or_else(|| anyhow!("the record is no longer valid"))?;
+    let tags = load_tags(&RebuildBlobs { store: &*node.store, downloads }, &release)?;
+    let opts = options(node, job, &record, &release)?;
+    let planned = szn_audio::rebuild::plan_files(&release, tags.as_ref(), &opts)?;
+    let tracks_by_id: BTreeMap<PcmId, &szn_model::Track> =
+        release.discs.iter().flat_map(|d| &d.tracks).map(|t| (t.pcm_id, t)).collect();
+    // The tracks the job fetched; the others were held.
+    let fetched: HashSet<&str> = job.contents.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    for id in planned.files.iter().flat_map(|f| &f.tracks) {
+        if seen.insert(*id) && !fetched.contains(hex::encode(id.0).as_str()) && !crate::library::held(&node.store, id)?
+        {
+            let t = tracks_by_id[id];
+            tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
+        }
+    }
+    Ok((!tracks.is_empty()).then(|| DownloadSpec {
+        label: job.title.clone(),
+        version: Some(version_id(&release)),
+        tracks,
+        blobs: Vec::new(),
+        peers: Vec::new(),
+        // Marked a preview: no row of its own beside the job's, and `szn-net` drops it at a restart (the rebuild,
+        // started again, fetches the tracks again).
+        preview: true,
+    }))
+}
+
+/// Fetches the tracks of [`gone_tracks`] before a rebuild, waiting until they are fetched or `cancel` is set. The
+/// download, to free once the rebuild is over.
+pub fn fetch_gone(
+    node: &Node,
+    rt: &tokio::runtime::Handle,
+    p2p: &szn_net::Node,
+    job: &Job,
+    cancel: &AtomicBool,
+) -> Result<Option<i64>> {
+    let Some(mut spec) = gone_tracks(node, job, p2p.download_store())? else { return Ok(None) };
+    let n = spec.tracks.len();
+    tracing::info!("download {}: fetching {n} tracks no longer in the library", job.id);
+    let peers = rt.block_on(p2p.connected()).unwrap_or_default();
+    spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
+    let did = rt.block_on(p2p.download(spec)).map_err(download_error)?;
+    let st = rt.block_on(async {
+        let mut wait = std::pin::pin!(p2p.wait_download(did));
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut wait).await {
+                Ok(st) => break Some(st),
+                Err(_) if cancel.load(Ordering::SeqCst) => break None,
+                Err(_) => {}
+            }
+        }
+    });
+    if let Some(Ok(DownloadState::Complete)) = st {
+        return Ok(Some(did));
+    }
+    if let Err(e) = rt.block_on(p2p.cancel(did)) {
+        tracing::warn!("freeing download {did}: {e}");
+    }
+    let why = match st {
+        None => bail!("download {} was cancelled", job.id),
+        Some(Ok(DownloadState::Failed(e))) => e,
+        Some(Ok(s)) => state_text(&s).to_string(),
+        Some(Err(e)) => e.to_string(),
+    };
+    bail!("fetching {n} tracks no longer in the library: {why}")
 }
 
 /// Rebuilds a job's release into its folder; setting `cancel` stops it at its next step, having placed nothing.

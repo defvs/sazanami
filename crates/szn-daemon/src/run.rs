@@ -95,16 +95,13 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
-    if let Err(e) = crate::settings::add_download_dir(&node) {
-        // A download folder whose folder access is gone (Android) is offline, its index kept, and the node runs, so
-        // that the app can ask for the folder again (SPEC §10).
-        if !szn_sys::vfs::is_fenced(&node.download_dir()) {
-            return Err(e);
-        }
-        tracing::warn!("{e:#}: the download folder is offline");
-    }
+    // A download folder that cannot be made (a drive not plugged in) or whose folder access is gone (Android) is
+    // offline, and the node runs.
+    crate::settings::start_download_dir(&node)?;
     // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
     node.drop_unreplicated();
+    // What signings cut short by the end of the last run left: their hidden copies beside the files.
+    crate::tagfix::sweep_left(&node);
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
     let system = opts.system_backup.map(|path| crate::backup::auto::System { path });
@@ -283,7 +280,7 @@ fn every(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), period: Duration, 
 }
 
 /// Computes the ranking facts (log score, AccurateRip) of the records of the user, followed and trusted keys whose
-/// logs are held. Returns how many were set.
+/// logs are held, and asks AccurateRip again for those whose result was not known yet. Returns how many were set.
 pub fn fill_facts(node: &Node) -> Result<usize> {
     let sets = node.store.trust_sets()?;
     let mut authors = sets.followed.clone();
@@ -311,6 +308,9 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
         node.store.set_record_facts(&id, facts)?;
         pending.done();
         n += 1;
+    }
+    if node.config.accuraterip && !node.ar.failing() {
+        n += checks::recheck_ar(&node.store, &node.ar, &authors, |id| Ok(show::release(node, id)?.map(|(_, _, r)| r)))?;
     }
     Ok(n)
 }

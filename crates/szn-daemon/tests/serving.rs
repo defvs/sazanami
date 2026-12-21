@@ -177,3 +177,47 @@ fn deflated_members_cost_one_decode() {
     assert!(blobs.read(&scan_hash, 0, 64).unwrap().is_none());
     assert!(!blobs.needs_decode(&scan_hash).unwrap() && !serve.needs_decode(&pcm).unwrap());
 }
+
+/// DATA-7: a download folder shared with nobody, set inside a shared library folder, takes the index of what it holds
+/// at once; the caches drop their copies of it too, as when such a folder is added by hand.
+#[test]
+fn a_private_download_folder_inside_a_shared_one_empties_the_caches() {
+    if !have("flac") {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let lib = t.path().join("lib");
+    let dl = lib.join("dl");
+    std::fs::create_dir_all(&dl).unwrap();
+    let r = rip(&t.path().join("src"), "tracks-flac8-eac");
+    let mut w = zip::ZipWriter::new(std::fs::File::create(dl.join("release.zip")).unwrap());
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    w.start_file("Release/01.flac", opts).unwrap();
+    w.write_all(&std::fs::read(t.path().join("src").join(&r.audio[0])).unwrap()).unwrap();
+    w.finish().unwrap();
+    let data = t.path().join("data");
+    state::init(&Paths::new(&data), RootSource::New { out: t.path().join("root.key"), passphrase: None }, None)
+        .unwrap();
+    let config = data.join("config.toml");
+    let settings = format!(
+        "accuraterip = false\nmdns = false\nupnp = false\nwatch = false\ndownload_dir = \"{}\"\n\
+         download_dir_shared = false\n",
+        dl.display()
+    );
+    std::fs::write(&config, settings).unwrap();
+    let node = Node::open(Paths::new(&data), Config::load(&config).unwrap(), config).unwrap();
+
+    let root = node.library.add(&lib, true).unwrap();
+    node.library.scan_all().unwrap();
+    let pcm = node.store.files(root).unwrap().into_iter().find(|(_, f)| f.member.is_some()).map(|(id, _)| id).unwrap();
+    let pcm = ids_of(&node.store, pcm)[0];
+    let (serve, _) = szn_daemon::net::serving(&node).unwrap();
+    let tracks = node.track_cache().unwrap();
+    assert!(serve.piece_audio(&pcm, 0).unwrap().is_some());
+    assert!(tracks.contains(&pcm), "a deflated member is served from its materialised copy");
+
+    // The download folder is added as the node starts.
+    szn_daemon::settings::add_download_dir(&node).unwrap();
+    assert!(serve.piece_audio(&pcm, 0).unwrap().is_none(), "the download folder is shared with nobody");
+    assert!(!tracks.contains(&pcm), "the materialised copy is dropped");
+}

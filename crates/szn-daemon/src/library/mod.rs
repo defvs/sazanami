@@ -347,7 +347,8 @@ impl Library {
     }
 
     /// Adds a folder (or changes whether it is shared) and returns its ID. It is not scanned: call
-    /// [`Library::scan`], or let the [`Watcher`] find it.
+    /// [`Library::scan`], or let the [`Watcher`] find it. What a library folder it is in indexed below it is its own
+    /// at once (SPEC §10: the deepest folder decides).
     pub fn add(&self, path: &Path, shared: bool) -> Result<i64> {
         self.add_with(path, shared, true)
     }
@@ -370,13 +371,26 @@ impl Library {
         Ok(id)
     }
 
-    /// Removes a folder from the library (its files and tracks leave the index), stopping a scan of it first.
+    /// Removes a folder from the library (its files and tracks leave the index, or go to the library folder it is
+    /// in), stopping a scan of it first.
     pub fn remove(&self, root: i64) -> Result<()> {
         let st = self.state(root);
         st.removed.store(true, Ordering::SeqCst);
         st.cancel.store(true, Ordering::SeqCst);
         let _scan = st.scan.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = self.store.remove_root(root) {
+        // In another library folder, and not in a hidden folder of it: that folder indexes its files now, as they are.
+        let res = self.store.roots().and_then(|roots| {
+            let into = roots.iter().find(|r| r.id == root).and_then(|this| {
+                let others: Vec<LibraryRoot> = roots.iter().filter(|r| r.path != this.path).cloned().collect();
+                let (outer, rel) = owner(&others, &this.path)?;
+                (!walk::hidden_path(&rel)).then_some((outer.id, rel))
+            });
+            match into {
+                Some((outer, rel)) => self.store.remove_root_into(root, outer, &rel),
+                None => self.store.remove_root(root),
+            }
+        });
+        if let Err(e) = res {
             st.removed.store(false, Ordering::SeqCst);
             return Err(e);
         }
@@ -399,7 +413,7 @@ impl Library {
         let roots = self.store.roots()?;
         let r =
             roots.iter().find(|r| r.id == root).ok_or_else(|| Error::Invalid(format!("no library folder {root}")))?;
-        self.scan_scopes(r, &roots, vec![Scope::all()], false, None)
+        self.scan_scopes(r, vec![Scope::all()], false, None)
     }
 
     /// Scans a folder quickly: the folders that held no folder at the last scan and kept their modification time
@@ -408,7 +422,7 @@ impl Library {
         let roots = self.store.roots()?;
         let r =
             roots.iter().find(|r| r.id == root).ok_or_else(|| Error::Invalid(format!("no library folder {root}")))?;
-        self.scan_scopes(r, &roots, vec![Scope::all()], true, None)
+        self.scan_scopes(r, vec![Scope::all()], true, None)
     }
 
     /// Scans every folder in full, one after the other.
@@ -422,15 +436,26 @@ impl Library {
     }
 
     pub(crate) fn scan_all_until(&self, quick: bool, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
-        let roots = self.store.roots()?;
+        self.scan_each(&self.store.roots()?, quick, stop)
+    }
+
+    /// Scans these folders, one after the other. When one fails, the next are scanned all the same (each
+    /// has its report, a failed one with its error), and the first error is returned.
+    fn scan_each(&self, roots: &[LibraryRoot], quick: bool, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
         let mut out = Vec::new();
-        for r in &roots {
+        let mut failed = None;
+        for r in roots {
             if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 break;
             }
-            out.push(self.scan_scopes(r, &roots, vec![Scope::all()], quick, stop)?);
+            match self.scan_scopes(r, vec![Scope::all()], quick, stop) {
+                Ok(rep) => out.push(rep),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
-        Ok(out)
+        failed.map_or(Ok(out), Err)
     }
 
     /// Scans what may have changed at these paths (files or folders, existing or deleted, in any library folder):
@@ -441,11 +466,16 @@ impl Library {
     }
 
     pub(crate) fn scan_paths_until(&self, paths: &[PathBuf], stop: Option<&AtomicBool>) -> Result<ScanReport> {
-        let roots = self.store.roots()?;
+        self.scan_paths_in(&self.store.roots()?, paths, stop)
+    }
+
+    /// [`Library::scan_paths_until`] over these folders. When one folder's scan fails, the others are scanned all
+    /// the same (the watcher does not keep the paths), and the first error is returned.
+    fn scan_paths_in(&self, roots: &[LibraryRoot], paths: &[PathBuf], stop: Option<&AtomicBool>) -> Result<ScanReport> {
         let mut by_root: HashMap<i64, Vec<Scope>> = HashMap::new();
         for p in paths {
             let p = absolute(p);
-            let Some((root, rel)) = owner(&roots, &p) else { continue };
+            let Some((root, rel)) = owner(roots, &p) else { continue };
             if walk::hidden_path(&rel) {
                 continue;
             }
@@ -463,6 +493,7 @@ impl Library {
             }
         }
         let mut report = ScanReport::default();
+        let mut failed = None;
         let mut ids: Vec<i64> = by_root.keys().copied().collect();
         ids.sort();
         for id in ids {
@@ -471,9 +502,14 @@ impl Library {
             }
             let Some(r) = roots.iter().find(|r| r.id == id) else { continue };
             let scopes = walk::merge(by_root.remove(&id).unwrap_or_default());
-            report.absorb(self.scan_scopes(r, &roots, scopes, false, stop)?);
+            match self.scan_scopes(r, scopes, false, stop) {
+                Ok(rep) => report.absorb(rep),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
-        Ok(report)
+        failed.map_or(Ok(report), Err)
     }
 
     /// The state of every folder.

@@ -155,6 +155,16 @@ pub trait Backend: Send + Sync {
     }
     /// Moves a file or folder to `to`, replacing a file there.
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Moves a file or folder to `to`, which must not exist: `AlreadyExists` when it does (a link included), both
+    /// left as they were. By default a look at `to`, then [`Backend::rename`]: a file made at `to` between the two is
+    /// replaced; backends whose move can refuse an existing name do it in the move.
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        match self.symlink_metadata(to) {
+            Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} exists", to.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.rename(from, to),
+            Err(e) => Err(e),
+        }
+    }
     /// Removes a file.
     fn remove_file(&self, at: &Path) -> io::Result<()>;
     /// Removes an empty folder.
@@ -375,12 +385,24 @@ pub fn create_dir_all(at: &Path) -> io::Result<()> {
 /// `rename(2)` across file systems). [`Std`]: `std::fs::rename`, atomic. A mounted folder: a move when `to` does
 /// not exist, a journaled swap when it does (SPEC §10).
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
-    let (a, b) = (mount_of(from), mount_of(to));
-    match (a, b) {
+    via_both(from, to)?.rename(from, to)
+}
+
+/// Moves `from` to `to`, which must not exist: `AlreadyExists` when it does (a link included), both left as they
+/// were. Both must be on one backend (else `CrossesDevices`). [`Std`]: a rename that refuses an existing name where
+/// the system has one (Linux, macOS), else a hard link then `from` removed, else (a file system without hard links)
+/// a look then a rename. A mounted folder: a checked move (the provider never replaces a file).
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    via_both(from, to)?.rename_new(from, to)
+}
+
+/// The one backend `from` and `to` are both on.
+fn via_both(from: &Path, to: &Path) -> io::Result<Via> {
+    match (mount_of(from), mount_of(to)) {
         (None, _) if fenced(from) => Err(fenced::refused(from)),
         (_, None) if fenced(to) => Err(fenced::refused(to)),
-        (None, None) => Std.rename(from, to),
-        (Some((ra, ba)), Some((rb, _))) if ra == rb => ba.rename(from, to),
+        (None, None) => Ok(Via::Std),
+        (Some((ra, ba)), Some((rb, _))) if ra == rb => Ok(Via::Mounted(ba)),
         _ => Err(io::Error::new(
             io::ErrorKind::CrossesDevices,
             format!("{} and {} are not in the same folder grant", from.display(), to.display()),

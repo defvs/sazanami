@@ -476,6 +476,9 @@ come from peers, so these checks have fixed limits, far above what a real releas
 A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
 score; its facts are stored all the same, so the background check does not take it again.
 
+An AccurateRip result the node could not get (the lookup failed, or the `accuraterip` setting was off) counts
+as no match, and is asked again later; no lookup is made for 10 minutes after one failed.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
@@ -924,9 +927,9 @@ once.
   missing.
 - `get` writes a folder, also of a release published as a ZIP; `--to <dir>` writes elsewhere than the download dir.
   `--zip` writes the release as one ZIP, as published: `<container.zip>` with its top folder `container.root` (or
-  none), or for a folder release `<folder>.zip` with the top folder `<folder>`. A ZIP is written whole: `--zip` with
-  a name template, a choice of tracks, `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the
-  `download_*` settings do not apply to it.
+  none), or for a folder release `<folder>.zip` (the folder name cut at a character boundary to fit in 255 bytes)
+  with the top folder `<folder>`. A ZIP is written whole: `--zip` with a name template, a choice of tracks,
+  `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the `download_*` settings do not apply to it.
 - The default layout is the original one: the folder `<folder>` (a ZIP release: the record's `folder`, the ZIP's
   name without `.zip`) with the release's paths and file names.
 - `--name '<template>'` (default: the `download_name` setting; `--name ''` gives the original layout) lays the tracks
@@ -949,7 +952,8 @@ once.
   - `[...]` is an optional part: it is left out when a placeholder directly inside it is empty, so
     `[%label%/]%artist% - %album%/…` leaves no folder when there is no label. Outside brackets an empty value is an
     empty string. Folder names left empty (or only dots and spaces) are dropped; a file name left empty becomes
-    `Track NN`.
+    `Track NN`. A name that starts with `.` has that `.` made full width (`．`), as the library skips hidden names;
+    so have the album folder `<folder>` (or `<artist> - <title>`), the ZIP's name and the image of `--layout image`.
   - Every path is checked by the path rules below, and two files at one path (after case folding) are refused, before
     anything is fetched; for two tracks the message suggests `%disc%` or `%tracknum%`.
 - The **album folder** is the original folder in the default layout, and otherwise the deepest folder that the
@@ -1014,10 +1018,11 @@ once.
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
 - Audio is written as FLAC with the snapshot's vendor string, comments in order, pictures and CUESHEET block
-  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track whose path
-  does not end in `.flac` (a WAV or WavPack rip) is written as FLAC at that path with the extension `.flac`, and the
-  user is told. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER,
-  ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
+  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track or image
+  file whose path does not end in `.flac` (a WAV, APE or WavPack rip) is written as FLAC at that path with the
+  extension `.flac`, and the user is told; an image's cue sheet is written as published, so it still names the old
+  file. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER, ALBUM,
+  ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
 - The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
   `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
 - Pictures embedded in a FLAC file are held whole while it is written. A picture is embedded only when its PICTURE
@@ -1143,11 +1148,12 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan; on the download folder, `download_dir_shared` too); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
-- A file is indexed once, under the deepest library folder holding it. A scan of a library folder leaves out the
-  library folders inside it, and drops what its index still holds below one of them (a folder added inside it since
-  its last scan), even when nothing else is left in it.
+- A file is indexed once, under the deepest library folder holding it. A library folder added inside another takes
+  the index of what it holds at once, with no scan, and a library folder removed gives its index to the folder it is
+  in (unless it sits in a hidden folder there). A scan of a library folder leaves out the library folders inside it,
+  and drops what its index still holds below one of them, even when nothing else is left in it.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
   not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder
@@ -1286,7 +1292,8 @@ any order), 0 when `p2p_listen` is empty (any port), `null` for any other list.
 `POST /api/settings` changes one or several settings: `{<key>: <value>, …}` with the keys of the settings table and
 `p2p_port` (0 to 65535; it sets `p2p_listen` to the default list on that port, or empty for 0). Each value is checked
 (type, range, `upload_slots` at least 1, multiaddrs, the name template, the extras kinds); an unknown key, a bad value
-or an empty body is refused (400, the message starts with the key) and nothing is written. The keys given are
+or an empty body is refused (400, the message starts with the key) and nothing is written. `backup_dir: null`
+removes the setting. The keys given are
 written to the settings file the daemon was started with (made if missing; the file's other lines, comments
 included, are kept as they are; a value of several lines is replaced whole; nothing is written unless the file then
 reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`
@@ -1318,9 +1325,10 @@ many network moves were seen. A desktop node gets no report: everything stays on
 
 A new `download_dir` (an absolute path) is made if missing; it may not hold the data folder or be inside it
 (`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
-`download_dir_shared`), and the previous download folder stops being a library folder when it holds no files (it
+`download_dir_shared`; a folder already in the library keeps its sharing, and `download_dir_shared` takes it), and the previous download folder stops being a library folder when it holds no files (it
 stays on disk). The answer's `download_dir` and `download_dir_shared` (also at the top level, for `szn download-dir`)
-are the folder in use.
+are the folder in use. At start, a `download_dir` that cannot be made, or one set in the settings whose parent folder
+is missing (a drive not plugged in), is offline and the node starts; the default folder is made with its parents.
 
 For the desktop app:
 - `GET /api/downloads` gives each job `size` (bytes of what is written: estimated from the record until the job is
@@ -1714,7 +1722,8 @@ copy every n seconds and a second after a change settles.
 
 Local API:
 - `GET /api/backup`: `{auto, dir, keep, last, error, copies, system}`: the three settings, the last copy
-  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed (null), the paths of the copies
+  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed or, with `backup_auto` on and no
+  `backup_dir` (a settings file edited by hand), that the folder is missing (else null), the paths of the copies
   the daemon keeps, and in the Android app `system: {path, last, error, max}` (null elsewhere).
 - `GET /api/backup/file?blobs=` (default true): the backup of the node now, as `application/octet-stream`, its name
   in `Content-Disposition`. `POST /api/backup/save {path, blobs}` writes it to `path` (absolute) and answers `{path,
@@ -1797,7 +1806,8 @@ be decoded again.
   - The files, with `write_tag_fixes` on: signing first writes the fixes into the files. Only the changed names are
     written: the pictures, the other tags, the FLAC vendor string and cue sheet, and the audio bytes stay as they
     were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
-    skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
+    skip; `<name>` is cut at a character boundary to keep the whole name within 255 bytes),
+    read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
     track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
     the copies renamed over the originals (on Android by the swap of §10, Rebuilding the release); otherwise the
     copies are deleted and nothing is signed. A file whose tags changed on disk since the import is refused (import
@@ -1822,8 +1832,10 @@ be decoded again.
     written in UTF-8.
   - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
     WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
-    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
-    record takes the fixes.
+    Wave64) or an AIFF file that is not AIFF or AIFF-C; a WAV or AIFF file over 4 GiB, whose chunk sizes do not
+    match its length, or without exactly one audio chunk (`data` in WAV, `SSND` in AIFF); a WAV or AIFF file whose
+    ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the record takes the fixes. For a
+    compressed WAV or AIFF member of a ZIP, the review checks its header only, and the rest on writing.
   - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
     IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
     unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
@@ -1847,7 +1859,8 @@ be decoded again.
 Other keys keep their name upper-cased. Values are written as UTF-8. A field of several values (NUL-separated in
 ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: MusicBrainz Picard's `TXXX:ARTISTS`,
 APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
-`ALBUMARTISTS`).
+`ALBUMARTISTS`). RIFF INFO items and AIFF text chunks that are not UTF-8 are not read; a tag fix that does not
+edit their name keeps their bytes.
 
 ## 13. Private groups
 

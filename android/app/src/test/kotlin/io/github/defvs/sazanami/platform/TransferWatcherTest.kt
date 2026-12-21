@@ -67,6 +67,36 @@ class TransferWatcherTest {
         assertEquals(listOf("Resume", "Cancel"), n!!.actions.map { it.title.toString() })
     }
 
+    /**
+     * A poll whose read of the downloads fails (a busy node) lists none: the running download's notification and the
+     * summary over the downloads were taken down, and came back at the next poll that worked.
+     */
+    @Test
+    fun aFailedPollKeepsTheDownloadNotifications() {
+        var fail = false
+        val node = FakeSznNode().apply {
+            answer = { _, path, _ ->
+                when {
+                    path != "/api/downloads" -> 200 to "{}"
+                    fail -> 503 to """{"error":"busy"}"""
+                    else -> 200 to running1
+                }
+            }
+        }
+        val platform = Platform(context, NodeController(node, Dispatchers.Unconfined), NavRequests())
+        platform.transfers.install()
+        settle()
+        node.become(NodeState.Running("127.0.0.1:1"))
+        settle()
+        assertTrue("the running download shows", ongoing(shown("1")))
+        assertTrue("the summary shows", nm.activeNotifications.any { it.id == Notifications.ID_DOWNLOADS })
+        fail = true
+        platform.transfers.pollSoon()
+        settle()
+        assertTrue("a failed poll took down the running download's notification", ongoing(shown("1")))
+        assertTrue("a failed poll took down the summary", nm.activeNotifications.any { it.id == Notifications.ID_DOWNLOADS })
+    }
+
     /** APPS-17: a download notification an earlier process left (killed under a download) is taken down at the first poll. */
     @Test
     fun aDownloadNotificationLeftByAnEarlierProcessGoes() {

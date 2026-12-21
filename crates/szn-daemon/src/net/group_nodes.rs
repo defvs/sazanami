@@ -19,13 +19,15 @@ use serde_json::{Value, json};
 use szn_audio::obcache::OutboardCache;
 use szn_audio::pieces::{FlacPieceDecoder, LibraryPieces};
 use szn_audio::track::TrackLocator;
+use szn_model::keys::signing_input;
+use szn_model::validity::{KeyState, Verdict, check_stateless, evaluate, from_the_future, root_signed};
 use szn_model::{
-    Announce, AnnounceSource, BlobStore, EntryBody, EntryId, GroupId, InsertOutcome, PublicKey, SignedEntry,
-    decode_entry, entry_id,
+    Announce, AnnounceSource, BlobStore, EntryBody, EntryId, Envelope, GroupId, InsertOutcome, PublicKey, SignedEntry,
+    decode_entry, decode_envelope, entry_id, verify,
 };
 use szn_net::wire::{Fixed, GroupRefusal, GroupRequest, GroupResponse, WireEntry};
 use szn_net::{Gate, GroupHandler, GroupMode, NodeConfig, Request, Response, Stores};
-use szn_store::{GroupScope, GroupState, InviteRefusal, PrivateGroup, Shares};
+use szn_store::{GroupScope, GroupState, InviteRefusal, InviteState, PrivateGroup, Shares};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 
@@ -89,6 +91,90 @@ fn credentials(node: &Node, g: &PrivateGroup) -> Result<Vec<SignedEntry>> {
     Ok(GroupScope::new(node.store.clone(), g.id).credentials(&ids)?)
 }
 
+/// An entry a peer presents over `/szn/group/1` that passed the checks the store runs before it takes one.
+struct Shown {
+    entry: SignedEntry,
+    env: Envelope,
+}
+
+/// What a peer presents over `/szn/group/1`, checked in memory: nothing it sends is stored before its token or its
+/// membership is checked, and then only what admits it (SPEC §13).
+struct Presented {
+    group: GroupId,
+    /// The entries that pass the size, encoding, signature and scope checks.
+    shown: Vec<Shown>,
+    /// Whether one did not.
+    bad: bool,
+}
+
+impl Presented {
+    fn check(group: GroupId, entries: Vec<WireEntry>) -> Self {
+        let mut p = Self { group, shown: Vec::new(), bad: false };
+        for WireEntry(entry) in entries {
+            match decode_envelope(&entry.entry_bytes) {
+                Ok(env) if p.fits(&entry, &env) => p.shown.push(Shown { entry, env }),
+                _ => p.bad = true,
+            }
+        }
+        p
+    }
+
+    /// The store's checks before it takes an entry through the group's scope: the signature (by the root key for
+    /// `device` and `revoke`), and only the group's entries or public `device` and `revoke` entries.
+    fn fits(&self, e: &SignedEntry, env: &Envelope) -> bool {
+        let root = root_signed(&env.type_name);
+        verify(&env.signer, &signing_input(&e.entry_bytes), &e.sig)
+            && (!root || env.signer == env.author)
+            && (env.scope(&entry_id(&e.entry_bytes)) == Some(self.group)
+                || (!env.is_group_entry() && env.v == 1 && root))
+    }
+
+    /// The group's `peer` entry that names `peer` (the latest, when several do).
+    fn peer_entry(&self, peer: &[u8]) -> Option<&Shown> {
+        self.shown
+            .iter()
+            .filter(|s| s.env.group == Some(self.group))
+            .filter(|s| matches!(s.env.body(), Ok(EntryBody::Peer(p)) if p.peer == peer))
+            .max_by_key(|s| s.env.ts)
+    }
+
+    /// The identity whose node `peer` is, by the `peer` entry presented for it and that identity's presented `device`
+    /// and `revoke` entries, checked in memory by the store's rules (SPEC §5): a removed member's own entries are no
+    /// longer held (its feed goes at the next sync round), yet its node is told it was removed.
+    fn presenter(&self, peer: &[u8], now: u64) -> Option<PublicKey> {
+        let own = self.peer_entry(peer)?;
+        let key = own.env.author;
+        let mut keys = KeyState::new(key);
+        for s in self.keys_of(key) {
+            if let Ok(e) = s.env.to_entry()
+                && check_stateless(&e).is_ok()
+                && !from_the_future(e.ts, now)
+            {
+                keys.add(entry_id(&s.entry.entry_bytes), &e);
+            }
+        }
+        let e = own.env.to_entry().ok()?;
+        (evaluate(&e, &entry_id(&own.entry.entry_bytes), &keys, None, now) == Verdict::Valid).then_some(key)
+    }
+
+    /// The `device` and `revoke` entries of `author`.
+    fn keys_of(&self, author: PublicKey) -> impl Iterator<Item = &Shown> {
+        self.shown
+            .iter()
+            .filter(move |s| s.env.group.is_none() && s.env.author == author && root_signed(&s.env.type_name))
+    }
+
+    /// The founder's certificates and revocations of `key`.
+    fn certs_of(&self, founder: PublicKey, key: PublicKey) -> impl Iterator<Item = &Shown> {
+        self.shown.iter().filter(move |s| {
+            s.env.group == Some(self.group)
+                && s.env.author == founder
+                && matches!(s.env.body(), Ok(EntryBody::Member(szn_model::Member { key: k, .. })
+                    | EntryBody::Unmember(szn_model::KeyTarget { key: k })) if k == key)
+        })
+    }
+}
+
 /// Answers `/szn/group/1` for a group's node: `Join` (the founder's node) and `Admit`.
 struct Door {
     node: Arc<Node>,
@@ -102,14 +188,29 @@ impl Door {
         GroupScope::new(self.node.store.clone(), self.id)
     }
 
-    /// Stores the entries a peer presents; refused when one fails the signature, encoding or scope checks.
-    fn take(&self, entries: Vec<WireEntry>) -> std::result::Result<(), GroupRefusal> {
-        let list: Vec<SignedEntry> = entries.into_iter().map(|w| w.0).collect();
-        let outs = self.scope().insert_all(&list).map_err(|_| GroupRefusal::BadEntries)?;
-        if outs.iter().any(|o| matches!(o, InsertOutcome::Rejected(_))) {
-            return Err(GroupRefusal::BadEntries);
-        }
-        Ok(())
+    /// Stores entries a peer presented; false when the store refused one. An error is the node's own (a full disk, a
+    /// database fault): the answer is then `busy`, and the peer asks again later.
+    fn store<'a>(&self, list: impl IntoIterator<Item = &'a Shown>) -> Result<bool> {
+        let list: Vec<SignedEntry> = list.into_iter().map(|s| s.entry.clone()).collect();
+        let outs = self.scope().insert_all(&list)?;
+        Ok(!outs.iter().any(|o| matches!(o, InsertOutcome::Rejected(_))))
+    }
+
+    /// Why the token cannot admit `key`, from the invites as they are (nothing is taken): the checks of
+    /// [`szn_store::Store::claim_group_invite`], made before anything the joiner sent is stored.
+    fn token_refusal(&self, token: &[u8; 16], key: &PublicKey) -> Result<Option<GroupRefusal>> {
+        let store = &self.node.store;
+        let Some(i) = store.group_invites(&self.id)?.into_iter().find(|i| i.invite.token == *token) else {
+            return Ok(Some(GroupRefusal::Unknown));
+        };
+        Ok(match i.state {
+            InviteState::Open => None,
+            // Its answer may have been lost: taken again by the identity it admitted, while that is a member.
+            InviteState::Used if i.used_by == Some(*key) && store.is_group_member(&self.id, key)? => None,
+            InviteState::Used => Some(GroupRefusal::Used),
+            InviteState::Expired => Some(GroupRefusal::Expired),
+            InviteState::Cancelled => Some(GroupRefusal::Cancelled),
+        })
     }
 
     fn join(&self, peer: PeerId, token: [u8; 16], entries: Vec<WireEntry>) -> Result<GroupResponse> {
@@ -118,15 +219,25 @@ impl Door {
         if !g.is_founder() || g.state != GroupState::Joined {
             return Ok(refused(GroupRefusal::NotFounder));
         }
-        if let Err(r) = self.take(entries) {
-            return Ok(refused(r));
-        }
-        // The joiner's `peer` entry names the node that asks; its author is who joins.
-        let Some(owner) = store.group_peer_owner(&self.id, &peer.to_bytes())? else {
+        // The joiner's `peer` entry names the node that asks; its author is who joins. It is stored, with that
+        // identity's `device` and `revoke` entries (nothing else sent), once the token was checked.
+        let shown = Presented::check(self.id, entries);
+        let pb = peer.to_bytes();
+        let Some(own) = shown.peer_entry(&pb).filter(|_| !shown.bad) else {
             return Ok(refused(GroupRefusal::BadEntries));
         };
-        let key = owner.author;
+        let key = own.env.author;
         if key == g.founder {
+            return Ok(refused(GroupRefusal::BadEntries));
+        }
+        if let Some(r) = self.token_refusal(&token, &key)? {
+            return Ok(refused(r));
+        }
+        if !self.store(shown.keys_of(key).chain([own]))? {
+            return Ok(refused(GroupRefusal::BadEntries));
+        }
+        // The store checked that a device of that identity signed it.
+        if store.group_peer_owner(&self.id, &pb)?.is_none_or(|o| o.author != key) {
             return Ok(refused(GroupRefusal::BadEntries));
         }
         let name = match store.claim_group_invite(&self.id, &token, &key)? {
@@ -167,17 +278,35 @@ impl Door {
         if g.state != GroupState::Joined {
             return Ok(refused(GroupRefusal::NotMember));
         }
-        // A removed member's entries no longer fit the group: they are refused, but the answer is still that it was
-        // removed (with the revocation), not that its entries are bad.
-        let taken = self.take(entries);
         let pb = peer.to_bytes();
-        if store.group_nodes(&self.id)?.iter().any(|n| n.peer == pb) {
+        let admitted = || -> Result<bool> { Ok(store.group_nodes(&self.id)?.iter().any(|n| n.peer == pb)) };
+        // Stored only for a member: its `peer` entry naming the node that asks and its `device` and `revoke` entries.
+        // The founder's certificates for it (with the founder's keys that check them) may make it one first.
+        let shown = Presented::check(self.id, entries);
+        if !admitted()?
+            && let Some(own) = shown.peer_entry(&pb)
+        {
+            let key = own.env.author;
+            if shown.certs_of(g.founder, key).next().is_some() {
+                self.store(shown.keys_of(g.founder).chain(shown.certs_of(g.founder, key)))?;
+            }
+            if store.is_group_member(&self.id, &key)? {
+                self.store(shown.keys_of(key).chain([own]))?;
+            }
+        }
+        if admitted()? {
             self.gate.admit(peer);
             self.wake.notify_one();
             return Ok(GroupResponse::Admitted { fresh: false });
         }
-        if let Some(owner) = store.group_peer_owner(&self.id, &pb)?
-            && let Some(m) = store.group_members(&self.id)?.into_iter().find(|m| m.key == owner.author && !m.member)
+        // A removed member's node is told so, with the revocation: its identity is that of the `peer` entry held for
+        // the node, else of the one it presented (checked, not stored).
+        let owner = match store.group_peer_owner(&self.id, &pb)? {
+            Some(o) => Some(o.author),
+            None => shown.presenter(&pb, now_ms()),
+        };
+        if let Some(key) = owner
+            && let Some(m) = store.group_members(&self.id)?.into_iter().find(|m| m.key == key && !m.member)
         {
             let ids: Vec<EntryId> = [Some(EntryId(self.id.0)), m.last].into_iter().flatten().collect();
             return Ok(GroupResponse::Refused {
@@ -185,7 +314,7 @@ impl Door {
                 entries: wire(self.scope().credentials(&ids)?),
             });
         }
-        Ok(refused(taken.err().unwrap_or(GroupRefusal::NotMember)))
+        Ok(refused(if shown.bad { GroupRefusal::BadEntries } else { GroupRefusal::NotMember }))
     }
 }
 

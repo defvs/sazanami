@@ -66,6 +66,30 @@ fn removed_member_cannot_rejoin_with_its_used_link() {
     assert_eq!(ga["state"], "refused", "A is back in the group with its used link: {ga:#}");
 }
 
+/// NET-17: a store error on the founder's side while it answers `Join` (here another connection holds its database's
+/// write lock, so its writes fail as on a full disk) was answered `Refused {bad_entries}`, and the joiner marked the
+/// group refused for good. It is the founder's own fault: the answer is `busy`, the joiner tries again later and joins
+/// once the founder's store works again.
+#[test]
+fn founder_store_error_answers_busy() {
+    let f = Daemon::start_net("");
+    let a = Daemon::start_net("");
+    let id = f.post("/api/groups", json!({ "name": "Band" }))["id"].as_str().unwrap().to_owned();
+    let inv = f.post(&format!("/api/groups/{id}/invite"), json!({ "name": "Alice" }));
+
+    let lock = rusqlite::Connection::open(f.data.join("store.sqlite")).unwrap();
+    lock.busy_timeout(Duration::from_secs(30)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    a.post("/api/groups/join", json!({ "link": inv["link"] }));
+    let ga = wait_group(&a, &id, "the founder's node answers", |v| {
+        v["state"] != "joining" || v["error"].as_str().is_some_and(|e| e.contains("busy"))
+    });
+    assert_eq!(ga["state"], "joining", "a store error of the founder's ended the join: {ga:#}");
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    wait_group(&a, &id, "A joins once the founder's store works", |v| v["state"] == "joined");
+}
+
 /// The TCP ports a group's node listens on (relayed addresses left out).
 fn group_ports(d: &Daemon, id: &str) -> Vec<u16> {
     group(d, id)["net"]["listen"]
@@ -136,7 +160,6 @@ fn leave_stops_the_group_node_during_a_download() {
 /// pruned (group entries are stored as feed entries). Repeated, this fills the founder's disk at link speed. SPEC §13:
 /// the node stores the credentials "if they check out".
 #[test]
-#[ignore = "hunt: NET-12"]
 fn join_with_a_bad_token_stores_nothing() {
     use libp2p::futures::StreamExt;
     use libp2p::request_response as rr;

@@ -5590,6 +5590,7 @@ dependencies = [
  "hex",
  "libp2p",
  "notify",
+ "rusqlite",
  "serde",
  "serde_json",
  "szn-audio",

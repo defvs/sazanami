@@ -51,6 +51,36 @@ async fn forged_outboard_size_does_not_fail_the_download() {
     assert_eq!(st, DownloadState::Complete, "the liar was dropped for: {liar_dropped:?}");
 }
 
+/// NET-5: a record whose format is wrong (24-bit where the track is 16-bit) gives the true size, which every honest
+/// peer serves, no track of the record's format. Before the fix each such peer was dropped at once and the download
+/// waited for peers for ever instead of failing, although the last piece under the true size shows the record wrong.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_record_format_fails_the_download() {
+    init_log();
+    let net = Net::Tcp4;
+    // 600,001 CD frames: 2,400,004 bytes of samples, no whole number of 24-bit stereo frames.
+    let r = Release::new(46, &[600_001], 1 << 20);
+    let a = TestNode::start(net, "dl6-a").await;
+    let b = TestNode::start(net, "dl6-b").await;
+    let d = TestNode::start(net, "dl6-d").await;
+    r.seed(&a);
+    r.seed(&b);
+    let mut spec = r.spec(vec![a.as_peer(), b.as_peer()]);
+    spec.tracks[0].shape.format.bits = 24;
+    spec.tracks[0].shape.frames = 400_000;
+    let id = d.node.download(spec).await.unwrap();
+    let st = tokio::time::timeout(Duration::from_secs(60), d.node.wait_download(id)).await;
+    let dropped: Vec<String> =
+        d.node.download_stats(id).map_or(Vec::new(), |s| s.peers.values().filter_map(|p| p.dropped.clone()).collect());
+    eprintln!("NET-5 (wrong format): the download {st:?}; peers dropped for {dropped:?}");
+    let _ = d.node.cancel(id).await;
+    for n in [a, b, d] {
+        n.stop().await;
+    }
+    let st = st.expect("the download ends").unwrap();
+    assert!(matches!(&st, DownloadState::Failed(e) if e.starts_with("the record is wrong")), "{st:?}");
+}
+
 /// A library whose reads fail.
 struct Unreadable;
 

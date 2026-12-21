@@ -674,11 +674,13 @@ is undecodable: the receiver resets the stream. Semantics:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
     - The receiver fetches the whole outboard from one peer and checks its root against `id` with that `size`.
     - It then checks `size` against the record (`16 + frames·fs`) or the blob's `size`.
-    - The outboard's nodes do not prove `size`, so on a mismatch the receiver asks that peer for the last piece of
-      data of that `size` (of a track of `(size − 16) / fs` frames). If the piece checks out against the outboard,
-      the record is wrong and the download fails. If it fails its checks, or `size` fits no track of the record's
-      format, the peer is dropped for the rest of the download and the outboard is fetched from another. If the
-      peer gives no piece (`busy`, `not_found`, a refusal, a failed request), it is dropped and asked again 5
+    - The outboard's nodes do not prove `size`, so on a mismatch the receiver asks that peer for the last piece of data
+      of that `size`. A track's piece is decoded as a track of `(size − 16) / fs` frames in the record's format or,
+      since that format may be what is wrong, in another format v1 accepts (§2) at the record's rate whose whole frames
+      make `size` (16-bit stereo, 24-bit stereo, 16-bit mono, 24-bit mono, in that order). If the piece checks out
+      against the outboard, the record is wrong and the download fails. If it fails its checks, or `size` fits no track
+      of those formats, the peer is dropped for the rest of the download and the outboard is fetched from another. If
+      the peer gives no piece (`busy`, `not_found`, a refusal, a failed request), it is dropped and asked again 5
       minutes later.
   - `PieceAudio {pcm_id, k}` returns `{first_frame, flac}`, a complete FLAC stream such that:
     - `f0 − 65535 ≤ first_frame ≤ f0`;

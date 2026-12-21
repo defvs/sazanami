@@ -1934,7 +1934,8 @@ invite = {
 
 - One invite per person: an invite admits one identity, once. The founder's node keeps its open invites (the token,
   the name given, when it was made and expires) and refuses a token used before, cancelled, unknown or past
-  `expires`.
+  `expires`. Only the identity a token admitted may present it again, while it is a member and before `expires` (its
+  `Joined` answer may have been lost): a removed member does not come back with its old link.
 - The link is at most 2,048 characters; the CLI and the API also take `<data>` alone. Unknown keys are ignored. A link
   that does not decode, or whose `v` is not 1, is refused.
 - Only the founder makes invites. Members cannot.

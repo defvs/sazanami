@@ -586,7 +586,8 @@ impl Store {
     }
 
     /// Takes an invite token for the identity `by`: when it is open, marks it used by `by` and gives the name the
-    /// founder gave it. A token `by` used already is taken again (its answer may have been lost).
+    /// founder gave it. A token `by` used already is taken again while `by` is a member (its answer may have been
+    /// lost); once `by` was removed, it is refused as used (SPEC §13: an invite admits one identity, once).
     pub fn claim_group_invite(
         &self,
         id: &GroupId,
@@ -606,13 +607,15 @@ impl Store {
             .optional()
             .db()?;
         let Some((name, expires, used, used_by, cancelled)) = row else { return Ok(Err(InviteRefusal::Unknown)) };
-        if used.is_some() {
-            return Ok(if used_by.as_deref() == Some(by.0.as_slice()) { Ok(name) } else { Err(InviteRefusal::Used) });
+        if cancelled.is_some() {
+            return Ok(Err(InviteRefusal::Cancelled));
         }
-        match invite_state(used, cancelled, u(expires), now) {
-            InviteState::Cancelled => return Ok(Err(InviteRefusal::Cancelled)),
-            InviteState::Expired => return Ok(Err(InviteRefusal::Expired)),
-            _ => {}
+        if now > u(expires) {
+            return Ok(Err(InviteRefusal::Expired));
+        }
+        if used.is_some() {
+            let again = used_by.as_deref() == Some(by.0.as_slice()) && member_keys(&tx, id)?.contains(by);
+            return Ok(if again { Ok(name) } else { Err(InviteRefusal::Used) });
         }
         tx.execute("UPDATE group_invites SET used = ?2, used_by = ?3 WHERE token = ?1", params![token, i(now), by.0])
             .db()?;

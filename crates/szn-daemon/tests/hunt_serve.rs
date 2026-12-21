@@ -41,7 +41,6 @@ fn member<'a>(v: &'a Value, key: &str) -> &'a Value {
 /// is undone without the founder. SPEC §13: a used token is refused; a removed identity comes back only through a
 /// new invite.
 #[test]
-#[ignore = "hunt: NET-4"]
 fn removed_member_cannot_rejoin_with_its_used_link() {
     let f = Daemon::start_net("");
     let a = Daemon::start_net("");

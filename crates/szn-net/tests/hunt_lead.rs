@@ -29,7 +29,6 @@ async fn reserved(n: &TestNode, within: Duration) -> Result<Duration, String> {
 /// listeners it drops close afterwards, and each close puts its relay back on the 2-minute cooldown: a node behind
 /// NAT (a phone on mobile data) has no relay address for 2 minutes after every network change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-15"]
 async fn relay_reserved_again_after_a_network_change() {
     let net = Net::Quic4;
     let relay = TestNode::builder(net, "hunt-relay-r").relay_server().start().await;
@@ -56,6 +55,33 @@ async fn relay_reserved_again_after_a_network_change() {
     eprintln!("first reservation after {first:?}, again {again:?} after the network change");
 }
 
+/// Serving switched off drops the relay reservations; switched on again soon after (a phone back on Wi-Fi a minute
+/// after leaving it), the node reserves again at once: a relay it dropped itself is not left alone for 2 minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_reserved_again_after_serving_off_and_on() {
+    let net = Net::Quic4;
+    let relay = TestNode::builder(net, "hunt-relay-r2").relay_server().start().await;
+    let mut b = TestNode::builder(net, "hunt-relay-b2");
+    b.cfg.assume_reachable = false;
+    b.cfg.bootstrap = vec![relay.addr()];
+    let hidden = b.start().await;
+    assert_eq!(hidden.node.connect(relay.addr()).await.unwrap(), relay.id());
+    reserved(&hidden, Duration::from_secs(30)).await.expect("a first reservation");
+
+    hidden.node.set_switches(szn_net::SwitchState { serving: false, ..Default::default() });
+    let t0 = Instant::now();
+    while !hidden.node.net_status().await.unwrap().relays.is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the reservation stays with serving off");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hidden.node.set_switches(szn_net::SwitchState::default());
+    let again = reserved(&hidden, Duration::from_secs(45)).await;
+    hidden.stop().await;
+    relay.stop().await;
+    let again = again.unwrap_or_else(|relays| panic!("no reservation 45 s after serving again: {relays}"));
+    eprintln!("reserved again {again:?} after serving again");
+}
+
 /// Waits until `n` has (or has not) a confirmed external address other than a relay circuit; returns how long it
 /// took.
 async fn confirmed(n: &TestNode, want: bool, within: Duration) -> Result<Duration, String> {
@@ -80,7 +106,6 @@ async fn confirmed(n: &TestNode, want: bool, within: Duration) -> Result<Duratio
 /// Wi-Fi after mobile data, with the same IPv6 address or forwarded port), the node never confirms its address again
 /// until it restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-3"]
 async fn address_confirmed_again_after_returning_to_a_network() {
     let net = Net::Quic4;
     let server = TestNode::start(net, "hunt-nat-s").await;

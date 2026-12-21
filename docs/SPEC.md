@@ -514,6 +514,9 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 - Spread republishes evenly over the period.
 - A provide whose lookup reached no peer (all timed out or could not be reached) did not happen: the key is provided
   again at the next announce run, within the budget.
+- A key counts as provided across restarts only once its provide was made 10 seconds before (libp2p reports a provide
+  made when it hands the record to the connections, before it is sent): one still queued, running or just made when
+  the node stops is provided again after it starts.
 - Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). As each key is provided again
   every 22 hours, the budget keeps `22 × announce_per_hour` keys. Keys beyond the budget are dropped in this order of
   priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys (most recently used first),
@@ -539,8 +542,10 @@ reachable nodes:
   address peers cannot reach (a firewall on the machine drops what the router forwards) is withdrawn; a configured one
   stays, with the failed test in the status.
 - Public addresses are tested only through peers connected over a public address that is not a public IP of the node
-  itself; private and loopback ones only through peers on a private network or this machine; none through relays. A
-  peer behind the same router reaches the router's public address through hairpin NAT whatever the internet can.
+  itself (one of a confirmed address: a candidate is only what a peer says it sees); private and loopback ones only
+  through peers on a private network or this machine; none through relays. A peer behind the same router reaches the
+  router's public address through hairpin NAT whatever the internet can. A network change (§10, `/api/network`)
+  forgets every verdict: addresses are tested again, through the peers connected from then on.
 - A dial (connection, encryption, multiplexing) times out after 7 s, under the 10 s an AutoNAT server gives a request,
   so that an address behind a firewall that drops packets is found unreachable rather than left untested.
 - A node is *public* when a public IP address or a DNS name of it is confirmed, *private* when AutoNAT found a public
@@ -549,8 +554,9 @@ reachable nodes:
   LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
 - A node with no public IPv4 address or DNS name confirmed listens through up to 2 connected peers that offer a
-  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes. It stops
-  once one is confirmed. A node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
+  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes (not one the
+  node closed itself: on a network change, with serving off, or once public on IPv4). It stops once one is confirmed. A
+  node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
   and peers on IPv4 only reach it through them. Its circuit
   addresses go out with identify and in its provider records. A circuit address is made of a public address of the
   relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the

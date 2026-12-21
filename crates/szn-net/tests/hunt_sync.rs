@@ -66,7 +66,6 @@ async fn sy1_report_lost_on_get_error() {
 /// stopped while provides are queued (a shutdown, a phone killing the app) does not provide those keys after it
 /// starts again: they wait 22 hours, and the status shows them provided meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-9"]
 async fn sy3_queued_provides_lost_on_restart() {
     const N: usize = 1_500;
     let k = TestNode::builder(Net::Tcp4, "sy3-k").kad_server().start().await;

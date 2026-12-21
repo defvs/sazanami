@@ -190,20 +190,25 @@ class TransferWatcher(private val platform: Platform) {
                 n.post(Notifications.idOf(d.id.toString(), ended = true), n.downloadEnded(d.id.toString(), d.title, endedText(d)))
             }
         }
-        // Jobs gone from the list (cleared).
+        // Jobs gone from the list (cleared). Not after a failed read, which lists none: the notifications stay as they
+        // are until a read works.
         val ids = t.downloads.map { it.id }.toSet()
-        posted.filter { it !in ids }.forEach {
-            posted -= it
-            n.cancel(Notifications.idOf(it.toString()))
+        if (listed) {
+            posted.filter { it !in ids }.forEach {
+                posted -= it
+                n.cancel(Notifications.idOf(it.toString()))
+            }
         }
         // An earlier process's (killed under a download): those of jobs no longer active.
         if (listed && !swept) {
             swept = true
             n.cancelDownloadsBut(posted.map { Notifications.idOf(it.toString()) }.toSet())
         }
-        platform.downloadsSummary.value = if (active.isEmpty()) null else n.downloadsSummary(summaryText(t, active))
-        platform.downloadsSummary.value?.let { n.post(Notifications.ID_DOWNLOADS, it) }
-            ?: n.cancel(Notifications.ID_DOWNLOADS)
+        if (listed) {
+            platform.downloadsSummary.value = if (active.isEmpty()) null else n.downloadsSummary(summaryText(t, active))
+            platform.downloadsSummary.value?.let { n.post(Notifications.ID_DOWNLOADS, it) }
+                ?: n.cancel(Notifications.ID_DOWNLOADS)
+        }
 
         if ((t.downRate > 0 || t.upRate > 0) && !platform.visible.value) wake.hold() else wake.release()
         platform.updateNodeNotification()

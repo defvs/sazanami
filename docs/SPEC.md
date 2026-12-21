@@ -536,8 +536,10 @@ reachable nodes:
   address peers cannot reach (a firewall on the machine drops what the router forwards) is withdrawn; a configured one
   stays, with the failed test in the status.
 - Public addresses are tested only through peers connected over a public address that is not a public IP of the node
-  itself; private and loopback ones only through peers on a private network or this machine; none through relays. A
-  peer behind the same router reaches the router's public address through hairpin NAT whatever the internet can.
+  itself (one of a confirmed address: a candidate is only what a peer says it sees); private and loopback ones only
+  through peers on a private network or this machine; none through relays. A peer behind the same router reaches the
+  router's public address through hairpin NAT whatever the internet can. A network change (§10, `/api/network`)
+  forgets every verdict: addresses are tested again, through the peers connected from then on.
 - A dial (connection, encryption, multiplexing) times out after 7 s, under the 10 s an AutoNAT server gives a request,
   so that an address behind a firewall that drops packets is found unreachable rather than left untested.
 - A node is *public* when a public IP address or a DNS name of it is confirmed, *private* when AutoNAT found a public

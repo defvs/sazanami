@@ -1,24 +1,30 @@
 //! The AutoNAT (v2) client, split by network scope (SPEC §8, "Reachability").
 //!
-//! libp2p's client asks a random connected server to dial each candidate address back. Two things go wrong with it
-//! on a home network:
+//! libp2p's client asks a random connected server to dial each candidate address back. Three things go wrong with
+//! it:
 //!
 //! - A server on the same LAN reaches a public address of the router through hairpin NAT (the router loops the
 //!   connection back and rewrites its source to its own LAN address), so it vouches for a public address that a
 //!   firewall on this machine may close to the internet. Public addresses are therefore tested only through servers
 //!   reached over a public address, and private ones only through servers on the LAN or this machine: one client
-//!   for each side. A server dialled at a public IP of this node's own (one a candidate or confirmed address has) is
-//!   behind the same router, reached through hairpin NAT: it counts as local. Its dial back would come in from the
-//!   router's LAN address, which the public client never sees, so it would report the address unreachable.
+//!   for each side. A server dialled at a public IP of this node's own (one a confirmed address has) is behind the
+//!   same router, reached through hairpin NAT: it counts as local. Its dial back would come in from the router's LAN
+//!   address, which the public client never sees, so it would report the address unreachable. A candidate does not
+//!   count: it is only what a peer says it sees, and a peer naming a server's IP would leave that server testing
+//!   nothing public.
 //! - The swarm passes on no candidate it has already confirmed, so addresses confirmed without a test (a UPnP
 //!   mapping, a configured external address) were never tested. Every confirmed public address is handed to the
 //!   public client as a candidate; one AutoNAT has confirmed is only reported again, not tested again.
+//! - The client keeps each candidate's verdict for good and tests only candidates it has not tested: after a network
+//!   change an address tested on an earlier network would never be tested again. A network change builds both
+//!   clients anew ([`Autonat::reset`]).
 //!
 //! Connections through a relay serve neither client: their remote address is the relay's.
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use either::Either;
 use libp2p::autonat::v2::client::{Behaviour as Client, Config, Event};
@@ -68,17 +74,58 @@ type Inner = THandler<Client<StdRng>>;
 pub(crate) struct Autonat {
     public: Client<StdRng>,
     local: Client<StdRng>,
-    /// The side of each connection that has a client's handler.
+    probe: Duration,
+    /// The side of each connection that has a handler of the current clients.
     conns: HashMap<ConnectionId, Side>,
-    /// Public IPs of this node's own (from candidates and confirmed addresses).
+    /// Connections opened before the clients were built anew ([`Autonat::reset`]): their handlers report to clients
+    /// that are gone, so what they report is dropped.
+    stale: HashSet<ConnectionId>,
+    /// Public IPs of this node's own (from confirmed addresses).
     own: HashSet<IpAddr>,
+}
+
+fn new_client(probe: Duration) -> Client<StdRng> {
+    Client::new(rand::make_rng::<StdRng>(), Config::default().with_probe_interval(probe))
 }
 
 impl Autonat {
     /// `probe`: how often each client tests a candidate address.
-    pub(crate) fn new(probe: std::time::Duration) -> Self {
-        let client = || Client::new(rand::make_rng::<StdRng>(), Config::default().with_probe_interval(probe));
-        Self { public: client(), local: client(), conns: HashMap::new(), own: HashSet::new() }
+    pub(crate) fn new(probe: Duration) -> Self {
+        Self {
+            public: new_client(probe),
+            local: new_client(probe),
+            probe,
+            conns: HashMap::new(),
+            stale: HashSet::new(),
+            own: HashSet::new(),
+        }
+    }
+
+    /// Starts over on a new network (docs/android/platform.md, "Network changes"): both clients are built anew,
+    /// without candidates, verdicts or servers, and the own IPs are forgotten. `confirmed`: the external addresses
+    /// kept (configured ones), handed to the new clients as confirmed ones are.
+    ///
+    /// The connections open now keep handlers of the old clients, and serve neither new one (a server's support is
+    /// reported once per connection): the bootstrap peers, dialled again on a network change, and every connection
+    /// opened from now on do.
+    pub(crate) fn reset<'a>(&mut self, confirmed: impl IntoIterator<Item = &'a Multiaddr>) {
+        self.public = new_client(self.probe);
+        self.local = new_client(self.probe);
+        self.stale.extend(self.conns.drain().map(|(id, _)| id));
+        self.own.clear();
+        for addr in confirmed {
+            self.confirmed(addr);
+        }
+    }
+
+    /// An external address was confirmed: a public one's IP is this node's, and the public client tests it too.
+    fn confirmed(&mut self, addr: &Multiaddr) {
+        if side(addr) == Some(Side::Public) {
+            if let Some(ip) = ip(addr) {
+                self.own.insert(ip);
+            }
+            self.public.on_swarm_event(FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate { addr }));
+        }
     }
 
     /// The side of a connection, from its remote address.
@@ -86,14 +133,6 @@ impl Autonat {
         match side(remote)? {
             Side::Public if ip(remote).is_some_and(|ip| self.own.contains(&ip)) => Some(Side::Local),
             s => Some(s),
-        }
-    }
-
-    fn learn(&mut self, a: &Multiaddr) {
-        if side(a) == Some(Side::Public)
-            && let Some(ip) = ip(a)
-        {
-            self.own.insert(ip);
         }
     }
 
@@ -154,25 +193,25 @@ impl NetworkBehaviour for Autonat {
             FromSwarm::ConnectionClosed(e @ ConnectionClosed { connection_id, .. }) => {
                 if let Some(s) = self.conns.remove(&connection_id) {
                     self.client(s).on_swarm_event(FromSwarm::ConnectionClosed(e));
+                } else {
+                    self.stale.remove(&connection_id);
                 }
             }
             FromSwarm::NewExternalAddrCandidate(e @ NewExternalAddrCandidate { addr }) => {
-                self.learn(addr);
                 if let Some(s) = side(addr) {
                     self.client(s).on_swarm_event(FromSwarm::NewExternalAddrCandidate(e));
                 }
             }
-            FromSwarm::ExternalAddrConfirmed(ExternalAddrConfirmed { addr }) => {
-                self.learn(addr);
-                if side(addr) == Some(Side::Public) {
-                    self.public.on_swarm_event(FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate { addr }));
-                }
-            }
+            FromSwarm::ExternalAddrConfirmed(ExternalAddrConfirmed { addr }) => self.confirmed(addr),
             _ => {}
         }
     }
 
     fn on_connection_handler_event(&mut self, peer: PeerId, id: ConnectionId, e: THandlerOutEvent<Self>) {
+        // A test started before a network change ends unheard; a server's dial back for it finds no nonce.
+        if self.stale.contains(&id) {
+            return;
+        }
         match e {
             Either::Left(Either::Left(e)) => self.public.on_connection_handler_event(peer, id, e),
             Either::Left(Either::Right(e)) => self.local.on_connection_handler_event(peer, id, e),
@@ -210,10 +249,30 @@ mod tests {
         // A server behind the same router as this node, dialled at the router's public IP.
         let mut a = Autonat::new(std::time::Duration::from_secs(5));
         assert_eq!(a.conn_side(&m("/ip4/82.1.2.3/tcp/2")), Some(Side::Public));
-        a.learn(&m("/ip4/82.1.2.3/udp/1/quic-v1"));
-        a.learn(&m("/ip4/192.168.1.4/udp/1/quic-v1"));
+        a.confirmed(&m("/ip4/82.1.2.3/udp/1/quic-v1"));
+        a.confirmed(&m("/ip4/192.168.1.4/udp/1/quic-v1"));
         assert_eq!(a.conn_side(&m("/ip4/82.1.2.3/tcp/2")), Some(Side::Local));
         assert_eq!(a.conn_side(&m("/ip4/82.1.2.4/tcp/2")), Some(Side::Public));
         assert_eq!(a.own.len(), 1);
+    }
+
+    /// A candidate is only what a peer says it sees: a peer reporting a server's IP as this node's observed address
+    /// does not make that server count as local. A confirmed address does, until a network change.
+    #[test]
+    fn own_ips_only_from_confirmed_addresses() {
+        let m = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let mut a = Autonat::new(std::time::Duration::from_secs(5));
+        let server = m("/ip4/82.1.2.3/udp/4001/quic-v1");
+        let told = m("/ip4/82.1.2.3/udp/1/quic-v1");
+        a.on_swarm_event(FromSwarm::NewExternalAddrCandidate(NewExternalAddrCandidate { addr: &told }));
+        assert_eq!(a.conn_side(&server), Some(Side::Public), "a candidate made a server count as local");
+        let mine = m("/ip4/82.1.2.4/udp/1/quic-v1");
+        a.on_swarm_event(FromSwarm::ExternalAddrConfirmed(ExternalAddrConfirmed { addr: &mine }));
+        assert_eq!(a.conn_side(&m("/ip4/82.1.2.4/tcp/2")), Some(Side::Local));
+        a.reset([]);
+        assert_eq!(a.conn_side(&m("/ip4/82.1.2.4/tcp/2")), Some(Side::Public), "a network change forgets the own IPs");
+        // A configured address, kept across the change, still counts.
+        a.reset([&mine]);
+        assert_eq!(a.conn_side(&m("/ip4/82.1.2.4/tcp/2")), Some(Side::Local));
     }
 }

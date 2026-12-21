@@ -80,7 +80,6 @@ async fn confirmed(n: &TestNode, want: bool, within: Duration) -> Result<Duratio
 /// Wi-Fi after mobile data, with the same IPv6 address or forwarded port), the node never confirms its address again
 /// until it restarts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "hunt: NET-3"]
 async fn address_confirmed_again_after_returning_to_a_network() {
     let net = Net::Quic4;
     let server = TestNode::start(net, "hunt-nat-s").await;

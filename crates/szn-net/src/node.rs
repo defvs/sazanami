@@ -1038,6 +1038,9 @@ impl Task {
         }
         self.reach.public_failed.clear();
         self.reach.candidates.clear();
+        // Before the bootstrap peers are dialled again: their new connections serve the new AutoNAT clients.
+        let kept: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
+        self.swarm.behaviour_mut().autonat_client.reset(&kept);
         self.drop_relay_listeners();
         self.reach.relay_cooldown.clear();
         self.close_where(|c| c.kind == PathKind::Relayed || c.addr.iter().any(|p| matches!(p, Protocol::Tcp(_))));

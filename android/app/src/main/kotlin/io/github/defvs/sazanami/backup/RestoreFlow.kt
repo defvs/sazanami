@@ -19,6 +19,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -88,17 +89,21 @@ internal fun RestoreFlow(backups: Backups, firstStart: Boolean, uri: String?, on
     var done by rememberSaveable { mutableStateOf(false) }
     // Set once Continue leaves the file page (the file may be open before: with the root key in hand, it opens at once).
     var opened by rememberSaveable { mutableStateOf(false) }
+    // Set while the restore runs (from the press of Restore): Back then does nothing. It would drop the file the
+    // restore reads, which waits for the restore to end, on the main thread. Read when Back comes, not by a handler
+    // enabled at the next frame, which a Back right after the press would miss.
+    val restoring = remember { mutableStateOf(false) }
     val leave = {
         backups.forget()
         if (firstStart) backups.dropBroughtBack()
         onLeave()
     }
-    if (firstStart) BackHandler {} else BackHandler(enabled = !done) { leave() }
+    if (firstStart) BackHandler {} else BackHandler(enabled = !done) { if (!restoring.value) leave() }
     val r = report
     val c = backups.contents
     when {
         done && r != null -> ReportPage(r, firstStart, onDone)
-        c != null && opened -> ContentsPage(backups, c, firstStart, onLeave = leave) { done = true }
+        c != null && opened -> ContentsPage(backups, c, firstStart, restoring, onLeave = leave) { done = true }
         else -> FilePage(backups, firstStart, uri, onLeave = leave) { opened = true }
     }
 }
@@ -265,16 +270,21 @@ private fun FilePage(backups: Backups, firstStart: Boolean, uri: String?, onLeav
 
 /** What the file holds, and what to put back. */
 @Composable
-private fun ContentsPage(backups: Backups, c: BackupContents, firstStart: Boolean, onLeave: () -> Unit, onRestored: () -> Unit) {
+private fun ContentsPage(
+    backups: Backups,
+    c: BackupContents,
+    firstStart: Boolean,
+    restoring: MutableState<Boolean>,
+    onLeave: () -> Unit,
+    onRestored: () -> Unit,
+) {
     val scope = rememberCoroutineScope()
     var settings by rememberSaveable { mutableStateOf(false) }
     var folders by rememberSaveable { mutableStateOf(false) }
     var revoke by rememberSaveable { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    // Not left while the restore runs (its buttons are disabled): Back would drop the file the restore reads, which
-    // waits for the restore to end, on the main thread.
-    BackHandler(enabled = busy) {}
+    // The restore runs (its buttons are disabled, Back does nothing).
+    var busy by restoring
     StepPage(buttons = {
         StepButtons(
             left = stringResource(if (firstStart) R.string.setup_skip else R.string.set_cancel),

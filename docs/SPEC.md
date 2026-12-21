@@ -511,6 +511,9 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 - Spread republishes evenly over the period.
 - A provide whose lookup reached no peer (all timed out or could not be reached) did not happen: the key is provided
   again at the next announce run, within the budget.
+- A key counts as provided across restarts only once its provide was made 10 seconds before (libp2p reports a provide
+  made when it hands the record to the connections, before it is sent): one still queued, running or just made when
+  the node stops is provided again after it starts.
 - Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). As each key is provided again
   every 22 hours, the budget keeps `22 × announce_per_hour` keys. Keys beyond the budget are dropped in this order of
   priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys (most recently used first),

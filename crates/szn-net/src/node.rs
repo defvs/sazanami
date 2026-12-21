@@ -87,6 +87,10 @@ const CACHE_SAVE: Duration = Duration::from_secs(300);
 /// Provide queries run at once; the rest of a step waits. Each query opens a Kademlia stream to each of the closest
 /// peers, and libp2p-kad drops inbound streams past 32 per connection, so a burst of thousands loses records.
 const PROVIDES_IN_FLIGHT: usize = 8;
+/// How old a made provide is when it is saved. libp2p-kad reports a provide made as soon as it hands the record to the
+/// connections, before it is sent: a node stopped in between has not provided it, and provides it again after it
+/// starts.
+const PROVIDE_SETTLE: Duration = Duration::from_secs(10);
 /// Events a connection queues for the swarm task before it stops reading the connection (libp2p's default is 7).
 /// The swarm task writes to SQLite, which can wait seconds on a busy disk; a connection that stopped reading meanwhile
 /// fails the remote's stream negotiations (10 s in libp2p), and a Kademlia `AddProvider` lost that way is not reported.
@@ -710,6 +714,8 @@ struct Task {
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
     providing: HashSet<kad::QueryId>,
     provide_queue: VecDeque<DhtKey>,
+    /// Provides made, oldest first, saved once [`PROVIDE_SETTLE`] old ([`Task::save_made`]).
+    made: VecDeque<(Instant, DhtKey)>,
     announcer: Announcer,
     announcing: bool,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -908,6 +914,7 @@ impl Task {
                     Some(Command::Shutdown(reply)) => {
                         self.save_peer_cache();
                         self.close_listeners().await;
+                        self.save_made();
                         let _ = reply.send(());
                         break;
                     }
@@ -920,6 +927,7 @@ impl Task {
                 _ = punch.tick() => {
                     self.expire_punch_waits();
                     self.expire_stuck();
+                    self.save_made();
                 }
             }
         }
@@ -1981,10 +1989,10 @@ impl Task {
             kad::Event::OutboundQueryProgressed { id, result: QueryResult::StartProviding(r), stats, .. } => {
                 // Kademlia reports a provide whose lookup reached no peer as a success: it sent the record to
                 // the peers that answered, none.
-                let missed = match r {
+                let (key, missed) = match r {
                     Err(e) => {
                         tracing::debug!("providing: {e:?}");
-                        Some(e.into_key())
+                        (e.into_key(), true)
                     }
                     Ok(ok) => {
                         tracing::debug!(
@@ -1994,12 +2002,14 @@ impl Task {
                             stats.num_successes(),
                             stats.num_failures()
                         );
-                        (stats.num_successes() == 0).then_some(ok.key)
+                        (ok.key, stats.num_successes() == 0)
                     }
                 };
                 if self.providing.remove(&id) {
-                    if let Some(key) = missed {
+                    if missed {
                         self.provide_missed(&key);
+                    } else {
+                        self.provide_made(&key);
                     }
                     self.pump_provides();
                 }
@@ -2079,7 +2089,7 @@ impl Task {
             for k in &step.stop {
                 kad.stop_providing(&k.record_key());
             }
-            Announcer::save(kad.store_mut().conn(), &step, now)
+            Announcer::save(kad.store_mut().conn(), &step)
         });
         if let Err(e) = saved {
             tracing::warn!("saving announces: {e}");
@@ -2105,11 +2115,36 @@ impl Task {
                 Ok(id) => {
                     self.providing.insert(id);
                 }
-                Err(e) => tracing::warn!("providing: {e}"),
+                Err(e) => {
+                    tracing::warn!("providing: {e}");
+                    self.unprovided(&k);
+                }
             }
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
             st.in_flight = self.providing.len() + self.provide_queue.len();
+        }
+    }
+
+    /// A provide reached peers: its time is saved once it has settled ([`PROVIDE_SETTLE`]), so that after a restart
+    /// the key is not provided again before it is due. Until then it is only in memory (for the budget): a key still
+    /// queued, running or just made when the node stops is provided again after it starts.
+    fn provide_made(&mut self, key: &kad::RecordKey) {
+        let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
+        self.made.push_back((Instant::now(), k));
+    }
+
+    /// Saves the provides made [`PROVIDE_SETTLE`] ago or more.
+    fn save_made(&mut self) {
+        let n = self.made.iter().take_while(|(t, _)| t.elapsed() >= PROVIDE_SETTLE).count();
+        if n == 0 {
+            return;
+        }
+        let keys: Vec<DhtKey> = self.made.drain(..n).map(|(_, k)| k).collect();
+        let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
+        let announcer = &self.announcer;
+        if let Err(e) = disk_write(|| announcer.made(conn, &keys)) {
+            tracing::warn!("saving announces: {e}");
         }
     }
 
@@ -2118,13 +2153,18 @@ impl Task {
     fn provide_missed(&mut self, key: &kad::RecordKey) {
         let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
         tracing::debug!("provide of {} reached no peer", crate::feed::hex(&k.0));
+        self.unprovided(&k);
+    }
+
+    /// The provide of `k` was not made: it is due again at the announcer's next run.
+    fn unprovided(&mut self, k: &DhtKey) {
         let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
         let announcer = &mut self.announcer;
-        if let Err(e) = disk_write(|| announcer.forget(conn, &k)) {
+        if let Err(e) = disk_write(|| announcer.forget(conn, k)) {
             tracing::warn!("saving announces: {e}");
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
-            st.provided.remove(&k);
+            st.provided.remove(k);
         }
     }
 
@@ -2523,6 +2563,7 @@ impl Node {
             queries: HashMap::new(),
             providing: HashSet::new(),
             provide_queue: VecDeque::new(),
+            made: VecDeque::new(),
             announcer,
             announcing: false,
             status: status.clone(),

@@ -436,15 +436,26 @@ impl Library {
     }
 
     pub(crate) fn scan_all_until(&self, quick: bool, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
-        let roots = self.store.roots()?;
+        self.scan_each(&self.store.roots()?, quick, stop)
+    }
+
+    /// Scans these folders, one after the other. When one fails, the next are scanned all the same (each
+    /// has its report, a failed one with its error), and the first error is returned.
+    fn scan_each(&self, roots: &[LibraryRoot], quick: bool, stop: Option<&AtomicBool>) -> Result<Vec<ScanReport>> {
         let mut out = Vec::new();
-        for r in &roots {
+        let mut failed = None;
+        for r in roots {
             if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
                 break;
             }
-            out.push(self.scan_scopes(r, vec![Scope::all()], quick, stop)?);
+            match self.scan_scopes(r, vec![Scope::all()], quick, stop) {
+                Ok(rep) => out.push(rep),
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
         }
-        Ok(out)
+        failed.map_or(Ok(out), Err)
     }
 
     /// Scans what may have changed at these paths (files or folders, existing or deleted, in any library folder):

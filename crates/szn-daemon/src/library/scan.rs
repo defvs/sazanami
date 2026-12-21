@@ -256,7 +256,10 @@ impl Library {
         st.scanning.store(false, Ordering::SeqCst);
         let mut rep = scan.rep;
         rep.duration = started.elapsed();
-        res?;
+        // A scan that failed has its report too, with the error: what waits for the folder's report ends.
+        if let Err(e) = &res {
+            rep.errors.push(ScanError { path: root.path.clone(), member: None, message: e.to_string() });
+        }
         {
             let mut errors = st.errors.lock().unwrap();
             errors.retain(|e| {
@@ -269,7 +272,7 @@ impl Library {
         if !rep.errors.is_empty() {
             tracing::debug!(root = %root.path.display(), errors = rep.errors.len(), "library scan problems");
         }
-        Ok(rep)
+        res.map(|()| rep)
     }
 }
 
@@ -964,5 +967,35 @@ mod tests {
         assert!(rep.cancelled);
         assert_eq!(rep.seen, 0, "nothing is listed once stopped");
         assert!(store.files(id).unwrap().is_empty());
+    }
+
+    /// DATA-50: a scan that failed stored no report, so what waits for the folder's report (the Android first-start
+    /// rips step) waited for good, and a scan of every folder stopped there. It now stores one, with the error, and
+    /// the next folders are scanned.
+    #[test]
+    fn failed_scan_stores_its_report() {
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&t.path().join("szn.sqlite")).unwrap());
+        let lib = Library::new(store.clone(), Analyzer::default(), LibraryConfig::default());
+        let ids: Vec<i64> = ["a", "b"]
+            .iter()
+            .map(|d| {
+                let dir = t.path().join(d);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("notes.txt"), d).unwrap();
+                lib.add(&dir, true).unwrap()
+            })
+            .collect();
+        let all = store.roots().unwrap();
+        let roots: Vec<LibraryRoot> = ids.iter().map(|id| all.iter().find(|r| r.id == *id).unwrap().clone()).collect();
+        // The first folder's row is gone from under the scan, so writing its files fails.
+        store.remove_root(ids[0]).unwrap();
+        let res = lib.scan_each(&roots, false, None);
+        assert!(res.is_err(), "{res:?}");
+        let last = lib.state(ids[0]).last.lock().unwrap().clone();
+        let (_, rep) = last.expect("a failed scan stores its report");
+        assert!(!rep.errors.is_empty());
+        assert!(lib.state(ids[1]).last.lock().unwrap().is_some(), "the next folder is scanned");
+        assert_eq!(store.files(ids[1]).unwrap().len(), 1);
     }
 }

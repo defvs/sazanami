@@ -13,7 +13,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -73,7 +72,6 @@ class HuntDlPlayTest {
      * ("No peer has this track."), because the 10 s grace is counted from the open, minutes earlier.
      */
     @Test
-    @Ignore("hunt: APPS-9")
     fun hunt_APPS9_aPreviewDroppedDuringALongPauseIsAskedAgainAndRead() {
         val f = file(3 * (1 shl 20))
         val clock = HuntDlClock()
@@ -103,7 +101,6 @@ class HuntDlPlayTest {
      * works, but the source fails the track at once, the 10 s being already spent waiting for the node.
      */
     @Test
-    @Ignore("hunt: APPS-9")
     fun hunt_APPS9_aTrackOpenedWhileTheNodeStartsIsReadOnceItsPreviewIsAsked() {
         val f = file(600_000)
         val clock = HuntDlClock()
@@ -130,7 +127,6 @@ class HuntDlPlayTest {
      * track still playing; a seek back in it then fetches it again from the start.
      */
     @Test
-    @Ignore("hunt: APPS-27")
     fun hunt_APPS27_preloadingTheNextReleaseKeepsThePlayingTracksPreview() {
         val a1 = t('1', "A")
         val b1 = t('2', "B")

@@ -38,3 +38,76 @@ pub fn run(f: impl FnOnce() + Send + 'static) {
     let tx = sender().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let _ = tx.send(Box::new(f));
 }
+
+/// Routes the node may hold for minutes: they wait for peers (downloads, syncs, lookups, joins) or read whole folders
+/// (scans).
+fn waits(path: &str) -> bool {
+    let route = path.split('?').next().unwrap_or(path);
+    matches!(
+        route,
+        "/api/get"
+            | "/api/sync"
+            | "/api/peers/connect"
+            | "/api/lookup"
+            | "/api/whois"
+            | "/api/files/fetch"
+            | "/api/groups/join"
+            | "/api/library/add"
+            | "/api/library/scan"
+            | "/api/import/candidates"
+    ) || (route.starts_with("/api/groups/") && route.ends_with("/sync"))
+}
+
+/// Runs the request for `path` with `f`: on a worker thread, or on a thread of its own for a route the node may hold
+/// for minutes, so that those never take the workers the other requests need.
+pub fn request(path: &str, f: impl FnOnce() + Send + 'static) {
+    if waits(path) {
+        let _ = std::thread::Builder::new().name("szn-request-long".into()).spawn(f);
+    } else {
+        run(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::{WORKERS, request, waits};
+
+    /// Requests the node holds for minutes (downloads of releases whose peers don't deliver) leave the workers to the
+    /// others: the status, pages, reconnecting.
+    #[test]
+    fn requests_that_wait_leave_the_workers_free() {
+        let (hold, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        for _ in 0..WORKERS + 2 {
+            let held = held.clone();
+            request("/api/get", move || {
+                let _ = held.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Duration::from_secs(30));
+            });
+        }
+        let (done, answered) = channel();
+        request("/api/status", move || {
+            let _ = done.send(());
+        });
+        let fast = answered.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(hold);
+        assert!(fast, "a status request waited behind {} downloads", WORKERS + 2);
+    }
+
+    #[test]
+    fn the_routes_that_wait() {
+        for p in
+            ["/api/get", "/api/sync", "/api/lookup", "/api/groups/join", "/api/groups/g1/sync", "/api/library/scan"]
+        {
+            assert!(waits(p), "{p}");
+        }
+        for p in
+            ["/api/status", "/api/groups", "/api/groups/g1", "/api/browse?q=sync", "/api/getaway", "/api/downloads"]
+        {
+            assert!(!waits(p), "{p}");
+        }
+    }
+}

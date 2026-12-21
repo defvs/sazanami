@@ -17,7 +17,8 @@ end, also on failure. Runs with the system Python (seed.py needs Pillow); the ap
 
 The steps live in the `checks_*.py` modules beside this file: each has `ORDER` (modules run by it, then by name),
 `STEPS` (its step names, in order) and a function `check_<step>(t)` per step, returning a line for the log. A new
-module adds its own steps without changing this file.
+module adds its own steps without changing this file. A module with `NAMED_ONLY = True` (steps that need the world just
+as seeded) runs only the steps `--only` names.
 """
 
 import argparse
@@ -52,8 +53,11 @@ def modules():
     return sorted(mods, key=lambda m: (getattr(m, "ORDER", 100), m.__name__))
 
 
-def all_steps():
-    return [(name, getattr(m, f"check_{name}", None)) for m in modules() for name in getattr(m, "STEPS", [])]
+def all_steps(only=None):
+    """(name, check) of the steps to run: those `only` names, else all but the steps of `NAMED_ONLY` modules."""
+    return [(name, getattr(m, f"check_{name}", None)) for m in modules()
+            if only or not getattr(m, "NAMED_ONLY", False)
+            for name in getattr(m, "STEPS", []) if not only or name in only]
 
 # QML warnings in the app's log that fail a step.
 LOG_BAD = re.compile(r"qrc:/qt/qml/net/sazanami|TypeError|ReferenceError|Binding loop|QML \w+: |Unable to assign")
@@ -222,7 +226,7 @@ def run(a):
     # bob follows alice and carol: the Library shows their releases (on the network), notes and people.
     st = seed.setup(a.bin, data, scratch / "seed", follow=True)
     log(f"seeded in {st['setup_seconds']} s; bob at {st['nodes']['bob']['api']}")
-    steps = [(n, fn) for n, fn in all_steps() if not a.only or n in a.only.split(",")]
+    steps = all_steps(a.only.split(",") if a.only else None)
     results = []
     t = None
     try:

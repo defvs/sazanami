@@ -38,6 +38,11 @@ QtObject {
     property bool fetching: false
     // The next track given to the engine to follow this one without a gap.
     property string preloaded: ""
+    // The tracks of the last preview asked for: they are here or arriving, and asking for one of them again does not
+    // replace that preview (which would throw away what it fetched).
+    property var lastRun: []
+    // Bumped by every start, stop and release asked for: an answer to an earlier one is dropped.
+    property int asks: 0
     property real volume: store.volume
     onVolumeChanged: { store.volume = volume; if (audio) audio.volume = volume; }
 
@@ -54,7 +59,9 @@ QtObject {
 
     // Plays a release from one of its tracks (its pcm id; the first when empty).
     function playRelease(releaseId, pcmId) {
+        const n = ++asks;
         App.fetch(App.releaseUrl(releaseId), (r) => {
+            if (p.asks !== n) return;
             const list = [];
             for (const d of r.discs || []) for (const t of d.tracks || []) {
                 // The release page's tracks lack their release: the queue needs it (cover, preview).
@@ -62,10 +69,15 @@ QtObject {
             }
             if (!list.length) { p.error = "No tracks."; return; }
             p.play(list, Math.max(0, list.findIndex((t) => t.pcm_id === pcmId)));
-        }, (m) => { p.error = m; });
+        }, (m) => {
+            if (p.asks !== n) return;
+            p.fetching = false;
+            p.error = m;
+        });
     }
 
     function start() {
+        const n = ++asks;
         const t = current;
         if (!t || !audio) return;
         error = "";
@@ -78,17 +90,21 @@ QtObject {
         // The tracks from this one on that are not here, in order, so that the next ones arrive meanwhile.
         const ids = queue.slice(index).filter((x) => !x.held && x.release && t.release && x.release.id === t.release.id).map((x) => x.pcm_id);
         fetching = true;
-        const at = index;
+        // A track of the last preview is asked for again without replacing it: the node then fetches only the
+        // tracks it no longer has.
+        const again = lastRun.includes(t.pcm_id);
+        lastRun = again ? lastRun.concat(ids.filter((x) => !lastRun.includes(x))) : ids;
         // The record (or version) its release shows; without one the node picks a record holding the track.
-        const body = { pcm_ids: ids, replace: true };
+        const body = { pcm_ids: ids, replace: !again };
         const rec = t.release ? String(t.release.record || t.release.id || "") : "";
         if (rec !== "" && !rec.startsWith("local-")) body.record = rec;
         App.send("/api/preview", body, () => {
-            if (p.index !== at) return;
+            if (p.asks !== n) return;
             p.fetching = false;
             p.audio.open(t.pcm_id);
         }, (m) => {
-            if (p.index !== at) return;
+            if (p.asks !== n) return;
+            p.lastRun = p.lastRun.filter((x) => !ids.includes(x));
             p.fetching = false;
             p.error = m;
         });
@@ -110,6 +126,8 @@ QtObject {
     }
     function seek(s) { if (audio) audio.seek(Math.max(0, s)); }
     function stop() {
+        asks++;
+        lastRun = [];
         if (audio) audio.stop();
         index = -1;
         queue = [];

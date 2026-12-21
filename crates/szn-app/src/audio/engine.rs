@@ -553,6 +553,7 @@ impl Run {
             }
         }
 
+        self.retry_device(now);
         self.ensure_output();
 
         if self.flush {
@@ -610,6 +611,34 @@ impl Run {
             self.restart = true;
             self.flush = false;
         }
+    }
+
+    /// While the null sink plays in place of a device that failed: the device again every `DEVICE_RETRY`, from where
+    /// the track is, once it opens.
+    fn retry_device(&mut self, now: Instant) {
+        let Some(failed) = self.device_failed else { return };
+        if now.duration_since(failed) <= DEVICE_RETRY || !self.want_play || self.ended {
+            return;
+        }
+        if self.out.as_ref().is_none_or(Output::is_device) {
+            return;
+        }
+        let Some(rate) = self.cur.as_ref().and_then(|c| c.fmt.as_ref()).map(|f| f.rate) else { return };
+        let Some(o) = Output::device(&self.choice, rate) else {
+            self.device_failed = Some(now);
+            return;
+        };
+        self.held_pos = self.position();
+        o.ring.set_volume(self.volume);
+        self.has_output = true;
+        self.output_name = o.name.clone();
+        self.out_asked = rate;
+        self.out = Some(o);
+        self.running = false;
+        self.unchain();
+        self.restart = true;
+        self.flush = false;
+        self.device_failed = None;
     }
 
     /// Decodes into the ring while it has room.
@@ -789,7 +818,6 @@ mod hunt_qt {
     /// of the track goes to the null sink, silent, even once a device is there again (headphones plugged back, or
     /// the system's default device now the speakers).
     #[test]
-    #[ignore = "hunt: APPS-13"]
     fn hunt_qt_device_back_mid_track_is_used_again() {
         let src = MemSource::new();
         src.add_held(&id('a'), noise_wav(44_100, 60.0, 7));

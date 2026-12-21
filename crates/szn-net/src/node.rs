@@ -781,6 +781,8 @@ struct RelayListener {
     relay: PeerId,
     addr: Multiaddr,
     reserved: bool,
+    /// This node closed it ([`Task::drop_relay_listeners`]): it leaves no cooldown, and its place to another.
+    dropped: bool,
 }
 
 /// Reachability state of the swarm task.
@@ -927,6 +929,8 @@ impl Task {
     /// mappings are removed from the router (they would otherwise stay until their lease ends). Listeners close one
     /// by one (a QUIC endpoint takes a few seconds), and each closing removes its mapping.
     async fn close_listeners(&mut self) {
+        // No new relay reservation while stopping (a relay listener dropped before closes here and would ask for one).
+        self.reach.auto_relay = false;
         if self.reach.upnp_mapped.is_empty() {
             return;
         }
@@ -968,12 +972,9 @@ impl Task {
         {
             r.set_status(Some(if public { relay::Status::Enable } else { relay::Status::Disable }));
         }
-        if public_v4 && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
+        if public_v4 && !self.assume_reachable && self.reach.relay_listeners.values().any(|l| !l.dropped) {
             tracing::info!("publicly reachable on IPv4: no longer listening through relays");
-            let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
-            for id in ids {
-                self.swarm.remove_listener(id);
-            }
+            self.drop_relay_listeners();
         }
     }
 
@@ -1009,10 +1010,13 @@ impl Task {
         }
     }
 
+    /// Closes the relay listeners. A relay is not left alone for this (no cooldown): the node takes a new
+    /// reservation as soon as it wants one, through the same relay once the old listener has closed.
     fn drop_relay_listeners(&mut self) {
-        let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
-        for id in ids {
-            self.swarm.remove_listener(id);
+        for (id, l) in &mut self.reach.relay_listeners {
+            if !l.dropped && self.swarm.remove_listener(*id) {
+                l.dropped = true;
+            }
         }
     }
 
@@ -1078,10 +1082,11 @@ impl Task {
         }
         let now = Instant::now();
         self.reach.relay_cooldown.retain(|_, t| *t > now);
-        if self.reach.relay_listeners.len() >= RELAYS_WANTED || self.reach.relay_listeners.values().any(|l| !l.reserved)
-        {
+        let live = || self.reach.relay_listeners.values().filter(|l| !l.dropped);
+        if live().count() >= RELAYS_WANTED || live().any(|l| !l.reserved) {
             return;
         }
+        // A relay whose old listener is still closing waits for it.
         let used: HashSet<PeerId> = self.reach.relay_listeners.values().map(|l| l.relay).collect();
         let mut pick: Vec<(PeerId, Multiaddr)> = self
             .reach
@@ -1097,7 +1102,9 @@ impl Task {
             Ok(id) => {
                 tracing::info!("listening through relay {relay}");
                 self.reach.listeners.push(id);
-                self.reach.relay_listeners.insert(id, RelayListener { relay, addr: circuit, reserved: false });
+                self.reach
+                    .relay_listeners
+                    .insert(id, RelayListener { relay, addr: circuit, reserved: false, dropped: false });
             }
             Err(e) => {
                 tracing::debug!("relay {relay}: {e}");
@@ -1686,7 +1693,11 @@ impl Task {
                         Ok(()) => tracing::info!("relay {} closed", l.relay),
                         Err(e) => tracing::info!("relay {}: {e}", l.relay),
                     }
-                    self.reach.relay_cooldown.insert(l.relay, Instant::now() + RELAY_RETRY);
+                    if l.dropped {
+                        self.reserve_relays();
+                    } else {
+                        self.reach.relay_cooldown.insert(l.relay, Instant::now() + RELAY_RETRY);
+                    }
                 }
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
@@ -2452,7 +2463,9 @@ impl Node {
             let id = swarm.listen_on(a.clone()).map_err(|e| NodeError::Libp2p(format!("listen on {a}: {e}")))?;
             reach.listeners.push(id);
             if let Some(relay) = reach::relay_of(a) {
-                reach.relay_listeners.insert(id, RelayListener { relay, addr: a.clone(), reserved: false });
+                reach
+                    .relay_listeners
+                    .insert(id, RelayListener { relay, addr: a.clone(), reserved: false, dropped: false });
             }
         }
         // Configured external addresses (a port forwarded by hand, or mapped by a host): confirmed, and tested by

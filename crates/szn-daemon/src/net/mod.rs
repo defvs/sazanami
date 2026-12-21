@@ -535,12 +535,14 @@ impl Net {
                 }
             }
         }
-        for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
-            let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
-            for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
-                let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
-                v["via"] = json!("toc");
-                steps.push(v);
+        if self.unknown_tracks(&pcm_ids) > 0 {
+            for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
+                let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
+                for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
+                    let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
+                    v["via"] = json!("toc");
+                    steps.push(v);
+                }
             }
         }
         let after = self.unknown_tracks(&pcm_ids);

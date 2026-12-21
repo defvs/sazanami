@@ -1,5 +1,6 @@
 //! Orphan lookups across daemons on 127.0.0.1 (SPEC §8): the connected peers are asked together, so that peers slow
-//! to answer (paused, far away, reachable only through a relay) do not hold up the answer.
+//! to answer (paused, far away, reachable only through a relay) do not hold up the answer, and the lookup ends once
+//! every track is found, without asking the providers of a TOC.
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
@@ -158,4 +159,29 @@ fn slow_peers_do_not_hold_up_a_lookup() {
     for p in slow {
         rt.block_on(p.node.shutdown());
     }
+}
+
+/// Many-node hunt NODES-2: once the connected peers found every track, the lookup does not look up the providers of
+/// the release's TOC (a DHT lookup of up to 10 s, then a `Find` to each provider, which may be gone).
+#[test]
+fn no_toc_step_once_every_track_is_found() {
+    // Both are DHT servers, so that B announces the TOC of its record and A finds B as its provider.
+    let extra = "assume_reachable = true\nannounce_tick_secs = 1\n";
+    let a = Daemon::start_net(extra);
+    let b = Daemon::start_net(extra);
+    connect(&a, &p2p_addr(&b));
+    let (rip, entry) = sign_release(&b, 42);
+    // B's feed and the TOC provided, nothing left in flight.
+    let announced = wait_for(LONG, || {
+        let s = &b.get("/api/status")["net"]["announce"];
+        s["provided"].as_u64().unwrap_or(0) >= 2 && s["in_flight"] == 0
+    });
+    assert!(announced.is_some(), "B announces: {}", b.get("/api/status")["net"]["announce"]);
+
+    let (v, took) = lookup(&a, &track_ids(&rip));
+    assert_eq!(v["records"][0]["entry"], json!(entry), "{v:#}");
+    assert_eq!(v["lookup"]["unknown_after"], 0, "{v:#}");
+    let steps = v["lookup"]["steps"].as_array().unwrap();
+    eprintln!("lookup: {took:?}, steps {steps:?}");
+    assert!(steps.iter().all(|s| s["via"] == "peer"), "only connected peers are asked: {steps:#?}");
 }

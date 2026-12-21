@@ -521,7 +521,7 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 - Peers learned from `Have` responses (§9) are used alongside the DHT.
 - **Orphan lookups**: local database, then connected peers (`Find`, 8 at a time, directly connected ones first;
   the step ends once every track is found), then up to 5 providers of `szn/v1/mirror` (`Find`), then providers of
-  `szn/v1/toc` when a TOC is known.
+  `szn/v1/toc` when a TOC is known. Each step after the connected peers runs only while a track is still unknown.
 - Single orphan tracks are not announced.
 
 **Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. The built-in list

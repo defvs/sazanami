@@ -500,6 +500,8 @@ def ensure_tmpfs(n):
 def init_node(n):
     n.dir.mkdir(parents=True, exist_ok=True)
     (n.dir / "home").mkdir(exist_ok=True)
+    # Docker (root) cannot make the download folder on the NFS share.
+    n.dl.mkdir(parents=True, exist_ok=True)
     if n.state.get("key"):
         return
     p = sh(["docker", "run", "--rm", "--network", "none", "--user", f"{UID}:{UID}", "-e", "HOME=/data/home",

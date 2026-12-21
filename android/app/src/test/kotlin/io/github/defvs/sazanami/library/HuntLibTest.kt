@@ -15,7 +15,6 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.serializer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
-import org.junit.Ignore
 import org.junit.Test
 
 /** Bug hunt (apps, lib): the library lists' keys and errors. */
@@ -30,7 +29,6 @@ class HuntLibTest {
      * ("Key ... was already used").
      */
     @Test
-    @Ignore("hunt: APPS-4")
     fun twoTracksWithTheSameAudioOnOneReleaseHaveDifferentKeys() {
         val page = """{"items":[
             {"pcm_id":"silence4s","disc":1,"n":12,"title":"Track 12","release":{"id":"r1","title":"Hidden"}},
@@ -46,7 +44,6 @@ class HuntLibTest {
      * last page).
      */
     @Test
-    @Ignore("hunt: APPS-29")
     fun aRefreshThatWorksClearsTheError() = runBlocking {
         var calls = 0
         val transport = ApiTransport { _, _, _, _ ->
@@ -72,7 +69,6 @@ class HuntLibTest {
      * (Route.DownloadTracks).
      */
     @Test
-    @Ignore("hunt: APPS-5")
     fun downloadingPickedTracksAsksForThoseTracks() {
         val nav = Navigator(
             Tab.entries.associateWith { NavBackStack<NavKey>(it.root) },
@@ -97,7 +93,6 @@ class HuntLibTest {
      * and the grids, keyed `"r:" + id` (`"t:" + key`...), crash on the repeated key.
      */
     @Test
-    @Ignore("hunt: APPS-3")
     fun aNextPageAfterTheCatalogChangedAddsNoRowTwice() = runBlocking {
         var catalog = listOf("b", "d", "f", "h")
         val transport = ApiTransport { _, path, _, _ ->

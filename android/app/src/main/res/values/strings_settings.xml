@@ -161,4 +161,5 @@
     <string name="set_no_access">No access to this folder</string>
     <string name="set_allow_access">Allow access…</string>
     <string name="set_pick_that_folder">Pick %1$s to give access to it.</string>
+    <string name="set_picture_unreadable">The picture could not be read.</string>
 </resources>

@@ -363,7 +363,7 @@ private fun UserListItem(
  * new order when it is dropped).
  */
 @Composable
-private fun ReorderableFollowed(
+internal fun ReorderableFollowed(
     rows: List<UserRow>,
     onOrder: (List<String>) -> Unit,
     onOpen: (UserRow) -> Unit,
@@ -372,7 +372,11 @@ private fun ReorderableFollowed(
     var dragging by remember { mutableStateOf<String?>(null) }
     var offset by remember { mutableFloatStateOf(0f) }
     var rowHeight by remember { mutableIntStateOf(1) }
-    var shown by remember(rows) { mutableStateOf(rows) }
+    // The order on screen, from the list as read last. The drag gestures start once per row and live on: they
+    // move the order through [live], never a copy from an earlier list.
+    val order = remember(rows) { mutableStateOf(rows) }
+    val shown by order
+    val live by rememberUpdatedState(order)
     val latestRows by rememberUpdatedState(rows)
     val latestOrder by rememberUpdatedState(onOrder)
     val raised = stringResource(R.string.set_raised_limit)
@@ -413,7 +417,7 @@ private fun ReorderableFollowed(
                                         },
                                         onDragEnd = {
                                             val before = latestRows.map { it.key }
-                                            val after = shown.map { it.key }
+                                            val after = live.value.map { it.key }
                                             dragging = null
                                             offset = 0f
                                             if (before != after) latestOrder(after)
@@ -421,16 +425,17 @@ private fun ReorderableFollowed(
                                         onDragCancel = {
                                             dragging = null
                                             offset = 0f
-                                            shown = latestRows
+                                            live.value = latestRows
                                         },
                                         onDrag = { change, amount ->
                                             change.consume()
                                             offset += amount.y
-                                            val i = shown.indexOfFirst { it.key == u.key }
+                                            val now = live.value
+                                            val i = now.indexOfFirst { it.key == u.key }
                                             val steps = (offset / rowHeight).roundToInt()
-                                            val to = (i + steps).coerceIn(0, shown.size - 1)
-                                            if (to != i) {
-                                                shown = shown.toMutableList().apply { add(to, removeAt(i)) }
+                                            val to = (i + steps).coerceIn(0, now.size - 1)
+                                            if (i >= 0 && to != i) {
+                                                live.value = now.toMutableList().apply { add(to, removeAt(i)) }
                                                 offset -= (to - i) * rowHeight
                                             }
                                         },

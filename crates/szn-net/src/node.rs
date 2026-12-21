@@ -530,7 +530,7 @@ struct Behaviour {
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    mdns: Switchable<mdns::tokio::Behaviour>,
+    mdns: Switchable<crate::mobile::Mdns>,
     dcutr: Toggle<HolePunch>,
     autonat_client: DirectOnly<crate::autonat::Autonat>,
     autonat_server: Toggle<DirectOnly<autonat::v2::server::Behaviour<StdRng>>>,
@@ -2266,13 +2266,7 @@ fn build_swarm(
                 r
             });
             // mDNS and UPnP run while the local network is on (`Node::set_switches`), when their setting is.
-            let mdns = Switchable::new(
-                mdns_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> {
-                    Box::new(move || mdns::tokio::Behaviour::new(mdns::Config::default(), id))
-                }),
-                lan,
-                false,
-            );
+            let mdns = Switchable::new(mdns_on.then(|| crate::mobile::mdns(id)), lan, false);
             let upnp = Switchable::new(
                 upnp_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> { Box::new(|| Ok(Upnp::default())) }),
                 lan,

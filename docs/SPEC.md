@@ -2038,9 +2038,10 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
 | a group node's peer key, peer cache, listen ports and download store | `groups/<group ID in hex>/net/` (private folder) |
 | a group's downloads | the group folder |
 
-Leaving a group (`POST /api/groups/{id}/leave`) stops its node (its downloads not ended become `failed`), removes its
-`groups/<group>/` folder, its rows and its entries; the group folder stays a library folder shared with nobody, its
-files untouched. A node removed from a group stops the group's node too; the downloads it was running fail.
+Leaving a group (`POST /api/groups/{id}/leave`) stops its node (its downloads not ended, and one a `get` was preparing,
+become `failed`: "this node left the group <name>"), removes its `groups/<group>/` folder, its rows and its entries;
+the group folder stays a library folder shared with nobody, its files untouched. A node removed from a group stops the
+group's node too; the downloads it was running fail.
 
 ### Local API
 

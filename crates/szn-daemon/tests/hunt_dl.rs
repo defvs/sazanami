@@ -309,3 +309,76 @@ fn a_retry_leaves_no_pieces_behind() {
     );
     assert_eq!(first["bytes_done"], first["bytes_total"], "every piece came: {first:#}");
 }
+
+/// The files this process holds open under `dir`, removed ones too.
+#[cfg(target_os = "linux")]
+fn open_under(dir: &Path) -> Vec<PathBuf> {
+    let fds = std::fs::read_dir("/proc/self/fd").unwrap();
+    fds.filter_map(|e| std::fs::read_link(e.ok()?.path()).ok()).filter(|p| p.starts_with(dir)).collect()
+}
+
+/// NET-8: A leaves a group while a `get` of one of its records is prepared (fetching the record's tags snapshot, over
+/// 1 MiB so feed sync did not bring it, from a member gone). The `get` then starts its download on the group's stopped
+/// node. It does not run on there (it stops when the node is let go, right after the `get` answers), but the job read
+/// "the node of the group Band is not running", not what leaving says of the group's other downloads.
+#[cfg(target_os = "linux")]
+#[test]
+fn leaving_a_group_while_a_get_is_prepared_leaves_no_download_running() {
+    use std::process::Command;
+    use szn_fixtures::{Codec, Layout, RipSpec, sample_disc, write_rip};
+
+    if Command::new("metaflac").arg("--version").output().is_err() {
+        eprintln!("skipped: no metaflac");
+        return;
+    }
+    let f = Daemon::start_net("");
+    let a = Daemon::start_net("");
+    let id = f.post("/api/groups", json!({ "name": "Band" }))["id"].as_str().unwrap().to_owned();
+    let inv = f.post(&format!("/api/groups/{id}/invite"), json!({ "name": "Alice" }));
+    a.post("/api/groups/join", json!({ "link": inv["link"] }));
+    wait_group(&a, &id, "A joins", |v| v["state"] == "joined");
+    // F signs an album for the group whose tags snapshot is over 1 MiB (two long tags in one file; `metaflac` takes
+    // at most 1 MB a tag).
+    let rips = f.dir("rips");
+    let spec = RipSpec { log: None, cue: false, layout: Layout::Tracks, codec: Codec::FlacInternal, ..sample_disc() };
+    let rip = write_rip(&rips.join("Album"), &spec).unwrap();
+    let text = f.dir("tags").join("text.txt");
+    std::fs::write(&text, "la ".repeat(200_000)).unwrap();
+    let tags = ["LYRICS", "COMMENT"].map(|t| format!("--set-tag-from-file={t}={}", text.display()));
+    assert!(Command::new("metaflac").args(tags).arg(rip.dir.join(&rip.audio[0])).status().unwrap().success());
+    f.post("/api/library/add", json!({ "path": rips, "shared": false, "groups": [], "scan": false }));
+    f.post("/api/library/scan", json!({ "path": rips }));
+    let (imp, _) = f.import(&rip.dir);
+    let entry =
+        f.post(&format!("/api/import/{imp}/sign"), json!({ "group": id }))["entry"].as_str().unwrap().to_owned();
+    wait_group(&a, &id, "A holds the record", |v| v["records"] == 1);
+
+    // F goes: A's `get` waits for the snapshot (2 minutes at most).
+    f.stop();
+    let client = Client::for_data_dir(&a.data).unwrap();
+    let get = std::thread::spawn(move || client.post("/api/get", &json!({ "target": entry })).unwrap());
+    let mut list = Value::Null;
+    let fetching = wait_for(LONG, || {
+        list = a.get("/api/downloads")["downloads"].clone();
+        list.as_array().unwrap().iter().any(|d| d["state"] == "orphaned")
+    });
+    assert!(fetching.is_some(), "A's `get` does not fetch the tags snapshot: {list:#}");
+    // The group's node holds its download store open (a download running there would too).
+    let groups = a.data.join("groups").join(&id).canonicalize().unwrap();
+    let held = open_under(&groups);
+    assert!(held.iter().any(|p| p.ends_with("net/downloads.sqlite")), "{held:?}");
+
+    // A leaves the group meanwhile.
+    a.post(&format!("/api/groups/{id}/leave"), json!({}));
+    let job = get.join().unwrap();
+    let mut open = Vec::new();
+    let closed = wait_for(Duration::from_secs(20), || {
+        open = open_under(&groups);
+        open.is_empty()
+    });
+    let after = wait_end(&a, &job);
+
+    assert!(closed.is_some(), "a download runs on the group's stopped node, holding {open:?}");
+    assert_eq!(after["state"], "failed", "{after:#}");
+    assert_eq!(after["error"], "this node left the group Band", "{after:#}");
+}

@@ -109,6 +109,10 @@ const UPNP_CLEANUP: Duration = Duration::from_secs(10);
 const UPNP_GRACE: Duration = Duration::from_secs(4);
 /// How long a dial (connection, encryption and multiplexing) may take.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
+/// How long after a failed dial of a peer a feed sync with it fails at once rather than dial it again (SPEC §8): a
+/// sync round's lookups (up to 10 s) dial the providers they find, and the round's sessions with one that could not be
+/// reached, or a round queued behind another's sync with it, would each wait out a dial of their own.
+const FAILED_DIAL_HOLD: Duration = Duration::from_secs(10);
 /// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
 /// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -717,6 +721,8 @@ struct Task {
     /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
     origins: Arc<Origins>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
+    /// Peers whose last dial failed, with no connection since, and when ([`FAILED_DIAL_HOLD`]).
+    failed_dials: HashMap<PeerId, Instant>,
     /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
     providing: HashSet<kad::QueryId>,
@@ -1310,8 +1316,9 @@ impl Task {
     }
 
     /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight, over a direct connection
-    /// only (SPEC §8): a peer not connected is dialled first, and requests to one connected only through a relay
-    /// wait for hole punching, then fail as [`RequestError::RelayOnly`].
+    /// only (SPEC §8): a peer not connected is dialled first (feed requests fail at once within
+    /// [`FAILED_DIAL_HOLD`] of a failed dial), and requests to one connected only through a relay wait for hole
+    /// punching, then fail as [`RequestError::RelayOnly`].
     fn pump(&mut self, peer: PeerId, proto: Proto) {
         let Some(q) = self.out.get(&(peer, proto)) else { return };
         if q.waiting.is_empty() {
@@ -1329,9 +1336,22 @@ impl Task {
                 return;
             }
             Way::NotConnected => {
-                if !self.awaiting_twin(&peer) {
-                    self.dial_for(peer);
+                if self.awaiting_twin(&peer) {
+                    return;
                 }
+                if proto == Proto::Feed && self.failed_dials.get(&peer).is_some_and(|t| t.elapsed() < FAILED_DIAL_HOLD)
+                {
+                    let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
+                    tracing::debug!(%peer, "{} feed requests failed: its last dial failed", q.waiting.len());
+                    for (_, reply) in q.waiting.drain(..) {
+                        let _ = reply.send(Err(RequestError::Dial));
+                    }
+                    if q.in_flight == 0 {
+                        self.out.remove(&(peer, proto));
+                    }
+                    return;
+                }
+                self.dial_for(peer);
                 return;
             }
         }
@@ -1613,6 +1633,7 @@ impl Task {
         match ev {
             SwarmEvent::Behaviour(e) => self.on_behaviour(e),
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                self.failed_dials.remove(&peer_id);
                 let addr = endpoint.get_remote_address().clone();
                 let dialer = endpoint.is_dialer();
                 if dialer {
@@ -1705,6 +1726,8 @@ impl Task {
                     && self.way(&p) == Way::NotConnected
                     && !self.awaiting_twin(&p)
                 {
+                    self.failed_dials.retain(|_, t| t.elapsed() < FAILED_DIAL_HOLD);
+                    self.failed_dials.insert(p, Instant::now());
                     self.fail_waiting(p, RequestError::Dial);
                 }
             }
@@ -2591,6 +2614,7 @@ impl Node {
             conns: HashMap::new(),
             origins: origins.clone(),
             dials: HashMap::new(),
+            failed_dials: HashMap::new(),
             queries: HashMap::new(),
             providing: HashSet::new(),
             provide_queue: VecDeque::new(),

@@ -653,7 +653,11 @@ is undecodable: the receiver resets the stream. Semantics:
     fails, the node skips its other full sessions of the round but still runs its typed ones, unless the peer was
     dropped or is reachable only through a relay.
   - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
-    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    a round after 30 minutes. A sync with a peer whose last dial failed less than 10 s ago, with no connection since,
+    fails at once as a failed dial: a round's lookups dial the feeds' providers they find, and the round's sessions
+    with one they could not reach, or a round queued behind another's sync with it, do not dial it again (each dial
+    of a peer that is gone waits out the 7 s timeout, §8). A round reports within a minute; the peers still syncing
+    then go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
     `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
     `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still

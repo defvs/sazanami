@@ -1,10 +1,12 @@
-//! Many-node rerun (hunt-all), the disk: NODES-5 (a get with nothing to fetch skips the space check) and NODES-9
-//! (rebuilds slowed by syncs of `downloads.json`).
+//! Many-node rerun (hunt-all), the disk: NODES-5 (a get with nothing to fetch skips the space check), NODES-9
+//! (rebuilds slowed by syncs of `downloads.json`) and NODES-11 (the space check leaves out what the rebuild writes
+//! from what the node holds).
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
 mod common;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -12,7 +14,7 @@ use std::time::Duration;
 use common::daemon::Daemon;
 use common::wait_for;
 use serde_json::{Value, json};
-use szn_fixtures::{Codec, Layout, RipSpec, sample_disc, write_rip};
+use szn_fixtures::{Codec, Layout, Rip, RipSpec, sample_disc, write_rip};
 
 const LONG: Duration = Duration::from_secs(120);
 
@@ -59,6 +61,113 @@ fn a_get_with_nothing_to_fetch_is_refused_for_space() {
     let out = a.tmp.path().join("downloads");
     let written: Vec<_> = std::fs::read_dir(&out).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
     assert!(written.is_empty(), "nothing written: {written:?}");
+}
+
+// NODES-11.
+const GIB: u64 = 1 << 30;
+
+/// A folder for a download's output on a file system whose free space stays put while the test runs: below
+/// `/dev/shm` (a tmpfs) where there is one, else in the temp dir.
+fn quiet_dir() -> tempfile::TempDir {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir()
+        && let Ok(d) = tempfile::Builder::new().prefix("szn-space-").tempdir_in(shm)
+    {
+        return d;
+    }
+    tempfile::tempdir().unwrap()
+}
+
+fn free_at(dir: &Path) -> u64 {
+    szn_sys::disk::free_space(dir).unwrap()
+}
+
+/// A node holding an album of four noise tracks of 20 s (some 3.5 MB each), signed from a folder of its library:
+/// the node, the record and the rip.
+fn holding_an_album() -> (Daemon, String, Rip) {
+    let a = Daemon::start_net("");
+    let rips = a.dir("rips");
+    let rip = write_rip(&rips.join("Album"), &szn_fixtures::album(1611, 4, 20)).unwrap();
+    a.post("/api/library/add", json!({ "path": rips, "shared": false, "groups": [], "scan": false }));
+    a.post("/api/library/scan", json!({ "path": rips }));
+    let (imp, _) = a.import(&rip.dir);
+    let entry = a.post(&format!("/api/import/{imp}/sign"), json!({}))["entry"].as_str().unwrap().to_owned();
+    (a, entry, rip)
+}
+
+/// The bytes of the rip's audio files of tracks `ns` (their `orig.size` in the record).
+fn audio_size(rip: &Rip, ns: &[u8]) -> u64 {
+    let files: std::collections::BTreeSet<&str> =
+        rip.tracks.iter().filter(|t| ns.contains(&t.n)).map(|t| t.file.as_str()).collect();
+    files.iter().map(|f| std::fs::metadata(rip.dir.join(f)).unwrap().len()).sum()
+}
+
+/// Sets `download_keep_free` so that `room` bytes are left in `out` over the 1 GiB margin, gets `entry` into `out`,
+/// and returns the answer's status and body.
+fn get_with_room(a: &Daemon, entry: &str, out: &Path, room: u64) -> (u16, Value) {
+    let keep = free_at(out) - GIB - room;
+    a.post("/api/settings", json!({ "download_keep_free": keep }));
+    let body = json!({ "target": entry, "to": out }).to_string();
+    let r =
+        a.raw("POST", "/api/get", &[("Authorization", &a.bearer()), ("Content-Type", "application/json")], Some(&body));
+    (r.status, r.json())
+}
+
+fn listed(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect()
+}
+
+/// A `get` of a release the node holds whole writes the whole release into the output folder (the rebuild), though
+/// it fetches nothing. The space check counts it: with room for half of it over the 1 GiB margin, the get is refused
+/// up front and nothing is written; with room for it and a half, it is done. Before, the check counted only what is
+/// fetched (nothing) and took the first get, which in the rerun's 1.2 GiB release failed on ENOSPC 9 s later.
+#[test]
+fn a_get_of_a_release_held_whole_needs_room_for_the_rebuild() {
+    let (a, entry, rip) = holding_an_album();
+    let size = audio_size(&rip, &[1, 2, 3, 4]);
+    let out = quiet_dir();
+
+    let (status, v) = get_with_room(&a, &entry, out.path(), size / 2);
+    eprintln!("room for half of the release's {size} bytes: {status} {v}");
+    assert_eq!(status, 400, "the get is refused: {v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("not enough free space") && e.contains("written from the library"), "{e}");
+    assert!(!e.contains("the estimate"), "nothing is fetched: {e}");
+    assert_eq!(a.get("/api/downloads")["downloads"], json!([]), "no job");
+    assert!(listed(out.path()).is_empty(), "nothing written: {:?}", listed(out.path()));
+
+    let (status, job) = get_with_room(&a, &entry, out.path(), size + size / 2);
+    assert_eq!(status, 200, "room for the release and a half: {job}");
+    assert_eq!(job["tracks_fetched"], 0, "{job:#}");
+    let job = wait_end(&a, &job);
+    assert_eq!(job["state"], "done", "{job:#}");
+}
+
+/// A `get` of a release the node holds in part (tracks 1 and 2 here; 3 and 4 to fetch) needs 2 × the estimate of what
+/// is fetched, plus the files the rebuild writes from the library. With room for 2 × the estimate and half of the
+/// held files over the 1 GiB margin, the get is refused up front; with room for all of it and half of the held files
+/// more, it starts. Before, the held files were left out and the first get started.
+#[test]
+fn a_get_of_a_release_held_in_part_needs_room_for_the_rebuild() {
+    let (a, entry, rip) = holding_an_album();
+    let (held, fetched) = (audio_size(&rip, &[1, 2]), audio_size(&rip, &[3, 4]));
+    for t in rip.tracks.iter().filter(|t| t.n >= 3) {
+        std::fs::remove_file(rip.dir.join(&t.file)).unwrap();
+    }
+    let out = quiet_dir();
+
+    let (status, v) = get_with_room(&a, &entry, out.path(), 2 * fetched + held / 2);
+    eprintln!("room for 2 × the {fetched} bytes fetched and half of the {held} held: {status} {v}");
+    assert_eq!(status, 400, "the get is refused: {v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("2 × the estimate of") && e.contains("written from the library"), "{e}");
+    assert_eq!(a.get("/api/downloads")["downloads"], json!([]), "no job");
+    assert!(listed(out.path()).is_empty(), "nothing written: {:?}", listed(out.path()));
+
+    let (status, job) = get_with_room(&a, &entry, out.path(), 2 * fetched + held + held / 2);
+    assert_eq!(status, 200, "room for all of it and half of the held files more: {job}");
+    assert_eq!((&job["tracks"], &job["tracks_fetched"]), (&json!(4), &json!(2)), "{job:#}");
+    a.post(&format!("/api/downloads/{}/cancel", job["id"]), json!({}));
 }
 
 // NODES-9.

@@ -289,16 +289,18 @@ def check_hunt_30(t):
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     try:
-        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts. A release held whole
-        # needs 1 GiB over the setting, one fetched 2 × its estimate more (NODES-5): the setting leaves half of
-        # Collected Tides' track over the first.
+        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts. Over the setting, a track
+        # held needs 1 GiB and its size (what the rebuild writes, NODES-11), one fetched 1 GiB and 2 × its estimate
+        # (NODES-5): the setting leaves the room halfway between the two.
+        held, fetched = ms_rows[0]["size"], 2 * tides_rows[0]["size"]
+        need(0 < held < fetched, f"Morning Static's track {held} bytes, 2 × Collected Tides' {fetched}")
         app.js(f"d.closePopups(); Nav.reset(); Nav.downloadTracks({json.dumps(rows)}); return true;")
         window(app)
         app.fill("download-to", str(out))
         st = os.statvfs(out)
         free = st.f_bavail * st.f_frsize
         need(free > (1 << 30) + (64 << 20), f"{out}: {free} bytes free")
-        t.api("/api/settings", {"download_keep_free": free - (1 << 30) - tides_rows[0]["size"] // 2})
+        t.api("/api/settings", {"download_keep_free": free - (1 << 30) - (held + fetched) // 2})
         app.click("download-ok")
         app.wait("the first answers", f"const w = {w}; return !w.busy && w.error !== '';", 60)
         first = new_jobs()

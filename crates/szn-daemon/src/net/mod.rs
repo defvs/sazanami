@@ -945,13 +945,13 @@ impl NetApi for Net {
             tags = jobs::load_tags(&*self.node.store, &release)?;
         }
         let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
-        // Refused for space before anything is fetched or written; also when the node holds every track, as the
-        // rebuild writes the release all the same.
+        // Refused for space before anything is fetched or written, counting what the rebuild writes from what the
+        // node holds (the whole release when it holds every track).
         if plan.spec.is_some() {
             szn_sys::vfs::create_dir_all(&job.out_dir)
                 .with_context(|| format!("creating {}", job.out_dir.display()))?;
         }
-        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref())?;
+        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref(), plan.held_size)?;
         if !plan.sizeless.is_empty() {
             // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
             // found in time are listed as missing by the rebuild.
@@ -961,6 +961,7 @@ impl NetApi for Net {
             plan = jobs::plan(&self.node, job, &release, tags.as_ref())?;
         }
         let mut job = plan.job;
+        let held_size = plan.held_size;
         let me = self.self_arc()?;
         match plan.spec {
             None => {
@@ -973,7 +974,7 @@ impl NetApi for Net {
             Some(mut spec) => {
                 szn_sys::vfs::create_dir_all(&job.out_dir)
                     .with_context(|| format!("creating {}", job.out_dir.display()))?;
-                jobs::check_space(&self.node, &job.out_dir, Some(&spec))?;
+                jobs::check_space(&self.node, &job.out_dir, Some(&spec), held_size)?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
                 job.bytes_total = spec.estimate();

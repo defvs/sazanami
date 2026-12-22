@@ -284,15 +284,27 @@ def check_hunt_30(t):
     def new_jobs():
         return [j for j in jobs(t) if j.get("id") not in before]
 
+    # Saved on a quiet file system (the session's tmpfs), whose free space stays put while the check runs.
+    out = Path(os.environ.get("XDG_RUNTIME_DIR") or "/dev/shm") / f"szn-hunt30-{os.getpid()}"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir(parents=True)
     try:
-        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts.
-        t.api("/api/settings", {"download_keep_free": 1 << 50})
+        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts. A release held whole
+        # needs 1 GiB over the setting, one fetched 2 × its estimate more (NODES-5): the setting leaves half of
+        # Collected Tides' track over the first.
         app.js(f"d.closePopups(); Nav.reset(); Nav.downloadTracks({json.dumps(rows)}); return true;")
         window(app)
+        app.fill("download-to", str(out))
+        st = os.statvfs(out)
+        free = st.f_bavail * st.f_frsize
+        need(free > (1 << 30) + (64 << 20), f"{out}: {free} bytes free")
+        t.api("/api/settings", {"download_keep_free": free - (1 << 30) - tides_rows[0]["size"] // 2})
         app.click("download-ok")
         app.wait("the first answers", f"const w = {w}; return !w.busy && w.error !== '';", 60)
         first = new_jobs()
-        need([j["version"] for j in first] == [ms["version"]], f"the first Download: jobs {[(j.get('title'), j['version']) for j in first]}")
+        err = app.js(f"return {w}.error;")
+        need([j["version"] for j in first] == [ms["version"]], f"the first Download: jobs {[(j.get('title'), j['version']) for j in first]}, {err!r}")
+        need("Collected Tides" in err and "free space" in err, f"the first Download's error: {err!r}")
         t.api("/api/settings", {"download_keep_free": keep})
         app.click("download-ok")
         app.wait("the window closed", f"return !{w}.visible;", 60)
@@ -305,6 +317,10 @@ def check_hunt_30(t):
     finally:
         t.api("/api/settings", {"download_keep_free": keep})
         app.js(f"if ({w}.visible) {w}.close(); return true;")
+        try:
+            wait_api("the downloads ended", lambda: all(j["state"] in ("done", "failed", "cancelled") for j in new_jobs()), 120, 1)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
     return "Download again after Collected Tides was refused: only Collected Tides starts (Morning Static once)"
 
 

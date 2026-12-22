@@ -174,6 +174,11 @@ pub struct Jobs {
     path: PathBuf,
     list: Mutex<Vec<Job>>,
     next: std::sync::atomic::AtomicU64,
+    /// Saved changes, counted while `list` is held, so that a higher count saves a later list.
+    changes: std::sync::atomic::AtomicU64,
+    /// The count of the list on disk, held while it is written: writes go in order, outside `list`'s lock, and a
+    /// change that a later write already holds is not written again.
+    saved: Mutex<u64>,
 }
 
 impl Jobs {
@@ -200,20 +205,31 @@ impl Jobs {
         };
         list.retain(|j| !j.finished());
         let next = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
-        Ok(Self { path, list: Mutex::new(list), next: next.into() })
+        Ok(Self { path, list: Mutex::new(list), next: next.into(), changes: 0.into(), saved: Mutex::new(0) })
     }
 
-    /// Writes the unfinished jobs: a temporary file, synced, then renamed over `downloads.json`.
+    /// Writes the unfinished jobs as `list` holds them: a temporary file, synced, then renamed over `downloads.json`
+    /// (a power cut leaves the old list or the new one, whole). The lock of `list` is let go first, so that readers do
+    /// not wait on the disk. Returns once this list, or a later one, is on disk.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
-    fn save(&self, list: &[Job]) -> Result<()> {
+    fn save(&self, list: std::sync::MutexGuard<'_, Vec<Job>>) -> Result<()> {
         use std::io::Write;
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.changes.fetch_add(1, SeqCst) + 1;
         let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
+        let bytes = serde_json::to_vec_pretty(&keep)?;
+        drop(list);
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved >= n {
+            return Ok(());
+        }
         let tmp = self.path.with_extension("json.tmp");
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(&keep)?)?;
+        f.write_all(&bytes)?;
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, &self.path)?;
+        *saved = n;
         Ok(())
     }
 
@@ -222,7 +238,7 @@ impl Jobs {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         job.id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         list.push(job.clone());
-        self.save(&list)?;
+        self.save(list)?;
         Ok(job)
     }
 
@@ -231,18 +247,28 @@ impl Jobs {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let (gone, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *list).into_iter().partition(Job::finished);
         *list = kept;
-        self.save(&list)?;
+        self.save(list)?;
         Ok(gone)
     }
 
-    /// Changes a job.
+    /// Changes a job, and saves the jobs.
     pub fn update(&self, id: u64, f: impl FnOnce(&mut Job)) -> Result<Job> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let j = list.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("no download {id}"))?;
         f(j);
         let out = j.clone();
-        self.save(&list)?;
+        self.save(list)?;
         Ok(out)
+    }
+
+    /// Changes a job in memory only, for what a crash may lose (SPEC §10): its counters, and its state `rebuilding`
+    /// (on disk it stays `running` until its rebuild starts; a restart finds its pieces all there). The next
+    /// [`Jobs::update`] saves the change.
+    pub fn note(&self, id: u64, f: impl FnOnce(&mut Job)) -> Result<Job> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let j = list.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("no download {id}"))?;
+        f(j);
+        Ok(j.clone())
     }
 
     /// A job.
@@ -271,7 +297,7 @@ impl Jobs {
             failed.push(j.clone());
         }
         if !failed.is_empty() {
-            self.save(&list)?;
+            self.save(list)?;
         }
         Ok(failed)
     }
@@ -906,6 +932,41 @@ mod tests {
         let jobs: Vec<Job> = serde_json::from_str(old).unwrap();
         assert!(!jobs[0].zip && jobs[0].name.is_none() && jobs[0].chosen.is_empty());
         assert_eq!(jobs[0].extras, "auto");
+    }
+
+    /// NODES-9: a write of the jobs that waits on the disk does not hold them: they are read meanwhile (the list of
+    /// downloads, a rebuild's next step), with the change being written. Here the temporary file is a named pipe,
+    /// whose opening for writing waits until it is read.
+    #[cfg(unix)]
+    #[test]
+    fn jobs_are_read_while_a_write_waits_on_the_disk() {
+        let t = tempfile::tempdir().unwrap();
+        let job = r#"{"id":0,"download":7,"record":"r","version":"v","title":"t","out_dir":"/x","zip":null,
+            "image":false,"apply_corrections":false,"replace":false,"state":"running","output":null,"error":null,
+            "missing":[],"notes":[],"tracks":1,"tracks_fetched":0,"files":0,"files_fetched":0,"bytes_total":0,
+            "started_ms":0,"finished_ms":null,"fetched_ms":null,"resumed_pieces":0,"sources":{}}"#;
+        let jobs = Arc::new(Jobs::open(t.path().join("downloads.json")).unwrap());
+        let id = jobs.add(serde_json::from_str(job).unwrap()).unwrap().id;
+        let tmp = t.path().join("downloads.json.tmp");
+        assert!(std::process::Command::new("mkfifo").arg(&tmp).status().unwrap().success());
+
+        let j = jobs.clone();
+        let writing = std::thread::spawn(move || j.update(id, |j| j.state = "paused".into()));
+        std::thread::sleep(Duration::from_millis(500));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let j = jobs.clone();
+        let reading = std::thread::spawn(move || {
+            let _ = tx.send(j.all());
+        });
+        let read = rx.recv_timeout(Duration::from_secs(10));
+        // The write goes on (and fails: a pipe cannot be synced).
+        let written = std::fs::read(&tmp).unwrap();
+        let _ = writing.join().unwrap();
+        reading.join().unwrap();
+
+        let read = read.expect("reading the jobs waited for the write");
+        assert_eq!(read[0].state, "paused");
+        assert!(String::from_utf8_lossy(&written).contains("\"paused\""), "the change is the one written");
     }
 
     /// Security review M6: a job found `rebuilding` at start after two runs of its rebuild were cut short (the node

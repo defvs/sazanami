@@ -571,7 +571,7 @@ impl Net {
             };
             if let Some(s) = p2p.download_stats(did) {
                 let resumed = s.resumed_pieces;
-                let _ = me.jobs.update(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
+                let _ = me.jobs.note(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
@@ -582,7 +582,8 @@ impl Net {
             };
             match st {
                 Ok(DownloadState::Complete) => {
-                    let _ = me.jobs.update(id, |j| {
+                    // Saved as the rebuild starts.
+                    let _ = me.jobs.note(id, |j| {
                         j.state = "rebuilding".into();
                         j.fetched_ms = Some(now_ms());
                     });
@@ -633,10 +634,11 @@ impl Net {
         (!same).then(|| format!("this node left the group {}", g.name))
     }
 
-    /// Keeps a download's counters in its job (they go when the download store forgets it).
+    /// Keeps a download's counters in its job (they go when the download store forgets it), saved with the job's next
+    /// change.
     fn keep_stats(&self, p2p: &szn_net::Node, id: u64, did: i64) {
         if let Some(s) = p2p.download_stats(did) {
-            let _ = self.jobs.update(id, |j| {
+            let _ = self.jobs.note(id, |j| {
                 j.resumed_pieces = j.resumed_pieces.max(s.resumed_pieces);
                 for (peer, ps) in &s.peers {
                     let e = j.sources.entry(peer_text(peer)).or_insert((0, 0));

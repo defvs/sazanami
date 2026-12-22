@@ -67,10 +67,11 @@ fn a_get_with_nothing_to_fetch_is_refused_for_space() {
 const GIB: u64 = 1 << 30;
 
 /// A folder for a download's output on a file system whose free space stays put while the test runs: below
-/// `/dev/shm` (a tmpfs) where there is one, else in the temp dir.
+/// `/dev/shm` (a tmpfs) where there is one with 2 GiB free (a container's is often 64 MB), else in the temp dir.
 fn quiet_dir() -> tempfile::TempDir {
     let shm = Path::new("/dev/shm");
     if shm.is_dir()
+        && szn_sys::disk::free_space(shm).is_ok_and(|free| free >= 2 * GIB)
         && let Ok(d) = tempfile::Builder::new().prefix("szn-space-").tempdir_in(shm)
     {
         return d;
@@ -110,7 +111,9 @@ fn get_with_room(a: &Daemon, entry: &str, out: &Path, room: u64) -> (u16, Value)
 
 /// [`get_with_room`] with the get's body (`target`, `to` and its options).
 fn get_with_room_as(a: &Daemon, body: Value, out: &Path, room: u64) -> (u16, Value) {
-    let keep = free_at(out) - GIB - room;
+    let keep = free_at(out)
+        .checked_sub(GIB + room)
+        .unwrap_or_else(|| panic!("{} has less than 1 GiB and {room} bytes free", out.display()));
     a.post("/api/settings", json!({ "download_keep_free": keep }));
     let body = body.to_string();
     let r =

@@ -926,7 +926,8 @@ once.
   the pictures embedded in them.
 - Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
   on). It needs at least 2 × the estimate + 1 GiB, plus `download_keep_free`; otherwise the download is refused and
-  nothing is written. The estimate counts only what is fetched:
+  nothing is written. The estimate counts only what is fetched (0 when the node holds every track; the check still
+  applies):
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified

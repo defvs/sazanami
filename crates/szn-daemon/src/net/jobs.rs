@@ -622,16 +622,18 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 }
 
 /// Refuses a download that does not fit (SPEC §10: 2 × the estimate + 1 GiB, and the `download_keep_free` setting).
-pub fn check_space(node: &Node, out_dir: &Path, spec: &DownloadSpec) -> Result<()> {
+/// `spec` is what is fetched: `None` when the node holds everything (an estimate of 0; the rebuild still writes).
+pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>) -> Result<()> {
     let free = free_space_at(out_dir)?;
     let keep_free = node.settings().download_keep_free;
-    let needed = spec.space_needed().saturating_add(keep_free);
+    let needed =
+        spec.map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed).saturating_add(keep_free);
     if free < needed {
         bail!(
             "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",
             out_dir.display(),
             gib(needed),
-            gib(spec.estimate()),
+            gib(spec.map_or(0, DownloadSpec::estimate)),
             if keep_free > 0 { format!(" + {} kept free by the settings", gib(keep_free)) } else { String::new() },
             gib(free)
         );

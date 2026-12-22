@@ -652,8 +652,7 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>) -> Result<()> {
     let free = free_space_at(out_dir)?;
     let keep_free = node.settings().download_keep_free;
-    let needed =
-        spec.map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed).saturating_add(keep_free);
+    let needed = spec.map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed).saturating_add(keep_free);
     if free < needed {
         bail!(
             "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",

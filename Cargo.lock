@@ -5515,7 +5515,7 @@ dependencies = [
 
 [[package]]
 name = "szn-app"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -5536,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "szn-audio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -5561,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "szn-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5577,7 +5577,7 @@ dependencies = [
 
 [[package]]
 name = "szn-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "age",
  "anyhow",
@@ -5614,7 +5614,7 @@ dependencies = [
 
 [[package]]
 name = "szn-fixtures"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "szn-audio",
  "szn-model",
@@ -5625,7 +5625,7 @@ dependencies = [
 
 [[package]]
 name = "szn-mobile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -5647,14 +5647,14 @@ dependencies = [
 
 [[package]]
 name = "szn-mobile-bindgen"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "uniffi",
 ]
 
 [[package]]
 name = "szn-model"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "age",
  "bech32 0.12.0",
@@ -5674,7 +5674,7 @@ dependencies = [
 
 [[package]]
 name = "szn-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -5700,7 +5700,7 @@ dependencies = [
 
 [[package]]
 name = "szn-rip"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "chardetng",
@@ -5719,7 +5719,7 @@ dependencies = [
 
 [[package]]
 name = "szn-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "icu_casemap",
@@ -5735,7 +5735,7 @@ dependencies = [
 
 [[package]]
 name = "szn-sys"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "dunce",
  "getrandom 0.4.3",
@@ -5747,7 +5747,7 @@ dependencies = [
 
 [[package]]
 name = "szn-vectors"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "age",
  "bao-tree",

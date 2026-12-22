@@ -530,6 +530,12 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 
 **Lookups**:
 - Use disjoint query paths and do not stop at the first 20 providers.
+- A sync round's lookup of a feed's providers (§9) takes the providers found until 2 s after the first one came, or
+  none if none came within 3 s, without waiting for the rest of the query. The query goes on, up to 10 s, and the
+  providers it finds after that are kept for an hour and come after the found ones in the next lookup of the feed. A
+  query waits for every peer it asks, and a peer that is gone holds it for the 7 s dial timeout. Between 16 nodes
+  the first provider came within 50 ms; on the internet a step of the query that dials a new peer (about 4 round
+  trips, then its answer) takes about 1.5 s at 300 ms a round trip, and 3 s leaves two.
 - Peers learned from `Have` responses (§9) are used alongside the DHT.
 - **Orphan lookups**: local database, then connected peers (`Find`, 8 at a time, directly connected ones first;
   once every track is found, no more peers are asked and the peers already asked get up to 1 s to answer), then up

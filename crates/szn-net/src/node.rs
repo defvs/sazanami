@@ -2519,6 +2519,40 @@ struct Inner {
     status: Arc<Mutex<Option<AnnounceStatus>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     switches: Arc<Switches>,
+    /// The providers sync rounds' lookups found after their grace ([`Node::find_providers_soon`]).
+    late: LateProviders,
+}
+
+/// How long the providers a lookup found after its grace are kept for the next lookup of the key.
+pub const LATE_FOR: Duration = Duration::from_secs(3600);
+/// Keys whose late providers are kept: those found most recently.
+const LATE_KEYS: usize = 1024;
+
+/// Per key, the providers a lookup found after its grace, with when the last came.
+#[derive(Default)]
+struct LateProviders(Mutex<HashMap<DhtKey, (Instant, Vec<PeerId>)>>);
+
+impl LateProviders {
+    fn add(&self, key: DhtKey, p: PeerId) {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, (t, _)| t.elapsed() < LATE_FOR);
+        let (t, list) = map.entry(key).or_insert_with(|| (Instant::now(), Vec::new()));
+        *t = Instant::now();
+        if !list.contains(&p) && list.len() < crate::limits::PROVIDERS_PER_KEY {
+            list.push(p);
+        }
+        if map.len() > LATE_KEYS
+            && let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+
+    /// The late providers of `key`, which go: the lookup that takes them returns them.
+    fn take(&self, key: &DhtKey) -> Vec<PeerId> {
+        let mut map = self.0.lock().unwrap();
+        map.remove(key).filter(|(t, _)| t.elapsed() < LATE_FOR).map(|(_, l)| l).unwrap_or_default()
+    }
 }
 
 /// A running node.
@@ -2692,6 +2726,7 @@ impl Node {
                 status,
                 task: Mutex::new(Some(handle)),
                 switches,
+                late: LateProviders::default(),
             }),
         };
         // Previews are not kept across restarts.
@@ -2907,6 +2942,58 @@ impl Node {
             Response::Recs(RecsResponse::Refused(r)) => Err(FindError::Refused(r)),
             other => Err(FindError::Bad(format!("{other:?}"))),
         }
+    }
+
+    /// Providers of a DHT key for a sync round (SPEC §8, Lookups): those found until `grace` after the first one
+    /// came, or until the lookup ends, or none when none came within `first`; then those an earlier lookup of the key
+    /// found after its grace. The lookup goes on meanwhile, up to `wait`, and what it finds from then on is kept for
+    /// the next lookup of the key (for up to [`LATE_FOR`]).
+    pub async fn find_providers_soon(
+        &self,
+        key: DhtKey,
+        wait: Duration,
+        first: Duration,
+        grace: Duration,
+    ) -> Vec<PeerId> {
+        let mut rx = self.req.providers(key);
+        let start = tokio::time::Instant::now();
+        let end = start + wait;
+        let mut until = end.min(start + first);
+        let mut out: Vec<PeerId> = Vec::new();
+        let ended = loop {
+            match tokio::time::timeout_at(until, rx.recv()).await {
+                Ok(Some(p)) => {
+                    if out.is_empty() {
+                        until = end.min(tokio::time::Instant::now() + grace);
+                    }
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        let earlier = self.inner.late.take(&key);
+        if !ended && tokio::time::Instant::now() < end {
+            let (inner, found) = (self.inner.clone(), out.clone());
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout_at(end, async {
+                    while let Some(p) = rx.recv().await {
+                        if !found.contains(&p) {
+                            inner.late.add(key, p);
+                        }
+                    }
+                })
+                .await;
+            });
+        }
+        for p in earlier {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Providers of a DHT key, collected until the lookup ends or `timeout`.

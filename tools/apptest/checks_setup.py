@@ -51,6 +51,12 @@ def words_of(t, file, passphrase=None):
     return szn(t, "identity", "words", file, passphrase=passphrase)["words"].split()
 
 
+def words_in(words, text):
+    """Whether a run of three of the words is in this text. Single words are not enough: a fixed text can hold one
+    of the 2048 by chance ("this")."""
+    return any(" ".join(words[i:i + 3]) in text for i in range(len(words) - 2))
+
+
 def encrypted(file):
     with open(file, "rb") as f:
         return f.read(len(AGE_MAGIC)) == AGE_MAGIC
@@ -247,6 +253,12 @@ def add_closed(app, n):
 
 def error_text(app):
     return app.js("const e = d.find('setup-error'); return e ? e.text : '';")
+
+
+def skip_backup(app):
+    """At first start, "I already have one" goes on to the backup step: skipped (the node is made without one)."""
+    app.wait("the backup step", "return !!d.find('setup-backup-skip') && !d.find('recovery-input');")
+    app.click("setup-backup-skip")
 
 
 def failing(fn):
@@ -529,17 +541,18 @@ def check_setup_words(t):
     app.wait("the words form", "return !!d.find('recovery-input');")
     root = s.home / "sazanami-root.key"
     need(app.js("return d.find('root-file').text;") == str(root), "the restored file's default")
-    need(not app.js("return d.find('setup-make').enabled;"), "Restore is on without words")
+    need(not app.js("return d.find('setup-make').enabled;"), "Continue is on without words")
     app.fill("recovery-input", " ".join(seed["words"][:23]))
     app.click("setup-make")
-    app.wait("the error", "return d.find('setup-error').text !== '';", 30)
+    skip_backup(app)
+    app.wait("the error", "const e = d.find('setup-error'); return !!e && e.text !== '';", 30)
     need(app.js("return Backend.state;") == "no-node" and not root.exists(), "something was made from 23 words")
-    for w in seed["words"]:
-        need(w not in error_text(app).split(), "a word is in the error")
+    need(not words_in(seed["words"], error_text(app)), "words are in the error")
     app.fill("recovery-input", " ".join(seed["words"]))
     app.fill("passphrase", PASS_RESTORED)
     app.fill("passphrase-again", PASS_RESTORED)
     app.click("setup-make")
+    skip_backup(app)
     s.step("name", 90)
     need(not app.js("return d.findAll('recovery-word').length;"), "words shown for a restored identity")
     need(app.js("return d.find('recovery-input') ? d.find('recovery-input').text : '';") == "", "the words are left in the field")
@@ -590,10 +603,12 @@ def check_setup_file(t):
     app.wait("the passphrase", "return !!d.find('passphrase');")
     app.fill("passphrase", "not the passphrase")
     app.click("setup-make")
-    app.wait("the error", "return d.find('setup-error').text !== '';", 60)
+    skip_backup(app)
+    app.wait("the error", "const e = d.find('setup-error'); return !!e && e.text !== '';", 60)
     need(app.js("return Backend.state;") == "no-node", f"a node was made with a wrong passphrase: {error_text(app)}")
     app.fill("passphrase", PASS_SEED)
     app.click("setup-make")
+    skip_backup(app)
     s.step("name", 90)
     key = s.api("/api/status")["identity"]
     need(key == seed["key"], "not the seeded identity")

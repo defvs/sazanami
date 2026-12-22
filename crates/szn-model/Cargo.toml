@@ -21,6 +21,8 @@ getrandom = { workspace = true }
 ciborium = { workspace = true }
 bech32 = { workspace = true }
 age = { workspace = true }
+# Not used directly: turns on a feature of age's rust-embed (see the workspace Cargo.toml).
+rust-embed = { workspace = true }
 hex = { workspace = true }
 icu_normalizer = { workspace = true }
 icu_casemap = { workspace = true }

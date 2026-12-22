@@ -28,6 +28,11 @@ pub struct Options {
     /// For a daemon run inside an app's process (Android): it stops when told through this handle, and listens for
     /// no signals (Ctrl-C, SIGTERM), whose handlers would be the whole process's. `None` for `szn daemon`.
     pub embedded: Option<Stop>,
+    /// A backup file to keep current for the system's own backup (the Android app's, SPEC §10 Backups).
+    pub system_backup: Option<PathBuf>,
+    /// Tests: automatic backup copies this often, a change copied after a second (default: daily, a minute after a
+    /// change; `SZN_TEST_BACKUP_SECS` also sets it).
+    pub backup_every: Option<Duration>,
 }
 
 /// Stops a daemon run in this process ([`Options::embedded`]), as `POST /api/shutdown` does. Told before the daemon
@@ -90,19 +95,18 @@ pub fn run(opts: Options, net: Option<NetStarter>) -> Result<()> {
         );
         eprintln!("warning: the API listens on {listen}; other computers can reach it");
     }
-    if let Err(e) = crate::settings::add_download_dir(&node) {
-        // A download folder whose folder access is gone (Android) is offline, its index kept, and the node runs, so
-        // that the app can ask for the folder again (SPEC §10).
-        if !szn_sys::vfs::is_fenced(&node.download_dir()) {
-            return Err(e);
-        }
-        tracing::warn!("{e:#}: the download folder is offline");
-    }
+    // A download folder that cannot be made (a drive not plugged in) or whose folder access is gone (Android) is
+    // offline, and the node runs.
+    crate::settings::start_download_dir(&node)?;
     // Feeds left while the daemon was stopped, or before the node dropped them (SPEC §6).
     node.drop_unreplicated();
+    // What signings cut short by the end of the last run left: their hidden copies beside the files.
+    crate::tagfix::sweep_left(&node);
     let token = keys::read_private_string(&node.paths.token())?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().thread_name("szn-daemon").build()?;
-    rt.block_on(serve(node, listen, token.trim().to_string(), net, opts.embedded))
+    let system = opts.system_backup.map(|path| crate::backup::auto::System { path });
+    let timing = crate::backup::auto::Timing::new(opts.backup_every);
+    rt.block_on(serve(node, listen, token.trim().to_string(), net, opts.embedded, system, timing))
 }
 
 async fn serve(
@@ -111,6 +115,8 @@ async fn serve(
     token: String,
     net: Option<NetStarter>,
     embedded: Option<Stop>,
+    system: Option<crate::backup::auto::System>,
+    timing: crate::backup::auto::Timing,
 ) -> Result<()> {
     let listener =
         tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening for the API on {listen}"))?;
@@ -129,13 +135,14 @@ async fn serve(
         addr: std::sync::OnceLock::new(),
         net,
         stop: tokio::sync::Notify::new(),
+        system_backup: system.clone(),
     });
     app.auth.set_port(addr.port());
     let _ = app.addr.set(addr);
     let api_file = node.paths.api();
     write_api_file(&api_file, &ApiFile { addr, pid: std::process::id(), instance })?;
     let _watcher = crate::library::Watcher::start(node.library.clone())?;
-    let workers = Workers::start(node.clone());
+    let workers = Workers::start(node.clone(), system, timing);
     tracing::info!("node {} API on http://{addr}", node.identity_fp());
     println!("szn daemon: node {} listening on http://{addr}", node.identity_fp());
     let stopper = app.clone();
@@ -210,19 +217,29 @@ fn write_api_file(path: &std::path::Path, f: &ApiFile) -> Result<()> {
     Ok(())
 }
 
-/// Background work: record facts, cache pruning.
+/// Background work: record facts, cache pruning, backup copies.
 struct Workers {
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Workers {
-    fn start(node: Arc<Node>) -> Self {
+    fn start(
+        node: Arc<Node>,
+        system: Option<crate::backup::auto::System>,
+        timing: crate::backup::auto::Timing,
+    ) -> Self {
         let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let mut threads = Vec::new();
         let s = stop.clone();
         let n = node.clone();
         threads.push(spawn("szn-facts", move || every(&s, Duration::from_secs(20), || fill_facts(&n).map(|_| ()))));
+        let s = stop.clone();
+        let n = node.clone();
+        threads.push(spawn("szn-backup", move || {
+            let mut watch = crate::backup::auto::Watch::default();
+            every(&s, timing.tick, || watch.tick(&n, system.as_ref(), &timing))
+        }));
         let s = stop.clone();
         threads.push(spawn("szn-prune", move || {
             every(&s, Duration::from_secs(600), || {
@@ -263,7 +280,7 @@ fn every(stop: &(std::sync::Mutex<bool>, std::sync::Condvar), period: Duration, 
 }
 
 /// Computes the ranking facts (log score, AccurateRip) of the records of the user, followed and trusted keys whose
-/// logs are held. Returns how many were set.
+/// logs are held, and asks AccurateRip again for those whose result was not known yet. Returns how many were set.
 pub fn fill_facts(node: &Node) -> Result<usize> {
     let sets = node.store.trust_sets()?;
     let mut authors = sets.followed.clone();
@@ -291,6 +308,9 @@ pub fn fill_facts(node: &Node) -> Result<usize> {
         node.store.set_record_facts(&id, facts)?;
         pending.done();
         n += 1;
+    }
+    if node.config.accuraterip && !node.ar.failing() {
+        n += checks::recheck_ar(&node.store, &node.ar, &authors, |id| Ok(show::release(node, id)?.map(|(_, _, r)| r)))?;
     }
     Ok(n)
 }

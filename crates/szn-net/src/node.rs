@@ -45,7 +45,7 @@ use crate::announce::{self, AnnouncePlan, Announcer};
 use crate::direct::DirectOnly;
 use crate::download::{self, Ctx, DialBudget, DownloadError, DownloadStats, Stop};
 use crate::dstore::{DownloadId, DownloadInfo, DownloadSpec, DownloadState, DownloadStore, free_space};
-use crate::feed::{self, SyncError, SyncReport};
+use crate::feed::{self, SyncError, SyncFailed, SyncReport};
 use crate::group::{Gate, GroupMode};
 use crate::keys::DhtKey;
 use crate::limits::{
@@ -55,11 +55,12 @@ use crate::limits::{
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::mobile::{LanGate, SwitchState, Switchable, Switches, Timers};
+use crate::moved::Unmoved;
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
 use crate::records::{ProviderStore, pack_addrs, system_clock, unpack_addrs};
-use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of, is_relayed};
+use crate::serve::{AddressBook, Pex, Request, Response, ServeStats, Server, Stores, Uploads, ip_of};
 use crate::served::{ServeLog, Upload};
 use crate::wire::{
     AudioRequest, AudioResponse, BlobRequest, BlobResponse, Bytes, Codec, FeedRequest, FeedResponse, Fixed,
@@ -87,6 +88,10 @@ const CACHE_SAVE: Duration = Duration::from_secs(300);
 /// Provide queries run at once; the rest of a step waits. Each query opens a Kademlia stream to each of the closest
 /// peers, and libp2p-kad drops inbound streams past 32 per connection, so a burst of thousands loses records.
 const PROVIDES_IN_FLIGHT: usize = 8;
+/// How old a made provide is when it is saved. libp2p-kad reports a provide made as soon as it hands the record to the
+/// connections, before it is sent: a node stopped in between has not provided it, and provides it again after it
+/// starts.
+const PROVIDE_SETTLE: Duration = Duration::from_secs(10);
 /// Events a connection queues for the swarm task before it stops reading the connection (libp2p's default is 7).
 /// The swarm task writes to SQLite, which can wait seconds on a busy disk; a connection that stopped reading meanwhile
 /// fails the remote's stream negotiations (10 s in libp2p), and a Kademlia `AddProvider` lost that way is not reported.
@@ -105,6 +110,10 @@ const UPNP_CLEANUP: Duration = Duration::from_secs(10);
 const UPNP_GRACE: Duration = Duration::from_secs(4);
 /// How long a dial (connection, encryption and multiplexing) may take.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(7);
+/// How long after a failed dial of a peer a feed sync with it fails at once rather than dial it again (SPEC §8): a
+/// sync round's lookups (up to 10 s) dial the providers they find, and the round's sessions with one that could not be
+/// reached, or a round queued behind another's sync with it, would each wait out a dial of their own.
+const FAILED_DIAL_HOLD: Duration = Duration::from_secs(10);
 /// How long requests to a peer connected only through a relay wait for hole punching to open a direct connection
 /// (DCUtR makes up to 3 attempts) before they fail as [`RequestError::RelayOnly`] (SPEC §8).
 const PUNCH_WAIT: Duration = Duration::from_secs(30);
@@ -117,6 +126,9 @@ const STUCK_MARGIN: Duration = Duration::from_secs(60);
 /// end that gets the hole-punched connection first closes the relayed one, and that can reach this end before the
 /// hole-punched connection does.
 const PUNCH_TWIN: Duration = Duration::from_secs(reach::PUNCH_TWIN_SECS);
+/// How long after a `/szn/group/1` refusal went out the peer's connections close (SPEC §13, Admission): the peer
+/// reads the answer first. A close that reaches the peer with the answer can drop it unread, as on a busy machine.
+const REFUSED_CLOSE: Duration = Duration::from_secs(10);
 
 /// Runs `f`, a SQLite write that may wait on the disk (checkpoints fsync), from the swarm task. On a multi-thread
 /// runtime the worker's other tasks (the connection tasks among them) move to another thread meanwhile.
@@ -530,12 +542,14 @@ struct Behaviour {
     relay_server: Toggle<relay::Behaviour>,
     identify: identify::Behaviour,
     ping: ping::Behaviour,
-    mdns: Switchable<mdns::tokio::Behaviour>,
+    mdns: Switchable<crate::mobile::Mdns>,
     dcutr: Toggle<HolePunch>,
     autonat_client: DirectOnly<crate::autonat::Autonat>,
     autonat_server: Toggle<DirectOnly<autonat::v2::server::Behaviour<StdRng>>>,
     upnp: Switchable<Upnp>,
-    kad: kad::Behaviour<ProviderStore>,
+    /// The addresses of its dials leave out moved ones: a lookup's own list of a provider's addresses is not the
+    /// address book (SPEC §8).
+    kad: Unmoved<kad::Behaviour<ProviderStore>>,
     feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
     recs: DirectOnly<rr::Behaviour<Codec<RecsRequest, RecsResponse>>>,
     have: DirectOnly<rr::Behaviour<Codec<HaveRequest, HaveResponse>>>,
@@ -632,6 +646,8 @@ enum Command {
         addr: Multiaddr,
     },
     Disconnect(PeerId),
+    /// Closes the connections of a peer refused over `/szn/group/1`, unless the gate admits it by now.
+    CloseRefused(PeerId),
     ListenAddrs(oneshot::Sender<Vec<Multiaddr>>),
     Connected(oneshot::Sender<Vec<PeerInfo>>),
     RoutingPeers(oneshot::Sender<usize>),
@@ -701,15 +717,21 @@ struct Task {
     unsent: HashMap<(Proto, InboundRequestId), (PeerId, u64)>,
     unsent_bytes: u64,
     unsent_budget: u64,
+    /// The `/szn/group/1` refusals whose answer is on its way: the peer's connections close once it went out.
+    refusing: HashMap<(Proto, InboundRequestId), PeerId>,
     audio_timeout: Duration,
     conns: HashMap<PeerId, HashMap<ConnectionId, Conn>>,
     /// Where each connected peer is, for the per-address limits (shared with the responder and the downloads).
     origins: Arc<Origins>,
     dials: HashMap<ConnectionId, oneshot::Sender<Result<PeerId, String>>>,
+    /// Peers whose last dial failed, with no connection since, and when ([`FAILED_DIAL_HOLD`]).
+    failed_dials: HashMap<PeerId, Instant>,
     /// Provider lookups in flight: where the providers go, when the lookup started, how many it found.
     queries: HashMap<kad::QueryId, (mpsc::UnboundedSender<PeerId>, Instant, usize)>,
     providing: HashSet<kad::QueryId>,
     provide_queue: VecDeque<DhtKey>,
+    /// Provides made, oldest first, saved once [`PROVIDE_SETTLE`] old ([`Task::save_made`]).
+    made: VecDeque<(Instant, DhtKey)>,
     announcer: Announcer,
     announcing: bool,
     status: Arc<Mutex<Option<AnnounceStatus>>>,
@@ -781,6 +803,8 @@ struct RelayListener {
     relay: PeerId,
     addr: Multiaddr,
     reserved: bool,
+    /// This node closed it ([`Task::drop_relay_listeners`]): it leaves no cooldown, and its place to another.
+    dropped: bool,
 }
 
 /// Reachability state of the swarm task.
@@ -813,6 +837,8 @@ struct ReachState {
     traffic: HashMap<PathKind, Traffic>,
     /// Every listener, so that a stopping node can close them (and remove its UPnP mappings).
     listeners: Vec<ListenerId>,
+    /// The settings name a loopback listen address ([`reach::listens_on_loopback`]).
+    on_loopback: bool,
 }
 
 impl ReachState {
@@ -839,6 +865,7 @@ impl ReachState {
             relay_circuits: 0,
             traffic: HashMap::new(),
             listeners: Vec::new(),
+            on_loopback: reach::listens_on_loopback(&cfg.listen),
         }
     }
 
@@ -906,6 +933,7 @@ impl Task {
                     Some(Command::Shutdown(reply)) => {
                         self.save_peer_cache();
                         self.close_listeners().await;
+                        self.save_made();
                         let _ = reply.send(());
                         break;
                     }
@@ -918,6 +946,7 @@ impl Task {
                 _ = punch.tick() => {
                     self.expire_punch_waits();
                     self.expire_stuck();
+                    self.save_made();
                 }
             }
         }
@@ -927,6 +956,8 @@ impl Task {
     /// mappings are removed from the router (they would otherwise stay until their lease ends). Listeners close one
     /// by one (a QUIC endpoint takes a few seconds), and each closing removes its mapping.
     async fn close_listeners(&mut self) {
+        // No new relay reservation while stopping (a relay listener dropped before closes here and would ask for one).
+        self.reach.auto_relay = false;
         if self.reach.upnp_mapped.is_empty() {
             return;
         }
@@ -968,12 +999,9 @@ impl Task {
         {
             r.set_status(Some(if public { relay::Status::Enable } else { relay::Status::Disable }));
         }
-        if public_v4 && !self.assume_reachable && !self.reach.relay_listeners.is_empty() {
+        if public_v4 && !self.assume_reachable && self.reach.relay_listeners.values().any(|l| !l.dropped) {
             tracing::info!("publicly reachable on IPv4: no longer listening through relays");
-            let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
-            for id in ids {
-                self.swarm.remove_listener(id);
-            }
+            self.drop_relay_listeners();
         }
     }
 
@@ -1009,10 +1037,13 @@ impl Task {
         }
     }
 
+    /// Closes the relay listeners. A relay is not left alone for this (no cooldown): the node takes a new
+    /// reservation as soon as it wants one, through the same relay once the old listener has closed.
     fn drop_relay_listeners(&mut self) {
-        let ids: Vec<ListenerId> = self.reach.relay_listeners.keys().copied().collect();
-        for id in ids {
-            self.swarm.remove_listener(id);
+        for (id, l) in &mut self.reach.relay_listeners {
+            if !l.dropped && self.swarm.remove_listener(*id) {
+                l.dropped = true;
+            }
         }
     }
 
@@ -1038,6 +1069,9 @@ impl Task {
         }
         self.reach.public_failed.clear();
         self.reach.candidates.clear();
+        // Before the bootstrap peers are dialled again: their new connections serve the new AutoNAT clients.
+        let kept: Vec<Multiaddr> = self.swarm.external_addresses().cloned().collect();
+        self.swarm.behaviour_mut().autonat_client.reset(&kept);
         self.drop_relay_listeners();
         self.reach.relay_cooldown.clear();
         self.close_where(|c| c.kind == PathKind::Relayed || c.addr.iter().any(|p| matches!(p, Protocol::Tcp(_))));
@@ -1075,10 +1109,11 @@ impl Task {
         }
         let now = Instant::now();
         self.reach.relay_cooldown.retain(|_, t| *t > now);
-        if self.reach.relay_listeners.len() >= RELAYS_WANTED || self.reach.relay_listeners.values().any(|l| !l.reserved)
-        {
+        let live = || self.reach.relay_listeners.values().filter(|l| !l.dropped);
+        if live().count() >= RELAYS_WANTED || live().any(|l| !l.reserved) {
             return;
         }
+        // A relay whose old listener is still closing waits for it.
         let used: HashSet<PeerId> = self.reach.relay_listeners.values().map(|l| l.relay).collect();
         let mut pick: Vec<(PeerId, Multiaddr)> = self
             .reach
@@ -1094,7 +1129,9 @@ impl Task {
             Ok(id) => {
                 tracing::info!("listening through relay {relay}");
                 self.reach.listeners.push(id);
-                self.reach.relay_listeners.insert(id, RelayListener { relay, addr: circuit, reserved: false });
+                self.reach
+                    .relay_listeners
+                    .insert(id, RelayListener { relay, addr: circuit, reserved: false, dropped: false });
             }
             Err(e) => {
                 tracing::debug!("relay {relay}: {e}");
@@ -1197,6 +1234,11 @@ impl Task {
             Command::Disconnect(peer) => {
                 let _ = self.swarm.disconnect_peer_id(peer);
             }
+            Command::CloseRefused(peer) => {
+                if self.gate.as_ref().is_some_and(|g| !g.admits(&peer)) {
+                    let _ = self.swarm.disconnect_peer_id(peer);
+                }
+            }
             Command::ListenAddrs(reply) => {
                 let _ = reply.send(self.swarm.listeners().cloned().collect());
             }
@@ -1263,6 +1305,9 @@ impl Task {
                     self.server.stats.unsent_peak.fetch_max(self.unsent_bytes, Ordering::Relaxed);
                 }
                 self.count(conn, &resp, false);
+                if matches!(resp, Response::Group(GroupResponse::Refused { .. })) {
+                    self.refusing.insert(id, peer);
+                }
                 if !self.respond(chan, resp) {
                     self.answered(id);
                 }
@@ -1274,8 +1319,9 @@ impl Task {
     }
 
     /// Sends waiting requests to `peer` while fewer than 4 of the protocol are in flight, over a direct connection
-    /// only (SPEC §8): a peer not connected is dialled first, and requests to one connected only through a relay
-    /// wait for hole punching, then fail as [`RequestError::RelayOnly`].
+    /// only (SPEC §8): a peer not connected is dialled first (feed requests fail at once within
+    /// [`FAILED_DIAL_HOLD`] of a failed dial), and requests to one connected only through a relay wait for hole
+    /// punching, then fail as [`RequestError::RelayOnly`].
     fn pump(&mut self, peer: PeerId, proto: Proto) {
         let Some(q) = self.out.get(&(peer, proto)) else { return };
         if q.waiting.is_empty() {
@@ -1293,9 +1339,22 @@ impl Task {
                 return;
             }
             Way::NotConnected => {
-                if !self.awaiting_twin(&peer) {
-                    self.dial_for(peer);
+                if self.awaiting_twin(&peer) {
+                    return;
                 }
+                if proto == Proto::Feed && self.failed_dials.get(&peer).is_some_and(|t| t.elapsed() < FAILED_DIAL_HOLD)
+                {
+                    let Some(q) = self.out.get_mut(&(peer, proto)) else { return };
+                    tracing::debug!(%peer, "{} feed requests failed: its last dial failed", q.waiting.len());
+                    for (_, reply) in q.waiting.drain(..) {
+                        let _ = reply.send(Err(RequestError::Dial));
+                    }
+                    if q.in_flight == 0 {
+                        self.out.remove(&(peer, proto));
+                    }
+                    return;
+                }
+                self.dial_for(peer);
                 return;
             }
         }
@@ -1436,9 +1495,16 @@ impl Task {
 
     /// Dials `peer` for its waiting requests; they go once a connection opens, or fail with the dial.
     fn dial_for(&mut self, peer: PeerId) {
-        let addrs = self.book.lock().unwrap().get(&peer);
-        let opts = DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build();
-        match self.swarm.dial(opts) {
+        let (addrs, moved) = {
+            let book = self.book.lock().unwrap();
+            (book.get(&peer), book.has_moved(&peer))
+        };
+        // Not the addresses the behaviours hold for a peer a dial found elsewhere: moved ones among them (SPEC §8).
+        let mut opts = DialOpts::peer_id(peer).addresses(addrs);
+        if !moved {
+            opts = opts.extend_addresses_through_behaviour();
+        }
+        match self.swarm.dial(opts.build()) {
             // Already dialling (or connecting): the requests go with that connection.
             Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
             Err(e) => {
@@ -1536,6 +1602,15 @@ impl Task {
 
     /// libp2p reported the answer to an inbound request sent, or the request failed.
     fn answered(&mut self, id: (Proto, InboundRequestId)) {
+        if let Some(peer) = self.refusing.remove(&id) {
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(REFUSED_CLOSE).await;
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(Command::CloseRefused(peer));
+                }
+            });
+        }
         let Some((peer, bytes)) = self.unsent.remove(&id) else { return };
         self.unsent_bytes = self.unsent_bytes.saturating_sub(bytes);
         if let Some(n) = self.held.get_mut(&peer) {
@@ -1568,10 +1643,15 @@ impl Task {
         match ev {
             SwarmEvent::Behaviour(e) => self.on_behaviour(e),
             SwarmEvent::ConnectionEstablished { peer_id, connection_id, endpoint, .. } => {
+                self.failed_dials.remove(&peer_id);
                 let addr = endpoint.get_remote_address().clone();
                 let dialer = endpoint.is_dialer();
-                if dialer {
-                    self.book.lock().unwrap().add(peer_id, addr.clone());
+                {
+                    let mut book = self.book.lock().unwrap();
+                    book.connected(&peer_id);
+                    if dialer {
+                        book.add(peer_id, addr.clone());
+                    }
                 }
                 // On the listening end of a circuit the remote address is only `/p2p/<peer>`: the circuit shows in
                 // the local address.
@@ -1653,6 +1733,16 @@ impl Task {
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Err(error.to_string()));
                 }
+                // The dial reached another peer, or this node: the peer is not at that address (a restored node's old
+                // peer IDs in provider records, an address now another machine's). It is not dialled there again,
+                // whatever gives it (SPEC §8).
+                if let Some(p) = peer_id
+                    && let DialError::WrongPeerId { address, .. } | DialError::LocalPeerId { address } = &error
+                {
+                    tracing::debug!(peer = %p, "not at {address}: {error}");
+                    self.book.lock().unwrap().moved(p, address.clone());
+                    self.kad().remove_address(&p, address);
+                }
                 // The dial for waiting requests (or the one under way when they came) failed. A failed hole punch
                 // dial leaves the relayed connection: that is DCUtR's event; or, the relayed connection closed, the
                 // other end's hole-punched connection may still come (`PUNCH_TWIN`).
@@ -1660,6 +1750,8 @@ impl Task {
                     && self.way(&p) == Way::NotConnected
                     && !self.awaiting_twin(&p)
                 {
+                    self.failed_dials.retain(|_, t| t.elapsed() < FAILED_DIAL_HOLD);
+                    self.failed_dials.insert(p, Instant::now());
                     self.fail_waiting(p, RequestError::Dial);
                 }
             }
@@ -1668,7 +1760,7 @@ impl Task {
                 if let Some(l) = self.reach.relay_listeners.get_mut(&listener_id) {
                     l.addr = address;
                     l.reserved = true;
-                } else if self.assume_reachable && !is_relayed(&address) {
+                } else if self.assume_reachable && reach::claims_listen(&address, self.reach.on_loopback) {
                     self.swarm.add_external_address(address);
                 }
             }
@@ -1683,7 +1775,11 @@ impl Task {
                         Ok(()) => tracing::info!("relay {} closed", l.relay),
                         Err(e) => tracing::info!("relay {}: {e}", l.relay),
                     }
-                    self.reach.relay_cooldown.insert(l.relay, Instant::now() + RELAY_RETRY);
+                    if l.dropped {
+                        self.reserve_relays();
+                    } else {
+                        self.reach.relay_cooldown.insert(l.relay, Instant::now() + RELAY_RETRY);
+                    }
                 }
             }
             SwarmEvent::ExternalAddrConfirmed { address } => {
@@ -1937,18 +2033,26 @@ impl Task {
                         if p == local {
                             continue;
                         }
-                        if let Some((_, addrs)) = stored.iter().find(|(q, _)| *q == p) {
+                        let (addrs, moved) = {
                             let mut book = self.book.lock().unwrap();
-                            addrs.iter().for_each(|a| book.add(p, a.clone()));
+                            if let Some((_, addrs)) = stored.iter().find(|(q, _)| *q == p) {
+                                addrs.iter().for_each(|a| book.add(p, a.clone()));
+                            }
+                            (book.get(&p), book.has_moved(&p))
+                        };
+                        // A provider a dial found another peer at the address of, with no other address left: it is
+                        // not there (a restored node's old peer ID), so it is neither dialled nor returned (SPEC §8).
+                        if moved && addrs.is_empty() {
+                            continue;
                         }
-                        // Dial now: the addresses a lookup found live only as long as the query.
-                        let addrs = self.book.lock().unwrap().get(&p);
-                        let opts = DialOpts::peer_id(p)
-                            .condition(PeerCondition::DisconnectedAndNotDialing)
-                            .addresses(addrs)
-                            .extend_addresses_through_behaviour()
-                            .build();
-                        let _ = self.swarm.dial(opts);
+                        // Dial now: the addresses a lookup found live only as long as the query (not those the query
+                        // holds for a provider with moved ones).
+                        let mut opts =
+                            DialOpts::peer_id(p).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs);
+                        if !moved {
+                            opts = opts.extend_addresses_through_behaviour();
+                        }
+                        let _ = self.swarm.dial(opts.build());
                         if let Some((tx, t0, n)) = self.queries.get_mut(&id) {
                             if *n == 0 {
                                 tracing::debug!("lookup {id:?}: first provider after {:?}", t0.elapsed());
@@ -1967,10 +2071,10 @@ impl Task {
             kad::Event::OutboundQueryProgressed { id, result: QueryResult::StartProviding(r), stats, .. } => {
                 // Kademlia reports a provide whose lookup reached no peer as a success: it sent the record to
                 // the peers that answered, none.
-                let missed = match r {
+                let (key, missed) = match r {
                     Err(e) => {
                         tracing::debug!("providing: {e:?}");
-                        Some(e.into_key())
+                        (e.into_key(), true)
                     }
                     Ok(ok) => {
                         tracing::debug!(
@@ -1980,12 +2084,14 @@ impl Task {
                             stats.num_successes(),
                             stats.num_failures()
                         );
-                        (stats.num_successes() == 0).then_some(ok.key)
+                        (ok.key, stats.num_successes() == 0)
                     }
                 };
                 if self.providing.remove(&id) {
-                    if let Some(key) = missed {
+                    if missed {
                         self.provide_missed(&key);
+                    } else {
+                        self.provide_made(&key);
                     }
                     self.pump_provides();
                 }
@@ -2065,7 +2171,7 @@ impl Task {
             for k in &step.stop {
                 kad.stop_providing(&k.record_key());
             }
-            Announcer::save(kad.store_mut().conn(), &step, now)
+            Announcer::save(kad.store_mut().conn(), &step)
         });
         if let Err(e) = saved {
             tracing::warn!("saving announces: {e}");
@@ -2091,11 +2197,36 @@ impl Task {
                 Ok(id) => {
                     self.providing.insert(id);
                 }
-                Err(e) => tracing::warn!("providing: {e}"),
+                Err(e) => {
+                    tracing::warn!("providing: {e}");
+                    self.unprovided(&k);
+                }
             }
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
             st.in_flight = self.providing.len() + self.provide_queue.len();
+        }
+    }
+
+    /// A provide reached peers: its time is saved once it has settled ([`PROVIDE_SETTLE`]), so that after a restart
+    /// the key is not provided again before it is due. Until then it is only in memory (for the budget): a key still
+    /// queued, running or just made when the node stops is provided again after it starts.
+    fn provide_made(&mut self, key: &kad::RecordKey) {
+        let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
+        self.made.push_back((Instant::now(), k));
+    }
+
+    /// Saves the provides made [`PROVIDE_SETTLE`] ago or more.
+    fn save_made(&mut self) {
+        let n = self.made.iter().take_while(|(t, _)| t.elapsed() >= PROVIDE_SETTLE).count();
+        if n == 0 {
+            return;
+        }
+        let keys: Vec<DhtKey> = self.made.drain(..n).map(|(_, k)| k).collect();
+        let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
+        let announcer = &self.announcer;
+        if let Err(e) = disk_write(|| announcer.made(conn, &keys)) {
+            tracing::warn!("saving announces: {e}");
         }
     }
 
@@ -2104,13 +2235,18 @@ impl Task {
     fn provide_missed(&mut self, key: &kad::RecordKey) {
         let Ok(k) = <[u8; 32]>::try_from(key.as_ref()).map(DhtKey) else { return };
         tracing::debug!("provide of {} reached no peer", crate::feed::hex(&k.0));
+        self.unprovided(&k);
+    }
+
+    /// The provide of `k` was not made: it is due again at the announcer's next run.
+    fn unprovided(&mut self, k: &DhtKey) {
         let conn = self.swarm.behaviour_mut().kad.store_mut().conn();
         let announcer = &mut self.announcer;
-        if let Err(e) = disk_write(|| announcer.forget(conn, &k)) {
+        if let Err(e) = disk_write(|| announcer.forget(conn, k)) {
             tracing::warn!("saving announces: {e}");
         }
         if let Some(st) = self.status.lock().unwrap().as_mut() {
-            st.provided.remove(&k);
+            st.provided.remove(k);
         }
     }
 
@@ -2185,6 +2321,7 @@ fn build_swarm(
     store: ProviderStore,
     refused: Arc<AtomicU64>,
     switches: &Switches,
+    book: &Arc<Mutex<AddressBook>>,
 ) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
@@ -2252,13 +2389,7 @@ fn build_swarm(
                 r
             });
             // mDNS and UPnP run while the local network is on (`Node::set_switches`), when their setting is.
-            let mdns = Switchable::new(
-                mdns_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> {
-                    Box::new(move || mdns::tokio::Behaviour::new(mdns::Config::default(), id))
-                }),
-                lan,
-                false,
-            );
+            let mdns = Switchable::new(mdns_on.then(|| crate::mobile::mdns(id)), lan, false);
             let upnp = Switchable::new(
                 upnp_on.then(|| -> Box<dyn Fn() -> std::io::Result<_> + Send> { Box::new(|| Ok(Upnp::default())) }),
                 lan,
@@ -2272,11 +2403,14 @@ fn build_swarm(
                 limits: connection_limits::Behaviour::new(limits),
                 relay_client,
                 relay_server: relay_server.into(),
+                // No address cache: identify would hand every address a peer reports to every dial of that peer,
+                // the ones `reach::keep_reported` leaves out included (`on_identify` keeps the others).
                 identify: identify::Behaviour::new(
                     identify::Config::new("/szn/id/1".into(), key.public())
                         .with_agent_version(AGENT.into())
                         .with_interval(timers.identify)
-                        .with_push_listen_addr_updates(timers.identify_push),
+                        .with_push_listen_addr_updates(timers.identify_push)
+                        .with_cache_size(0),
                 ),
                 ping: ping::Behaviour::new(ping::Config::new().with_interval(timers.ping)),
                 mdns,
@@ -2292,7 +2426,7 @@ fn build_swarm(
                     })
                     .into(),
                 upnp,
-                kad,
+                kad: Unmoved::new(kad, book.clone()),
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused, gate.as_ref()),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused, gate.as_ref()),
                 have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused, gate.as_ref()),
@@ -2385,6 +2519,40 @@ struct Inner {
     status: Arc<Mutex<Option<AnnounceStatus>>>,
     task: Mutex<Option<JoinHandle<()>>>,
     switches: Arc<Switches>,
+    /// The providers sync rounds' lookups found after their grace ([`Node::find_providers_soon`]).
+    late: LateProviders,
+}
+
+/// How long the providers a lookup found after its grace are kept for the next lookup of the key.
+pub const LATE_FOR: Duration = Duration::from_secs(3600);
+/// Keys whose late providers are kept: those found most recently.
+const LATE_KEYS: usize = 1024;
+
+/// Per key, the providers a lookup found after its grace, with when the last came.
+#[derive(Default)]
+struct LateProviders(Mutex<HashMap<DhtKey, (Instant, Vec<PeerId>)>>);
+
+impl LateProviders {
+    fn add(&self, key: DhtKey, p: PeerId) {
+        let mut map = self.0.lock().unwrap();
+        map.retain(|_, (t, _)| t.elapsed() < LATE_FOR);
+        let (t, list) = map.entry(key).or_insert_with(|| (Instant::now(), Vec::new()));
+        *t = Instant::now();
+        if !list.contains(&p) && list.len() < crate::limits::PROVIDERS_PER_KEY {
+            list.push(p);
+        }
+        if map.len() > LATE_KEYS
+            && let Some(oldest) = map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| *k)
+        {
+            map.remove(&oldest);
+        }
+    }
+
+    /// The late providers of `key`, which go: the lookup that takes them returns them.
+    fn take(&self, key: &DhtKey) -> Vec<PeerId> {
+        let mut map = self.0.lock().unwrap();
+        map.remove(key).filter(|(t, _)| t.elapsed() < LATE_FOR).map(|(_, l)| l).unwrap_or_default()
+    }
 }
 
 /// A running node.
@@ -2443,13 +2611,16 @@ impl Node {
         let serve_stats = Arc::new(ServeStats::default());
         let switches = Arc::new(Switches::new(cfg.switches));
         tracing::debug!("timers {:?}; QUIC migration {}; switches {:?}", cfg.timers, cfg.quic_migration, cfg.switches);
-        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone(), &switches)?;
+        let book = Arc::new(Mutex::new(AddressBook::default()));
+        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone(), &switches, &book)?;
         let mut reach = ReachState::new(&cfg);
         for a in &cfg.listen {
             let id = swarm.listen_on(a.clone()).map_err(|e| NodeError::Libp2p(format!("listen on {a}: {e}")))?;
             reach.listeners.push(id);
             if let Some(relay) = reach::relay_of(a) {
-                reach.relay_listeners.insert(id, RelayListener { relay, addr: a.clone(), reserved: false });
+                reach
+                    .relay_listeners
+                    .insert(id, RelayListener { relay, addr: a.clone(), reserved: false, dropped: false });
             }
         }
         // Configured external addresses (a port forwarded by hand, or mapped by a host): confirmed, and tested by
@@ -2457,7 +2628,6 @@ impl Node {
         for a in &cfg.external {
             swarm.add_external_address(a.clone());
         }
-        let book = Arc::new(Mutex::new(AddressBook::default()));
         for (p, addrs) in &cached {
             let mut b = book.lock().unwrap();
             addrs.iter().for_each(|a| b.add(*p, a.clone()));
@@ -2506,13 +2676,16 @@ impl Node {
             unsent: HashMap::new(),
             unsent_bytes: 0,
             unsent_budget: cfg.unsent_budget,
+            refusing: HashMap::new(),
             audio_timeout: cfg.audio_timeout,
             conns: HashMap::new(),
             origins: origins.clone(),
             dials: HashMap::new(),
+            failed_dials: HashMap::new(),
             queries: HashMap::new(),
             providing: HashSet::new(),
             provide_queue: VecDeque::new(),
+            made: VecDeque::new(),
             announcer,
             announcing: false,
             status: status.clone(),
@@ -2553,6 +2726,7 @@ impl Node {
                 status,
                 task: Mutex::new(Some(handle)),
                 switches,
+                late: LateProviders::default(),
             }),
         };
         // Previews are not kept across restarts.
@@ -2654,8 +2828,9 @@ impl Node {
     }
 
     /// Reconciles the feeds of `authors` with a peer and fetches the entries this node lacks (SPEC §9
-    /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused.
-    pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncError> {
+    /// `/szn/feed/1`). At most 8 syncs with one peer run at once; session IDs are reused. A sync that fails returns
+    /// what it did before with the error.
+    pub async fn sync_feed(&self, peer: PeerId, authors: Vec<PublicKey>) -> Result<SyncReport, SyncFailed> {
         self.sync_feed_typed(peer, authors, None).await
     }
 
@@ -2666,10 +2841,11 @@ impl Node {
         peer: PeerId,
         authors: Vec<PublicKey>,
         types: Option<Vec<String>>,
-    ) -> Result<SyncReport, SyncError> {
+    ) -> Result<SyncReport, SyncFailed> {
         // A round whose connection closed is not sent again (rounds have state), but the whole sync starts again
         // once, over the peer's other connection: hole punching closes the relayed one a sync often began on.
         let mut again = true;
+        let mut earlier = SyncReport::default();
         loop {
             let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let relay_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2704,15 +2880,26 @@ impl Node {
             )
             .await;
             drop(guard);
-            if matches!(r, Err(SyncError::Request(_))) && relay_only.load(Ordering::Relaxed) {
-                return Err(SyncError::RelayOnly);
+            // What an earlier attempt stored counts with this one.
+            let (mut report, error) = match r {
+                Ok(report) => (report, None),
+                Err(SyncFailed { error, report }) => (report, Some(error)),
+            };
+            report.after(&earlier);
+            let request_failed = matches!(error, Some(SyncError::Request(_)));
+            if request_failed && relay_only.load(Ordering::Relaxed) {
+                return Err(SyncFailed { error: SyncError::RelayOnly, report });
             }
-            if again && matches!(r, Err(SyncError::Request(_))) && closed.load(Ordering::Relaxed) {
+            if again && request_failed && closed.load(Ordering::Relaxed) {
                 tracing::debug!(%peer, "feed sync: connection closed, starting again");
                 again = false;
+                earlier = report;
                 continue;
             }
-            return r;
+            return match error {
+                None => Ok(report),
+                Some(error) => Err(SyncFailed { error, report }),
+            };
         }
     }
 
@@ -2755,6 +2942,61 @@ impl Node {
             Response::Recs(RecsResponse::Refused(r)) => Err(FindError::Refused(r)),
             other => Err(FindError::Bad(format!("{other:?}"))),
         }
+    }
+
+    /// Providers of a DHT key for a sync round (SPEC §8, Lookups), each with when it was found (the node dials it
+    /// then): those found until `grace` after the first one came, or until the lookup ends, or none when none came
+    /// within `first`; then those an earlier lookup of the key found after its grace (found now: they were not
+    /// dialled for this lookup). The lookup goes on meanwhile, up to `wait`, and what it finds from then on is kept
+    /// for the next lookup of the key (for up to [`LATE_FOR`]).
+    pub async fn find_providers_soon(
+        &self,
+        key: DhtKey,
+        wait: Duration,
+        first: Duration,
+        grace: Duration,
+    ) -> Vec<(PeerId, tokio::time::Instant)> {
+        let mut rx = self.req.providers(key);
+        let start = tokio::time::Instant::now();
+        let end = start + wait;
+        let mut until = end.min(start + first);
+        let mut out: Vec<(PeerId, tokio::time::Instant)> = Vec::new();
+        let ended = loop {
+            match tokio::time::timeout_at(until, rx.recv()).await {
+                Ok(Some(p)) => {
+                    let now = tokio::time::Instant::now();
+                    if out.is_empty() {
+                        until = end.min(now + grace);
+                    }
+                    if !out.iter().any(|(q, _)| *q == p) {
+                        out.push((p, now));
+                    }
+                }
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        let earlier = self.inner.late.take(&key);
+        if !ended && tokio::time::Instant::now() < end {
+            let (inner, found): (_, Vec<PeerId>) = (self.inner.clone(), out.iter().map(|(p, _)| *p).collect());
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout_at(end, async {
+                    while let Some(p) = rx.recv().await {
+                        if !found.contains(&p) {
+                            inner.late.add(key, p);
+                        }
+                    }
+                })
+                .await;
+            });
+        }
+        let now = tokio::time::Instant::now();
+        for p in earlier {
+            if !out.iter().any(|(q, _)| *q == p) {
+                out.push((p, now));
+            }
+        }
+        out
     }
 
     /// Providers of a DHT key, collected until the lookup ends or `timeout`.
@@ -3009,7 +3251,9 @@ impl Node {
     }
 
     /// Stops the node: downloads stop (their state stays for a resume), the peer cache is saved, connections close.
-    pub async fn shutdown(self) {
+    /// Others holding the node may still call it: waiting on a download it stopped ends, and calls that need its
+    /// connections fail; its stores close when the last of them lets it go.
+    pub async fn shutdown(&self) {
         let running: Vec<Running> = self.inner.downloads.lock().unwrap().drain().map(|(_, r)| r).collect();
         for mut r in running {
             let _ = r.cancel.send(Stop::Cancel);

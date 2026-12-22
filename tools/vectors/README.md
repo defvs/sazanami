@@ -3,11 +3,11 @@
 `gen.py` writes the golden vectors of SPEC Appendix A to `tests/vectors/`. It is an independent reference: nothing
 here shares code with the Rust crates, and `crates/szn-vectors/tests/crosscheck.rs` checks every file against
 third-party Rust crates (blake3, bao-tree, crc32fast, md-5, ed25519-dalek, bech32, bip39, sha2, ciborium, ICU4X,
-symphonia).
+symphonia, age, zstd).
 
 ## Setup
 
-Python 3.12 or later, in a venv outside the repository:
+Python 3.14 or later (`compression.zstd`), in a venv outside the repository:
 
 ```
 uv venv <scratch>/venv --python 3.14
@@ -15,7 +15,7 @@ uv pip install --python <scratch>/venv/bin/python blake3 cryptography numpy
 ```
 
 (`python -m venv` and `pip install` work as well.) Versions used for the committed vectors: Python 3.14.10, blake3
-1.0.11, cryptography 50.0.2, numpy 2.5.5.
+1.0.11, cryptography 50.0.2, numpy 2.5.5, libzstd 1.6.0.
 
 ## Use
 
@@ -52,6 +52,11 @@ AccurateRip, FLAC MD5), using the `flac` command line tool. It prints counts and
   formulas (each also in numpy for whole albums, asserted equal), and piece bounds.
 - `flac.py`: a minimal FLAC writer (STREAMINFO with the MD5, fixed-blocksize frames with VERBATIM subframes, CRC-8 and
   CRC-16), so that the FLAC inputs of `pcm.json` decode to known samples. `flac -t` accepts them.
+- Backups (`backup.json`): age v1 written from its specification (C2SP age.md) with `cryptography`'s X25519,
+  HKDF-SHA-256, HMAC and ChaCha20-Poly1305, with a fixed ephemeral key, file key and nonce; the X25519 keys from the
+  ed25519 ones by RFC 7748's map; zstd by Python's `compression.zstd`. Zstd output may differ between library
+  versions, so the cross-check compares the decompressed payload and decrypts the committed file rather than
+  re-encrypting.
 - `text.py`: the path rules and name mapping (SPEC §10) and the search normalisation (§11) with Python's
   `unicodedata` and `str.casefold`.
 

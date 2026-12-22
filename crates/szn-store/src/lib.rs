@@ -15,6 +15,7 @@
 #![warn(missing_docs)]
 
 mod announce;
+pub mod backup;
 mod blobs;
 pub mod cache;
 pub mod catalog;
@@ -38,6 +39,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use szn_model::validity::KeyState;
 use szn_model::{Error, PublicKey, Result};
 
+pub use backup::InviteRow;
 pub use cache::Pruned;
 pub(crate) use conns::{Reader, Readers, Writer};
 pub use entries::{Arrival, EntryInfo, FIND_LIMIT, Fits, Status, Take};

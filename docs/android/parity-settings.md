@@ -15,9 +15,11 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 | I already have one: Recovery words or Root key file, passphrase when the file has one | `Route.SetupHave`: segmented switch; the file's passphrase field shows only for an encrypted file | done |
 | Restore from words writes the root key file | the file is optional on the phone (see Decisions) | done |
 | Starting the node, error, Try again | `Route.SetupNode` | done |
+| Restore a backup (skippable), right after the identity came back from its words or root key file | `Route.SetupRestore` (backup's step): the file Android's backup brought back, or one picked, with its size and when it was made (the root key the words or file gave opens it at once; see docs/android/platform.md, Backups) | done |
+| After a restore, only the steps whose content did not come back: the name step when the profile has no name or the download folder is not on this computer, Follow when nobody is followed, the music folder when no library folder came back (those not on this computer listed to pick again, each with Browse…) | the same (`SetupSteps`); Permissions always (this device's); the download folder, when it is to pick again, and every library folder (a grant cannot come back) are listed on the music step to pick again, each with Choose… | done |
 | Name and download folder, Skip / Continue | `Route.SetupName`: name and picture (Photo Picker), folder through the folder picker | done |
 | (none) | `Route.SetupPermissions` (platform's step) | n/a here |
-| Follow someone: field, Follow, "Following" names, Skip becomes Continue | `Route.SetupFollow` | done |
+| Follow someone: field, Follow, "Following" names (those followed already, in order), Skip becomes Continue | `Route.SetupFollow` | done |
 | Your music folder: path, "Share <path>?", Share / Don't share, Skip | `Route.SetupMusic`: folder picker | done |
 | Your rips, then one review per rip | `Route.SetupRips` (ui-dl's step) | n/a here |
 | No Back after the identity step | Back does nothing on the words, node and name steps | done |
@@ -27,6 +29,7 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 | Desktop | Android | Status |
 |---|---|---|
 | Section list: Library folders, Following and trusts, Groups (only with a group), Identity, Node and app | Settings tab: the same rows with a line each (counts, the main identity's name), plus Background and battery (platform) | done |
+| Backup section | a Backup row ("Last copy <time>" once a copy was made) opening `Route.SettingsBackup` (backup) | done |
 | Library menu "Follow by link…" opens Following with the field focused | `Route.FollowLink(link)`: the Following pane, field prefilled and focused | done |
 
 ## Library folders
@@ -80,6 +83,16 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
 | "Revoke <label>?" ("device <8 fp chars>" without a label) | dialog with the same title | done |
 | Root key file (prefilled with a found `~/sazanami-root*.key`), Choose… | Choose… opens the system's file picker; nothing to prefill from (see Decisions) | done |
 | Passphrase for an encrypted file only, Cancel / Revoke | same; the node signs the revoke through the FFI (`revokeDevice`) | done |
+
+## Backup
+
+| Desktop | Android | Status |
+|---|---|---|
+| Save a backup… (file dialog) | the system's save dialog (`ACTION_CREATE_DOCUMENT`, `sazanami-backup-<time>.szbackup`, Documents first); the file's name and size under the row | done |
+| Automatic copy: on/off, folder (Choose…), how many to keep, the last copy's time | Automatic copy (a switch, off until a folder is chosen), Folder (Choose…: the folder picker; choosing one turns the copy on), Copies kept, Last copy (time, size, the error) | done |
+| (none) | Android's backup: Last copy (time, size, "Without the small files", the error) | n/a on the desktop |
+| Restore a backup…: the file, the words or the root key file, what it holds, Settings / Library folders / Revoke the old install (off), the report | the system's open dialog, then a full-screen page: Backup file, Recovery words or Root key file, then Made and the counts with the three checkboxes (settings and folders counted in their labels), then the report | done |
+| The report: what came back, each setting by its name on the Settings page (Settings, Not set with why, Takes effect after a restart), folders not on this machine listed | Made, Follows, Limits, Groups, Entries (with the invalid and refused when there are any), Settings, Not set and Takes effect after a restart (with Restart) by the same names (one table in the node, `szn_daemon::backup::names`); every library folder listed by its old name with Choose… (a grant cannot come back), and the download folder and the automatic copy's folder when the backup's is not found here; the list stays under Last restore on the Backup page while the app runs | done |
 
 ## Node and app
 
@@ -164,3 +177,12 @@ The desktop's first start (`Setup.qml`, `IdentitySetup.qml`, `ConnectView.qml`),
   folder (Music/Albums): the outer folder had already indexed the files below the inner one, its later scans skipped
   them, and the rows stayed, so the Library showed every release twice. The fix is in the node, shared with the
   desktop: a scan drops what its index holds below a library folder inside it (SPEC §10).
+- **Backups.** The restore step at the first start applies the settings, the library folders and the app's
+  preferences (the node is new) and asks only Revoke the old install (off); from Settings, Settings and Library
+  folders are a checkbox each (off), and the app's preferences come back with the settings. The words typed at the
+  first start open the backup too (the root key stays in the native library until the step ends). Every library
+  folder is picked again (a folder grant cannot come back); its sharing and groups follow the folder picked, and the
+  copies' folder picked again brings the automatic copy back on or off as it was; the first start's music step lists
+  them to pick again, and the steps whose content came back (name, follows) are left out, as on the desktop. A file
+  of another identity is refused when it is picked, before any key is asked. Details: docs/android/platform.md,
+  Backups.

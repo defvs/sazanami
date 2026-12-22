@@ -219,4 +219,14 @@ interface Route : NavKey {
 
     /** Invite people to a group. */
     @Serializable data class GroupInvite(val id: String) : Route
+
+    // ---- backup (backup) ------------------------------------------------------------------------------------
+
+    /** Backup: save a backup, restore one, the automatic copy, the copy for Android's backup. */
+    @Serializable data object SettingsBackup : Route
+
+    /** First start: restore a backup, once the identity is back from its words or its root key file. */
+    @Serializable data object SetupRestore : Route {
+        override val fullScreen get() = true
+    }
 }

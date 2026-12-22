@@ -224,46 +224,30 @@ pub(crate) fn riff_info_name(key: &str) -> String {
     .to_ascii_uppercase()
 }
 
-/// The tags of a WAV file: RIFF INFO, then ID3v2.
+/// The tags of a WAV file: RIFF INFO, then ID3v2. INFO items whose text is not UTF-8 are left out (a tag fix
+/// keeps them as they are).
 pub fn from_wav(r: &mut dyn ReadSeek) -> Result<Tags> {
-    r.seek(SeekFrom::Start(0))?;
-    let wav = lofty::iff::wav::WavFile::read_from(&mut ReadSeekRef(r), options()).map_err(lofty_err)?;
+    let s = crate::tagwrite::iff::scan(r, crate::decode::Kind::Wav)?;
     let mut t = Tags::empty();
-    if let Some(info) = wav.riff_info() {
-        for (k, v) in info {
-            t.values(&riff_info_name(k), v);
-        }
+    for (k, v) in s.info() {
+        t.values(&k, v);
     }
-    if let Some(id3) = wav.id3v2() {
-        add_id3(&mut t, id3);
+    if let Some(id3) = s.id3_tag()? {
+        add_id3(&mut t, &id3);
     }
     Ok(t)
 }
 
 /// The tags of an AIFF file: text chunks (NAME, AUTH, ANNO, `(c) `, as TITLE, ARTIST, COMMENT, COPYRIGHT), then
-/// ID3v2.
+/// ID3v2. Text chunks that are not UTF-8 are left out (a tag fix keeps them as they are).
 pub fn from_aiff(r: &mut dyn ReadSeek) -> Result<Tags> {
-    r.seek(SeekFrom::Start(0))?;
-    let aiff = lofty::iff::aiff::AiffFile::read_from(&mut ReadSeekRef(r), options()).map_err(lofty_err)?;
+    let s = crate::tagwrite::iff::scan(r, crate::decode::Kind::Aiff)?;
     let mut t = Tags::empty();
-    if let Some(c) = aiff.text_chunks() {
-        if let Some(v) = &c.name {
-            t.values("TITLE", v);
-        }
-        if let Some(v) = &c.author {
-            t.values("ARTIST", v);
-        }
-        if let Some(v) = c.copyright() {
-            t.values("COPYRIGHT", v);
-        }
-        if let Some(a) = &c.annotations {
-            for v in a {
-                t.values("COMMENT", v);
-            }
-        }
+    for (k, v) in s.texts() {
+        t.values(k, v);
     }
-    if let Some(id3) = aiff.id3v2() {
-        add_id3(&mut t, id3);
+    if let Some(id3) = s.id3_tag()? {
+        add_id3(&mut t, &id3);
     }
     Ok(t)
 }
@@ -335,8 +319,10 @@ pub(crate) fn mp4_name(ident: &lofty::mp4::AtomIdent<'_>) -> Option<String> {
     })
 }
 
-/// Reads an ID3v2 tag held in memory, by handing it to lofty inside a minimal WAV file.
-fn parse_id3_bytes(tag: &[u8]) -> Result<Option<Id3v2Tag>> {
+/// Reads an ID3v2 tag held in memory, by handing it to lofty inside a minimal WAV file. A tag whose compressed
+/// frames would inflate past a bound is not read ([`crate::tagwrite::inflate::check`]).
+pub(crate) fn parse_id3_bytes(tag: &[u8]) -> Result<Option<Id3v2Tag>> {
+    crate::tagwrite::inflate::check(tag)?;
     let mut wav = Vec::with_capacity(tag.len() + 64);
     let body = 4 + 8 + 16 + 8 + 8 + tag.len() + (tag.len() & 1);
     wav.extend_from_slice(b"RIFF");

@@ -98,20 +98,30 @@ impl Announcer {
         Ok(Self::new(per_hour, last))
     }
 
-    /// Saves the outcome of a step.
-    pub fn save(conn: &Connection, step: &Step, now: u64) -> Result<()> {
+    /// Saves the stops of a step. Its provides are saved once made ([`Announcer::made`]): the step counts them as
+    /// provided in memory (for the budget), but a key not yet provided when the node stops is due again after it
+    /// starts.
+    pub fn save(conn: &Connection, step: &Step) -> Result<()> {
         // One transaction: a step can hold thousands of keys.
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        for k in &step.provide {
+        for k in &step.stop {
+            tx.execute("DELETE FROM announced WHERE key = ?1", [k.0.as_slice()]).map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)
+    }
+
+    /// Saves that the provides of `keys` were made, each at the time of the step that started it (nothing for a key
+    /// stopped or forgotten since).
+    pub fn made(&self, conn: &Connection, keys: &[DhtKey]) -> Result<()> {
+        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        for k in keys {
+            let Some(t) = self.last.get(k) else { continue };
             tx.execute(
                 "INSERT INTO announced (key, last_ms) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET last_ms = excluded.last_ms",
-                params![k.0.as_slice(), now as i64],
+                params![k.0.as_slice(), *t as i64],
             )
             .map_err(db_err)?;
-        }
-        for k in &step.stop {
-            tx.execute("DELETE FROM announced WHERE key = ?1", [k.0.as_slice()]).map_err(db_err)?;
         }
         tx.commit().map_err(db_err)
     }
@@ -277,14 +287,15 @@ mod tests {
         let p = plan(mixed(), 300);
         let s = a.step(&p, now);
         assert_eq!(s.provide.len(), 25, "burst of 300 / 12");
-        Announcer::save(&conn, &s, now).unwrap();
+        Announcer::save(&conn, &s).unwrap();
+        a.made(&conn, &s.provide).unwrap();
         // The budget shrinks to 1 key per hour, 22 keys: the others are stopped, in key order.
         let small = plan(mixed(), 1);
         let s2 = a.step(&small, now + 1000);
         let kept: HashSet<DhtKey> = small.kept.iter().map(|(k, _)| *k).collect();
         assert!(s2.stop.iter().all(|k| !kept.contains(k)));
         assert_eq!(s2.stop.len(), 25 - s.provide.iter().filter(|k| kept.contains(k)).count());
-        Announcer::save(&conn, &s2, now + 1000).unwrap();
+        Announcer::save(&conn, &s2).unwrap();
         // A restart keeps the times: nothing provided again before 22 hours.
         let mut b = Announcer::load(&conn, 1).unwrap();
         assert_eq!(b.last().len(), a.last().len());
@@ -301,7 +312,8 @@ mod tests {
         let now = 1_796_126_400_000u64;
         let p = plan(mixed(), 300);
         let s = a.step(&p, now);
-        Announcer::save(&conn, &s, now).unwrap();
+        Announcer::save(&conn, &s).unwrap();
+        a.made(&conn, &s.provide).unwrap();
         let missed = s.provide[3];
         a.forget(&conn, &missed).unwrap();
         assert!(!a.last().contains_key(&missed));
@@ -311,5 +323,27 @@ mod tests {
         let s2 = a.step(&p, now + HOUR_MS);
         assert_eq!(s2.provide[0], missed);
         assert!(s2.provide[1..].iter().all(|k| !s.provide.contains(k)));
+    }
+
+    /// A step counts its keys as provided at once for the budget, but saves a key only when its provide is made: a
+    /// key still queued or running when the node stops is due again after it starts.
+    #[test]
+    fn unmade_provides_are_due_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::records::open_db(&dir.path().join("net.sqlite")).unwrap();
+        let mut a = Announcer::load(&conn, 300).unwrap();
+        let now = 1_796_126_400_000u64;
+        let p = plan(mixed(), 300);
+        let s = a.step(&p, now);
+        Announcer::save(&conn, &s).unwrap();
+        let (made, queued) = s.provide.split_at(10);
+        a.made(&conn, made).unwrap();
+        assert_eq!(a.last().len(), 25, "the budget counts every key of the step");
+        let mut b = Announcer::load(&conn, 300).unwrap();
+        assert_eq!(b.last().len(), 10);
+        assert_eq!(b.last().get(&made[0]), Some(&now));
+        let s2 = b.step(&p, now + 2000);
+        assert!(queued.iter().all(|k| s2.provide.contains(k)), "the keys not provided at the stop are due");
+        assert!(made.iter().all(|k| !s2.provide.contains(k)));
     }
 }

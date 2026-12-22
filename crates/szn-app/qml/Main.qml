@@ -65,10 +65,20 @@ Win {
         id: booting
         Item {
             BusyIndicator { anchors.centerIn: parent; visible: App.bootError === ""; running: visible }
-            Msg {
+            Column {
                 anchors.centerIn: parent
                 width: Math.min(520, parent.width - 40)
-                text: App.bootError
+                spacing: Theme.gap * 1.5
+                visible: App.bootError !== ""
+                Msg {
+                    width: parent.width
+                    text: App.bootError
+                }
+                Btn {
+                    objectName: "boot-retry"
+                    text: "Try again"
+                    onClicked: App.boot()
+                }
             }
         }
     }

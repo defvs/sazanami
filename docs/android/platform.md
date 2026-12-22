@@ -222,6 +222,70 @@ notification), then two per download (running, ended).
   `Reference.reachabilityFence`, which Android has from 9 (API 28) on, and the app closed as it started the node on
   8.0 and 8.1. With it, objects are kept alive by a volatile write and freed by JNA's cleaner on every version.
 
+### Backups
+
+Kotlin package `io.github.defvs.sazanami.backup`; one instance, `AppServices.backup` (`Backups`), made before the node
+first starts. SPEC §10, Backups, has the file and the restore rules.
+
+- **The copy for Android's backup**: `filesDir/backup/sazanami.szbackup`, given to the node as its system backup file
+  (`NodeController.setSystemBackup`, `Options::system_backup`). The node rewrites it on the automatic copies'
+  schedule (a minute after a change that matters settles, and daily), whether or not the copy into a folder is on,
+  without the small blobs when the whole file is over 25,000,000 bytes (Android's quota per app is 25 MB). Settings ›
+  Backup shows its time and size, "Without the small files" and its error.
+- **The backup rules** (`backup_rules.xml` for Android 8 to 11, `data_extraction_rules.xml` for cloud backup and
+  device transfer on 12 and newer) include that file only. The node's folder (keys, database) stays in
+  `noBackupFilesDir`, which Android's backup never takes; the app's preferences and the queue stay out too (the
+  preferences travel inside the backup file). No Google Play services: the system's backup transport takes the file
+  (Google's backup, Seedvault, a phone-to-phone transfer).
+- **Brought back**: Android puts the file back at install, before the app first runs. When the app starts with no
+  node and the file there, `Backups` copies it to `noBackupFilesDir/brought-back/` and gives the node no system
+  backup file until the restore step is done: the file in `filesDir` stays as it came back, so Android's backup
+  keeps it meanwhile (a new node's own copy, nearly empty, would replace it). After the node's first start
+  (`SetupNode`), the restore step (`Route.SetupRestore`) comes when the root key is in hand (the identity came back
+  from its words or root key file) or the file is the new node's identity's; a file of another identity is dropped.
+  The step offers it as "Android's backup" with its size and, the root key being in hand, when it was made (the file
+  is opened at once); Browse… picks another file. Skip or a restore deletes the copy aside, and the node writes its
+  own copy for Android's backup from its next start; so does an app start with the node set up (the app was stopped
+  during the step, which does not come again).
+- **The automatic copy into a folder**: the folder comes from the folder picker with a persisted grant, as library
+  folders do (`FolderGrants`); `backup_dir` is its device path, and choosing it turns `backup_auto` on. The node
+  writes into it through `szn_sys::vfs`, as into a library folder's tree (a temporary file, then a rename, each
+  copy under its own name), so no app code runs for it: copies are made whenever the node runs (the app in sight,
+  background sharing, the sync job). Choosing another folder gives the old one's grant back unless a library folder
+  or the download folder needs it; removing a library folder keeps a grant that the copies' folder needs.
+- **Save a backup…**: the system's save dialog (Documents first, `sazanami-backup-<time>.szbackup`);
+  `NodeController.backupSave` writes the node's whole file (`GET /api/backup/file`) into it. **Restore a backup…**: the
+  system's open dialog, then the restore page.
+- **A restore** goes in steps through `NodeController` (crates/szn-mobile, backup.rs): `backupLoad` (the file, read
+  whole; refused at once when it is another identity's: the root key's in hand, else the running node's),
+  `backupOpenHeld` / `backupOpenWords` / `backupOpenKeyFile` (opens and checks the whole file; what it holds,
+  counted), `backupRestore(settings, folders, revokeOld)` (the report, JSON), `backupForget`. The root key, the file
+  and its opened contents stay in the native library between the steps and are wiped after the restore, on Skip or
+  Cancel, and when an identity is set up again; Kotlin holds the words only in the words field. The first start's
+  words or key file (`restoreFromWords`, `restoreFromKeyFile`) leave the root key in hand for the restore step, so the
+  user gives them once.
+- **What comes back**: at the first start the settings, the library folders and the app's preferences (the node is
+  new), with Revoke the old install offered (off); from Settings, Settings and Library folders are a checkbox each
+  (off; the app's preferences go with Settings), and Revoke the old install (off). A folder grant cannot come back,
+  so the report lists every library folder of the backup by its old name with Choose…; the folder picked is added
+  with the old one's sharing and groups (`POST /api/library/add`). The download folder and the automatic copy's
+  folder, when the backup's is not found here, are listed there too; picking one sets it, and the copies' folder
+  also brings back the backup's on or off for the automatic copy (`POST /api/settings`). The report names each
+  setting as the Settings pages do (Settings, Not set with why, Takes effect after a restart with Restart), from the
+  node's table shared with the desktop app (`szn_daemon::backup::names`, through `backupSettingName`,
+  `backupNotSetWhy` and `backupSystemName`). The report stays on the Backup page (Last restore) while the app runs.
+- **The first start after a restore** (`SetupSteps`, kept in `Backups.setupSteps` while the setup runs): the name
+  step is left out when the profile came back with a name, Follow when follows came back, the music step when
+  library folders came back and none is to pick again; Permissions always shows (this device's). With folders to
+  pick again (every library folder on a phone, and the download folder or the copies' folder when not found), the
+  music step lists them (the report's list, Choose… each), then Continue or Skip ends the setup (the rips in them
+  were signed before). A step that shows shows what is there (the name, the follows in order).
+- **Pickers stop the node**: a picker covers the app, so the node stops 5 s later (as when the app leaves the
+  screen). What comes after a pick, and the Backup page's polls, wait up to a minute for the node to run again.
+- **The app's preferences** (`prefs.android` in the file): `theme` (`system`, `light`, `dark`), `dynamic`, and
+  `library {hidden, sources_off}` (the Library's kept filters); not the queue. Sent with `POST /api/backup/prefs`
+  whenever they change while the node runs (and once each time the app starts), applied after a restore.
+
 ### Checked
 
 On emulators (Android 17 / API 37, Android 16 / API 36, Android 8.0 / API 26) with the debug build, against two
@@ -254,6 +318,16 @@ desktop nodes on the host: one to download from, one downloading from the phone.
   were deduplicated and spaced, none in 90 s after.
 - Tests: 32 unit tests (Robolectric, on SDK 36: Robolectric has no SDK 37 yet), 6 instrumented tests on API 26, 36
   and 37 (`connectedDebugAndroidTest`); lint clean.
+- Backups (API 36 and 26, the local backup transport, `bmgr`): Android's backup took the manifest and
+  `f/backup/sazanami.szbackup` only, through `backup_rules.xml` on API 26 and `data_extraction_rules.xml` on API 36,
+  there as a device transfer too (`backup_local_transport_parameters is_device_transfer=true`); uninstalled and
+  installed again, the file came back before the first start, was offered by the restore step after the words or the
+  root key file, stayed as it came back while the step waited, and restored follows (order kept), limits, a group with
+  its folder in app storage, settings, the theme, and the folders to pick again (library, copies' folder); the node
+  wrote its own copy from its next start. Save a backup… to Download and Documents, Restore a backup… from Settings
+  with the words and with the root key file, the automatic copy into a picked folder, a desktop backup
+  (`szn backup save`) restored at the first start, and a phone's restored by `szn init --recover --backup`. Not
+  checked: Google's backup or Seedvault (no Play services on these images) and a transfer between two devices.
 - Not checked: Android 8.1 to 15 (API 27 to 35); a real phone, its radio and its Doze.
 - On the shared test host under heavy load (load average over 100), QUIC between the emulator and the host's nodes
   stalled while TCP kept going; the checks used TCP. Not seen without that load.

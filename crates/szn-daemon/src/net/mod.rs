@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use libp2p::futures::stream::{FuturesUnordered, StreamExt};
 use libp2p::multiaddr::Protocol;
 use libp2p::{Multiaddr, PeerId};
 use serde_json::{Value, json};
@@ -46,10 +47,29 @@ const FEED_PROVIDERS: usize = 3;
 const FEED_LOOKUPS: usize = 16;
 /// Mirrors asked in an orphan lookup (SPEC §8).
 const MIRRORS: usize = 5;
+/// Connected peers asked at once in an orphan lookup (SPEC §8).
+const PEER_FINDS: usize = 8;
+/// Once every track is found, how long an orphan lookup still waits for the peers already asked, whose answers may
+/// hold other records of the same tracks (SPEC §8). A `Find` took 10 to 80 ms between 16 nodes, a whole lookup at
+/// most 0.5 s; a peer still silent after this is paused or gone.
+const PEER_GRACE: Duration = Duration::from_secs(1);
 /// `Find` pages read from one peer.
 const FIND_PAGES: usize = 10;
 /// How long a provider lookup may take.
 const PROVIDER_WAIT: Duration = Duration::from_secs(10);
+/// How long a sync round's feed lookup waits for more providers once the first one came (SPEC §8, Lookups); the
+/// lookup goes on, and what it finds later goes to the next round. Also how long the round waits for a provider it
+/// found, not connected, to connect (SPEC §9). Between 16 nodes the first provider came within 50 ms of a lookup's
+/// start (2,524 lookups) and half the lookups had ended within 62 ms, while one that asked a node that is gone waited
+/// out the 7 s dial timeout. On the internet one more step of the query (a dial of a new peer, about 4 round trips,
+/// then its answer) takes about 1.5 s at 300 ms a round trip.
+const PROVIDER_GRACE: Duration = Duration::from_secs(2);
+/// How long a sync round's feed lookup waits for its first provider (SPEC §8, Lookups): with none by then it takes
+/// none, and the query goes on for the next round. Between 16 nodes 404 of 2,928 lookups found no provider, and a
+/// tenth of those took 5 s or more, their queries waiting on nodes that did not answer; a lookup that found one had
+/// it within 50 ms. On the internet a step of the query that dials a new peer takes about 1.5 s at 300 ms a round
+/// trip: 3 s leaves two.
+const PROVIDER_FIRST: Duration = Duration::from_secs(3);
 /// How long `get` waits for a tags snapshot it does not hold.
 const PREFETCH_TAGS: Duration = Duration::from_secs(120);
 /// How long `get` waits for embedded pictures whose size the record does not give.
@@ -97,26 +117,7 @@ async fn sync_peer(
     peer: PeerId,
     sessions: Vec<(Vec<PublicKey>, Option<Vec<String>>)>,
 ) -> Value {
-    let mut out = json!({ "peer": peer_text(&peer), "stored": 0, "invalid": 0, "need": 0, "have": 0 });
-    for (authors, types) in sessions {
-        match p2p.sync_feed_typed(peer, authors, types).await {
-            Ok(r) => {
-                for (k, n) in [("stored", r.stored), ("invalid", r.invalid), ("need", r.need), ("have", r.have)] {
-                    out[k] = json!(out[k].as_u64().unwrap_or(0) + n as u64);
-                }
-                if r.cut.is_some() {
-                    out["more"] = json!(true);
-                }
-            }
-            Err(e) => {
-                if matches!(e, szn_net::feed::SyncError::RelayOnly) {
-                    out["relay_only"] = json!(true);
-                }
-                out["error"] = json!(e.to_string());
-                break;
-            }
-        }
-    }
+    let out = rounds::peer_sessions(&peer, sessions, |authors, types| p2p.sync_feed_typed(peer, authors, types)).await;
     let stored = out["stored"].as_u64().unwrap_or(0);
     if stored > 0 {
         p2p.announce_now();
@@ -233,6 +234,7 @@ impl Net {
             tracing::warn!("download {}: {}", j.id, j.error.as_deref().unwrap_or_default());
             jobs::remove_staging(&j);
         }
+        net.remove_unknown_downloads();
         for j in net.jobs.all() {
             match j.state.as_str() {
                 "running" if j.download.is_some() => net.clone().spawn_waiter(j.id),
@@ -330,24 +332,41 @@ impl Net {
         for a in plan.all.iter().chain(&plan.control).chain(&plan.keys).take(FEED_LOOKUPS) {
             let p2p = p2p.clone();
             let (a, key) = (*a, DhtKey::feed(a));
-            lookups.spawn(async move { (a, p2p.find_providers(key, PROVIDER_WAIT).await) });
+            lookups.spawn(async move {
+                (a, p2p.find_providers_soon(key, PROVIDER_WAIT, PROVIDER_FIRST, PROVIDER_GRACE).await)
+            });
         }
         let mut providers: Vec<(PublicKey, Vec<PeerId>)> = Vec::new();
+        // The providers not connected, with how long the round waits for them to connect (SPEC §9).
+        let mut dial_by: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
+        let connected_now = peers.clone();
         while let Some(r) = lookups.join_next().await {
             let Ok((a, found)) = r else { continue };
-            let found: Vec<PeerId> = found.into_iter().filter(|p| *p != me).take(FEED_PROVIDERS).collect();
-            for p in &found {
+            let found: Vec<(PeerId, tokio::time::Instant)> =
+                found.into_iter().filter(|(p, _)| *p != me).take(FEED_PROVIDERS).collect();
+            for (p, at) in &found {
                 if !peers.contains(p) {
                     peers.push(*p);
                 }
+                if !connected_now.contains(p) {
+                    let by = *at + PROVIDER_GRACE;
+                    dial_by.entry(*p).and_modify(|t| *t = (*t).min(by)).or_insert(by);
+                }
             }
-            providers.push((a, found));
+            providers.push((a, found.into_iter().map(|(p, _)| p).collect()));
         }
         let sessions = plan.sessions();
         let mut results = Vec::new();
         if !sessions.is_empty() {
             let sync = |peer| sync_peer(p2p.clone(), peer, sessions.clone());
-            results = self.peer_syncs.round(&peers, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t)).await;
+            let connected = |peer: PeerId| {
+                let p2p = p2p.clone();
+                async move { p2p.connected().await.is_ok_and(|c| c.iter().any(|i| i.peer == peer)) }
+            };
+            results = self
+                .peer_syncs
+                .round(&peers, &dial_by, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t), connected)
+                .await;
         }
         results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
         self.note_reach(&providers, &results);
@@ -494,12 +513,42 @@ impl Net {
         }
         let me = p2p.peer_id();
         let mut asked: HashSet<PeerId> = HashSet::new();
+        // Directly connected peers first: one connected only through a relay answers once hole punching opened a
+        // direct connection, if ever.
+        let mut peers = p2p.connected().await?;
+        peers.sort_by_key(|p| p.relayed_only);
         for chunk in pcm_ids.chunks(1000) {
-            for p in p2p.connected().await?.into_iter().map(|p| p.peer) {
+            if self.unknown_tracks(chunk) == 0 {
+                continue;
+            }
+            // A few peers at a time, until every track is found: a peer slow to answer (paused, far away, behind a
+            // relay) holds up neither the others nor the answer. The peers already asked then get a short grace, as
+            // their answers may hold other records of the same tracks.
+            let ask = |p: PeerId| {
+                let (p2p, first) = (&p2p, &first);
+                async move { (p, self.find_from(p2p, p, FindKeys::Tracks(chunk.to_vec()), first).await) }
+            };
+            let mut rest = peers.iter().map(|p| p.peer);
+            let mut finds: FuturesUnordered<_> = rest.by_ref().take(PEER_FINDS).map(&ask).collect();
+            let mut grace = None;
+            loop {
+                let answer = match grace {
+                    None => finds.next().await,
+                    Some(end) => tokio::time::timeout_at(end, finds.next()).await.unwrap_or(None),
+                };
+                let Some((p, mut v)) = answer else { break };
                 asked.insert(p);
-                let mut v = self.find_from(&p2p, p, FindKeys::Tracks(chunk.to_vec()), &first).await;
+                let stored = v["stored"].as_u64().is_some_and(|n| n > 0);
                 v["via"] = json!("peer");
                 steps.push(v);
+                if grace.is_some() {
+                    continue;
+                }
+                if stored && self.unknown_tracks(chunk) == 0 {
+                    grace = Some(tokio::time::Instant::now() + PEER_GRACE);
+                } else if let Some(p) = rest.next() {
+                    finds.push(ask(p));
+                }
             }
         }
         if self.unknown_tracks(&pcm_ids) > 0 {
@@ -515,12 +564,14 @@ impl Net {
                 }
             }
         }
-        for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
-            let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
-            for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
-                let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
-                v["via"] = json!("toc");
-                steps.push(v);
+        if self.unknown_tracks(&pcm_ids) > 0 {
+            for toc in self.known_tocs(&pcm_ids).into_iter().take(4) {
+                let provs = p2p.find_providers(DhtKey::toc(&toc), PROVIDER_WAIT).await;
+                for p in provs.into_iter().filter(|p| *p != me).take(MIRRORS) {
+                    let mut v = self.find_from(&p2p, p, FindKeys::Tocs(vec![toc]), &first).await;
+                    v["via"] = json!("toc");
+                    steps.push(v);
+                }
             }
         }
         let after = self.unknown_tracks(&pcm_ids);
@@ -550,13 +601,19 @@ impl Net {
             };
             if let Some(s) = p2p.download_stats(did) {
                 let resumed = s.resumed_pieces;
-                let _ = me.jobs.update(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
+                let _ = me.jobs.note(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
+            // A group's node stopped under the download: this node left the group.
+            let st = match me.left_group(&job, &p2p) {
+                Some(why) => Err(anyhow!(why)),
+                None => st.map_err(|e| anyhow!("{e}")),
+            };
             match st {
                 Ok(DownloadState::Complete) => {
-                    let _ = me.jobs.update(id, |j| {
+                    // Saved as the rebuild starts.
+                    let _ = me.jobs.note(id, |j| {
                         j.state = "rebuilding".into();
                         j.fetched_ms = Some(now_ms());
                     });
@@ -599,10 +656,19 @@ impl Net {
         });
     }
 
-    /// Keeps a download's counters in its job (they go when the download store forgets it).
+    /// Why the node of a group's job is not `p2p` any more: this node left the group (or was removed from it), which
+    /// stopped the group's node.
+    fn left_group(&self, job: &jobs::Job, p2p: &Arc<szn_net::Node>) -> Option<String> {
+        let g = job.group.as_ref()?;
+        let same = self.job_p2p(job).is_ok_and(|n| Arc::ptr_eq(&n, p2p));
+        (!same).then(|| format!("this node left the group {}", g.name))
+    }
+
+    /// Keeps a download's counters in its job (they go when the download store forgets it), saved with the job's next
+    /// change.
     fn keep_stats(&self, p2p: &szn_net::Node, id: u64, did: i64) {
         if let Some(s) = p2p.download_stats(did) {
-            let _ = self.jobs.update(id, |j| {
+            let _ = self.jobs.note(id, |j| {
                 j.resumed_pieces = j.resumed_pieces.max(s.resumed_pieces);
                 for (peer, ps) in &s.peers {
                     let e = j.sources.entry(peer_text(peer)).or_insert((0, 0));
@@ -665,7 +731,16 @@ impl Net {
             j.rebuild_starts += 1;
         })?;
         let p2p = self.job_p2p(&job)?;
-        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel)?;
+        // Tracks held when the download was planned and gone since are fetched first; that download goes once the
+        // rebuild is over.
+        let refetch = jobs::fetch_gone(&self.node, &self.rt, &p2p, &job, &cancel)?;
+        let rebuilt = jobs::rebuild(&self.node, &job, &*self.rebuild_pieces, p2p.download_store(), cancel);
+        if let Some(did) = refetch
+            && let Err(e) = self.rt.block_on(p2p.cancel(did))
+        {
+            tracing::warn!("freeing download {did}: {e}");
+        }
+        let rebuilt = rebuilt?;
         // The library indexes the folders written to (one file of each: its folder, not below it), or the ZIP.
         let scan: Vec<PathBuf> = if job.zip {
             vec![rebuilt.path.clone()]
@@ -688,6 +763,9 @@ impl Net {
                 tracing::warn!("freeing download {did}: {e}");
             }
         }
+        // The pieces failed jobs of the release kept are not needed any more (this one used them).
+        let same = |o: &jobs::Job| o.version == job.version && o.group_id() == job.group_id();
+        self.free_failed(&self.jobs.all().into_iter().filter(same).collect::<Vec<_>>());
         self.jobs.update(id, |j| {
             j.state = "done".into();
             j.output = Some(rebuilt.path.clone());
@@ -897,12 +975,13 @@ impl NetApi for Net {
             tags = jobs::load_tags(&*self.node.store, &release)?;
         }
         let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
-        if let Some(spec) = &plan.spec {
-            // Refused for space before anything is fetched.
+        // Refused for space before anything is fetched or written, counting what the rebuild writes from what the
+        // node holds (the whole release when it holds every track).
+        if plan.spec.is_some() {
             szn_sys::vfs::create_dir_all(&job.out_dir)
                 .with_context(|| format!("creating {}", job.out_dir.display()))?;
-            jobs::check_space(&self.node, &job.out_dir, spec)?;
         }
+        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref(), plan.held_size, job.zip)?;
         if !plan.sizeless.is_empty() {
             // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
             // found in time are listed as missing by the rebuild.
@@ -912,6 +991,7 @@ impl NetApi for Net {
             plan = jobs::plan(&self.node, job, &release, tags.as_ref())?;
         }
         let mut job = plan.job;
+        let held_size = plan.held_size;
         let me = self.self_arc()?;
         match plan.spec {
             None => {
@@ -924,12 +1004,21 @@ impl NetApi for Net {
             Some(mut spec) => {
                 szn_sys::vfs::create_dir_all(&job.out_dir)
                     .with_context(|| format!("creating {}", job.out_dir.display()))?;
-                jobs::check_space(&self.node, &job.out_dir, &spec)?;
+                jobs::check_space(&self.node, &job.out_dir, Some(&spec), held_size, job.zip)?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
                 job.bytes_total = spec.estimate();
                 let did = self.rt.block_on(p2p.download(spec)).map_err(jobs::download_error)?;
                 job.download = Some(did);
+                // This node left the group while the job was prepared: the download it started on the group's
+                // stopped node goes, and the job fails as the group's other downloads did.
+                if let Some(why) = self.left_group(&job, &p2p) {
+                    self.free(&p2p, did);
+                    job.download = None;
+                    job.state = "failed".into();
+                    job.error = Some(why);
+                    job.finished_ms = Some(now_ms());
+                }
                 let job = self.jobs.add(job)?;
                 self.keep_record(&job);
                 me.spawn_waiter(job.id);
@@ -956,9 +1045,9 @@ impl NetApi for Net {
                 v
             })
             .collect();
-        // Downloads `szn-net` has that no job knows (a lost downloads.json).
-        let known: HashSet<(Option<GroupId>, i64)> =
-            self.jobs.all().iter().filter_map(|j| Some((j.group_id(), j.download?))).collect();
+        // Downloads `szn-net` has that no job knows (a `get` fetching tags or pictures before it starts; those left
+        // from before the start are removed then).
+        let known = self.known_downloads();
         for (key, v) in live {
             if !known.contains(&key) {
                 let mut v = v.clone();
@@ -976,6 +1065,12 @@ impl NetApi for Net {
         let job = self.jobs.get(id).ok_or_else(|| anyhow!("no download {id}"))?;
         match job.state.as_str() {
             "running" | "paused" | "rebuilding" => {}
+            // The pieces it kept go.
+            "failed" => {
+                self.free_failed(std::slice::from_ref(&job));
+                self.jobs.update(id, |j| j.state = "cancelled".into())?;
+                return Ok(json!({ "cancelled": id }));
+            }
             s => bail!("download {id} is {s}"),
         }
         let job = self.jobs.update(id, |j| {
@@ -1018,6 +1113,20 @@ impl NetApi for Net {
     }
 
     fn group_stop(&self, id: &GroupId) {
+        // The node leaves the group: its downloads end, their pieces going with the group's folder.
+        for j in self.jobs.all().into_iter().filter(|j| j.group_id() == Some(*id) && !j.finished()) {
+            let _ = self.jobs.update(j.id, |j| {
+                if !j.finished() {
+                    let name = j.group.as_ref().map(|g| g.name.as_str()).unwrap_or_default();
+                    j.error = Some(format!("this node left the group {name}"));
+                    j.state = "failed".into();
+                    j.finished_ms = Some(now_ms());
+                }
+            });
+            if let Some(cancel) = self.rebuilds.lock().unwrap_or_else(|e| e.into_inner()).get(&j.id) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
         self.groups.stop(id);
     }
 
@@ -1034,7 +1143,8 @@ impl NetApi for Net {
     }
 
     fn shutdown(&self) {
-        self.groups.stop_all();
+        // The tasks waiting on downloads go before the nodes stop: a download stopped by a stop is not a failure, and
+        // its job is picked up at the next start.
         let _ = self.stop.send(true);
         for t in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             t.abort();
@@ -1049,6 +1159,7 @@ impl NetApi for Net {
                 }
             });
         }
+        self.groups.stop_all();
         let Some(mut p2p) = self.p2p.write().unwrap_or_else(|e| e.into_inner()).take() else { return };
         // Tasks just aborted may still hold the node for a moment.
         for _ in 0..50 {
@@ -1070,6 +1181,61 @@ impl NetApi for Net {
 impl Net {
     fn self_arc(&self) -> Result<Arc<Self>> {
         self.me.get().and_then(|w| w.upgrade()).ok_or_else(|| anyhow!("the network has stopped"))
+    }
+
+    /// The downloads the jobs know, by node (`None`: the public one).
+    fn known_downloads(&self) -> HashSet<(Option<GroupId>, i64)> {
+        self.jobs.all().iter().filter_map(|j| Some((j.group_id(), j.download?))).collect()
+    }
+
+    /// Deletes a download and its pieces (those another download shares stay).
+    fn free(&self, p2p: &szn_net::Node, did: i64) {
+        if let Err(e) = self.rt.block_on(p2p.cancel(did)) {
+            tracing::warn!("freeing download {did}: {e}");
+        }
+    }
+
+    /// At start: deletes the downloads of every node that no job knows (SPEC §10), those of jobs that ended before
+    /// the stop (finished jobs are not kept) or whose job was lost; `szn-net` removes previews itself.
+    fn remove_unknown_downloads(&self) {
+        let known = self.known_downloads();
+        for (group, p2p) in self.all_p2p() {
+            let store = p2p.download_store().clone();
+            let ids = match store.ids(None) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    tracing::warn!("listing the downloads: {e}");
+                    continue;
+                }
+            };
+            for did in ids.into_iter().filter(|d| !known.contains(&(group, *d))) {
+                if store.spec(did).ok().flatten().is_some_and(|s| s.preview) {
+                    continue;
+                }
+                tracing::info!("download {did}: no job has it; its pieces are deleted");
+                self.free(&p2p, did);
+            }
+        }
+    }
+
+    /// Deletes the downloads the `failed` jobs kept: a failed job keeps its pieces while it is listed (SPEC §10: a new
+    /// `get` of the release uses them), until it is cleared or cancelled, or a new `get` of the release is done. A
+    /// download another job has stays. Runs on a blocking thread.
+    fn free_failed(&self, failed: &[jobs::Job]) {
+        let all = self.jobs.all();
+        for j in failed.iter().filter(|j| j.state == "failed") {
+            let Some(did) = j.download else { continue };
+            if all.iter().any(|o| o.id != j.id && o.group_id() == j.group_id() && o.download == Some(did)) {
+                continue;
+            }
+            // A group left took its downloads with its folder.
+            let Ok(p2p) = self.job_p2p(j) else { continue };
+            // The job's own download: the node of a group joined again numbers its downloads anew.
+            let spec = p2p.download_store().spec(did).ok().flatten();
+            if spec.is_some_and(|s| !s.preview && s.version.is_some_and(|v| v.to_hex() == j.version)) {
+                self.free(&p2p, did);
+            }
+        }
     }
 
     /// Marks the record a download starts from as acted on by the user: it stays when its author leaves the

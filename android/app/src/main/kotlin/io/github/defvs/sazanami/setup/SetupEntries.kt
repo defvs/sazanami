@@ -29,6 +29,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -42,7 +43,11 @@ import io.github.defvs.sazanami.R
 import io.github.defvs.sazanami.api.ApiResult
 import io.github.defvs.sazanami.api.getOrNull
 import io.github.defvs.sazanami.api.NodeController
+import io.github.defvs.sazanami.api.SznApi
 import io.github.defvs.sazanami.api.isSetUp
+import io.github.defvs.sazanami.backup.PickAgain
+import io.github.defvs.sazanami.backup.RestoreReport
+import io.github.defvs.sazanami.backup.SetupSteps
 import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.ffi.Identity
 import io.github.defvs.sazanami.ffi.NewIdentity
@@ -59,13 +64,15 @@ import io.github.defvs.sazanami.settings.rememberFolderPicker
 import io.github.defvs.sazanami.settings.SettingsAnswer
 import io.github.defvs.sazanami.settings.shownPath
 import io.github.defvs.sazanami.settings.setDownloadDir
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 
 /**
  * The first start's screens (ui-set; Permissions: platform; Rips: ui-dl), in the order: identity (new, with its
  * words, or one the user has), the node starting, name and download folder, Permissions, follow someone, the music
- * folder, then the Rips step. The flow ends with [Navigator.finishSetup].
+ * folder, then the Rips step. The flow ends with [Navigator.finishSetup]. After a restore (backup), the steps whose
+ * content came back are left out ([SetupSteps]), and the music step lists the folders to pick again.
  */
 fun EntryProviderScope<NavKey>.setupEntries(nav: Navigator) {
     entry<Route.SetupStart> { SetupStart(nav) }
@@ -169,8 +176,14 @@ private fun NodeStep(nav: Navigator) {
         node.start()
         node.awaitStarted()
     }
+    val backups = LocalAppServices.current.backup
     LaunchedEffect(state) {
-        if (state is NodeState.Running) nav.replace(Route.SetupName)
+        if (state !is NodeState.Running) return@LaunchedEffect
+        // The restore step: the identity came back from its words or root key file (the key is in hand), or the
+        // file Android's backup brought back is this identity's (one of another identity is dropped).
+        val restore = backups.held() || (backups.broughtBackPath != null && backups.loadBroughtBack().isSuccess)
+        backups.setupSteps = null
+        nav.replace(if (restore) Route.SetupRestore else Route.SetupName)
     }
     val failed = state as? NodeState.Failed
     StepPage(buttons = if (failed != null || state is NodeState.Stopped) {
@@ -191,20 +204,33 @@ private fun NodeStep(nav: Navigator) {
     }
 }
 
+/** The name step's profile editor, read from the node; a name typed stays through a rotation. */
+@Composable
+internal fun rememberSetupProfile(api: SznApi): ProfileEditor {
+    val profile = remember { ProfileEditor(api, null) }
+    // The editor is made again after a rotation and reads the node's name again: the name typed goes back over it.
+    var typed by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(profile) {
+        profile.load()
+        typed?.let { profile.name = it }
+        snapshotFlow { profile.name }.drop(1).collect { typed = it }
+    }
+    return profile
+}
+
 /** Name, picture and download folder. */
 @Composable
 private fun NameStep(nav: Navigator) {
     val services = LocalAppServices.current
     val api = services.api
     val scope = rememberCoroutineScope()
-    val profile = remember { ProfileEditor(api, null) }
+    val profile = rememberSetupProfile(api)
     var folder by rememberSaveable { mutableStateOf<String?>(null) }
     // The node's download folder now, shown until another is picked (as the desktop's field).
     var dirWas by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        profile.load()
         if (dirWas == null) dirWas = api.get<SettingsAnswer>("/api/settings").getOrNull()?.downloadDir
     }
     val pick = rememberFolderPicker { r ->
@@ -213,7 +239,7 @@ private fun NameStep(nav: Navigator) {
     StepPage(buttons = {
         StepButtons(
             left = stringResource(R.string.setup_skip),
-            onLeft = { nav.navigate(Route.SetupPermissions) },
+            onLeft = { nav.nextSetupStep(services.backup.setupSteps, Route.SetupName) },
             primary = stringResource(R.string.setup_continue),
             busy = busy,
             onPrimary = {
@@ -224,7 +250,7 @@ private fun NameStep(nav: Navigator) {
                     val f = folder
                     if (fail == null && f != null && f != dirWas) fail = (setDownloadDir(api, f) as? ApiResult.Failure)?.message
                     busy = false
-                    if (fail == null) nav.navigate(Route.SetupPermissions) else error = fail
+                    if (fail == null) nav.nextSetupStep(services.backup.setupSteps, Route.SetupName) else error = fail
                 }
             },
         )
@@ -252,15 +278,19 @@ private fun PickedFolder(label: String, path: String?, onPick: () -> Unit) {
     )
 }
 
-/** Follow someone by link or key. */
+/** Follow someone by link or key; those followed already, in the node's order. */
 @Composable
 private fun FollowStep(nav: Navigator) {
-    val api = LocalAppServices.current.api
+    val services = LocalAppServices.current
+    val api = services.api
     val scope = rememberCoroutineScope()
     var text by rememberSaveable { mutableStateOf("") }
     var followed by rememberSaveable { mutableStateOf(listOf<String>()) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        Follows.list(api).getOrNull()?.let { a -> followed = a.following.map { it.display } }
+    }
     val follow = {
         val t = text.trim()
         if (t.isNotEmpty() && !busy) {
@@ -281,7 +311,7 @@ private fun FollowStep(nav: Navigator) {
     }
     StepPage(buttons = {
         Spacer(Modifier.weight(1f))
-        Button(onClick = { nav.navigate(Route.SetupMusic) }) {
+        Button(onClick = { nav.nextSetupStep(services.backup.setupSteps, Route.SetupFollow) }) {
             Text(stringResource(if (followed.isEmpty()) R.string.setup_skip else R.string.setup_continue))
         }
     }) {
@@ -305,10 +335,17 @@ private fun FollowStep(nav: Navigator) {
     }
 }
 
-/** The music folder, shared or not. */
+/** The music folder, shared or not; after a restore with folders to pick again, those folders. */
 @Composable
 private fun MusicStep(nav: Navigator) {
-    val api = LocalAppServices.current.api
+    val services = LocalAppServices.current
+    val report by services.backup.lastRestore.collectAsStateWithLifecycle()
+    val r = report
+    if (services.backup.setupSteps?.pickAgain == true && r != null) {
+        PickAgainStep(nav, r)
+        return
+    }
+    val api = services.api
     val scope = rememberCoroutineScope()
     var folder by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -359,4 +396,31 @@ private fun MusicStep(nav: Navigator) {
         }
         ErrorLine(error)
     }
+}
+
+/**
+ * After a restore: the backup's folders to pick again (a folder grant does not come back with a new install), then the
+ * tabs (the rips in them were signed before).
+ */
+@Composable
+private fun PickAgainStep(nav: Navigator, r: RestoreReport) {
+    val left = r.toPick.size + r.settingsToPick.size
+    val first = rememberSaveable { left }
+    StepPage(buttons = {
+        Spacer(Modifier.weight(1f))
+        if (left < first) {
+            Button(onClick = { nav.finishSetup() }) { Text(stringResource(R.string.setup_continue)) }
+        } else {
+            TextButton(onClick = { nav.finishSetup() }) { Text(stringResource(R.string.setup_skip)) }
+        }
+    }) {
+        StepHeading(stringResource(R.string.bak_folders_pick))
+        PickAgain(r, inStep = true)
+    }
+}
+
+/** Goes on from the first start's step [from]: to the next one that shows ([steps]; null: every one), else the tabs. */
+fun Navigator.nextSetupStep(steps: SetupSteps?, from: Route) {
+    val next = (steps ?: SetupSteps.ALL).after(from)
+    if (next == null) finishSetup() else navigate(next)
 }

@@ -52,8 +52,9 @@ object PlayUri {
  * This source asks a window at a time from where the extractor reads: the first answer gives the size, later ones
  * follow the reader; a 204 is asked again until bytes come (the player shows buffering meanwhile).
  *
- * A track the node neither holds nor fetches (404) is handed to [previews] once (a preview that expired while
- * paused, a track opened before its preview was asked for) and asked again for a while before failing.
+ * A track the node neither holds nor fetches (404) is handed to [previews] (a preview that expired while paused or
+ * went with a node restart, a track opened before its preview was asked for) and asked again for a while before
+ * failing: once per wait, a wait being the 404s between two answers with bytes (or a 204, the track on its way).
  */
 @OptIn(UnstableApi::class)
 class PlayDataSource(
@@ -97,8 +98,10 @@ class PlayDataSource(
     private var window: ByteArray = EMPTY
     private var windowAt = 0L
 
-    /** When the open started (the grace for a track not known yet). */
-    private var openedAt = 0L
+    /** When the current wait for a track not known (404) began, or 0: the grace runs from there. */
+    private var notKnownSince = 0L
+
+    /** The preview was asked for in the current wait. */
     private var previewAsked = false
 
     override fun open(dataSpec: DataSpec): Long {
@@ -106,7 +109,7 @@ class PlayDataSource(
         pcmId = PlayUri.pcmId(dataSpec.uri)
             ?: throw PlayException("Not a track: ${dataSpec.uri}", permanent = true)
         transferInitializing(dataSpec)
-        openedAt = clock.nowMs()
+        notKnownSince = 0L
         previewAsked = false
         position = dataSpec.position
         window = EMPTY
@@ -188,6 +191,11 @@ class PlayDataSource(
                 is ApiResult.Ok -> {
                     unreachableSince = 0
                     val a = r.value
+                    // The node has the track or fetches it: a later 404 is a new wait (its preview gone again).
+                    if (a.status == 200 || a.status == 204) {
+                        notKnownSince = 0L
+                        previewAsked = false
+                    }
                     when (a.status) {
                         200 -> return bytes(a, offset)
                         // Nothing from `offset` on has arrived: the node waited 5 s. Ask again (a node that answers
@@ -214,13 +222,15 @@ class PlayDataSource(
         }
     }
 
-    /** A 404: the node neither holds the track nor fetches it (yet). */
+    /** A 404: the node neither holds the track nor fetches it (yet). The grace runs from the preview asked. */
     private fun notKnown() {
+        if (notKnownSince == 0L) notKnownSince = clock.nowMs()
         if (!previewAsked && previews != null) {
             previewAsked = true
             previews.request(pcmId)?.let { throw PlayException(it, permanent = true) }
+            notKnownSince = clock.nowMs()
         }
-        if (clock.nowMs() - openedAt > NOT_KNOWN_GRACE_MS) {
+        if (clock.nowMs() - notKnownSince > NOT_KNOWN_GRACE_MS) {
             throw PlayException(NOT_HERE, permanent = true)
         }
         clock.sleep(500)

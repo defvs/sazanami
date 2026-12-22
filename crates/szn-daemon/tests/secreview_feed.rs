@@ -21,7 +21,7 @@ use szn_model::{
     BlobHash, BlobStore, Device, Entry, EntryBody, EntryId, FileRole, FindKeys, PcmId, Profile, PublicKey, Revoke,
     SignedEntry, Trust,
 };
-use szn_net::feed::{self, Asked, FeedSessions, SyncError, SyncReport};
+use szn_net::feed::{self, Asked, FeedSessions, SyncError, SyncFailed, SyncReport};
 use szn_net::limits::RESPONSE_MAX;
 use szn_net::wire::{Bytes, FeedRequest, FeedResponse, Fixed, H32, RecsResponse, Refusal, WireEntry};
 use szn_store::cache::PENDING_TTL_MS;
@@ -175,7 +175,7 @@ fn hostile_round(
     quota: &Arc<QuotaEntries>,
     mine: &Arc<Store>,
     h: &Arc<Hostile>,
-) -> Vec<Result<SyncReport, SyncError>> {
+) -> Vec<Result<SyncReport, SyncFailed>> {
     let plan = quota.refresh().unwrap();
     let sessions = Arc::new(FeedSessions::default());
     let me = PeerId::random();
@@ -268,7 +268,7 @@ fn h1_forged_key_entries_are_not_counted() {
     let u = mine.quota_use(&a.key()).unwrap().unwrap();
     println!("H1: hostile round {reports:?}; key_entries of the author = {}", u.key_entries);
     assert!(
-        matches!(&reports[0], Err(SyncError::Dropped(why)) if why.contains("Signature")),
+        matches!(&reports[0], Err(SyncFailed { error: SyncError::Dropped(why), .. }) if why.contains("Signature")),
         "the partner is dropped at the first forged entry: {reports:?}"
     );
     assert_eq!(u.key_entries, 2, "nothing counted");
@@ -699,7 +699,7 @@ fn endless_sync(
     reply: Vec<u8>,
     delay: std::time::Duration,
     limits: feed::SyncLimits,
-) -> (Result<SyncReport, SyncError>, usize, std::time::Duration) {
+) -> (Result<SyncReport, SyncFailed>, usize, std::time::Duration) {
     let rounds = Arc::new(AtomicUsize::new(0));
     let seen = rounds.clone();
     let entries: Arc<dyn EntryStore> = mine.clone();
@@ -804,7 +804,14 @@ fn h5_a_slow_peer_holds_up_nothing() {
             }
         };
         let started = Instant::now();
-        let out: Vec<Value> = rt.block_on(syncs.round(&[slow, fast], times, sync, |t| tokio::spawn(t)));
+        let out: Vec<Value> = rt.block_on(syncs.round(
+            &[slow, fast],
+            &HashMap::new(),
+            times,
+            sync,
+            |t| tokio::spawn(t),
+            |_| async { false },
+        ));
         let took = started.elapsed();
         println!("H5: round {n} in {took:?}: {out:?}");
         (out, took)

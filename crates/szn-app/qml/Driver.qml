@@ -39,7 +39,7 @@ Item {
     // The shell's separate windows, and the Settings tab's (a folder to add, a device to revoke).
     function separate(s) {
         const list = [s.review, s.download, s.importer, s.text, s.msgBox, s.addIdentity];
-        if (s.settings) list.push(s.settings.prompt, s.settings.revoke);
+        if (s.settings) list.push(s.settings.prompt, s.settings.revoke, s.settings.restore);
         return list.filter((w) => !!w);
     }
     // The app's windows that are shown: the main one, then the others (review, download, import, questions …).

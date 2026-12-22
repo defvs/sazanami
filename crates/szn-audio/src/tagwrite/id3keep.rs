@@ -93,12 +93,13 @@ fn fill<R: Read + ?Sized>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 /// name edited, in a small file of that format holding nothing else: the IDs of the frames lost.
 pub(super) fn trial(kind: Kind, tags: &[Vec<u8>]) -> Result<Vec<String>> {
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join(if kind == Kind::Wav { "trial.wav" } else { "trial.aiff" });
+    let ext = if kind == Kind::Wav { "wav" } else { "aiff" };
+    let (path, out) = (dir.path().join(format!("trial.{ext}")), dir.path().join(format!("written.{ext}")));
     // In the system's temporary folder (the node's own on Android, `TMPDIR`).
     #[allow(clippy::disallowed_methods)]
     std::fs::write(&path, small(kind, tags))?;
-    super::native::write(kind, &path, &[])?;
-    Ok(lost(tags, &tags_at(kind, &path)?, &[]))
+    super::iff::write(kind, &path, &out, &[])?;
+    Ok(lost(tags, &tags_at(kind, &out)?, &[]))
 }
 
 /// Whether these tags written anew keep every frame (and none, trivially); a tag lofty cannot read or write through
@@ -192,7 +193,7 @@ fn be32(b: &[u8]) -> usize {
 }
 
 /// Undoes unsynchronisation: `FF 00` becomes `FF`.
-fn resync(b: &[u8]) -> Vec<u8> {
+pub(super) fn resync(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut after_ff = false;
     for &x in b {
@@ -222,6 +223,8 @@ fn items(tag: &[u8]) -> std::result::Result<Vec<Item>, String> {
         pos = if major == 3 { 4 + be32(n) } else { synchsafe(n) };
     }
     let mut out = Vec::new();
+    // What the frames may inflate to, all told.
+    let mut budget = super::inflate::limit(tag.len());
     while let Some(h) = body.get(pos..pos + 10) {
         // Padding, or bytes that are no frame: the end of the frames.
         if !h[..4].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
@@ -233,7 +236,7 @@ fn items(tag: &[u8]) -> std::result::Result<Vec<Item>, String> {
         pos += 10 + size;
         // An empty frame holds nothing to keep.
         if size > 0 {
-            out.extend(frame(major, flags & 0x80 != 0, id, [h[8], h[9]], content)?);
+            out.extend(frame(major, flags & 0x80 != 0, id, [h[8], h[9]], content, &mut budget)?);
         }
     }
     if major == 3 {
@@ -242,13 +245,15 @@ fn items(tag: &[u8]) -> std::result::Result<Vec<Item>, String> {
     Ok(out)
 }
 
-/// One frame from its header's ID and flags and the bytes after the header.
+/// One frame from its header's ID and flags and the bytes after the header; what it inflates to is taken from
+/// `budget`.
 fn frame(
     major: u8,
     tag_unsync: bool,
     id: String,
     flags: [u8; 2],
     content: &[u8],
+    budget: &mut u64,
 ) -> std::result::Result<Option<Item>, String> {
     let f = flags[1];
     let mut c = content;
@@ -290,8 +295,15 @@ fn frame(
         return Ok(Some(Item { id, name: None, group, method, data: data.into_owned() }));
     }
     if compressed {
+        // Within the bounds lofty is held to (`super::inflate`): past them, the tag counts as lost.
+        let most = super::inflate::limit(content.len()).min(*budget);
         let mut out = Vec::new();
-        ZlibDecoder::new(&data[..]).read_to_end(&mut out).map_err(|e| format!("{id} does not inflate: {e}"))?;
+        let read = ZlibDecoder::new(&data[..]).take(most + 1).read_to_end(&mut out);
+        read.map_err(|e| format!("{id} does not inflate: {e}"))?;
+        if out.len() as u64 > most {
+            return Err(format!("{id} inflates past the bound on compressed frames"));
+        }
+        *budget -= out.len() as u64;
         data = Cow::Owned(out);
     }
     Ok(content_item(id, group, &data))

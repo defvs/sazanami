@@ -196,14 +196,31 @@ impl Store {
 
     /// Valid release records by these authors whose ranking facts ([`Store::set_record_facts`]) are not set yet.
     pub fn records_missing_facts(&self, authors: &[PublicKey], limit: usize) -> Result<Vec<EntryId>> {
+        self.authors_records(
+            "SELECT e.id FROM records r JOIN entries e ON e.rowid = r.entry
+             WHERE e.author = ?1 AND e.status = 0 AND NOT EXISTS (SELECT 1 FROM record_facts f WHERE f.entry = e.id)
+             LIMIT ?2",
+            authors,
+            limit,
+        )
+    }
+
+    /// Valid release records by these authors whose AccurateRip result is not known yet
+    /// ([`crate::RecordFacts::ar_unknown`]).
+    pub fn records_ar_unknown(&self, authors: &[PublicKey], limit: usize) -> Result<Vec<EntryId>> {
+        self.authors_records(
+            "SELECT e.id FROM records r JOIN entries e ON e.rowid = r.entry JOIN record_facts f ON f.entry = e.id
+             WHERE e.author = ?1 AND e.status = 0 AND f.accurate = 2
+             LIMIT ?2",
+            authors,
+            limit,
+        )
+    }
+
+    /// The records `sql` gives for each author (`?1`) in turn, up to `limit` (`?2`) in all.
+    fn authors_records(&self, sql: &str, authors: &[PublicKey], limit: usize) -> Result<Vec<EntryId>> {
         let g = self.reader_fresh()?;
-        let mut st = g
-            .prepare_cached(
-                "SELECT e.id FROM records r JOIN entries e ON e.rowid = r.entry
-                 WHERE e.author = ?1 AND e.status = 0 AND NOT EXISTS (SELECT 1 FROM record_facts f WHERE f.entry = e.id)
-                 LIMIT ?2",
-            )
-            .db()?;
+        let mut st = g.prepare_cached(sql).db()?;
         let mut out = Vec::new();
         for a in authors {
             let rows = st.query_map(params![a.0, limit as i64], |r| r.get::<_, Vec<u8>>(0)).db()?;

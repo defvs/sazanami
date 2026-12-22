@@ -204,15 +204,15 @@ fn ranking_order_and_reasons() {
     let v1_me = w.rec(&w.me, r(1));
     let _v1_t = w.rec(&w.t, r(1)); // V1: two trusted authors.
     let v2 = w.rec(&w.f2, r(2)); // V2: verified by AccurateRip.
-    w.s.set_record_facts(&v2, RecordFacts { accurate_rip: true, log_score: None }).unwrap();
+    w.s.set_record_facts(&v2, RecordFacts { accurate_rip: true, ar_unknown: false, log_score: None }).unwrap();
     let v3 = w.rec(&w.t, r(3)); // V3: log score 90.
-    w.s.set_record_facts(&v3, RecordFacts { accurate_rip: false, log_score: Some(90) }).unwrap();
+    w.s.set_record_facts(&v3, RecordFacts { accurate_rip: false, ar_unknown: false, log_score: Some(90) }).unwrap();
     let v7 = w.rec(&w.f1, r(7)); // V7: log score 80.
-    w.s.set_record_facts(&v7, RecordFacts { accurate_rip: false, log_score: Some(80) }).unwrap();
+    w.s.set_record_facts(&v7, RecordFacts { accurate_rip: false, ar_unknown: false, log_score: Some(80) }).unwrap();
     let v4 = w.rec(&w.f2, r(4)); // V4: a followed key's bad_rip.
     let bad = w.note(&w.f1, NoteTarget::Entry(v4), NoteKind::BadRip, None);
     let v5 = w.rec(&w.u, r(5)); // V5: unknown author claiming a perfect log: not used.
-    w.s.set_record_facts(&v5, RecordFacts { accurate_rip: true, log_score: Some(100) }).unwrap();
+    w.s.set_record_facts(&v5, RecordFacts { accurate_rip: true, ar_unknown: false, log_score: Some(100) }).unwrap();
     let _v6 = w.rec(&w.t, r(6)); // V6: a followed key's preferred.
     let pref = w.note(&w.f2, NoteTarget::Version(v[6]), NoteKind::Preferred, None);
 
@@ -252,8 +252,10 @@ fn ranking_order_and_reasons() {
     assert_eq!(order(&w.group(v1_me))[1..4], [v[2], v[1], v[3]]);
 
     // The user's own audio replaces the records' claims: V3 verified from audio, V2 no longer.
-    w.s.set_version_facts(&v[3], Some(RecordFacts { accurate_rip: true, log_score: Some(70) })).unwrap();
-    w.s.set_version_facts(&v[2], Some(RecordFacts { accurate_rip: false, log_score: None })).unwrap();
+    w.s.set_version_facts(&v[3], Some(RecordFacts { accurate_rip: true, ar_unknown: false, log_score: Some(70) }))
+        .unwrap();
+    w.s.set_version_facts(&v[2], Some(RecordFacts { accurate_rip: false, ar_unknown: false, log_score: None }))
+        .unwrap();
     let g = w.group(v1_me);
     assert_eq!(order(&g)[1..5], [v[3], v[1], v[7], v[2]]);
     assert_eq!(
@@ -266,6 +268,39 @@ fn ranking_order_and_reasons() {
     );
     w.s.set_version_facts(&v[2], None).unwrap();
     assert_eq!(order(&w.group(v1_me))[1..3], [v[3], v[2]], "both verified, one author each: the log score decides");
+}
+
+// DATA-9.
+/// An AccurateRip result the node could not get is stored as not known yet: it reads back as such and ranks as not
+/// verified, the record is listed to be asked again, and only a result not known yet is set later.
+#[test]
+fn accuraterip_not_known_yet() {
+    let w = World::new();
+    let r = |n: u8| cd(&format!("V{n}"), &[n * 2, n * 2 + 1], LBAS);
+    let (a, b) = (w.rec(&w.me, r(1)), w.rec(&w.f1, r(2)));
+    let facts = |accurate_rip, ar_unknown| RecordFacts { accurate_rip, ar_unknown, log_score: Some(90) };
+    w.s.set_record_facts(&a, facts(false, true)).unwrap();
+    w.s.set_record_facts(&b, facts(false, false)).unwrap();
+    let stored = |id: EntryId, n: u8| w.s.facts_of(&id, &ver(&r(n))).unwrap().unwrap();
+    assert_eq!(stored(a, 1), facts(false, true));
+    let verified = |n: u8| w.group(a).ranking.iter().find(|x| x.version == ver(&r(n))).unwrap().verified;
+    assert!(!verified(1));
+    let authors = [w.me.key(), w.f1.key()];
+    assert_eq!(w.s.records_ar_unknown(&authors, 10).unwrap(), [a]);
+
+    w.s.set_record_ar(&a, true).unwrap();
+    w.s.set_record_ar(&b, true).unwrap();
+    assert_eq!(stored(a, 1), facts(true, false));
+    assert_eq!(stored(b, 2), facts(false, false), "a known result is left as it is");
+    assert!(verified(1));
+    assert!(w.s.records_ar_unknown(&authors, 10).unwrap().is_empty());
+    w.s.set_record_ar(&a, false).unwrap();
+    assert_eq!(stored(a, 1), facts(true, false));
+
+    // The node's own audio, the same way.
+    w.s.set_version_facts(&ver(&r(1)), Some(facts(false, true))).unwrap();
+    assert_eq!(w.s.facts_of(&EntryId([9; 32]), &ver(&r(1))).unwrap(), Some(facts(false, true)));
+    assert!(!verified(1));
 }
 
 /// Another identity of the node counts as followed in groups and ranking (SPEC §6, §7), right after the main one:

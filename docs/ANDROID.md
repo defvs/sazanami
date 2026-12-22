@@ -36,6 +36,7 @@ android/app (Kotlin)                               crates/szn-mobile (Rust, libs
   | `library` | ui-lib | the Library tab and release, artist and user pages |
   | `downloads`, `review` | ui-dl | the Downloads tab, the download page, Import, the review, the text viewer |
   | `setup`, `settings`, `groups` | ui-set | first start (but Permissions), Settings (but Background), groups |
+  | `backup` | backup | Settings, Backup; a restore; the first start's restore step; the copy for Android's backup |
 
 ### The node in the app
 
@@ -43,8 +44,11 @@ android/app (Kotlin)                               crates/szn-mobile (Rust, libs
   the node each time the app comes to the foreground (`ProcessLifecycleOwner` onStart). It does not stop the node in
   the background: whether it keeps running there (a foreground service, jobs) is the platform area's call, through
   `NodeController.start()`/`stop()`/`restart()`, which a service can call too.
-- The node's data folder is `noBackupFilesDir/node`. Backups and device transfer exclude everything
-  (`allowBackup="false"`, `data_extraction_rules.xml`).
+- The node's data folder is `noBackupFilesDir/node`, which Android's backup never takes. Android's backup and device
+  transfer take one file: the backup file (SPEC §10, Backups) that the node keeps current in
+  `filesDir/backup/sazanami.szbackup`, encrypted to the identity (`allowBackup="true"`, `backup_rules.xml` for
+  Android 8 to 11, `data_extraction_rules.xml` for 12 and newer, each including only that file). See
+  docs/android/platform.md, Backups.
 - `NodeController.state` is a `StateFlow<NodeState>`: `NoNode` (no identity: the app shows setup), `Stopped`,
   `Starting`, `Running(api)`, `Stopping`, `Failed(message)`.
 - The API has no event stream (SPEC §10), so screens poll the routes they show while they are visible
@@ -102,6 +106,7 @@ Routes (`nav/Routes.kt`), each a `@Serializable` class in `Route`, grouped by ow
 | ui-dl | `DownloadJob(id)`, `DownloadPage(release)`, `Import`, `Review(id)`, `Text(hash, name)`, `SetupRips` |
 | ui-set | `SetupStart`, `SetupNew`, `SetupWords`, `SetupHave`, `SetupNode`, `SetupName`, `SetupFollow`, `SetupMusic`, `SettingsFolders`, `SettingsFollows`, `SettingsIdentity`, `SettingsProfile`, `SettingsAddIdentity`, `SettingsRevoke`, `SettingsNode`, `FollowLink(link)`, `Groups`, `Group(id)`, `GroupNew`, `GroupJoin(link)`, `GroupInvite(id)` |
 | plat | `SetupPermissions`, `SettingsBackground` |
+| backup | `SettingsBackup`, `SetupRestore` (full screen, between `SetupNode` and `SetupName`) |
 
 Moving between screens:
 
@@ -138,28 +143,94 @@ with its version there. Strings: one `strings.xml` per area is fine (`res/values
 
 ## Building
 
-Needs the Android SDK (platform 37.2 to compile against, build-tools, an NDK; r30 is the one used), a JDK 17 or newer, Rust with the
-targets `aarch64-linux-android` and `x86_64-linux-android`, and cargo-ndk (`cargo install cargo-ndk`).
+Needs the Android SDK (platform 37.2 to compile against, build-tools, an NDK), a JDK 17 or newer, Rust through rustup
+with the targets `aarch64-linux-android` and `x86_64-linux-android`, and cargo-ndk. Release builds need the exact
+versions in `android/toolchain.properties` (Rust 1.100.1, cargo-ndk 4.1.2, NDK 30.0.16248370, build-tools 36.1.0,
+JDK 21) and fail with others (`-PsznUnpinned=true` builds anyway, with a warning, and the APK is not reproducible);
+`tools/android/build.sh release` installs that Rust through rustup when it is missing, and finds the NDK in
+`$ANDROID_HOME/ndk/<version>`. Debug builds take whatever is installed.
 
 ```sh
-export ANDROID_HOME=<sdk> ANDROID_NDK_HOME=$ANDROID_HOME/ndk/<version>
+export ANDROID_HOME=<sdk>
+cargo install cargo-ndk --locked --version 4.1.2
 tools/android/build.sh debug      # x86_64 only (emulator); app/build/outputs/apk/debug/app-debug.apk
-tools/android/build.sh release    # arm64-v8a and x86_64, one APK per ABI, 16 KB alignment checked
+tools/android/build.sh release    # arm64-v8a and x86_64, one APK per ABI (and a universal one), 16 KB alignment checked
+tools/android/repro-check.sh      # this commit's release build against the GitHub release's APKs
 cd android && ./gradlew lint test # lint and JVM unit tests
 ```
 
 The Gradle build runs cargo-ndk (`cargoNdk<Variant>`), then the bindings generator (`uniffiBindgen<Variant>`,
 `crates/szn-mobile-bindgen`), then the Kotlin build. Other ABIs: `-PsznAbis=arm64-v8a,x86_64`. Release builds are
-signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set; the version code
-is `-PsznVersionCode` (1 without it).
+signed when `SZN_KEYSTORE`, `SZN_KEYSTORE_PASSWORD`, `SZN_KEY_ALIAS` and `SZN_KEY_PASSWORD` are set. The version code
+comes from `Cargo.toml` and `-PsznBuildNumber` (0 without it; "Version codes", below).
 
 The nightly and release builds (`.github/workflows/build.yml`, job `android`) sign both APKs with the release key, from
-the secrets of the GitHub environment `android-release`, check them against its certificate (SHA-256
-`4bd5df23…b806b603`) and pass a version code of minutes from 2026 to the commit, so that each APK installs over the
-one before. Every update must be signed with that key: losing it means users have to uninstall to update. `ci.yml`'s
-own Android job builds the release APKs unsigned, for the alignment and R8 checks.
+the secrets of the GitHub environment `android-release`, and check them against its certificate (SHA-256
+`4bd5df23…b806b603`). A release (a `v*` tag, which must match the version in `Cargo.toml`) builds with build number 0;
+nightlies and CI pass `tools/android/build-number.sh`, so that each nightly installs over the one before. Every update
+must be signed with that key: losing it means users have to uninstall to update. `ci.yml`'s own Android job builds the
+release APKs unsigned, for the alignment and R8 checks.
 To try an unsigned release build (R8 on) on an emulator, sign it with any throwaway key (`keytool -genkeypair`, then
 `apksigner sign`); it installs next to the debug build, under the application ID without `.debug`.
+
+### Version codes
+
+`Cargo.toml` holds the version code of each version (`[workspace.metadata.android] version-code`), next to the
+version, so that F-Droid can read it at a tag. Change both together, in the last commit before a release; the build
+checks that they agree:
+
+- a version X.Y.Z has the code X·10⁸ + Y·10⁶ + Z·10⁴ (0.4.0: 4,000,000; 1.12.3: 112,030,000);
+- a prerelease X.Y.Z-anything has a multiple of 1,000 between 1,000 and 9,000 below X.Y.Z's code, rising with each
+  prerelease (0.5.0-rc1: 4,991,000, then 4,992,000), so that the release installs over it.
+
+An APK's code is that code + 10 × the build number + the ABI's digit (arm64-v8a 1, x86_64 2; 0 for an APK of all
+ABIs). Releases, and F-Droid's builds, use build number 0: 0.5.0 is 5,000,001 (arm64) and 5,000,002 (x86_64). A
+nightly's build number is the count of commits on dev's first-parent line since the commit that last changed
+`version-code` (at most 999, 99 for a prerelease), so each nightly is above the one before and the release of its
+version, and below the next version.
+
+| Installed | Updates to |
+|---|---|
+| 0.4.0 from GitHub (504,970) or a nightly before this scheme (about 505,000 to 510,000) | any later nightly (4,000,0n1 and up) and every later release, from GitHub or F-Droid |
+| a release X.Y.Z, from GitHub or F-Droid (same APK, same signature) | the nightlies after it, and the next release |
+| a nightly of X.Y.Z | later nightlies and the next release (X.Y.Z's own release is below it: the nightly is the newer code) |
+
+F-Droid gives the two ABIs different codes and installs the one for the phone; a phone that took the arm64 APK keeps
+taking arm64 APKs.
+
+### Reproducible builds
+
+A release APK is reproducible: built from the same commit, with the tools of `android/toolchain.properties`, on any
+machine, in any folder, by any user, it has the same bytes, signature apart. F-Droid relies on this to publish our
+signed APK (docs/fdroid/README.md). What made builds differ, and what the build does about it:
+
+| What differed | What the build does |
+|---|---|
+| Rust (CI took the latest stable), cargo-ndk, the NDK, build-tools and the JDK, each a different compiler or packager | Pinned in `android/toolchain.properties`, read by CI, `tools/android/build.sh` and the F-Droid recipe; a release build checks each version (`RustTask` in `android/app/build.gradle.kts`) and runs rustup's pinned toolchain whatever the default |
+| Paths in the native library (panic and log locations name the workspace, Cargo's registry and the target folder) | `--remap-path-prefix` maps them to `/szn`, `/szn/target` and `/cargo`, given to rustc by a wrapper (`tools/android/rustc-remap.sh`). Through `RUSTFLAGS`, they would land in Cargo's file names, and fat LTO links the crates in the order of those names: two folders gave two layouts of the same code. The standard library's paths are already `/rustc/<commit>/` (rustup's minimal profile, without the sources) |
+| Flags from the environment (`RUSTFLAGS`, `CFLAGS`, `CARGO_PROFILE_*`, wrappers; the SDK stack's `CC_*` variables) | A release build removes them before it runs cargo-ndk |
+| The creation time of the files that the `age` crate embeds (its translations, through rust-embed), that is when Cargo unpacked the crate on that machine | rust-embed's `deterministic-timestamps` feature (`Cargo.toml`) writes 0 instead |
+| R8, which shrinks the Kotlin code: the version that AGP 9.5.3 brings (9.5.29, and 9.5.39 too) made one of two slightly different outputs at random, with any number of threads (a parameter typed as a class or as its interface); keeping that method as it was only moved the difference to another | R8 9.6.3 (`r8` in `android/gradle/libs.versions.toml`), put ahead of AGP on the build script's classpath (`android/build.gradle.kts`), so that its classes and its database of Android APIs are the ones used (AGP's `android.r8.versionOverride` setting swaps the classes only, and R8 then cannot read AGP's older database); the build stops if it finds another R8. Checked with R8's own determinism check (`-Dcom.android.tools.r8.checkdeterminism`) over thirteen runs. The release workflow and `repro-check.sh` build without Gradle's cache, so that no output of an older build stands in |
+| Each ABI's manifest: AGP copies the main manifest into the APK of the build's main output and writes the others again, a blank line apart (the binary manifest keeps line numbers), and which ABI was the main output depended on the ABIs built | A universal APK (all ABIs, the version code's digit 0, never published) is the main output, so that an ABI's APK is the same whether F-Droid builds that ABI alone or CI builds both |
+| Native libraries of the Java dependencies (JNA, androidx): AGP strips them only when it finds an NDK, so with or without one installed | Kept as they are (`keepDebugSymbols`), as in 0.4.0 |
+| `META-INF/version-control-info.textproto`: the Git commit, absent from a source tarball | Off (`vcsInfo`) |
+| The dependency info block that AGP signs into the APK (F-Droid asks for it off) | Off (`dependenciesInfo`) |
+| The version code was the commit's time in minutes | From `Cargo.toml` and the build number ("Version codes") |
+| The bindings were generated from the first library a folder walk found | From the libraries in sorted order; the build fails if two ABIs' libraries give different bindings |
+| ABI splits named every ABI, also those not built | Only the ABIs built (`-PsznAbis`), so F-Droid can build one per run |
+
+Cargo's `Cargo.lock` (`--locked`), the Gradle version catalog, the Gradle wrapper's checksum, the baseline profile
+and the zip writer were already deterministic: two builds in different environments gave the same bytes once the
+above was done.
+
+To check a release: `tools/android/repro-check.sh` builds the current commit unsigned and compares it with the GitHub
+release's APKs of the version in `Cargo.toml` (`apksigcopier compare`, F-Droid's own check), or with APKs given as
+arguments (a nightly's need `-PsznBuildNumber=<its number>`). It prints `OK` for each APK that is this build plus a
+signature.
+
+F-Droid (docs/fdroid/) builds each release tag in its own container, with one build per ABI, downloads the GitHub
+release's APK of that ABI, and copies our signature onto its own build. If the signature verifies, the two are the
+same app, and F-Droid publishes our APK; if not, it publishes nothing for that version.
 
 ## Running
 
@@ -195,7 +266,7 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | The API listens on an ephemeral loopback port | A release and a debug build (or a `szn` in Termux) never fight over 7740. |
 | Polling instead of events | SPEC §10 has no event stream; adding one is a format change for all clients. Screens poll only while visible. |
 | Node started on each foreground, not stopped in the background | The app shows live data; background policy (service, jobs, battery) belongs to the platform area. |
-| Data in `noBackupFilesDir`, backups off | The node's device key is per device: a backup restored onto another phone would make two devices with one key. |
+| Data in `noBackupFilesDir`; Android's backup takes the backup file only | The node's device key is per device: the node's folder restored onto another phone would make two devices with one key. The backup file holds no key, is encrypted to the identity, and brings back what the words alone do not (follows, groups, folders, settings); a restore makes a new device. No Google Play services (no Block Store): Google's backup and Seedvault both take it. |
 | Navigation 3, a back stack per tab | Tabs keep their place, as in the desktop app; Navigation 3 keeps stacks as plain lists the app owns, so `reveal` and setup are simple list operations, and routes are typed `@Serializable` classes. |
 | One `Route` interface with nested classes | One file lists every destination; `fullScreen` and `home` let the shell hide the bar and route `reveal` without a table elsewhere. |
 | `NavigationSuiteScaffold` | Material's adaptive bar/rail choice by window size, no layout code of our own. |
@@ -212,6 +283,9 @@ device: a fresh identity, the node starts, `/api/status` answers), and the Rust 
 | Release builds minified (R8), with JNA and the bindings kept | Size; JNA works by reflection. |
 | Release signing from the environment, unsigned otherwise | No key in the repository. The key is in a GitHub environment; `build.yml`'s callers pass it with `secrets: inherit` (a called workflow sees no environment secret without it). |
 | Version name from the workspace's `Cargo.toml` | One version for the desktop app, `szn` and the Android app. |
+| Version code in `Cargo.toml` (`version-code`), plus a build number and an ABI digit | F-Droid has to know each version's code from the source at its tag, and lists one code per ABI APK; nightlies still install over each other and over the release they follow ("Version codes"). |
+| F-Droid publishes our signed APK (a reproducible build), not one signed with its own key | One signature everywhere: users move between the GitHub release, the nightly and F-Droid without reinstalling. |
+| Release tools pinned in `android/toolchain.properties` and checked by the build | Another Rust, NDK or JDK gives other bytes, and F-Droid then publishes nothing. One file, read by CI, `tools/android/build.sh` and the F-Droid recipe, so they cannot drift apart. |
 | `ApiResult` instead of exceptions | Every caller has to handle "node not running" and "refused" (with the node's message); a sealed type makes the compiler check it. |
 | kotlinx.serialization, unknown fields ignored | The API adds fields over time; a screen declares only what it reads. |
 | Coil 3 with an API fetcher | Pictures come from the signed API, not a URL Coil could fetch itself. |

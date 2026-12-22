@@ -92,7 +92,8 @@ pub fn add(node: &Node, path: &Path, shared: bool, scan: bool) -> Result<Value> 
 /// whether anything `changed` (a new folder, or its sharing).
 pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[GroupId]>, scan: bool) -> Result<Value> {
     let p = folder(path)?;
-    if let Some(r) = node.store.roots()?.into_iter().find(|r| r.path == p) {
+    let roots = node.store.roots()?;
+    if let Some(r) = roots.iter().find(|r| r.path == p).cloned() {
         let before = crate::private_groups::groups_of_root(node, r.id)?;
         let shared = shared.unwrap_or(r.shared);
         let mut changed = r.shared != shared;
@@ -112,15 +113,24 @@ pub fn add_to(node: &Node, path: &Path, shared: Option<bool>, groups: Option<&[G
         return Ok(json!({ "id": r.id, "path": p, "shared": shared, "groups": hexes(&after), "scanning": false,
                           "added": false, "changed": changed }));
     }
-    // `p` is canonical: so is the data folder it is compared with.
+    // `p` is canonical: so are the folders it is compared with. The download folder may lie in the data folder (its
+    // `downloads`, with a data folder given and in the Android app until the user picks one): the group folders made
+    // in it are allowed.
     let data = szn_sys::path::canonical(&node.paths.data).unwrap_or_else(|_| node.paths.data.clone());
-    if p.starts_with(&data) || data.starts_with(&p) {
+    let dl = node.download_dir();
+    let downloads = szn_sys::path::canonical(&dl).unwrap_or(dl);
+    let in_downloads = downloads != data && downloads.starts_with(&data) && p.starts_with(&downloads);
+    if (p.starts_with(&data) && !in_downloads) || data.starts_with(&p) {
         bail!("a library folder cannot hold the node's data folder or be inside it");
     }
     let shared = shared.unwrap_or(groups.is_none());
     let id = node.library.add_with(&p, shared, scan)?;
     let groups = groups.unwrap_or_default();
     node.store.set_root_groups(id, groups)?;
+    // Inside another library folder: what that one shared below it is now this one's (SPEC §10).
+    if roots.iter().any(|r| p.starts_with(&r.path)) {
+        sweep(node);
+    }
     Ok(json!({ "id": id, "path": p, "shared": shared, "groups": hexes(groups), "scanning": scan, "added": true,
                "changed": true }))
 }

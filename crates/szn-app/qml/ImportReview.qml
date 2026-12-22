@@ -422,6 +422,8 @@ ColumnLayout {
                     id: discardBtn
                     objectName: p.setup ? "import-skip" : "import-discard"
                     text: p.setup ? "Skip" : "Discard"
+                    // Not while signing: the record would be signed all the same.
+                    enabled: !busy && !signBtn.busy
                     onClicked: p.discard(discardBtn)
                 }
                 Btn {

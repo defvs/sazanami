@@ -92,7 +92,11 @@ impl Drop for Watcher {
 }
 
 fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
-    let interval = lib.cfg.rescan_interval.max(Duration::from_millis(100));
+    let interval = match lib.cfg.rescan_interval {
+        // 0: never (`rescan_minutes`); only the scan at the start.
+        Duration::ZERO => Duration::from_secs(100 * 365 * 24 * 3600),
+        every => every.max(Duration::from_millis(100)),
+    };
     let debounce = lib.cfg.debounce;
     let max_delay = (debounce * 10).max(Duration::from_secs(10));
     let stop = &sh.stop;
@@ -109,14 +113,30 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
             epoch = Some(e);
             match lib.store.roots() {
                 Ok(roots) => {
+                    let mut unwatched = false;
                     watched.retain(|id, (path, state)| {
                         let keep =
                             roots.iter().any(|r| r.id == *id && &r.path == path) && Arc::ptr_eq(state, &lib.state(*id));
                         if !keep && let Some(w) = watcher.as_mut() {
                             let _ = w.unwatch(path);
+                            unwatched = true;
                         }
                         keep
                     });
+                    // Unwatching a folder drops every watch below it, also those a library folder inside it, or the
+                    // one it is in, needs: watch the folders left again.
+                    if unwatched && let Some(w) = watcher.as_mut() {
+                        for (id, (path, _)) in &watched {
+                            if !szn_sys::vfs::watchable(path) {
+                                continue;
+                            }
+                            let err = w.watch(path, RecursiveMode::Recursive).err().map(|e| e.to_string());
+                            if let Some(e) = &err {
+                                tracing::warn!(root = %path.display(), "cannot watch the library folder: {e}");
+                            }
+                            *lib.state(*id).watch_error.lock().unwrap() = err;
+                        }
+                    }
                     for r in &roots {
                         if watched.contains_key(&r.id) {
                             continue;
@@ -134,7 +154,7 @@ fn run(lib: &Library, sh: &Shared, mut watcher: Option<RecommendedWatcher>) {
                         let skip = lib.state(r.id).no_first_scan.swap(false, Ordering::SeqCst);
                         if !first
                             && !skip
-                            && let Err(e) = lib.scan_scopes(r, &roots, vec![super::Scope::all()], false, Some(stop))
+                            && let Err(e) = lib.scan_scopes(r, vec![super::Scope::all()], false, Some(stop))
                         {
                             tracing::warn!(root = %r.path.display(), "library scan failed: {e}");
                         }

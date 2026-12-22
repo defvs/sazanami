@@ -5,10 +5,15 @@ members = ["crates/*", "tools/fixtures"]
 exclude = ["crates/*/fuzz", "vendor/*"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 license = "MIT"
+
+# The Android app's version code for this version: X.Y.Z is X·10⁸ + Y·10⁶ + Z·10⁴ (docs/ANDROID.md, "Version codes").
+# Change it with the version: the Android build checks it, and F-Droid reads it here at each release tag.
+[workspace.metadata.android]
+version-code = 5000000
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -43,8 +48,13 @@ rand = "=0.10.4"
 ciborium = "=0.2.2"
 bech32 = "=0.12.0"
 age = "=0.12.1"
+# Under age (its translations): without this feature, each embedded file's creation time on disk, that is when Cargo
+# unpacked the crate, is written into the binary (docs/ANDROID.md, "Reproducible builds").
+rust-embed = { version = "=8.14.0", features = ["deterministic-timestamps"] }
 hex = "=0.4.3"
 zstd = "=0.14.5"
+# Wiping the backup key derived from the root key (SPEC §10, Backups). Already in the lock through ed25519-dalek.
+zeroize = "=1.9.2"
 
 # Text
 encoding_rs = "=0.8.44"

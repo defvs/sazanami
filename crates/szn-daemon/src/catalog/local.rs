@@ -7,9 +7,10 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use szn_audio::Analyzer;
-use szn_model::{AudioAnalyzer, BlobHash, BlobStore, FileRef, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot};
+use szn_model::{AudioAnalyzer, BlobHash, BlobStore, Error, FileRef, TAGS_SNAPSHOT_MAX, TagsFile, TagsSnapshot};
 use szn_rip::cue::{self, CueSheet};
 use szn_rip::import::{tag, tag_values};
 
@@ -17,6 +18,20 @@ use super::credits::{self, Listed};
 
 /// At most this many files have their tags read while the catalog is built; more are read in the background.
 pub(crate) const READ_NOW: usize = 64;
+
+/// A file whose tags could not be read for a reason that may pass is read again this long after, at a build.
+const RETRY: Duration = Duration::from_secs(60);
+
+/// One track of a disc image's cue sheet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CueEntry {
+    /// The cue's track number; 0 for the audio before track 1 (hidden track one audio).
+    pub n: u32,
+    /// Its first frame in the image, as the library's track locations have it.
+    pub start: u64,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+}
 
 /// What a file's tags (and, for a disc image, its cue sheet) say.
 #[derive(Clone, Debug, Default)]
@@ -32,8 +47,8 @@ pub(crate) struct FileTags {
     pub n: Option<u32>,
     /// The store a comment names (Bandcamp, Qobuz…).
     pub store: Option<String>,
-    /// For a disc image: title and performer of each track of its cue sheet, in order.
-    pub cue: Vec<(Option<String>, Option<String>)>,
+    /// For a disc image: the tracks of its cue sheet, in order.
+    pub cue: Vec<CueEntry>,
     /// Credits with the names the file lists for them ([`lists`]).
     pub lists: Vec<Listed>,
 }
@@ -54,12 +69,14 @@ pub(crate) fn lists(t: &TagsFile) -> Vec<Listed> {
         .collect()
 }
 
-/// A file as last seen: where, size and time.
+/// A file as last seen: where, size and time; for a disc image, also the size, time and CRC-32 (of a ZIP member) of
+/// its folder's cue sheets, whose titles it shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TagKey {
     pub file: FileRef,
     pub size: u64,
     pub mtime: u64,
+    pub cues: Vec<(u64, u64, Option<u32>)>,
 }
 
 /// A file whose tags are wanted.
@@ -78,6 +95,8 @@ pub(crate) struct Job {
 #[derive(Default)]
 pub(crate) struct TagCache {
     map: Mutex<HashMap<TagKey, Arc<FileTags>>>,
+    /// Files whose tags could not be read for a reason that may pass, and when.
+    failed: Mutex<HashMap<TagKey, Instant>>,
     /// The [`lists`] of the files of records' tags snapshots, by snapshot.
     snapshots: Mutex<HashMap<BlobHash, Arc<[Listed]>>>,
     /// Bumped when tags read in the background arrive.
@@ -88,6 +107,24 @@ pub(crate) struct TagCache {
 impl TagCache {
     pub fn get(&self, k: &TagKey) -> Option<Arc<FileTags>> {
         self.map.lock().unwrap().get(k).cloned()
+    }
+
+    /// Whether a file's tags are to be read: not read yet, and not failed in the last [`RETRY`].
+    pub fn wanted(&self, k: &TagKey) -> bool {
+        !self.map.lock().unwrap().contains_key(k)
+            && self.failed.lock().unwrap().get(k).is_none_or(|t| t.elapsed() >= RETRY)
+    }
+
+    fn put(&self, k: &TagKey, t: Option<FileTags>) {
+        match t {
+            Some(t) => {
+                self.failed.lock().unwrap().remove(k);
+                self.map.lock().unwrap().insert(k.clone(), Arc::new(t));
+            }
+            None => {
+                self.failed.lock().unwrap().insert(k.clone(), Instant::now());
+            }
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -102,6 +139,7 @@ impl TagCache {
     /// Forgets the files not in `keep`.
     pub fn retain(&self, keep: &HashSet<&TagKey>) {
         self.map.lock().unwrap().retain(|k, _| keep.contains(k));
+        self.failed.lock().unwrap().retain(|k, _| keep.contains(k));
     }
 
     /// The [`lists`] of the files of these tags snapshots, each read once from `blobs` when held (at most
@@ -140,8 +178,7 @@ impl TagCache {
         }
         if jobs.len() <= READ_NOW {
             for j in &jobs {
-                let t = read_one(analyzer, j);
-                self.map.lock().unwrap().insert(j.key.clone(), Arc::new(t));
+                self.put(&j.key, read_one(analyzer, j));
             }
             return true;
         }
@@ -159,8 +196,7 @@ impl TagCache {
                         loop {
                             let i = next.fetch_add(1, Ordering::SeqCst);
                             let Some(j) = jobs.get(i) else { break };
-                            let t = read_one(&analyzer, j);
-                            cache.map.lock().unwrap().insert(j.key.clone(), Arc::new(t));
+                            cache.put(&j.key, read_one(&analyzer, j));
                             // Let what was read show every few hundred files.
                             if done.fetch_add(1, Ordering::SeqCst) % 500 == 499 {
                                 cache.generation.fetch_add(1, Ordering::SeqCst);
@@ -189,8 +225,24 @@ fn number(v: Option<String>) -> Option<u32> {
     v?.split('/').next()?.trim().parse().ok()
 }
 
-fn read_one(analyzer: &Analyzer, job: &Job) -> FileTags {
-    let Ok(p) = analyzer.probe(&job.key.file) else { return FileTags::default() };
+/// Whether a read failed for a reason that may pass (permissions, a missing tool, a network share), as the library
+/// scan tells them from refused or broken bytes.
+fn passing(e: &Error) -> bool {
+    match e {
+        Error::Io(io) => !matches!(io.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof),
+        Error::Backend(_) => true,
+        _ => false,
+    }
+}
+
+/// A file's tags; none when they could not be read for a reason that may pass ([`passing`]), so that they are read
+/// again later. A file whose bytes are refused or broken has no tags.
+fn read_one(analyzer: &Analyzer, job: &Job) -> Option<FileTags> {
+    let p = match analyzer.probe(&job.key.file) {
+        Ok(p) => p,
+        Err(e) if passing(&e) => return None,
+        Err(_) => return Some(FileTags::default()),
+    };
     let t = &p.tags;
     let store = t.comments.iter().find_map(|c| {
         let c = String::from_utf8_lossy(c).to_lowercase();
@@ -233,14 +285,27 @@ fn read_one(analyzer: &Analyzer, job: &Job) -> FileTags {
                     .is_some_and(|f| cue::match_file(&f.name, &[job.name.as_str()]).is_some())
             });
         if let Some(sheet) = sheets.chain(embedded).next() {
-            out.cue =
-                sheet.tracks.iter().filter(|t| t.audio()).map(|t| (t.title.clone(), t.performer.clone())).collect();
+            // By the slices the library cut, so that a track is found by where it starts (SPEC §10).
+            out.cue = sheet
+                .image_slices()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| {
+                    let t = sheet.tracks.iter().find(|t| s.n != 0 && t.n == s.n && t.audio());
+                    CueEntry {
+                        n: s.n,
+                        start: s.start,
+                        title: t.and_then(|t| t.title.clone()),
+                        performer: t.and_then(|t| t.performer.clone()),
+                    }
+                })
+                .collect();
             out.album = out.album.or(sheet.title.clone());
             out.albumartist = out.albumartist.or(sheet.performer.clone());
             out.catalog = out.catalog.or(sheet.catalog.clone());
         }
     }
-    out
+    Some(out)
 }
 
 /// What a folder's path says when its files have no tags: "Artist - Title", else the folder's name as the title
@@ -302,5 +367,57 @@ mod tests {
         assert_eq!(disc_of(Path::new("A/01.flac")), None);
         assert_eq!(most_common(["a", "b", "b", "a", "c"]), Some("a".into()));
         assert_eq!(most_common([]), None);
+    }
+
+    /// A short CD-format WAV file whose RIFF INFO names its title.
+    fn wav_titled(title: &str) -> Vec<u8> {
+        let data = vec![0u8; 4 * 588];
+        let mut name = title.as_bytes().to_vec();
+        name.push(0);
+        if name.len() % 2 == 1 {
+            name.push(0);
+        }
+        let mut info = b"INFO".to_vec();
+        info.extend(b"INAM");
+        info.extend((name.len() as u32).to_le_bytes());
+        info.extend(&name);
+        let mut body = b"WAVE".to_vec();
+        body.extend(b"fmt ");
+        body.extend(16u32.to_le_bytes());
+        body.extend(1u16.to_le_bytes());
+        body.extend(2u16.to_le_bytes());
+        body.extend(44100u32.to_le_bytes());
+        body.extend((44100u32 * 4).to_le_bytes());
+        body.extend(4u16.to_le_bytes());
+        body.extend(16u16.to_le_bytes());
+        body.extend(b"data");
+        body.extend((data.len() as u32).to_le_bytes());
+        body.extend(&data);
+        body.extend(b"LIST");
+        body.extend((info.len() as u32).to_le_bytes());
+        body.extend(&info);
+        let mut out = b"RIFF".to_vec();
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    /// DATA-47: a read that fails for a passing reason (here, the file cannot be opened yet) was kept as a file with
+    /// no tags until the daemon restarted.
+    #[test]
+    fn failed_read_is_not_kept_as_empty_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("01.wav");
+        let key = TagKey { file: FileRef::Path(path.clone()), size: 0, mtime: 0, cues: Vec::new() };
+        let job = Job { key: key.clone(), name: "01.wav".into(), image: false, cues: Vec::new() };
+        let cache = Arc::new(TagCache::default());
+        let analyzer = Analyzer::default();
+        assert!(cache.read(&analyzer, vec![job.clone()]));
+        assert!(cache.get(&key).is_none(), "a failed read leaves no tags: {:?}", cache.get(&key));
+        assert!(!cache.wanted(&key), "not read again at once");
+
+        std::fs::write(&path, wav_titled("Tone")).unwrap();
+        assert!(cache.read(&analyzer, vec![job]));
+        assert_eq!(cache.get(&key).and_then(|t| t.title.clone()).as_deref(), Some("Tone"));
     }
 }

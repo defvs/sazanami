@@ -411,10 +411,13 @@ fn flac_path(path: &str) -> String {
     format!("{dir}{stem}.flac")
 }
 
-/// `<prefix><name><suffix>` as one path component, `name` mapped by the rules of SPEC §10 and shortened so that
-/// the whole fits in 255 bytes.
+/// `<prefix><name><suffix>` as one path component, `name` mapped by the rules of SPEC §10 (its first `.` made full
+/// width when it starts the component, see [`unhide`]) and shortened so that the whole fits in 255 bytes.
 pub(crate) fn component(prefix: &str, name: &str, suffix: &str) -> String {
     let mut name = map_name(name);
+    if prefix.is_empty() {
+        name = unhide(&name);
+    }
     let room = 255usize.saturating_sub(prefix.len() + suffix.len());
     if name.len() > room {
         let mut end = room;
@@ -424,6 +427,16 @@ pub(crate) fn component(prefix: &str, name: &str, suffix: &str) -> String {
         name.truncate(end);
     }
     map_name(&format!("{prefix}{name}{suffix}"))
+}
+
+/// A mapped name with a leading `.` made full width (`．`, "...And Justice for All" to "．..And Justice for All"):
+/// a name the download makes is never hidden, as the library skips hidden names (SPEC §10).
+pub(crate) fn unhide(name: &str) -> String {
+    match name.strip_prefix('.') {
+        // Mapped again: `．` takes three bytes.
+        Some(rest) => map_name(&format!("\u{ff0e}{rest}")),
+        None => name.to_string(),
+    }
 }
 
 fn comment_key(c: &[u8]) -> Vec<u8> {
@@ -533,13 +546,14 @@ fn fallback_folder(release: &Release) -> String {
 }
 
 /// The release as `opts.zip` writes it: with a container for a ZIP (`<folder>.zip` with the top folder `<folder>`
-/// when it had none), without one for files (in the folder `<folder>`, else the ZIP's top folder, else its name).
+/// when it had none; a folder name too long for `.zip` is shortened in the ZIP's name), without one for files (in
+/// the folder `<folder>`, else the ZIP's top folder, else its name).
 fn as_written(r: &Release, zip: bool) -> Release {
     let mut r = r.clone();
     if zip {
         if r.container.is_none() {
             let name = if r.folder.is_empty() { fallback_folder(&r) } else { r.folder.clone() };
-            r.container = Some(Container { zip: format!("{name}.zip"), root: Some(name) });
+            r.container = Some(Container { zip: component("", &name, ".zip"), root: Some(name) });
         }
     } else if let Some(c) = r.container.take()
         && r.folder.is_empty()
@@ -630,6 +644,8 @@ fn plan<'r>(
     let mut taken: HashSet<String> = release_paths(release).into_iter().map(collision_key).collect();
     let multi = release.discs.len() > 1;
     let mut out = Vec::new();
+    // Images written under a name of their own: (the record's path, the path written).
+    let mut images: Vec<(String, String)> = Vec::new();
     for disc in &release.discs {
         if disc.tracks.is_empty() {
             continue;
@@ -670,7 +686,7 @@ fn plan<'r>(
                 return Err(invalid(format!("the tracks of image disc {} have different paths", disc.n)));
             }
             let written = match path {
-                Some(p) => p.to_string(),
+                Some(p) => flac_path(p),
                 None => format!("{disc_dir}{}", image_name(&taken, &disc_dir).0),
             };
             let snap = snapshot(path, disc.n, None);
@@ -681,6 +697,11 @@ fn plan<'r>(
                 render(disc.n, t, &tags.comments, true);
             }
             if opts.tracks.is_empty() {
+                if let Some(p) = path
+                    && written != p
+                {
+                    images.push((p.to_string(), written.clone()));
+                }
                 if !from_snapshot {
                     notes.push(format!("{written}: no tags in the snapshot; tags made from the record"));
                 }
@@ -706,7 +727,11 @@ fn plan<'r>(
                 }
                 let title = t.title.clone().unwrap_or_else(|| format!("Track {:02}", t.n));
                 let p = format!("{dir}{}", component(&format!("{:02}. ", t.n), &title, ".flac"));
-                notes.push(format!("track {} of the image {written} written as a file of its own", t.n));
+                notes.push(format!(
+                    "track {} of the image {} written as a file of its own",
+                    t.n,
+                    path.unwrap_or(&written)
+                ));
                 let embed = embed(&own);
                 let content = Content::Audio(AudioFile { format, tracks: vec![t], tags: own, embed });
                 out.push(Item { path: p, content, place: Place::Track(disc.n, t.n) });
@@ -792,7 +817,7 @@ fn plan<'r>(
 
     // The album folder: the original folder, or the deepest folder the template puts every track in.
     let (folder, own) = match template {
-        _ if opts.zip => (release.container.as_ref().map(|c| c.zip.clone()).unwrap_or_default(), true),
+        _ if opts.zip => (release.container.as_ref().map(|c| unhide(&c.zip)).unwrap_or_default(), true),
         Some(_) => {
             let mut common: Option<Vec<(String, bool)>> = None;
             for r in renders.values() {
@@ -812,7 +837,7 @@ fn plan<'r>(
         None => {
             let folder = if release.folder.is_empty() { fallback_folder(release) } else { release.folder.clone() };
             check_component(&folder).map_err(|e| invalid(format!("folder: {e}")))?;
-            (folder, true)
+            (unhide(&folder), true)
         }
     };
     for f in &release.files {
@@ -827,6 +852,17 @@ fn plan<'r>(
         if wanted && !opts.skip.iter().any(|s| naming::skip_matches(s, p)) {
             out.push(Item { path: p.clone(), content: Content::Blob(f.blob, f.size, f.role), place: Place::Release });
         }
+    }
+    // A cue is written as published: next to an image saved under a new name, it still names the old one.
+    for (p, written) in images {
+        let (dir, name) = split_dir(&p);
+        let cue =
+            out.iter().any(|i| matches!(i.content, Content::Blob(_, _, FileRole::Cue)) && split_dir(&i.path).0 == dir);
+        notes.push(if cue {
+            format!("{p} was saved as {written}; its cue still names {name}.")
+        } else {
+            format!("{p} was saved as {written}.")
+        });
     }
     let prefix = match &release.container {
         Some(c) if opts.zip => {
@@ -1116,14 +1152,23 @@ impl Writer<'_> {
         written.sort();
         let mut unchanged = Vec::new();
         self.stop.check()?;
+        let other_bytes = || invalid(format!("{} exists with other bytes; --replace replaces it", dest.display()));
         match existing(&dest)? {
             Existing::File if same_bytes(&out_zip, &dest)? => unchanged = std::mem::take(&mut written),
-            Existing::Nothing => place(&out_zip, &dest)?,
-            Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
-            _ if !self.replace => {
-                return Err(invalid(format!("{} exists with other bytes; --replace replaces it", dest.display())));
+            Existing::Nothing => {
+                if !place(&out_zip, &dest, self.replace)? {
+                    // Written since by another download of the same name.
+                    if !(matches!(existing(&dest)?, Existing::File) && same_bytes(&out_zip, &dest)?) {
+                        return Err(other_bytes());
+                    }
+                    unchanged = std::mem::take(&mut written);
+                }
             }
-            _ => place(&out_zip, &dest)?,
+            Existing::Dir => return Err(invalid(format!("{} is a folder", dest.display()))),
+            _ if !self.replace => return Err(other_bytes()),
+            _ => {
+                place(&out_zip, &dest, true)?;
+            }
         }
         Ok(Rebuilt { path: dest, written, unchanged, missing, notes: Vec::new() })
     }
@@ -1195,11 +1240,23 @@ impl Writer<'_> {
                 return Err(differ_error(&differ));
             }
             self.stop.check()?;
+            let mut written = Vec::new();
             for &i in &placed {
-                place(staged[i].as_deref().expect("staged"), &szn_sys::path::join_rel(out_dir, &items[i].path))?;
+                let (tmp, dest) =
+                    (staged[i].as_deref().expect("staged"), szn_sys::path::join_rel(out_dir, &items[i].path));
+                if place(tmp, &dest, self.replace)? {
+                    written.push(items[i].path.clone());
+                } else if matches!(existing(&dest)?, Existing::File) && same_bytes(tmp, &dest)? {
+                    // Placed since by another download of the same files.
+                    vfs::remove_file(tmp)?;
+                    unchanged.push(items[i].path.clone());
+                } else {
+                    // Another file placed since (another download to the same path): it stays, and the rest of the
+                    // release is not placed.
+                    return Err(differ_error(&[items[i].path.clone()]));
+                }
             }
             drop(work);
-            let mut written: Vec<String> = placed.iter().map(|&i| items[i].path.clone()).collect();
             written.sort();
             unchanged.sort();
             let path = if plan.folder.is_empty() { out_dir.to_path_buf() } else { out_dir.join(&plan.folder) };
@@ -1249,19 +1306,28 @@ fn make_dirs_below(out_dir: &Path, folders: &[&str], made: &mut Vec<PathBuf>) ->
 }
 
 /// Moves a staged file to `dest`: a rename, or (`dest` on another file system than the output folder: a mount
-/// point below it) a copy created new beside `dest` under a random name, then renamed.
-fn place(staged: &Path, dest: &Path) -> Result<()> {
-    match vfs::rename(staged, dest) {
+/// point below it) a copy created new beside `dest` under a random name, then renamed. A file at `dest` is replaced
+/// when `replace`; else it stays, also one placed there since `dest` was looked at, and the answer is `false`.
+fn place(staged: &Path, dest: &Path, replace: bool) -> Result<bool> {
+    let rename = |from: &Path, to: &Path| -> io::Result<bool> {
+        let r = if replace { vfs::rename(from, to) } else { vfs::rename_new(from, to) };
+        match r {
+            Ok(()) => Ok(true),
+            Err(e) if !replace && e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    match rename(staged, dest) {
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             let dir = dest.parent().expect("below the output folder");
             let tmp = dir.join(szn_sys::staging::random_name(".szn-", ".part")?);
-            let r = (|| -> Result<()> {
+            let r = (|| -> Result<bool> {
                 let mut w = BufWriter::with_capacity(1 << 20, szn_sys::staging::create_new(&tmp)?);
                 io::copy(&mut vfs::open(staged)?, &mut w)?;
                 finish(w)?;
-                Ok(vfs::rename(&tmp, dest)?)
+                Ok(rename(&tmp, dest)?)
             })();
-            if r.is_err() {
+            if !matches!(r, Ok(true)) {
                 let _ = vfs::remove_file(&tmp);
             }
             r

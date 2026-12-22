@@ -73,6 +73,57 @@ pub mod qobject {
             words: &QString,
         );
 
+        /// Makes the node from an existing identity (`source` `words` or `file`, as `makeIdentity`) and restores a
+        /// backup file into it (`szn init … --backup`), revoking the install that made it with `revoke_old`. The
+        /// answer comes as `made`.
+        #[qinvokable]
+        #[cxx_name = "makeFromBackup"]
+        fn make_from_backup(
+            self: Pin<&mut Backend>,
+            source: &QString,
+            file: &QString,
+            passphrase: &QString,
+            words: &QString,
+            backup: &QString,
+            revoke_old: bool,
+        );
+
+        /// Restores a backup file into the running node (`szn backup restore`) with the root key from its words
+        /// (`source` `words`) or its file (`file`, with its passphrase). `what` holds the check boxes: 1 the
+        /// settings, 2 the library folders, 4 revoke the old install. The answer comes as `backupRestored`.
+        #[qinvokable]
+        #[cxx_name = "restoreBackup"]
+        fn restore_backup(
+            self: Pin<&mut Backend>,
+            backup: &QString,
+            source: &QString,
+            file: &QString,
+            passphrase: &QString,
+            words: &QString,
+            what: i32,
+        );
+
+        /// Where "Save a backup…" offers to write: in `dir` (the automatic copies' folder; "" for the home folder),
+        /// named as the daemon names its copies.
+        #[qinvokable]
+        #[cxx_name = "defaultBackupFile"]
+        fn default_backup_file(self: &Backend, dir: &QString) -> QString;
+
+        /// A setting's name on the Settings pages, for a restore's report (the Android app's names too).
+        #[qinvokable]
+        #[cxx_name = "settingName"]
+        fn setting_name(self: &Backend, key: &QString) -> QString;
+
+        /// Why a restore did not set the setting `key` (a `why` of its report), in plain words.
+        #[qinvokable]
+        #[cxx_name = "notSetWhy"]
+        fn not_set_why(self: &Backend, key: &QString, why: &QString) -> QString;
+
+        /// A system's name as people write it (`linux`: Linux), for the system a backup was made on.
+        #[qinvokable]
+        #[cxx_name = "systemName"]
+        fn system_name(self: &Backend, system: &QString) -> QString;
+
         /// Revokes a device of an identity with its root key file (`szn device revoke`); the passphrase goes to
         /// `szn` in its environment. The answer comes as `revoked`.
         #[qinvokable]
@@ -153,10 +204,22 @@ pub mod qobject {
         #[qsignal]
         fn reply(self: Pin<&mut Backend>, id: i32, status: i32, body: QString);
 
-        /// The answer to `makeIdentity`: the identity made (empty on failure, with the error), its root key file and,
-        /// for a new identity, its recovery words.
+        /// The answer to `makeIdentity`: the identity made (empty on failure, with the error), its root key file,
+        /// for a new identity its recovery words, and with a backup what its restore did (JSON text).
         #[qsignal]
-        fn made(self: Pin<&mut Backend>, error: QString, key: QString, file: QString, words: QString);
+        fn made(
+            self: Pin<&mut Backend>,
+            error: QString,
+            key: QString,
+            file: QString,
+            words: QString,
+            restored: QString,
+        );
+
+        /// The answer to `restoreBackup`: the error ("" when restored) and what the restore did (JSON text).
+        #[qsignal]
+        #[cxx_name = "backupRestored"]
+        fn backup_restored(self: Pin<&mut Backend>, error: QString, report: QString);
 
         /// The answer to `revokeDevice`: the error, "" when the device is revoked.
         #[qsignal]
@@ -200,7 +263,8 @@ impl qobject::Backend {
     fn request(self: Pin<&mut Self>, id: i32, path: &QString, body: &QString) {
         let thread = self.qt_thread();
         let (path, body) = (path.to_string(), body.to_string());
-        crate::pool::run(move || {
+        let lane = path.clone();
+        crate::pool::request(&lane, move || {
             let conn = crate::conn();
             let a = conn.request(&path, if body.is_empty() { None } else { Some(&body) });
             let text = a.body.to_string();
@@ -238,26 +302,85 @@ impl qobject::Backend {
         passphrase: &QString,
         words: &QString,
     ) {
+        let req = |source| setup::Request {
+            identity,
+            source,
+            file: std::path::PathBuf::from(file.to_string()),
+            passphrase: Secret::new(passphrase.to_string()),
+            words: Secret::new(words.to_string()),
+            backup: None,
+            revoke_old: false,
+        };
+        let r = setup::Source::parse(&source.to_string()).map(req);
+        make(self, r);
+    }
+
+    fn make_from_backup(
+        self: Pin<&mut Self>,
+        source: &QString,
+        file: &QString,
+        passphrase: &QString,
+        words: &QString,
+        backup: &QString,
+        revoke_old: bool,
+    ) {
+        let req = |source| setup::Request {
+            identity: false,
+            source,
+            file: std::path::PathBuf::from(file.to_string()),
+            passphrase: Secret::new(passphrase.to_string()),
+            words: Secret::new(words.to_string()),
+            backup: Some(std::path::PathBuf::from(backup.to_string())),
+            revoke_old,
+        };
+        let r = setup::Source::parse(&source.to_string()).map(req);
+        make(self, r);
+    }
+
+    fn restore_backup(
+        self: Pin<&mut Self>,
+        backup: &QString,
+        source: &QString,
+        file: &QString,
+        passphrase: &QString,
+        words: &QString,
+        what: i32,
+    ) {
         let thread = self.qt_thread();
-        let source = source.to_string();
-        let file = std::path::PathBuf::from(file.to_string());
-        let passphrase = Secret::new(passphrase.to_string());
-        let words = Secret::new(words.to_string());
+        let req = |source| setup::Restore {
+            backup: std::path::PathBuf::from(backup.to_string()),
+            source,
+            file: std::path::PathBuf::from(file.to_string()),
+            passphrase: Secret::new(passphrase.to_string()),
+            words: Secret::new(words.to_string()),
+            settings: what & 1 != 0,
+            folders: what & 2 != 0,
+            revoke_old: what & 4 != 0,
+        };
+        let r = setup::Source::parse(&source.to_string()).map(req);
         std::thread::spawn(move || {
-            let r = setup::Source::parse(&source).and_then(|source| {
-                setup::make(&crate::conn().local, setup::Request { identity, source, file, passphrase, words })
-            });
-            let _ = thread.queue(move |b| match r {
-                Ok(m) => {
-                    let words = QString::from(m.words.as_str());
-                    drop(m.words);
-                    b.made(QString::default(), QString::from(&m.key), QString::from(&m.root_key_file), words)
-                }
-                Err(e) => {
-                    b.made(QString::from(&format!("{e:#}")), QString::default(), QString::default(), QString::default())
-                }
-            });
+            let (error, report) = match r.and_then(|req| setup::restore(&crate::conn().local, req)) {
+                Ok(report) => (String::new(), report),
+                Err(e) => (format!("{e:#}"), String::new()),
+            };
+            let _ = thread.queue(move |b| b.backup_restored(QString::from(&error), QString::from(&report)));
         });
+    }
+
+    fn default_backup_file(&self, dir: &QString) -> QString {
+        QString::from(&setup::default_backup_file(&dir.to_string()).display().to_string())
+    }
+
+    fn setting_name(&self, key: &QString) -> QString {
+        QString::from(szn_daemon::backup::names::setting_name(&key.to_string()))
+    }
+
+    fn not_set_why(&self, key: &QString, why: &QString) -> QString {
+        QString::from(&szn_daemon::backup::names::not_set_why(&key.to_string(), &why.to_string()))
+    }
+
+    fn system_name(&self, system: &QString) -> QString {
+        QString::from(szn_daemon::backup::names::system_name(&system.to_string()))
     }
 
     fn revoke_device(self: Pin<&mut Self>, device: &QString, file: &QString, passphrase: &QString) {
@@ -348,6 +471,31 @@ impl qobject::Backend {
         let _ = writeln!(out, "{}", text.to_string().replace('\n', " "));
         let _ = out.flush();
     }
+}
+
+/// Runs `szn` for a setup request on a worker thread; the answer comes as `made`. The words and the passphrase are
+/// wiped once used.
+fn make(b: Pin<&mut qobject::Backend>, r: anyhow::Result<setup::Request>) {
+    let thread = b.qt_thread();
+    std::thread::spawn(move || {
+        let r = r.and_then(|req| setup::make(&crate::conn().local, req));
+        let _ = thread.queue(move |b| match r {
+            Ok(m) => {
+                let words = QString::from(m.words.as_str());
+                drop(m.words);
+                let (key, file, restored) =
+                    (QString::from(&m.key), QString::from(&m.root_key_file), QString::from(&m.restored));
+                b.made(QString::default(), key, file, words, restored)
+            }
+            Err(e) => b.made(
+                QString::from(&format!("{e:#}")),
+                QString::default(),
+                QString::default(),
+                QString::default(),
+                QString::default(),
+            ),
+        });
+    });
 }
 
 /// Publishes a connection state to QML.

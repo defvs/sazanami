@@ -36,11 +36,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +60,7 @@ import io.github.defvs.sazanami.nav.Navigator
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 /** Whom a folder is shared with: "Everyone", its groups' names, both, or "Nobody". */
 fun sharedWith(f: LibraryFolder, groups: List<GroupSummary>, everyone: String, nobody: String): String {
@@ -65,6 +68,36 @@ fun sharedWith(f: LibraryFolder, groups: List<GroupSummary>, everyone: String, n
         f.groups.map { id -> groups.firstOrNull { it.id == id }?.name ?: id.take(8) }
     return if (names.isEmpty()) nobody else names.joinToString(", ")
 }
+
+/**
+ * Shares [f] with everyone ([shared]) and with the groups [groupIds]; the node's refusal, or null. The download
+ * folder's public sharing is a setting of its own (`download_dir_shared`: the node sets the folder from it at each
+ * start), so its groups change first, with its public sharing as it is, then the setting (as the desktop does).
+ */
+internal suspend fun shareFolder(
+    api: SznApi,
+    f: LibraryFolder,
+    isDownloads: Boolean,
+    shared: Boolean,
+    groupIds: List<String>,
+): String? {
+    suspend fun add(shared: Boolean): String? {
+        val r = api.post<JsonObject, LibraryAdd>("/api/library/add", LibraryAdd(f.path, shared, groupIds, scan = false))
+        return (r as? ApiResult.Failure)?.message
+    }
+    if (!isDownloads) return add(shared)
+    if (groupIds.sorted() != f.groups.sorted()) add(f.shared)?.let { return it }
+    if (shared == f.shared) return null
+    val r = api.post<SettingsAnswer, Map<String, JsonPrimitive>>(
+        "/api/settings",
+        mapOf("download_dir_shared" to JsonPrimitive(shared)),
+    )
+    return (r as? ApiResult.Failure)?.message
+}
+
+/** Whether a folder's grant is still needed: another folder of the node ([others]) is it, lies in it or holds it. */
+internal fun grantNeeded(path: String, others: List<String>): Boolean =
+    others.any { it == path || it.startsWith("$path/") || path.startsWith("$it/") }
 
 /** Settings, Library folders: the folders, their sharing and scans; add, rescan, remove; the scanning settings. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -107,17 +140,17 @@ fun FoldersPane(nav: Navigator) {
         }.onFailure { error = it.message }
     }
 
+    // The node's folders whose grants stay (library folders, the download folder, the automatic backups'
+    // folder); null while they are not known.
+    fun nodeFolders(): List<String>? {
+        val folders = library.value?.folders ?: return null
+        val s = settings.value ?: return null
+        val backupDir = (s.settings["backup_dir"] as? JsonPrimitive)?.contentOrNull
+        return folders.map { it.path } + listOfNotNull(downloads, backupDir)
+    }
+
     suspend fun share(f: LibraryFolder, shared: Boolean, groupIds: List<String>) {
-        val isDownloads = f.path == downloads
-        val r = if (isDownloads && groups.isEmpty()) {
-            api.post<SettingsAnswer, Map<String, JsonPrimitive>>(
-                "/api/settings",
-                mapOf("download_dir_shared" to JsonPrimitive(shared)),
-            )
-        } else {
-            api.post<JsonObject, LibraryAdd>("/api/library/add", LibraryAdd(f.path, shared, groupIds, scan = false))
-        }
-        error = (r as? ApiResult.Failure)?.message
+        error = shareFolder(api, f, f.path == downloads, shared, groupIds)
         library.reload()
         settings.reload()
     }
@@ -218,11 +251,10 @@ fun FoldersPane(nav: Navigator) {
                 scope.launch {
                     when (val r = api.post<JsonObject, PathBody>("/api/library/remove", PathBody(f.path))) {
                         is ApiResult.Ok -> {
-                            // The grant stays while another folder of the node lies in it or holds it.
-                            val others = library.value?.folders.orEmpty().map { it.path }.filter { it != f.path } +
-                                listOfNotNull(downloads)
-                            val needed = others.any { it.startsWith(f.path + "/") || f.path.startsWith("$it/") || it == f.path }
-                            if (!needed) services.folders.release(f.path)
+                            // The grant stays while another folder of the node lies in it or holds it (the
+                            // automatic backup copies' folder too).
+                            val others = nodeFolders()?.filter { it != f.path }
+                            if (others != null && !grantNeeded(f.path, others)) services.folders.release(f.path)
                             error = null
                         }
                         is ApiResult.Failure -> error = r.message
@@ -244,7 +276,11 @@ fun FoldersPane(nav: Navigator) {
     }
 
     if (adding) {
-        AddFolderDialog(api, groups, onDismiss = { adding = false }, onAdded = {
+        val unused: (String) -> Unit = { path ->
+            val others = nodeFolders()
+            if (others != null && !grantNeeded(path, others)) services.folders.release(path)
+        }
+        AddFolderDialog(api, groups, onUnused = unused, onDismiss = { adding = false }, onAdded = {
             adding = false
             library.reload()
         })
@@ -334,9 +370,19 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
     ) { Text(label) }
 }
 
-/** "Add a library folder": the folder, picked, and whom it is shared with. */
+/**
+ * "Add a library folder": the folder, picked, and whom it is shared with. [onUnused] gets each folder picked and not
+ * added when the dialog goes (its grant may go too); [picker] is Android's folder picker ([rememberFolderPicker]).
+ */
 @Composable
-private fun AddFolderDialog(api: SznApi, groups: List<GroupSummary>, onDismiss: () -> Unit, onAdded: () -> Unit) {
+internal fun AddFolderDialog(
+    api: SznApi,
+    groups: List<GroupSummary>,
+    onUnused: (String) -> Unit,
+    onDismiss: () -> Unit,
+    onAdded: () -> Unit,
+    picker: @Composable ((Result<String>) -> Unit) -> (String?) -> Unit = { rememberFolderPicker(it) },
+) {
     val scope = rememberCoroutineScope()
     var path by remember { mutableStateOf("") }
     var shareIt by remember { mutableStateOf(true) }
@@ -344,7 +390,24 @@ private fun AddFolderDialog(api: SznApi, groups: List<GroupSummary>, onDismiss: 
     var with by remember { mutableStateOf("public") }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
-    val pick = rememberFolderPicker { r -> r.onSuccess { path = it; error = null }.onFailure { error = it.message } }
+    // Every folder picked, and whether the last one was added: the others are given back when the dialog goes.
+    val picked = remember { mutableListOf<String>() }
+    var added by remember { mutableStateOf(false) }
+    val giveBack by rememberUpdatedState(onUnused)
+    DisposableEffect(Unit) {
+        onDispose {
+            for (p in picked.distinct()) {
+                if (!added || !(p == path || p.startsWith("$path/") || path.startsWith("$p/"))) giveBack(p)
+            }
+        }
+    }
+    val pick = picker { r ->
+        r.onSuccess {
+            picked += it
+            path = it
+            error = null
+        }.onFailure { error = it.message }
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.set_add_folder_title)) },
@@ -399,7 +462,10 @@ private fun AddFolderDialog(api: SznApi, groups: List<GroupSummary>, onDismiss: 
                             LibraryAdd(path, with == "public", listOfNotNull(with.takeIf { it != "public" && it.isNotEmpty() }), scan = true)
                         }
                         when (val r = api.post<JsonObject, LibraryAdd>("/api/library/add", body)) {
-                            is ApiResult.Ok -> onAdded()
+                            is ApiResult.Ok -> {
+                                added = true
+                                onAdded()
+                            }
                             is ApiResult.Failure -> error = r.message
                         }
                         busy = false

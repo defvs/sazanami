@@ -22,19 +22,26 @@ import io.github.defvs.sazanami.core.LocalAppServices
 import io.github.defvs.sazanami.nav.LocalCanPop
 import io.github.defvs.sazanami.nav.Navigator
 import io.github.defvs.sazanami.nav.Route
+import io.github.defvs.sazanami.setup.nextSetupStep
 import kotlinx.serialization.Serializable
 
 /** The platform's screens (plat): the setup's Permissions step, Background and battery. */
 fun EntryProviderScope<NavKey>.platformEntries(nav: Navigator) {
     entry<Route.SetupPermissions> {
         // Shown over the tabs (a node set up before), the step is shown once: Back is Skip there.
-        val prefs = LocalAppServices.current.platform.prefs
+        val services = LocalAppServices.current
+        val prefs = services.platform.prefs
         BackHandler(enabled = !nav.inSetup) {
             prefs.permissionsStepDone = true
             nav.back()
         }
-        // In the setup flow the next step is Follow; over the tabs it goes back.
-        PermissionsStep(onDone = { if (nav.inSetup) nav.navigate(Route.SetupFollow) else nav.back() })
+        // The first step after a restore that left the name step out: no way back (as from the name step).
+        BackHandler(enabled = nav.inSetup && services.backup.setupSteps?.name == false) {}
+        // In the setup flow the next step is Follow (unless a restore brought the follows back); over the tabs it
+        // goes back.
+        PermissionsStep(onDone = {
+            if (nav.inSetup) nav.nextSetupStep(services.backup.setupSteps, Route.SetupPermissions) else nav.back()
+        })
     }
     entry<Route.SettingsBackground> { BackgroundSettings(nav) }
     entry<PlatformRoute.NetworkRestart> { NetworkRestartCheck(nav) }

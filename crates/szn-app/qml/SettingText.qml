@@ -5,7 +5,7 @@ import QtQuick.Dialogs
 import net.sazanami.app
 
 // A text setting of the node, sent when the field is left or Enter is pressed. `list`: a list of values, written
-// separated by commas. `folder`: a Choose… button picks a folder.
+// separated by commas. `folder`: a Choose… button picks a folder. `nullable`: an emptied field unsets the setting.
 RowLayout {
     id: s
     property var settings: null
@@ -14,6 +14,7 @@ RowLayout {
     property bool list: false
     property bool mono: false
     property bool folder: false
+    property bool nullable: false
     property real fieldWidth: 0
     property alias field: f
     readonly property string want: {
@@ -28,7 +29,8 @@ RowLayout {
     function send() {
         if (!settings || f.text === want) return;
         const t = f.text.trim();
-        settings.set(key, list ? t.split(",").map((x) => x.trim()).filter((x) => x !== "") : t);
+        const v = list ? t.split(",").map((x) => x.trim()).filter((x) => x !== "") : t;
+        settings.set(key, nullable && t === "" ? null : v);
     }
 
     Field {

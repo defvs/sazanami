@@ -175,11 +175,7 @@ impl Store {
     /// What a record's log and AccurateRip results give, else what the node's own audio of its version gives.
     pub fn facts_of(&self, record: &EntryId, version: &VersionId) -> Result<Option<RecordFacts>> {
         let g = self.reader()?;
-        let read = |sql: &str, key: &[u8; 32]| {
-            g.query_row(sql, [key], |r| Ok(RecordFacts { accurate_rip: r.get(0)?, log_score: r.get(1)? }))
-                .optional()
-                .db()
-        };
+        let read = |sql: &str, key: &[u8; 32]| g.query_row(sql, [key], RecordFacts::from_row).optional().db();
         match read("SELECT accurate, log_score FROM record_facts WHERE entry = ?1", &record.0)? {
             Some(f) => Ok(Some(f)),
             None => read("SELECT accurate, log_score FROM version_facts WHERE version = ?1", &version.0),

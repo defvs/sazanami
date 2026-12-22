@@ -1,6 +1,8 @@
 # Every version of the Android app's build, in one place. Change one only here.
 [versions]
 agp = "9.5.3"
+# R8, which shrinks the Kotlin code in release builds: a later one than AGP's own (android/build.gradle.kts).
+r8 = "9.6.3"
 kotlin = "2.5.0"
 composeBom = "2026.12.00"
 activity = "1.13.0"
@@ -59,6 +61,9 @@ media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", versi
 media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
 media3-common = { group = "androidx.media3", name = "media3-common", version.ref = "media3" }
 kotlinx-coroutines-guava = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-guava", version.ref = "coroutines" }
+
+# build
+r8 = { group = "com.android.tools", name = "r8", version.ref = "r8" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

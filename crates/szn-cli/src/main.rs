@@ -62,6 +62,12 @@ enum Cmd {
         /// A label for this device (public).
         #[arg(long)]
         label: Option<String>,
+        /// With --recover or --root-key: restore this backup file into the new node (checked whole first).
+        #[arg(long, value_name = "FILE")]
+        backup: Option<PathBuf>,
+        /// With --backup: revoke the device key of the install that made the backup, keeping what it signed.
+        #[arg(long, requires = "backup")]
+        revoke_old: bool,
     },
     /// The identities of this node: list, new, join, and the recovery words of a root key file.
     #[command(subcommand)]
@@ -69,6 +75,9 @@ enum Cmd {
     /// Devices of an identity: list, add or revoke (add and revoke need the root key file).
     #[command(subcommand)]
     Device(DeviceCmd),
+    /// Backups of this node: save one, restore one, the automatic copies.
+    #[command(subcommand)]
+    Backup(BackupCmd),
     /// Run the node.
     Daemon {
         /// The API's address [default: 127.0.0.1:7740]. Anything but a loopback address lets other computers reach it.
@@ -342,6 +351,38 @@ enum IdentityCmd {
 }
 
 #[derive(Subcommand)]
+enum BackupCmd {
+    /// Write a backup file of this node (encrypted to its identity; it holds no private key).
+    Save {
+        /// The file to write.
+        file: PathBuf,
+        /// Leave out the small files that go with the records (logs, cues, tags, covers).
+        #[arg(long)]
+        no_blobs: bool,
+    },
+    /// Restore a backup file into the running node: what it holds is added, nothing is removed. Opening it takes the
+    /// root key: its 24 words (asked, or read from standard input) or --root-key.
+    Restore {
+        /// The backup file.
+        file: PathBuf,
+        /// The root key file, instead of the words.
+        #[arg(long, value_name = "FILE")]
+        root_key: Option<PathBuf>,
+        /// Also set the backup's settings.
+        #[arg(long)]
+        settings: bool,
+        /// Also add the backup's library folders that exist here, with their sharing.
+        #[arg(long)]
+        folders: bool,
+        /// Revoke the device key of the install that made the backup, keeping what it signed.
+        #[arg(long)]
+        revoke_old: bool,
+    },
+    /// The automatic copies: their settings and the last one made.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum DeviceCmd {
     /// An identity's devices.
     List {
@@ -562,6 +603,13 @@ impl Ctx {
         Client::for_data_dir(&self.data_dir)
     }
 
+    /// The settings file the daemon of this data folder reads.
+    fn config_file(&self) -> Option<PathBuf> {
+        self.config
+            .clone()
+            .or_else(|| szn_daemon::config::config_path(self.data_given.then_some(self.data_dir.as_path())))
+    }
+
     /// Prints an answer: JSON as the API gave it, or the text `human` makes (from peer text cleaned for a
     /// terminal, [`clean`]).
     fn print(&self, v: &Value, human: impl FnOnce(&Value)) {
@@ -606,11 +654,21 @@ fn absolute(p: &Path) -> PathBuf {
 
 fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Init { passphrase, root_key, recover, root_key_out, label } => {
-            keycmd::init(ctx, passphrase, root_key.as_deref(), recover, root_key_out, label)
-        }
+        Cmd::Init { passphrase, root_key, recover, root_key_out, label, backup, revoke_old } => keycmd::init(
+            ctx,
+            keycmd::InitArgs {
+                with_passphrase: passphrase,
+                root_key,
+                recover,
+                root_key_out,
+                label,
+                backup,
+                revoke_old,
+            },
+        ),
         Cmd::Identity(c) => keycmd::identity(ctx, c),
         Cmd::Device(c) => keycmd::device(ctx, c),
+        Cmd::Backup(c) => keycmd::backup(ctx, c),
         Cmd::Daemon { listen } => daemon(ctx, listen),
         Cmd::Stop => {
             let v = ctx.client()?.post("/api/shutdown", &json!({}))?;
@@ -827,10 +885,7 @@ fn split_zip_path(file: &Path, member: Option<String>) -> Result<(PathBuf, Optio
 }
 
 fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
-    let config = ctx
-        .config
-        .clone()
-        .or_else(|| szn_daemon::config::config_path(ctx.data_given.then_some(ctx.data_dir.as_path())));
+    let config = ctx.config_file();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("SZN_LOG")
@@ -839,7 +894,14 @@ fn daemon(ctx: &Ctx, listen: Option<SocketAddr>) -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(szn_sys::term::stderr_colours())
         .init();
-    let opts = szn_daemon::run::Options { data_dir: ctx.data_dir.clone(), config, listen, embedded: None };
+    let opts = szn_daemon::run::Options {
+        data_dir: ctx.data_dir.clone(),
+        config,
+        listen,
+        embedded: None,
+        system_backup: None,
+        backup_every: None,
+    };
     szn_daemon::run::run(opts, szn_daemon::net::starter())
 }
 

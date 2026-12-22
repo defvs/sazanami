@@ -137,7 +137,7 @@ class ReleaseModel(private val api: SznApi, val id: String, initial: ReleaseTab)
                 job = r.value.job
                 error = null
             }
-            is ApiResult.Failure -> if (page == null) error = r.message
+            is ApiResult.Failure -> error = r.message
         }
     }
 
@@ -327,6 +327,8 @@ fun ReleaseScreen(nav: Navigator, id: String, initial: ReleaseTab) {
                 val wide = maxWidth >= 600.dp
                 val tracks = remember(p) { p.allTracks }
                 LazyColumn(state = list, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 16.dp)) {
+                    // Read again, the page failed (the release gone, the node restarting): said above it.
+                    model.error?.let { e -> item(key = "error") { ListMessage(e, error = true) } }
                     item(key = "head") {
                         ReleaseHead(p, wide, actions, mainGroups = joined)
                     }
@@ -867,14 +869,14 @@ private fun androidx.compose.foundation.lazy.LazyListScope.versionItems(p: Relea
     }
 }
 
-private fun androidx.compose.foundation.lazy.LazyListScope.fileItems(p: ReleasePage, nav: Navigator) {
+internal fun androidx.compose.foundation.lazy.LazyListScope.fileItems(p: ReleasePage, nav: Navigator) {
     items(p.files, key = { "f:" + it.path }) { f ->
         val text = f.role in listOf("log", "cue", "playlist", "other") && f.blob != null
         ListItem(
             leadingContent = { Icon(fileIcon(f.role), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant) },
             headlineContent = { Text(f.path, maxLines = 2, overflow = TextOverflow.MiddleEllipsis) },
             supportingContent = { Text(roleWord(f.role) + " · " + LibFmt.size(f.size)) },
-            modifier = Modifier.combinedClickable(enabled = text, onClick = { nav.navigate(Route.Text(f.blob.orEmpty(), f.path)) }),
+            modifier = Modifier.combinedClickable(enabled = text, onClick = { nav.navigate(Route.Text(f.blob.orEmpty(), f.path, release = p.id, path = f.path)) }),
         )
     }
 }

@@ -43,7 +43,11 @@ Win {
         Backend.revokeDevice(device.key, file, locked ? pass.text : "");
     }
 
-    onClosing: { pass.text = ""; busy = false; }
+    // While it works the window stays: its outcome is shown when it comes.
+    onClosing: (close) => {
+        if (busy) { close.accepted = false; return; }
+        pass.text = "";
+    }
     Connections {
         target: Backend
         function onRevoked(e) {
@@ -111,7 +115,15 @@ Win {
         RowLayout {
             Layout.alignment: Qt.AlignRight
             spacing: 6
-            PButton { objectName: "revoke-cancel"; text: "Cancel"; onClicked: w.close() }
+            BusyIndicator {
+                objectName: "revoke-busy"
+                visible: w.busy
+                running: visible
+                padding: 0
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+            }
+            PButton { objectName: "revoke-cancel"; enabled: !w.busy; text: "Cancel"; onClicked: w.close() }
             PButton {
                 objectName: "revoke-ok"
                 text: "Revoke"

@@ -57,6 +57,19 @@ const PEER_GRACE: Duration = Duration::from_secs(1);
 const FIND_PAGES: usize = 10;
 /// How long a provider lookup may take.
 const PROVIDER_WAIT: Duration = Duration::from_secs(10);
+/// How long a sync round's feed lookup waits for more providers once the first one came (SPEC §8, Lookups); the
+/// lookup goes on, and what it finds later goes to the next round. Also how long the round waits for a provider it
+/// found, not connected, to connect (SPEC §9). Between 16 nodes the first provider came within 50 ms of a lookup's
+/// start (2,524 lookups) and half the lookups had ended within 62 ms, while one that asked a node that is gone waited
+/// out the 7 s dial timeout. On the internet one more step of the query (a dial of a new peer, about 4 round trips,
+/// then its answer) takes about 1.5 s at 300 ms a round trip.
+const PROVIDER_GRACE: Duration = Duration::from_secs(2);
+/// How long a sync round's feed lookup waits for its first provider (SPEC §8, Lookups): with none by then it takes
+/// none, and the query goes on for the next round. Between 16 nodes 404 of 2,928 lookups found no provider, and a
+/// tenth of those took 5 s or more, their queries waiting on nodes that did not answer; a lookup that found one had
+/// it within 50 ms. On the internet a step of the query that dials a new peer takes about 1.5 s at 300 ms a round
+/// trip: 3 s leaves two.
+const PROVIDER_FIRST: Duration = Duration::from_secs(3);
 /// How long `get` waits for a tags snapshot it does not hold.
 const PREFETCH_TAGS: Duration = Duration::from_secs(120);
 /// How long `get` waits for embedded pictures whose size the record does not give.
@@ -319,24 +332,41 @@ impl Net {
         for a in plan.all.iter().chain(&plan.control).chain(&plan.keys).take(FEED_LOOKUPS) {
             let p2p = p2p.clone();
             let (a, key) = (*a, DhtKey::feed(a));
-            lookups.spawn(async move { (a, p2p.find_providers(key, PROVIDER_WAIT).await) });
+            lookups.spawn(async move {
+                (a, p2p.find_providers_soon(key, PROVIDER_WAIT, PROVIDER_FIRST, PROVIDER_GRACE).await)
+            });
         }
         let mut providers: Vec<(PublicKey, Vec<PeerId>)> = Vec::new();
+        // The providers not connected, with how long the round waits for them to connect (SPEC §9).
+        let mut dial_by: HashMap<PeerId, tokio::time::Instant> = HashMap::new();
+        let connected_now = peers.clone();
         while let Some(r) = lookups.join_next().await {
             let Ok((a, found)) = r else { continue };
-            let found: Vec<PeerId> = found.into_iter().filter(|p| *p != me).take(FEED_PROVIDERS).collect();
-            for p in &found {
+            let found: Vec<(PeerId, tokio::time::Instant)> =
+                found.into_iter().filter(|(p, _)| *p != me).take(FEED_PROVIDERS).collect();
+            for (p, at) in &found {
                 if !peers.contains(p) {
                     peers.push(*p);
                 }
+                if !connected_now.contains(p) {
+                    let by = *at + PROVIDER_GRACE;
+                    dial_by.entry(*p).and_modify(|t| *t = (*t).min(by)).or_insert(by);
+                }
             }
-            providers.push((a, found));
+            providers.push((a, found.into_iter().map(|(p, _)| p).collect()));
         }
         let sessions = plan.sessions();
         let mut results = Vec::new();
         if !sessions.is_empty() {
             let sync = |peer| sync_peer(p2p.clone(), peer, sessions.clone());
-            results = self.peer_syncs.round(&peers, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t)).await;
+            let connected = |peer: PeerId| {
+                let p2p = p2p.clone();
+                async move { p2p.connected().await.is_ok_and(|c| c.iter().any(|i| i.peer == peer)) }
+            };
+            results = self
+                .peer_syncs
+                .round(&peers, &dial_by, rounds::ROUND_TIMES, sync, |t| self.spawn_value(t), connected)
+                .await;
         }
         results.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
         self.note_reach(&providers, &results);

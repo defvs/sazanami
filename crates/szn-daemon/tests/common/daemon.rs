@@ -88,8 +88,13 @@ impl Daemon {
 
     /// [`Daemon::start_net`] with the public node listening on `listen`.
     pub fn start_net_on(listen: &str, extra: &str) -> Self {
+        Self::start_net_every(listen, 5, extra)
+    }
+
+    /// [`Daemon::start_net_on`] with sync rounds every `secs` seconds.
+    pub fn start_net_every(listen: &str, secs: u64, extra: &str) -> Self {
         let net =
-            format!("p2p_listen = [\"{listen}\"]\nbootstrap = []\nsync_interval_secs = 5\nrelay_server = false\n");
+            format!("p2p_listen = [\"{listen}\"]\nbootstrap = []\nsync_interval_secs = {secs}\nrelay_server = false\n");
         Self::start_full(&format!("{net}{extra}"), true, |_| {})
     }
 

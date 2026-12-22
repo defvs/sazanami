@@ -107,17 +107,23 @@ impl PeerSyncs {
     /// Runs `sync` with each of `peers`, each in a task given to `spawn`. A peer still syncing from an earlier round
     /// is waited for up to `times.wait`, then reported `running`; a peer's sync that passes `times.peer_max` is
     /// stopped (`error: "timed out"`, `more: true`). Returns within `times.wait` of the tasks' start: the results of
-    /// the peers done by then, `{peer, stored: 0, running: true}` for the others, whose tasks go on.
-    pub async fn round<S, Fut>(
+    /// the peers done by then, `{peer, stored: 0, running: true}` for the others, whose tasks go on. A peer in
+    /// `dial_by` (a provider the round's lookups found, not connected) that `connected` says is still not connected at
+    /// its time there is reported `running` then: its dial and sync go on.
+    pub async fn round<S, Fut, C, CFut>(
         &self,
         peers: &[PeerId],
+        dial_by: &HashMap<PeerId, tokio::time::Instant>,
         times: RoundTimes,
         sync: S,
         spawn: impl Fn(Task) -> JoinHandle<Value>,
+        connected: C,
     ) -> Vec<Value>
     where
         S: Fn(PeerId) -> Fut,
         Fut: Future<Output = Value> + Send + 'static,
+        C: Fn(PeerId) -> CFut,
+        CFut: Future<Output = bool>,
     {
         let running = |peer: &PeerId| json!({ "peer": peer_text(peer), "stored": 0, "running": true });
         let mut tasks = Vec::new();
@@ -138,7 +144,15 @@ impl PeerSyncs {
         let deadline = tokio::time::Instant::now() + times.wait;
         let mut out = Vec::new();
         for (peer, mut task) in tasks {
-            match tokio::time::timeout_at(deadline, &mut task).await {
+            let mut until = deadline;
+            if let Some(by) = dial_by.get(&peer) {
+                until = (*by).min(deadline);
+            }
+            let mut r = tokio::time::timeout_at(until, &mut task).await;
+            if r.is_err() && until < deadline && connected(peer).await {
+                r = tokio::time::timeout_at(deadline, &mut task).await;
+            }
+            match r {
                 Ok(Ok(v)) => out.push(v),
                 Ok(Err(e)) => tracing::warn!(%peer, "feed sync task: {e}"),
                 Err(_) => out.push(running(&peer)),

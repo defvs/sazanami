@@ -530,6 +530,12 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 
 **Lookups**:
 - Use disjoint query paths and do not stop at the first 20 providers.
+- A sync round's lookup of a feed's providers (§9) takes the providers found until 2 s after the first one came, or
+  none if none came within 3 s, without waiting for the rest of the query. The query goes on, up to 10 s, and the
+  providers it finds after that are kept for an hour and come after the found ones in the next lookup of the feed. A
+  query waits for every peer it asks, and a peer that is gone holds it for the 7 s dial timeout. Between 16 nodes
+  the first provider came within 50 ms; on the internet a step of the query that dials a new peer (about 4 round
+  trips, then its answer) takes about 1.5 s at 300 ms a round trip, and 3 s leaves two.
 - Peers learned from `Have` responses (§9) are used alongside the DHT.
 - **Orphan lookups**: local database, then connected peers (`Find`, 8 at a time, directly connected ones first;
   once every track is found, no more peers are asked and the peers already asked get up to 1 s to answer), then up
@@ -610,7 +616,8 @@ A dial of a peer that reaches another peer, or this node, shows that the peer is
 from a backup answers at its address with a new peer ID (§10, Backups), while provider records give its old ones there
 for up to 48 hours. The address leaves the peer's addresses and the Kademlia routing table, and is not taken for it
 again (from provider records, lookups or `Have` answers) for an hour, or until the peer connects. Until then the node
-dials such a peer only at its other addresses, and a provider lookup neither dials nor returns one that has none left.
+dials such a peer only at its other addresses, Kademlia's own queries too (they ask the providers other nodes list,
+at the addresses of those nodes' records), and a provider lookup neither dials nor returns one that has none left.
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
@@ -663,11 +670,13 @@ is undecodable: the receiver resets the stream. Semantics:
     fails at once as a failed dial: a round's lookups dial the feeds' providers they find, and the round's sessions
     with one they could not reach, or a round queued behind another's sync with it, do not dial it again (each dial
     of a peer that is gone waits out the 7 s timeout, §8). A round reports within a minute; the peers still syncing
-    then go on. `POST /api/sync`
+    then go on. A provider the round's lookups found that is not connected is waited for until it connects, up to
+    2 s after it was found (it is dialled then): one not connected by then is reported as still syncing, and its dial
+    and sync go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
     `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
     `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still
-    syncing. `GET /api/status` gives `syncing`: a round or a peer's sync is running.
+    syncing (or still being dialled). `GET /api/status` gives `syncing`: a round or a peer's sync is running.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it

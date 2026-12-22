@@ -182,13 +182,10 @@ impl Store {
             }
         }
         drop(rest);
-        for b in freed {
-            let used: bool = tx.prepare_cached("SELECT 1 FROM small_blobs WHERE blob = ?1").db()?.exists([b.0]).db()?;
-            if !used && let Some(size) = blobs::stored_size(&tx, &b)? {
-                blobs::delete_stored(&tx, &b)?;
-                out.blobs += 1;
-                out.bytes += size;
-            }
+        for (b, size) in no_longer_named(&tx, freed)? {
+            blobs::delete_stored(&tx, &b)?;
+            out.blobs += 1;
+            out.bytes += size;
         }
         tx.commit().db()?;
         for a in authors {
@@ -289,6 +286,59 @@ impl Store {
         tx.commit().db()?;
         Ok(out)
     }
+}
+
+/// The blobs of `freed` (the small blobs of entries just deleted) that are stored and that nothing held names any more,
+/// with their sizes: no small-blob, keep-list or waiting reference, no file of a valid entry (`entry_blobs`), and no
+/// blob of a held entry that is not valid (pending, revoked), which has no rows in those tables. Pictures named only
+/// inside tags snapshots are not looked for here: freed blobs are logs, cues, playlists, tags snapshots, thumbnails
+/// (always encoded by the importer), keep lists and avatars.
+fn no_longer_named(conn: &Connection, freed: HashSet<BlobHash>) -> Result<HashMap<BlobHash, u64>> {
+    let mut out = HashMap::new();
+    let mut named = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM small_blobs WHERE blob = ?1) OR EXISTS (SELECT 1 FROM keep_blobs WHERE blob = ?1)
+               OR EXISTS (SELECT 1 FROM entry_blobs WHERE blob = ?1)",
+        )
+        .db()?;
+    for b in freed {
+        if !named.query_row([b.0], |r| r.get::<_, bool>(0)).db()?
+            && let Some(size) = blobs::stored_size(conn, &b)?
+        {
+            out.insert(b, size);
+        }
+    }
+    drop(named);
+    if out.is_empty() {
+        return Ok(out);
+    }
+    let mut st = conn
+        .prepare(
+            "SELECT wait_blob, NULL FROM entries WHERE status = 3 AND wait_blob IS NOT NULL
+             UNION ALL
+             SELECT NULL, bytes FROM entries WHERE status != 0 AND bytes IS NOT NULL
+               AND type IN ('release', 'profile', 'revoke')",
+        )
+        .db()?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, Option<Vec<u8>>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))).db()?;
+    for row in rows {
+        match row.db()? {
+            (Some(wait), _) => {
+                out.remove(&BlobHash(b32(&wait)?));
+            }
+            (None, Some(bytes)) => {
+                let Ok(e) = decode_entry(&bytes) else { continue };
+                for b in szn_model::refs::blobs(&e) {
+                    out.remove(&b);
+                }
+            }
+            (None, None) => {}
+        }
+        if out.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Stored blobs stored before `before` that no small-blob, keep-list or waiting reference names, with their sizes.

@@ -4,10 +4,12 @@
 //! [`QuotaEntries::refresh`] counts what each replicated author uses before each round and splits the authors by
 //! [`SyncScope`]: the sync loop runs full sessions for the authors under their quotas and typed sessions (SPEC §9)
 //! for the others, so that the IDs of an over-quota author's other entries are never learned or fetched. Within a
-//! round, this wrapper also counts what it stores per author, so that a peer sending a whole large feed at once cannot
-//! take an author far past a limit: entries past the room left are not stored (they read as already known, so the
-//! sync goes on with other authors). The trusted keys charged to one followed author also share the room left in
-//! their budget (SPEC §6). What the node holds is kept; status shows the authors near or at a quota.
+//! round, this wrapper also counts what it stores per author (the entries, the bytes of the small blobs that come with
+//! them, and the entries of each day on top of those held that day), so that a peer sending a whole large feed at once
+//! cannot take an author far past a limit: entries past the room left are not stored (they read as already known, so
+//! the sync goes on with other authors), and an entry that comes while some small-blob room is left goes in with its
+//! blobs, even past the limit. The trusted keys charged to one followed author also share the room left in their
+//! budget (SPEC §6). What the node holds is kept; status shows the authors near or at a quota.
 //!
 //! Entries of authors with no room (not replicated at the last refresh) are not taken in a sync: the round did not ask
 //! for them, so their author left the replicated feeds since. `Find` answers go in through [`QuotaEntries::lookups`],
@@ -72,9 +74,12 @@ struct Room {
     entries: u64,
     /// Entries under twice the quota, for control entries.
     control: u64,
+    /// Bytes of small blobs under the quota.
+    blobs: BlobRoom,
     /// `device` and `revoke` entries under [`MAX_KEY_ENTRIES`].
     keys: u64,
     per_day: u64,
+    /// The entries of each UTC day: those held at the refresh, then those taken.
     days: HashMap<u64, u64>,
     /// Entries under [`MAX_PENDING`] whose signer is unknown or revoked, or that broke a validity rule.
     pending: u64,
@@ -91,6 +96,31 @@ struct PoolRoom {
     entries: u64,
     /// Entries under twice the budget, for control entries.
     control: u64,
+    /// Bytes of small blobs under the budget.
+    blobs: BlobRoom,
+}
+
+/// Room left for bytes of small blobs.
+#[derive(Clone, Copy, Debug)]
+struct BlobRoom {
+    /// Under the limit.
+    under: u64,
+    /// Under twice the limit, for control entries.
+    control: u64,
+}
+
+impl BlobRoom {
+    const UNLIMITED: BlobRoom = BlobRoom { under: u64::MAX, control: u64::MAX };
+
+    /// The room under `limit` with `used` bytes held.
+    fn of(limit: u64, used: u64) -> Self {
+        BlobRoom { under: limit.saturating_sub(used), control: limit.saturating_mul(2).saturating_sub(used) }
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        self.under = self.under.saturating_sub(bytes);
+        self.control = self.control.saturating_sub(bytes);
+    }
 }
 
 /// The room of every replicated author, and of every shared budget.
@@ -107,6 +137,7 @@ impl Room {
             scope: SyncScope::All,
             entries: u64::MAX,
             control: u64::MAX,
+            blobs: BlobRoom::UNLIMITED,
             keys: u64::MAX,
             per_day: u64::MAX,
             days: HashMap::new(),
@@ -116,42 +147,54 @@ impl Room {
         }
     }
 
-    /// Whether one more entry fits; counts it if so. A valid `revoke` of a device the author has authorised always
-    /// fits, whatever the quota and the key-entry cap (it is what stops a stolen device). An entry whose signer is
-    /// unknown or revoked, or that breaks a validity rule, also needs room in the pending budget (anyone can sign
-    /// those in the author's name); invalid ones need only that (their bytes are not kept).
-    fn take(&mut self, a: &Arrival<'_>, pool: Option<&mut PoolRoom>) -> bool {
+    /// Whether one more entry fits; counts it, and the `blob_bytes` bytes of small blobs stored with it, if so. A valid
+    /// `revoke` of a device the author has authorised always fits, whatever the quota and the key-entry cap (it is
+    /// what stops a stolen device). An entry whose signer is unknown or revoked, or that breaks a validity rule, also
+    /// needs room in the pending budget (anyone can sign those in the author's name); invalid ones need only that
+    /// (their bytes are not kept).
+    fn take(&mut self, a: &Arrival<'_>, blob_bytes: u64, mut pool: Option<&mut PoolRoom>) -> bool {
         let (type_name, ts) = (a.type_name, a.ts);
-        if a.revokes_device {
+        let taken = if a.revokes_device {
             self.keys = self.keys.saturating_sub(1);
-            return true;
-        }
-        if root_signed(type_name) {
-            return take_one(&mut self.keys);
-        }
-        let pending = matches!(
-            a.status,
-            Status::Pending(PendingReason::UnknownDevice | PendingReason::WaitingForKeepList(_)) | Status::Revoked
-        );
-        if a.status == Status::Invalid {
+            true
+        } else if root_signed(type_name) {
+            take_one(&mut self.keys)
+        } else if a.status == Status::Invalid {
             return take_one(&mut self.pending);
-        }
-        if pending && (self.pending == 0 || self.pending_bytes < a.size) {
-            return false;
-        }
-        let taken = self.take_entry(type_name, ts, pool);
-        if taken && pending {
-            self.pending -= 1;
-            self.pending_bytes -= a.size;
+        } else {
+            let pending = matches!(
+                a.status,
+                Status::Pending(PendingReason::UnknownDevice | PendingReason::WaitingForKeepList(_)) | Status::Revoked
+            );
+            if pending && (self.pending == 0 || self.pending_bytes < a.size) {
+                return false;
+            }
+            let taken = self.take_entry(type_name, ts, pool.as_deref_mut());
+            if taken && pending {
+                self.pending -= 1;
+                self.pending_bytes -= a.size;
+            }
+            taken
+        };
+        if taken {
+            self.blobs.charge(blob_bytes);
+            if let Some(p) = pool {
+                p.blobs.charge(blob_bytes);
+            }
         }
         taken
     }
 
-    /// An entry counted in the author's room and, for a key that shares a budget, in the budget's.
+    /// An entry counted in the author's room and, for a key that shares a budget, in the budget's. Past the room for
+    /// entries or small-blob bytes, or the day's, only a control entry fits, under twice the quota.
     fn take_entry(&mut self, type_name: &str, ts: u64, pool: Option<&mut PoolRoom>) -> bool {
         if self.scope == SyncScope::All {
             let day = self.days.entry(ts / DAY_MS).or_insert(0);
-            if self.entries > 0 && *day < self.per_day && pool.as_ref().is_none_or(|p| p.entries > 0) {
+            if self.entries > 0
+                && self.blobs.under > 0
+                && *day < self.per_day
+                && pool.as_ref().is_none_or(|p| p.entries > 0 && p.blobs.under > 0)
+            {
                 self.entries -= 1;
                 *day += 1;
                 self.control = self.control.saturating_sub(1);
@@ -162,15 +205,25 @@ impl Room {
                 return true;
             }
         }
-        if self.scope == SyncScope::Keys || !control(type_name) || self.control == 0 {
+        if self.scope == SyncScope::Keys || !control(type_name) || self.control == 0 || self.blobs.control == 0 {
             return false;
         }
         if let Some(p) = pool
-            && !take_one(&mut p.control)
+            && (p.blobs.control == 0 || !take_one(&mut p.control))
         {
             return false;
         }
         take_one(&mut self.control)
+    }
+}
+
+/// Whether the small blobs that come with an entry are stored with it, by the status it is stored with (as
+/// `szn_net::feed::insert_answer` does): not for an entry whose signer is unknown, or that is invalid.
+fn keeps_blobs(status: Status) -> bool {
+    match status {
+        Status::Valid | Status::Uninterpreted => true,
+        Status::Pending(r) => r != PendingReason::UnknownDevice,
+        Status::Revoked | Status::Invalid | Status::Refused => false,
     }
 }
 
@@ -211,9 +264,14 @@ impl QuotaEntries {
                     scope,
                     entries: q.entries.saturating_sub(u.entries),
                     control: q.entries.saturating_mul(2).saturating_sub(u.entries),
+                    blobs: BlobRoom::of(q.blob_bytes, u.blob_bytes),
                     keys: MAX_KEY_ENTRIES.saturating_sub(u.key_entries),
                     per_day: q.per_day,
-                    days: HashMap::new(),
+                    // Only a full sync counts the days.
+                    days: match scope {
+                        SyncScope::All => self.store.held_per_day(&u.author)?,
+                        _ => HashMap::new(),
+                    },
                     pending: 0,
                     pending_bytes: 0,
                     pool: None,
@@ -227,6 +285,7 @@ impl QuotaEntries {
                 pools.entry(p.by).or_insert_with(|| PoolRoom {
                     entries: p.quota.entries.saturating_sub(p.entries),
                     control: p.quota.entries.saturating_mul(2).saturating_sub(p.entries),
+                    blobs: BlobRoom::of(p.quota.blob_bytes, p.blob_bytes),
                 });
             }
             room.insert(u.author, r);
@@ -247,16 +306,18 @@ impl QuotaEntries {
             .collect()
     }
 
-    /// Where one more entry goes: into its author's feed if it fits (counted then; the node's identities have only
-    /// the pending budget). An author with no room is not replicated: its entries go to the store's cache, which has
-    /// its own size, from a lookup, and nowhere from a sync.
-    fn take(&self, a: &Arrival<'_>, lookup: bool) -> Take {
+    /// Where one more entry goes, with `blob_bytes` bytes of small blobs: into its author's feed if it fits (counted
+    /// then, with the blobs if they are stored with it; the node's identities have only the pending budget). An author
+    /// with no room is not replicated: its entries go to the store's cache, which has its own size, from a lookup, and
+    /// nowhere from a sync.
+    fn take(&self, a: &Arrival<'_>, blob_bytes: u64, lookup: bool) -> Take {
+        let blob_bytes = if keeps_blobs(a.status) { blob_bytes } else { 0 };
         let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
         let Rooms { authors, pools } = &mut *room;
         match authors.get_mut(a.author) {
             Some(r) => {
                 let pool = r.pool.and_then(|by| pools.get_mut(&by));
-                if r.take(a, pool) { Take::Feed } else { Take::No }
+                if r.take(a, blob_bytes, pool) { Take::Feed } else { Take::No }
             }
             None if lookup => Take::Cache,
             None => Take::No,
@@ -284,7 +345,11 @@ impl EntryStore for Lookups<'_> {
 
     /// As [`QuotaEntries`] inserts, but an entry of an author not replicated goes to the store's cache.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.0.store.insert_if(entry, &mut |a| self.0.take(a, true))
+        self.insert_with_blobs(entry, 0)
+    }
+
+    fn insert_with_blobs(&self, entry: &SignedEntry, blob_bytes: u64) -> Result<InsertOutcome> {
+        self.0.store.insert_if(entry, &mut |a| self.0.take(a, blob_bytes, true))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {
@@ -321,7 +386,13 @@ impl EntryStore for QuotaEntries {
     /// [`InsertOutcome::Known`]. The store checks the size, encoding and signature first (a `device` or `revoke` entry
     /// not signed by its author is rejected there and takes no room), then shows this the status the entry would have.
     fn insert(&self, entry: &SignedEntry) -> Result<InsertOutcome> {
-        self.store.insert_if(entry, &mut |a| self.take(a, false))
+        self.insert_with_blobs(entry, 0)
+    }
+
+    /// As [`QuotaEntries::insert`]; the small blobs count in the author's room: an entry fits while some of that room
+    /// is left, even when its blobs go past it.
+    fn insert_with_blobs(&self, entry: &SignedEntry, blob_bytes: u64) -> Result<InsertOutcome> {
+        self.store.insert_if(entry, &mut |a| self.take(a, blob_bytes, false))
     }
 
     fn sync_items(&self, authors: &[PublicKey]) -> Result<Vec<SyncItem>> {

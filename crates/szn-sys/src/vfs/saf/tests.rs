@@ -202,6 +202,40 @@ fn renames_and_moves() {
 }
 
 #[test]
+fn renames_without_replacing() {
+    let t = Tree::new("rename-new");
+    std::fs::create_dir_all(t.real("Album")).unwrap();
+    std::fs::write(t.real("Album/01.flac"), b"old").unwrap();
+    let album = t.music.join("Album");
+    let staging = crate::staging::new_dir(&t.music).unwrap();
+    let mut w = crate::staging::create_new(&staging.join("0.part")).unwrap();
+    w.write_all(b"new").unwrap();
+    drop(w);
+    // A name taken, also by case (looked at first, or found taken by the move): both stay as they were.
+    for to in ["01.flac", "01.FLAC"] {
+        let e = vfs::rename_new(&staging.join("0.part"), &album.join(to)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{to}: {e}");
+        assert_eq!(t.names("Album"), ["01.flac"], "{to}");
+        assert_eq!(std::fs::read(t.real("Album/01.flac")).unwrap(), b"old", "{to}");
+        assert_eq!(vfs::read(&staging.join("0.part")).unwrap(), b"new", "{to}");
+    }
+    // A new name: moved, from another folder and in one folder.
+    vfs::rename_new(&staging.join("0.part"), &album.join("02.flac")).unwrap();
+    vfs::rename_new(&album.join("02.flac"), &album.join("03.flac")).unwrap();
+    assert_eq!(t.names("Album"), ["01.flac", "03.flac"]);
+    assert_eq!(std::fs::read(t.real("Album/03.flac")).unwrap(), b"new");
+    let e = vfs::rename_new(&album.join("03.flac"), &album.join("01.flac")).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(t.names("Album"), ["01.flac", "03.flac"]);
+    assert_eq!(
+        vfs::rename_new(&album.join("none"), &album.join("04.flac")).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    vfs::remove_dir_all(&staging).unwrap();
+    assert_eq!(t.journals(), 0);
+}
+
+#[test]
 fn replaces_by_a_swap() {
     let t = Tree::new("swap");
     std::fs::create_dir_all(t.real("Album")).unwrap();

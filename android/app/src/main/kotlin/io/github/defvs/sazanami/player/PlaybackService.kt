@@ -171,11 +171,7 @@ class PlaybackService : MediaLibraryService() {
                     watch(current)
                 }
             }
-            if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED) &&
-                p.mediaItemCount > 0
-            ) {
-                store.save(p)
-            }
+            store.onEvents(p, events)
         }
     }
 
@@ -277,7 +273,7 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             isForPlayback: Boolean,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
-            val saved = store.load()
+            val saved = store.resumption(if (isForPlayback) player else null)
                 ?: return Futures.immediateFailedFuture(UnsupportedOperationException("nothing played yet"))
             return Futures.immediateFuture(
                 MediaSession.MediaItemsWithStartPosition(saved.tracks.map(MediaItems::of), saved.index, saved.positionMs),

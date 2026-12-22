@@ -27,6 +27,9 @@ const STATE_META: &str = "backup_auto";
 /// Test knob: copies every this many seconds, changes taken at once (the multi-node checks).
 const TEST_ENV: &str = "SZN_TEST_BACKUP_SECS";
 
+/// Why no copy can be made with `backup_auto` on and no `backup_dir`; also `POST /api/settings`'s refusal.
+pub const NO_DIR: &str = "backup_auto: choose the folder first (backup_dir)";
+
 /// The timing in use.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
@@ -152,9 +155,8 @@ impl Watch {
         let settled = now.saturating_sub(since) >= t.debounce_ms;
         let mut s = state(node)?;
         // A copy is due when none was made, a period after `at` (the last one), or once a change since it settled.
-        let due = |digest: &Option<String>, at: Option<u64>| match at {
-            None => true,
-            Some(at) => now.saturating_sub(at) >= t.period_ms || (settled && digest.as_deref() != Some(d.as_str())),
+        let due = |digest: &Option<String>, at: Option<u64>| {
+            is_due(now, at, t.period_ms, settled && digest.as_deref() != Some(d.as_str()))
         };
         let cfg = node.settings();
         let folder = cfg.backup_dir.clone().filter(|_| cfg.backup_auto);
@@ -235,18 +237,33 @@ fn copy(node: &Node, dir: &Path, keep: u32, s: &mut State) -> Result<Made> {
     // Only files this daemon made, and only those still there.
     s.made.retain(|x| vfs::is_file(&x.path));
     s.made.push(m.clone());
-    let keep = keep.max(1) as usize;
-    let mut in_dir: Vec<Made> = s.made.iter().filter(|x| x.path.parent() == Some(dir)).cloned().collect();
-    in_dir.sort_by_key(|x| x.time);
-    if in_dir.len() > keep {
-        for old in &in_dir[..in_dir.len() - keep] {
-            match vfs::remove_file(&old.path) {
-                Ok(()) => s.made.retain(|x| x.path != old.path),
-                Err(e) => tracing::warn!("removing the old backup copy {}: {e}", old.path.display()),
-            }
+    for old in past_keep(&s.made, dir, keep) {
+        match vfs::remove_file(&old.path) {
+            Ok(()) => s.made.retain(|x| x.path != old.path),
+            Err(e) => tracing::warn!("removing the old backup copy {}: {e}", old.path.display()),
         }
     }
     Ok(m)
+}
+
+/// Whether a copy last made at `at` (`None`: none yet) is due at `now`: a period after it, or once a change since it
+/// settled (`changed`). A copy dated after `now` (the clock was set back since) makes one due, rather than holding
+/// the next one back until the clock catches up.
+fn is_due(now: u64, at: Option<u64>, period_ms: u64, changed: bool) -> bool {
+    match at {
+        None => true,
+        Some(at) => at > now || now - at >= period_ms || changed,
+    }
+}
+
+/// The copies made in `dir` past the `keep` made last, oldest first: those to delete. They go in the order they were
+/// made (`made` is kept in that order), not by their time, which a clock set back makes wrong.
+fn past_keep(made: &[Made], dir: &Path, keep: u32) -> Vec<Made> {
+    let keep = keep.max(1) as usize;
+    let mut in_dir: Vec<Made> = made.iter().filter(|x| x.path.parent() == Some(dir)).cloned().collect();
+    let n = in_dir.len().saturating_sub(keep);
+    in_dir.truncate(n);
+    in_dir
 }
 
 /// Writes the copy for the system's backup: with the small blobs when it fits [`SYSTEM_BACKUP_MAX`], else without.
@@ -279,7 +296,8 @@ pub fn status(node: &Node, system: Option<&System>) -> Result<Json> {
         "dir": cfg.backup_dir,
         "keep": cfg.backup_keep,
         "last": made(&s.last),
-        "error": s.error,
+        // Copies on without a folder (a settings file edited by hand; the API refuses it): none can be made.
+        "error": s.error.clone().or_else(|| (cfg.backup_auto && cfg.backup_dir.is_none()).then(|| NO_DIR.to_owned())),
         "copies": s.made.iter().filter(|m| vfs::is_file(&m.path)).map(|m| &m.path).collect::<Vec<_>>(),
         "system": system.map(|sys| json!({
             "path": sys.path,
@@ -306,5 +324,27 @@ mod tests {
         let fast = Timing { tick: Duration::from_millis(500), debounce_ms: 1000, period_ms: 2000 };
         assert!(!w.retry(failed + 1_999, Some(failed), &fast));
         assert!(w.retry(failed + 2_000, Some(failed), &fast));
+    }
+
+    /// DATA-37: after the clock is set back, the copies dated in the future were kept and each new copy, sorting
+    /// first by its time, was the one deleted. The copies made first go first, whatever their time says.
+    #[test]
+    fn after_the_clock_is_set_back_the_oldest_copies_go() {
+        let dir = Path::new("/backups");
+        let made = |time: u64, name: &str| Made { time, path: dir.join(name), size: 1, blobs_left_out: false };
+        // Three copies made while the clock was days ahead, then one after it was set right.
+        let list = [made(9_000, "a"), made(9_100, "b"), made(9_200, "c"), made(1_000, "d")];
+        let gone: Vec<PathBuf> = past_keep(&list, dir, 3).into_iter().map(|m| m.path).collect();
+        assert_eq!(gone, [dir.join("a")], "the copy just made was deleted");
+    }
+
+    /// DATA-37: a last copy dated in the future (the clock was set back since) does not hold the next one back until
+    /// the clock catches up.
+    #[test]
+    fn a_copy_dated_in_the_future_does_not_hold_the_next_one_back() {
+        assert!(is_due(1_000, None, PERIOD_MS, false));
+        assert!(!is_due(1_000 + PERIOD_MS - 1, Some(1_000), PERIOD_MS, false));
+        assert!(is_due(1_000 + PERIOD_MS, Some(1_000), PERIOD_MS, false));
+        assert!(is_due(1_000, Some(1_000 + 3 * PERIOD_MS), PERIOD_MS, false), "a copy three days ahead");
     }
 }

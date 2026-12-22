@@ -4,6 +4,7 @@
 //! never reaches Kotlin or the daemon. The entries are made with [`szn_daemon::rootkey`], as `szn identity` and
 //! `szn device revoke` make them.
 
+use std::fs::File;
 use std::path::Path;
 
 use serde_json::Value;
@@ -47,18 +48,18 @@ fn join(c: &Client, data: &Path, root: &SecretKey, device_label: Option<String>)
     Ok(identity_of(&v))
 }
 
-/// A new identity on the node: makes its root key, writes the root key file to the descriptor (encrypted when a
-/// passphrase is given), then adds it. Nothing is added when the file cannot be written.
+/// A new identity on the node: makes its root key, writes the root key file to the adopted descriptor (encrypted when
+/// a passphrase is given), then adds it. Nothing is added when the file cannot be written.
 pub(crate) fn add_new(
     c: &Client,
     data: &Path,
-    root_key_fd: i32,
+    root_key_file: File,
     pass: Option<String>,
     device_label: Option<String>,
 ) -> Result<NewIdentity, SznError> {
     let key = SecretKey::generate().map_err(|e| SznError::Failed(format!("making the root key: {e}")))?;
     let bytes = keys::root_file_bytes(&key, passphrase(pass).as_deref()).map_err(|e| SznError::failed(&e))?;
-    fd::write_all(root_key_fd, &bytes)?;
+    fd::write_all(root_key_file, &bytes)?;
     let words = phrase::to_words(&key.seed());
     let identity = join(c, data, &key, device_label)?;
     Ok(NewIdentity { identity, words })
@@ -70,14 +71,14 @@ pub(crate) fn add_words(
     c: &Client,
     data: &Path,
     words: &str,
-    root_key_fd: Option<i32>,
+    root_key_file: Option<File>,
     pass: Option<String>,
     device_label: Option<String>,
 ) -> Result<Identity, SznError> {
     let key = key_of_words(words)?;
-    if let Some(fd) = root_key_fd {
+    if let Some(f) = root_key_file {
         let bytes = keys::root_file_bytes(&key, passphrase(pass).as_deref()).map_err(|e| SznError::failed(&e))?;
-        fd::write_all(fd, &bytes)?;
+        fd::write_all(f, &bytes)?;
     }
     join(c, data, &key, device_label)
 }
@@ -86,11 +87,11 @@ pub(crate) fn add_words(
 pub(crate) fn add_file(
     c: &Client,
     data: &Path,
-    root_key_fd: i32,
+    root_key_file: File,
     pass: Option<String>,
     device_label: Option<String>,
 ) -> Result<Identity, SznError> {
-    let bytes = fd::read_key_file(root_key_fd)?;
+    let bytes = fd::read_key_file(root_key_file)?;
     let key = key_of_file(&bytes, pass)?;
     join(c, data, &key, device_label)
 }
@@ -101,10 +102,10 @@ pub(crate) fn revoke(
     c: &Client,
     identity: &str,
     device: &str,
-    root_key_fd: i32,
+    root_key_file: File,
     pass: Option<String>,
 ) -> Result<u64, SznError> {
-    let bytes = fd::read_key_file(root_key_fd)?;
+    let bytes = fd::read_key_file(root_key_file)?;
     let root = key_of_file(&bytes, pass)?;
     let identity = szn_daemon::resolve::identity_key(identity).map_err(failed)?;
     if root.public() != identity {

@@ -14,7 +14,7 @@ import shutil
 import time
 from pathlib import Path
 
-from checks_setup import Setup, failing, seg_pick, words_of
+from checks_setup import Setup, failing, seg_pick, words_in, words_of
 from driver import need
 from helpers import js_str, own_node, szn
 
@@ -220,6 +220,12 @@ def check_backup_settings(t):
     app.click("set-backup_auto")
     app.wait("off", "return !d.find('set-backup_auto').checked;", 10)
     app.wait("no error with the copies off", "return !d.find('backup-last-error');", 10)
+    # The folder emptied: the setting is gone (DATA-36), and the copies cannot be turned on.
+    app.fill("set-backup_dir", "")
+    app.key("Return")
+    app.wait("no folder", "return d.find('settings-tab').value('backup_dir') === null;", 15)
+    need(api("/api/settings")["settings"]["backup_dir"] is None, "the folder is still set")
+    need(not app.js("return d.find('set-backup_auto').enabled;"), "the automatic copy can be turned on without a folder")
     app.fill("set-backup_dir", str(later))
     app.key("Return")
     app.wait("the folder", f"return d.find('settings-tab').value('backup_dir') === {js_str(str(later))};", 15)
@@ -306,8 +312,7 @@ def check_backup_first_start_skip(t):
         need(part in err, f"the error for {f.name}: {err!r}")
         need(app.js("return Backend.state;") == "no-node" and not root.exists() and not (s.dir / "identities").exists(),
              f"something was made with {f.name}")
-        for w in b["words"]:
-            need(w not in err.split(), "a word is in the error")
+        need(not words_in(b["words"], err), "words are in the error")
         refused.append(err)
         if len(refused) == 1:
             t.guard(app)

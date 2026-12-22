@@ -170,8 +170,10 @@ pub fn apply(
     let file_of = |s: &TagsSnapshot, path: &str| s.files.iter().find(|f| f.path.as_deref() == Some(path)).cloned();
     let release = &mut draft.release;
 
-    // Release fields that came from the first track's tags.
-    let first = release.discs.first().and_then(|d| d.tracks.first()).and_then(|t| t.path.clone());
+    // Release fields that came from the first track's tags (as at import: track 0, the hidden track one audio, only
+    // when there is no other).
+    let tracks = || release.discs.iter().flat_map(|d| &d.tracks);
+    let first = tracks().find(|t| t.n >= 1).or_else(|| tracks().next()).and_then(|t| t.path.clone());
     if let Some((old, new)) = first.as_deref().and_then(|p| Some((file_of(&prev, p)?, file_of(&next, p)?))) {
         let (old, new) = (from_tags(&old), from_tags(&new));
         let follow = |field: &mut Option<String>, i: usize| {

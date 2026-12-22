@@ -16,6 +16,7 @@ use crate::over_all_nets;
 over_all_nets!(reached_through_relay, relay_scenario);
 over_all_nets!(listens_through_relay_by_itself, auto_relay_scenario);
 over_all_nets!(nothing_asked_over_a_relay, relay_only_scenario);
+over_all_nets!(addresses_not_kept_are_not_dialled, not_kept_scenario);
 
 /// A node peers know only by its relay circuit address (it listens on a port of its own too, as every node does) is
 /// introduced by the relay and reached directly by hole punching: the requests wait for the punch.
@@ -116,7 +117,7 @@ async fn relay_only_scenario(net: Net) {
     let e = hidden.node.request(a.id(), have()).await.unwrap_err();
     assert!(matches!(e, RequestError::RelayOnly), "the hidden node to A: {e:?}");
     let e = a.node.sync_feed(hidden.id(), vec![szn_model::PublicKey([7; 32])]).await.unwrap_err();
-    assert!(matches!(e, SyncError::RelayOnly), "feed sync: {e:?}");
+    assert!(matches!(e.error, SyncError::RelayOnly), "feed sync: {e:?}");
     assert!(t0.elapsed() < Duration::from_secs(5), "took {:?}", t0.elapsed());
     // The relayed connection stays for introductions.
     let conns = a.node.connected().await.unwrap();
@@ -125,6 +126,40 @@ async fn relay_only_scenario(net: Net) {
     a.stop().await;
     hidden.stop().await;
     relay.stop().await;
+}
+
+/// Many-node hunt NODES-3: an address a peer reports that this node does not keep (`reach::keep_reported`) is never
+/// dialled, whatever else remembers it (libp2p's identify keeps the addresses peers report, and hands them to every
+/// dial). Here the hidden node reports its own address on this machine over a relayed connection, which says nothing
+/// of where the hidden node is: A keeps only the circuit, so once the relay is gone A cannot reach the hidden node.
+async fn not_kept_scenario(net: Net) {
+    let relay = TestNode::builder(net, "notkept-r").relay_server().start().await;
+    let circuit = relay.addr().with(Protocol::P2pCircuit);
+    // Kademlia clients: the relay hands no address of one to the other in a lookup.
+    let mut hb = TestNode::builder(net, "notkept-b").listen_only(vec![net.listen(), circuit.clone()]).kad_client();
+    hb.cfg.hole_punching = false;
+    let hidden = hb.start().await;
+    until("the hidden node listens through the relay", Duration::from_secs(10), || async {
+        hidden.node.listen_addrs().await.unwrap().iter().any(is_relayed)
+    })
+    .await;
+    let mut ab = TestNode::builder(net, "notkept-a").listen_only(vec![]).kad_client();
+    ab.cfg.hole_punching = false;
+    let a = ab.start().await;
+    assert_eq!(a.node.connect(circuit.with(Protocol::P2p(hidden.id()))).await.unwrap(), hidden.id());
+    // Identify runs on the relayed connection: the hidden node reports its addresses.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    relay.stop().await;
+    until("A loses the hidden node", Duration::from_secs(30), || async {
+        !a.node.connected().await.unwrap().iter().any(|p| p.peer == hidden.id())
+    })
+    .await;
+    let have = Request::Have(HaveRequest::Have { version: None, pcm_ids: vec![], blobs: None });
+    let r = a.node.request(hidden.id(), have).await;
+    let paths = a.node.connected().await.unwrap().into_iter().find(|p| p.peer == hidden.id()).map(|p| p.addrs);
+    assert!(r.is_err(), "A reached the hidden node at an address it does not keep: {r:?}, over {paths:?}");
+    a.stop().await;
+    hidden.stop().await;
 }
 
 /// The nodes' reachability, hole punches and connections, for a failure message.

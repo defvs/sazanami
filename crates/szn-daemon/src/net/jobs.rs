@@ -4,13 +4,16 @@
 //!
 //! Unfinished jobs (running, paused, rebuilding) are kept in `<data dir>/downloads.json`, so that a restarted daemon
 //! picks up the downloads `szn-net` resumes (a paused one stays paused); finished ones (done, failed, cancelled) are
-//! kept in memory only, until `POST /api/downloads/clear` or the next start.
+//! kept in memory only, until `POST /api/downloads/clear` or the next start. A failed job keeps its download's pieces
+//! (a new `get` of the release uses them) until then, or until it is cancelled or a new `get` of the release is done;
+//! the daemon deletes the downloads no job knows when it starts.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -171,28 +174,62 @@ pub struct Jobs {
     path: PathBuf,
     list: Mutex<Vec<Job>>,
     next: std::sync::atomic::AtomicU64,
+    /// Saved changes, counted while `list` is held, so that a higher count saves a later list.
+    changes: std::sync::atomic::AtomicU64,
+    /// The count of the list on disk, held while it is written: writes go in order, outside `list`'s lock, and a
+    /// change that a later write already holds is not written again.
+    saved: Mutex<u64>,
 }
 
 impl Jobs {
-    /// Loads `downloads.json` (finished jobs a previous version kept there are left out).
+    /// Loads `downloads.json` (finished jobs a previous version kept there are left out). A file that cannot be read
+    /// as jobs (cut short by a crash of the system) is moved aside to `downloads.json.bad`, and the jobs start empty.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
     pub fn open(path: PathBuf) -> Result<Self> {
         let mut list: Vec<Job> = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?,
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(list) => list,
+                Err(e) => {
+                    let aside = path.with_extension("json.bad");
+                    std::fs::rename(&path, &aside).with_context(|| format!("moving {} aside", path.display()))?;
+                    tracing::warn!(
+                        "{} could not be read ({e}): moved to {}; the downloads it listed are not shown",
+                        path.display(),
+                        aside.display()
+                    );
+                    Vec::new()
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         list.retain(|j| !j.finished());
         let next = list.iter().map(|j| j.id).max().unwrap_or(0) + 1;
-        Ok(Self { path, list: Mutex::new(list), next: next.into() })
+        Ok(Self { path, list: Mutex::new(list), next: next.into(), changes: 0.into(), saved: Mutex::new(0) })
     }
 
+    /// Writes the unfinished jobs as `list` holds them: a temporary file, synced, then renamed over `downloads.json`
+    /// (a power cut leaves the old list or the new one, whole). The lock of `list` is let go first, so that readers do
+    /// not wait on the disk. Returns once this list, or a later one, is on disk.
     #[allow(clippy::disallowed_methods, reason = "the data folder")]
-    fn save(&self, list: &[Job]) -> Result<()> {
+    fn save(&self, list: std::sync::MutexGuard<'_, Vec<Job>>) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.changes.fetch_add(1, SeqCst) + 1;
         let keep: Vec<&Job> = list.iter().filter(|j| !j.finished()).collect();
+        let bytes = serde_json::to_vec_pretty(&keep)?;
+        drop(list);
+        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        if *saved >= n {
+            return Ok(());
+        }
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&keep)?)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(&tmp, &self.path)?;
+        *saved = n;
         Ok(())
     }
 
@@ -201,28 +238,37 @@ impl Jobs {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         job.id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         list.push(job.clone());
-        self.save(&list)?;
+        self.save(list)?;
         Ok(job)
     }
 
-    /// Drops the finished jobs; returns how many.
-    pub fn clear(&self) -> Result<usize> {
+    /// Drops the finished jobs; returns them.
+    pub fn clear(&self) -> Result<Vec<Job>> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        let before = list.len();
-        list.retain(|j| !j.finished());
-        let n = before - list.len();
-        self.save(&list)?;
-        Ok(n)
+        let (gone, kept): (Vec<Job>, Vec<Job>) = std::mem::take(&mut *list).into_iter().partition(Job::finished);
+        *list = kept;
+        self.save(list)?;
+        Ok(gone)
     }
 
-    /// Changes a job.
+    /// Changes a job, and saves the jobs.
     pub fn update(&self, id: u64, f: impl FnOnce(&mut Job)) -> Result<Job> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let j = list.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("no download {id}"))?;
         f(j);
         let out = j.clone();
-        self.save(&list)?;
+        self.save(list)?;
         Ok(out)
+    }
+
+    /// Changes a job in memory only, for what a crash may lose (SPEC §10): its counters, and its state `rebuilding`
+    /// (on disk it stays `running` until its rebuild starts; a restart finds its pieces all there). The next
+    /// [`Jobs::update`] saves the change.
+    pub fn note(&self, id: u64, f: impl FnOnce(&mut Job)) -> Result<Job> {
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let j = list.iter_mut().find(|j| j.id == id).ok_or_else(|| anyhow!("no download {id}"))?;
+        f(j);
+        Ok(j.clone())
     }
 
     /// A job.
@@ -251,7 +297,7 @@ impl Jobs {
             failed.push(j.clone());
         }
         if !failed.is_empty() {
-            self.save(&list)?;
+            self.save(list)?;
         }
         Ok(failed)
     }
@@ -602,16 +648,17 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 }
 
 /// Refuses a download that does not fit (SPEC §10: 2 × the estimate + 1 GiB, and the `download_keep_free` setting).
-pub fn check_space(node: &Node, out_dir: &Path, spec: &DownloadSpec) -> Result<()> {
+/// `spec` is what is fetched: `None` when the node holds everything (an estimate of 0; the rebuild still writes).
+pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>) -> Result<()> {
     let free = free_space_at(out_dir)?;
     let keep_free = node.settings().download_keep_free;
-    let needed = spec.space_needed().saturating_add(keep_free);
+    let needed = spec.map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed).saturating_add(keep_free);
     if free < needed {
         bail!(
             "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",
             out_dir.display(),
             gib(needed),
-            gib(spec.estimate()),
+            gib(spec.map_or(0, DownloadSpec::estimate)),
             if keep_free > 0 { format!(" + {} kept free by the settings", gib(keep_free)) } else { String::new() },
             gib(free)
         );
@@ -717,6 +764,79 @@ pub fn record_extras(node: &Node, release: &Release, tags: Option<&TagsSnapshot>
     Ok(node.store.add_download_extras(&extras)?)
 }
 
+/// The tracks a job's rebuild reads from the library that the library no longer holds (a file moved or deleted since
+/// the job was planned, when it held them): a download of them, or `None`.
+pub fn gone_tracks(node: &Node, job: &Job, downloads: &DownloadStore) -> Result<Option<DownloadSpec>> {
+    let record: EntryId = job.record.parse().map_err(|_| anyhow!("bad record ID"))?;
+    let (_, _, release) = show::release(node, &record)?.ok_or_else(|| anyhow!("the record is no longer valid"))?;
+    let tags = load_tags(&RebuildBlobs { store: &*node.store, downloads }, &release)?;
+    let opts = options(node, job, &record, &release)?;
+    let planned = szn_audio::rebuild::plan_files(&release, tags.as_ref(), &opts)?;
+    let tracks_by_id: BTreeMap<PcmId, &szn_model::Track> =
+        release.discs.iter().flat_map(|d| &d.tracks).map(|t| (t.pcm_id, t)).collect();
+    // The tracks the job fetched; the others were held.
+    let fetched: HashSet<&str> = job.contents.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    let mut tracks = Vec::new();
+    for id in planned.files.iter().flat_map(|f| &f.tracks) {
+        if seen.insert(*id) && !fetched.contains(hex::encode(id.0).as_str()) && !crate::library::held(&node.store, id)?
+        {
+            let t = tracks_by_id[id];
+            tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
+        }
+    }
+    Ok((!tracks.is_empty()).then(|| DownloadSpec {
+        label: job.title.clone(),
+        version: Some(version_id(&release)),
+        tracks,
+        blobs: Vec::new(),
+        peers: Vec::new(),
+        // Marked a preview: no row of its own beside the job's, and `szn-net` drops it at a restart (the rebuild,
+        // started again, fetches the tracks again).
+        preview: true,
+    }))
+}
+
+/// Fetches the tracks of [`gone_tracks`] before a rebuild, waiting until they are fetched or `cancel` is set. The
+/// download, to free once the rebuild is over.
+pub fn fetch_gone(
+    node: &Node,
+    rt: &tokio::runtime::Handle,
+    p2p: &szn_net::Node,
+    job: &Job,
+    cancel: &AtomicBool,
+) -> Result<Option<i64>> {
+    let Some(mut spec) = gone_tracks(node, job, p2p.download_store())? else { return Ok(None) };
+    let n = spec.tracks.len();
+    tracing::info!("download {}: fetching {n} tracks no longer in the library", job.id);
+    let peers = rt.block_on(p2p.connected()).unwrap_or_default();
+    spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
+    let did = rt.block_on(p2p.download(spec)).map_err(download_error)?;
+    let st = rt.block_on(async {
+        let mut wait = std::pin::pin!(p2p.wait_download(did));
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), &mut wait).await {
+                Ok(st) => break Some(st),
+                Err(_) if cancel.load(Ordering::SeqCst) => break None,
+                Err(_) => {}
+            }
+        }
+    });
+    if let Some(Ok(DownloadState::Complete)) = st {
+        return Ok(Some(did));
+    }
+    if let Err(e) = rt.block_on(p2p.cancel(did)) {
+        tracing::warn!("freeing download {did}: {e}");
+    }
+    let why = match st {
+        None => bail!("download {} was cancelled", job.id),
+        Some(Ok(DownloadState::Failed(e))) => e,
+        Some(Ok(s)) => state_text(&s).to_string(),
+        Some(Err(e)) => e.to_string(),
+    };
+    bail!("fetching {n} tracks no longer in the library: {why}")
+}
+
 /// Rebuilds a job's release into its folder; setting `cancel` stops it at its next step, having placed nothing.
 pub fn rebuild(
     node: &Node,
@@ -750,6 +870,8 @@ pub fn rebuild(
 
 /// A job as the API shows it. `live` adds the progress of a running download.
 pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
+    // Every piece came (a failed job too, when its rebuild failed).
+    let fetched = matches!(j.state.as_str(), "rebuilding" | "done") || j.fetched_ms.is_some();
     let mut v = json!({
         "id": j.id, "title": j.title, "record": j.record, "version": j.version, "state": j.state,
         "output": j.output, "out_dir": j.out_dir, "error": j.error, "missing": j.missing, "notes": j.notes,
@@ -757,7 +879,7 @@ pub fn job_json(j: &Job, live: Option<&Value>) -> Value {
         "chosen": j.chosen.iter().map(|(d, n)| format!("{d}.{n}")).collect::<Vec<_>>(), "extras": j.extras,
         "skip": j.skip, "embed_cover": j.embed_cover,
         "tracks": j.tracks, "tracks_fetched": j.tracks_fetched, "files": j.files, "files_fetched": j.files_fetched,
-        "bytes_total": j.bytes_total, "bytes_done": if matches!(j.state.as_str(), "rebuilding" | "done") { j.bytes_total } else { 0 },
+        "bytes_total": j.bytes_total, "bytes_done": if fetched { j.bytes_total } else { 0 },
         "started_ms": j.started_ms, "fetched_ms": j.fetched_ms, "finished_ms": j.finished_ms,
         "resumed_pieces": j.resumed_pieces, "download": j.download,
         "sources": j.sources.iter().map(|(p, (pieces, bytes))| json!({ "peer": p, "pieces": pieces, "bytes": bytes }))
@@ -809,6 +931,41 @@ mod tests {
         let jobs: Vec<Job> = serde_json::from_str(old).unwrap();
         assert!(!jobs[0].zip && jobs[0].name.is_none() && jobs[0].chosen.is_empty());
         assert_eq!(jobs[0].extras, "auto");
+    }
+
+    /// NODES-9: a write of the jobs that waits on the disk does not hold them: they are read meanwhile (the list of
+    /// downloads, a rebuild's next step), with the change being written. Here the temporary file is a named pipe,
+    /// whose opening for writing waits until it is read.
+    #[cfg(unix)]
+    #[test]
+    fn jobs_are_read_while_a_write_waits_on_the_disk() {
+        let t = tempfile::tempdir().unwrap();
+        let job = r#"{"id":0,"download":7,"record":"r","version":"v","title":"t","out_dir":"/x","zip":null,
+            "image":false,"apply_corrections":false,"replace":false,"state":"running","output":null,"error":null,
+            "missing":[],"notes":[],"tracks":1,"tracks_fetched":0,"files":0,"files_fetched":0,"bytes_total":0,
+            "started_ms":0,"finished_ms":null,"fetched_ms":null,"resumed_pieces":0,"sources":{}}"#;
+        let jobs = Arc::new(Jobs::open(t.path().join("downloads.json")).unwrap());
+        let id = jobs.add(serde_json::from_str(job).unwrap()).unwrap().id;
+        let tmp = t.path().join("downloads.json.tmp");
+        assert!(std::process::Command::new("mkfifo").arg(&tmp).status().unwrap().success());
+
+        let j = jobs.clone();
+        let writing = std::thread::spawn(move || j.update(id, |j| j.state = "paused".into()));
+        std::thread::sleep(Duration::from_millis(500));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let j = jobs.clone();
+        let reading = std::thread::spawn(move || {
+            let _ = tx.send(j.all());
+        });
+        let read = rx.recv_timeout(Duration::from_secs(10));
+        // The write goes on (and fails: a pipe cannot be synced).
+        let written = std::fs::read(&tmp).unwrap();
+        let _ = writing.join().unwrap();
+        reading.join().unwrap();
+
+        let read = read.expect("reading the jobs waited for the write");
+        assert_eq!(read[0].state, "paused");
+        assert!(String::from_utf8_lossy(&written).contains("\"paused\""), "the change is the one written");
     }
 
     /// Security review M6: a job found `rebuilding` at start after two runs of its rebuild were cut short (the node

@@ -59,7 +59,11 @@ Win {
             from === "words" ? words.text : "", what);
     }
 
-    onClosing: { forget(); busy = false; }
+    // While it works the window stays: its outcome is shown when it comes.
+    onClosing: (close) => {
+        if (busy) { close.accepted = false; return; }
+        forget();
+    }
     Connections {
         target: Backend
         function onBackupRestored(e, report) {
@@ -181,7 +185,7 @@ Win {
             RowLayout {
                 Layout.alignment: Qt.AlignRight
                 spacing: 6
-                PButton { objectName: "restore-cancel"; visible: !w.report; text: "Cancel"; onClicked: w.close() }
+                PButton { objectName: "restore-cancel"; visible: !w.report; enabled: !w.busy; text: "Cancel"; onClicked: w.close() }
                 PButton {
                     objectName: "restore-ok"
                     visible: !w.report

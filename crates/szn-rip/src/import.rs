@@ -75,6 +75,8 @@ struct DiscPlan {
     audio: Vec<usize>,
     log: Option<usize>,
     cue: Option<usize>,
+    /// The cue names another file than the disc's only one (a renamed image); it is used all the same.
+    cue_renamed: bool,
 }
 
 /// What an audio file of a CD track rip is.
@@ -98,6 +100,25 @@ struct Built {
 
 fn finding(severity: Severity, kind: FindingKind, file: Option<&str>, message: String) -> ReviewFinding {
     ReviewFinding { severity, kind, file: file.map(str::to_owned), span: None, message }
+}
+
+/// The start of the message of [`collision`]'s finding.
+const COLLIDE: &str = "Two paths of the release collide: ";
+
+/// The finding that blocks signing when two of a release's `paths` collide (SPEC §10), if any. The review makes it
+/// again for the files kept when files are dropped.
+pub fn collision<'a>(paths: impl IntoIterator<Item = &'a str>) -> Option<ReviewFinding> {
+    check_collisions(paths)
+        .err()
+        .map(|c| finding(Severity::Blocking, FindingKind::Other, None, format!("{COLLIDE}{c}")))
+}
+
+/// Whether `f` is a finding [`collision`] makes.
+pub fn is_collision(f: &ReviewFinding) -> bool {
+    f.severity == Severity::Blocking
+        && f.kind == FindingKind::Other
+        && f.file.is_none()
+        && f.message.starts_with(COLLIDE)
 }
 
 fn dir_of(path: &str) -> &str {
@@ -267,8 +288,10 @@ impl<'a> Importer<'a> {
             self.score_log(l);
         }
 
-        // Release fields from the first track's tags and the folder name.
-        let first_tags = built.first().and_then(|b| self.probes.get(&b.entry)).map(|p| &p.tags);
+        // Release fields from the first track's tags and the folder name; a hidden track one audio's file (track 0,
+        // often copied by hand without tags) is the first track only when there is no other.
+        let first = built.iter().find(|b| b.n >= 1).or(built.first());
+        let first_tags = first.and_then(|b| self.probes.get(&b.entry)).map(|p| &p.tags);
         let scene = classify::scene_name(&self.folder);
         let tags_title = first_tags.and_then(|t| tag(t, "ALBUM"));
         let tags_artist = first_tags.and_then(|t| tag(t, "ALBUMARTIST").or_else(|| tag(t, "ARTIST")));
@@ -290,11 +313,13 @@ impl<'a> Importer<'a> {
         let mut files = Vec::new();
         let mut blobs: Vec<DraftBlob> = Vec::new();
         let mut have: HashSet<BlobHash> = HashSet::new();
-        let multi = plans.len() > 1;
+        // A file belongs to the disc whose folder holds it, when the discs are folders; discs split by DISCNUMBER
+        // tags share the release's folder, and its files belong to no disc.
+        let by_folder = plans.len() > 1 && plans.iter().map(|p| &p.dir).collect::<HashSet<_>>().len() == plans.len();
         for i in 0..self.entries.len() {
             let Kind::File(role) = self.kinds[i] else { continue };
             let (hash, size) = self.src.hash(&self.entries[i].file)?;
-            let disc = multi.then(|| plans.iter().position(|p| dir_of(&self.entries[i].path) == p.dir)).flatten();
+            let disc = by_folder.then(|| plans.iter().position(|p| dir_of(&self.entries[i].path) == p.dir)).flatten();
             files.push(ReleaseFile {
                 path: Some(self.paths[i].clone()),
                 role,
@@ -411,14 +436,7 @@ impl<'a> Importer<'a> {
             files,
             supersedes: None,
         };
-        if let Err(c) = check_collisions(release_paths(&release)) {
-            self.findings.push(finding(
-                Severity::Blocking,
-                FindingKind::Other,
-                None,
-                format!("Two paths of the release collide: {c}"),
-            ));
-        }
+        self.findings.extend(collision(release_paths(&release)));
         let tracks = built
             .into_iter()
             .map(|b| DraftTrack {
@@ -535,7 +553,7 @@ impl<'a> Importer<'a> {
             .filter(|m| m.len() > 1);
         if let Some(m) = by_tag {
             for (_, v) in m {
-                plans.push(DiscPlan { dir: String::new(), audio: v, log: None, cue: None });
+                plans.push(DiscPlan { dir: String::new(), audio: v, log: None, cue: None, cue_renamed: false });
             }
         } else {
             let mut dirs: Vec<&str> = audio.iter().map(|&i| dir_of(&self.entries[i].path)).collect();
@@ -543,7 +561,7 @@ impl<'a> Importer<'a> {
             dirs.dedup();
             for d in dirs {
                 let v = audio.iter().copied().filter(|&i| dir_of(&self.entries[i].path) == d).collect();
-                plans.push(DiscPlan { dir: d.to_owned(), audio: v, log: None, cue: None });
+                plans.push(DiscPlan { dir: d.to_owned(), audio: v, log: None, cue: None, cue_renamed: false });
             }
         }
         for p in &mut plans {
@@ -575,6 +593,20 @@ impl<'a> Importer<'a> {
                         && audio_files.iter().all(|&f| cue::match_file(&cue.files[f].name, &names).is_some())
                 };
                 p.cue = cues.iter().copied().find(maps);
+                if p.cue.is_none() && p.audio.len() == 1 {
+                    // An image renamed after ripping ("Range.flac" to "Album.flac", the cue still naming
+                    // "Range.wav"): the only cue in its folder, naming one file, is the image's.
+                    let dir = dir_of(&self.entries[p.audio[0]].path);
+                    let beside: Vec<usize> =
+                        self.cues.keys().copied().filter(|&c| dir_of(&self.entries[c].path) == dir).collect();
+                    if let [c] = beside[..]
+                        && self.cues[&c].files.len() == 1
+                        && !self.cues[&c].track_files().is_empty()
+                    {
+                        p.cue = Some(c);
+                        p.cue_renamed = true;
+                    }
+                }
             }
         }
         plans
@@ -725,6 +757,15 @@ impl<'a> Importer<'a> {
             read_offset: s.read_offset,
             gap_mode: s.gap_handling.clone(),
         };
+        if let Some(c) = plan.cue.filter(|_| plan.cue_renamed) {
+            let message = format!(
+                "{} names {}; it is used for {}, the only audio file beside it.",
+                self.paths[c],
+                self.cues[&c].files[0].name,
+                name_of(&self.paths[plan.audio[0]])
+            );
+            self.findings.push(finding(Severity::Info, FindingKind::Other, Some(&self.paths[c]), message));
+        }
         Some((cd, built))
     }
 

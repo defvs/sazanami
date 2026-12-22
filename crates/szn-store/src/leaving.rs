@@ -7,7 +7,9 @@
 //! more go with the daily sweep ([`Store::sweep_blobs`]); library files are never touched.
 //!
 //! [`replicated`] is the one place that says whose entries stay: the cache's prune asks it too. It includes the
-//! members of the private groups the node is in (SPEC §13), whom the user need not follow.
+//! members of the private groups the node is in (SPEC §13), whom the user need not follow. Group entries are not part
+//! of the feed that leaving drops: a removed member's stay (SPEC §13 validity 6), with its `device` and `revoke`
+//! entries as cached ones, while the rest of its feed goes as anyone's; a group's entries go when the node leaves it.
 
 use std::collections::HashSet;
 
@@ -34,7 +36,8 @@ pub struct Left {
 /// The authors whose feeds the node keeps: the replicated authors of SPEC §6 (the node's identities, the keys the user
 /// follows and the keys they trust), and the members of every private group the node is in or was in (SPEC §13).
 /// Every rule that drops entries because their author is not replicated (leaving the feeds, the unknown-author cache)
-/// reads this set.
+/// reads this set. A removed member is not in it: its group entries stay all the same (§13 validity 6, [`drop_feed`]),
+/// but its public feed goes once the user no longer follows or trusts it.
 pub(crate) fn replicated(conn: &Connection) -> Result<HashSet<PublicKey>> {
     let t: TrustSets = sets(conn)?;
     let mut keep: HashSet<PublicKey> = t.trusted.iter().chain(&t.local).copied().collect();
@@ -72,14 +75,19 @@ fn mark_kept(conn: &Connection, rows: &[i64]) -> Result<u64> {
     Ok(n)
 }
 
-/// Drops the feed of an author the node no longer replicates, but for what the user acted on. Returns the entries
-/// forgotten and those newly kept.
+/// The entries of an author ([`FEED`] `AND author = ?1`) that leaving the feeds drops but for what the user acted on:
+/// its public feed. Group entries stay while the node is in their group, a removed member's included (SPEC §13
+/// validity 6: they count again if the identity is admitted again).
+const FEED: &str = "cached = 0 AND kept = 0 AND grp IS NULL";
+
+/// Drops the feed of an author the node no longer replicates, but for what the user acted on and its group entries.
+/// Returns the entries forgotten and those newly kept.
 fn drop_feed(conn: &Connection, author: &PublicKey) -> Result<(u64, u64)> {
     // The records the user holds a track of.
     let held = rowids(
         conn,
         "SELECT r.entry FROM records r JOIN entries e ON e.rowid = r.entry
-         WHERE e.author = ?1 AND e.cached = 0 AND e.kept = 0
+         WHERE e.author = ?1 AND e.cached = 0 AND e.kept = 0 AND e.grp IS NULL
            AND EXISTS (SELECT 1 FROM record_tracks t WHERE t.entry = r.entry
                        AND (EXISTS (SELECT 1 FROM track_locations l WHERE l.pcm_id = t.pcm_id)
                             OR EXISTS (SELECT 1 FROM held_tracks h WHERE h.pcm_id = t.pcm_id)))",
@@ -114,18 +122,19 @@ fn drop_feed(conn: &Connection, author: &PublicKey) -> Result<(u64, u64)> {
         )?);
         kept += mark_kept(conn, &need)?;
     } else {
-        // The author's cached entries, if any, keep the keys that sign them, as cached entries.
+        // The author's cached entries and group entries, if any, keep the keys that sign them, as cached entries: the
+        // cache keeps an author's key entries while anything else of theirs is held.
         conn.prepare_cached(
             "UPDATE entries SET cached = 1 WHERE author = ?1 AND cached = 0 AND kept = 0 AND bytes IS NOT NULL
                AND v = 1 AND type IN ('device', 'revoke')
-               AND EXISTS (SELECT 1 FROM entries c WHERE c.author = ?1 AND c.cached = 1
+               AND EXISTS (SELECT 1 FROM entries c WHERE c.author = ?1 AND (c.cached = 1 OR c.grp IS NOT NULL)
                            AND NOT (c.v = 1 AND c.type IN ('device', 'revoke')))",
         )
         .db()?
         .execute([author.0])
         .db()?;
     }
-    let gone = rowids(conn, "SELECT rowid FROM entries WHERE author = ?1 AND cached = 0 AND kept = 0", author)?;
+    let gone = rowids(conn, &format!("SELECT rowid FROM entries WHERE author = ?1 AND {FEED}"), author)?;
     let mut freed = HashSet::new();
     for r in &gone {
         delete_entry(conn, *r, &mut freed)?;
@@ -160,7 +169,7 @@ impl Store {
                 continue;
             }
             let fed = tx
-                .prepare_cached("SELECT 1 FROM entries WHERE author = ?1 AND cached = 0 AND kept = 0")
+                .prepare_cached(&format!("SELECT 1 FROM entries WHERE author = ?1 AND {FEED}"))
                 .db()?
                 .exists([a.0])
                 .db()?;

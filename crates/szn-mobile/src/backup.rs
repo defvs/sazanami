@@ -232,7 +232,7 @@ pub(crate) fn key_of_words_wiped(mut words: String) -> Result<SecretKey, SznErro
 
 /// The root key of a root key file behind a descriptor (closed here).
 pub(crate) fn key_of_key_file(fd: i32, pass: Option<String>) -> Result<SecretKey, SznError> {
-    let mut bytes = fd::read_key_file(fd)?;
+    let mut bytes = fd::read_key_file(fd::adopt(fd)?)?;
     let key = key_of_file(&bytes, pass.clone());
     bytes.zeroize();
     if let Some(mut p) = pass {
@@ -247,12 +247,13 @@ pub(crate) fn node_identity(c: &Client) -> Option<PublicKey> {
     key_from_text(v["identity"].as_str()?, KeyRole::Identity).ok()
 }
 
-/// Writes the running node's backup (with the small files or not) to a descriptor (closed here); returns its size.
-pub(crate) fn save(c: &Client, fd: i32, blobs: bool) -> Result<u64, SznError> {
+/// Writes the running node's backup (with the small files or not) to an adopted descriptor (closed here); returns its
+/// size.
+pub(crate) fn save(c: &Client, f: std::fs::File, blobs: bool) -> Result<u64, SznError> {
     let bytes = c
         .get_bytes(&format!("/api/backup/file?blobs={blobs}"))
         .map_err(|e| SznError::Failed(sentence(format!("{e:#}"))))?;
-    fd::write_file(fd, &bytes, "the backup file")?;
+    fd::write_file(f, &bytes, "the backup file")?;
     Ok(bytes.len() as u64)
 }
 

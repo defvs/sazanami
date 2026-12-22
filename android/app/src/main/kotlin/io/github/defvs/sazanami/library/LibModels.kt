@@ -76,8 +76,8 @@ data class TrackRow(
     val groups: List<GroupRef> = emptyList(),
     val release: ShortRelease = ShortRelease(),
 ) {
-    /** The key of a row in a list (a track can be on several releases). */
-    val key: String get() = "$pcmId/${release.id}"
+    /** The key of a row in a list (a track can be on several releases, and a release can hold the same audio twice). */
+    val key: String get() = "$pcmId/${release.id}/$disc/$n"
 }
 
 /** A user row (also an author, a signer). */

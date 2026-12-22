@@ -7,7 +7,6 @@
 //! turns a `/` or `\` in a value into its full-width form. Components left empty are dropped.
 
 use encoding_rs::SHIFT_JIS;
-use szn_model::paths::map_name;
 use szn_model::{Release, Track};
 
 /// A placeholder.
@@ -154,7 +153,12 @@ impl Template {
             }
         }
         let (stem, _) = comps.pop().expect("one component");
-        let folders = comps.into_iter().filter(|(c, _)| !blank(c)).map(|(c, album)| (map_name(&c), album)).collect();
+        // Mapped as file names are: a name starting with `.` is not left hidden.
+        let folders = comps
+            .into_iter()
+            .filter(|(c, _)| !blank(c))
+            .map(|(c, album)| (crate::rebuild::component("", &c, ""), album))
+            .collect();
         let stem = if blank(&stem) { String::new() } else { crate::rebuild::component("", &stem, ".flac") };
         let stem = stem.strip_suffix(".flac").map(str::to_string).unwrap_or(stem);
         Rendered { folders, stem }

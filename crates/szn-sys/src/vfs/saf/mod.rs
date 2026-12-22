@@ -346,18 +346,23 @@ impl<P: Provider> Saf<P> {
                 }
             }
         }
+        // A failure from here: the new file, when it was moved in, goes back (see `unstage`); the journal stays only
+        // when something is left for the next mount to finish.
+        let new_gone = |new_id: &str| !moved || self.unstage(new_id, (fdir_id, fname), tdir_id, &swap.new);
         let tid = child_id(tdir_id, tname);
         let aside_id = match self.rename_exact(&tid, tdir_id, &swap.aside, tname) {
             Ok(id) => id,
             Err(e) => {
-                remove_journal(&journal);
+                if new_gone(&new_id) {
+                    remove_journal(&journal);
+                }
                 return Err(e);
             }
         };
         if let Err(e) = self.rename_exact(&new_id, tdir_id, tname, &swap.new) {
             // Someone else's file took the name between the two renames: the old one goes back where it was.
             let back = self.provider.rename(&aside_id, tname);
-            if back.is_ok_and(|id| id == tid) {
+            if back.is_ok_and(|id| id == tid) && new_gone(&new_id) {
                 remove_journal(&journal);
             }
             return Err(e);
@@ -365,6 +370,22 @@ impl<P: Provider> Saf<P> {
         let _ = self.provider.delete(&aside_id);
         remove_journal(&journal);
         Ok(())
+    }
+
+    /// A swap from another folder that failed with the new file moved in beside the file to replace (as `new`, in
+    /// the folder `tdir_id`): the new file goes back to its folder under its own name, as a failed rename leaves it,
+    /// else it is deleted. Whether it is gone from the folder.
+    fn unstage(&self, new_id: &str, from: (&str, &str), tdir_id: &str, new: &str) -> bool {
+        let (fdir_id, fname) = from;
+        match self.provider.move_to(new_id, tdir_id, fdir_id) {
+            Ok(id) => {
+                // Back in its folder; under the hidden name if it cannot have its own (from a rebuild, that folder
+                // is its staging folder, removed with what it holds).
+                let _ = self.rename_exact(&id, fdir_id, fname, new);
+                true
+            }
+            Err(_) => self.provider.delete(new_id).is_ok(),
+        }
     }
 
     /// Finishes or undoes the swaps the journals hold for folders below this one.
@@ -562,6 +583,23 @@ impl<P: Provider> Backend for Saf<P> {
         }
     }
 
+    /// Never replaces: a name taken is refused before the move, and the move is checked (the provider gives a name
+    /// taken since another one, which is undone, see [`Saf::move_new`]).
+    fn rename_new(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (fdir, fdir_id, fname) = self.split(from)?;
+        let (tdir, tdir_id, tname) = self.split(to)?;
+        self.provider.stat(&child_id(&fdir_id, &fname))?;
+        match self.provider.stat(&child_id(&tdir_id, &tname)) {
+            Ok(_) => Err(error(io::ErrorKind::AlreadyExists, format!("{} exists", to.display()))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let f = (fdir.as_path(), fdir_id.as_str(), fname.as_str());
+                let t = (tdir.as_path(), tdir_id.as_str(), tname.as_str());
+                self.move_new(from, to, f, t)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn remove_file(&self, at: &Path) -> io::Result<()> {
         let id = self.id(at)?;
         if self.provider.stat(&id)?.dir {
@@ -701,6 +739,9 @@ impl<P: Provider> Backend for Picked<P> {
     fn rename(&self, from: &Path, _to: &Path) -> io::Result<()> {
         Err(self.read_only(from))
     }
+    fn rename_new(&self, from: &Path, _to: &Path) -> io::Result<()> {
+        Err(self.read_only(from))
+    }
     fn remove_file(&self, at: &Path) -> io::Result<()> {
         Err(self.read_only(at))
     }
@@ -753,4 +794,48 @@ pub fn mount_picked<P: Provider + 'static>(provider: P, id: &str, name: &str) ->
     picked.doc()?;
     super::mount(dir.clone(), std::sync::Arc::new(picked));
     Ok(dir.join(name))
+}
+
+#[cfg(test)]
+mod hunt_a {
+    use std::sync::Arc;
+
+    use super::fake::{DirProvider, Fault};
+    use super::*;
+    use crate::vfs;
+
+    // DATA-33.
+    /// A replace (`--replace`) on shared storage that fails after the new file was moved out of the staging folder
+    /// (the old file cannot be renamed aside: rename 2; or the new one cannot take the name: rename 3) leaves no
+    /// `.szn-new-<hex>` in the album folder: the new file goes back to the staging folder under its own name, and the
+    /// journal is removed.
+    #[test]
+    fn a_failed_swap_from_the_staging_folder_leaves_nothing_behind() {
+        for nth in [2, 3] {
+            let tmp = tempfile::tempdir().unwrap();
+            let real = tmp.path().join("volume");
+            std::fs::create_dir_all(real.join("Music/Album/.szn-stage")).unwrap();
+            std::fs::write(real.join("Music/Album/01.flac"), b"old").unwrap();
+            std::fs::write(real.join("Music/Album/.szn-stage/1.part"), b"new").unwrap();
+            let provider = Arc::new(DirProvider::new("fake", &real));
+            let music = PathBuf::from(format!("/szn-saf-test/hunt-a3-{nth}/Music"));
+            let journals = tmp.path().join("data/tmp/swaps");
+            let saf = Saf::new(provider.clone(), music.clone(), "fake:Music".into(), journals.clone()).unwrap();
+            vfs::mount(music.clone(), Arc::new(saf));
+            provider.inject("rename", nth, Fault::Fail);
+            let r = vfs::rename(&music.join("Album/.szn-stage/1.part"), &music.join("Album/01.flac"));
+            vfs::unmount(&music);
+            assert!(r.is_err(), "rename {nth}: the injected failure");
+            let mut names: Vec<String> = std::fs::read_dir(real.join("Music/Album"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let journals_left = std::fs::read_dir(&journals).map_or(0, |d| d.count());
+            assert_eq!(std::fs::read(real.join("Music/Album/01.flac")).unwrap(), b"old", "rename {nth}");
+            assert_eq!(names, [".szn-stage", "01.flac"], "rename {nth}");
+            assert_eq!(std::fs::read(real.join("Music/Album/.szn-stage/1.part")).unwrap(), b"new", "rename {nth}");
+            assert_eq!(journals_left, 0, "rename {nth}");
+        }
+    }
 }

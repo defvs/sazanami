@@ -399,15 +399,21 @@ releases supersede one record and are themselves not superseded, all of them are
   author's own `revoke` makes them.
 - **Sync.** Authors over a quota sync in typed sessions (§9) for the control types, or for `device` and `revoke`
   past twice the quota, so the IDs of their other entries are neither learned nor fetched; once under the quota
-  again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: entries
-  past the room left are not stored or recorded (they read as already known), so they are fetched once they fit.
+  again (a raised limit), their full sync resumes. Within a round the node counts what it stores per author: the
+  entries, the entries of each day on top of those it held that day, and the bytes of the small blobs it did not hold
+  that come with them. Entries past the room left are not stored or recorded (they read as already known), so they
+  are fetched once they fit; an entry that comes while some small-blob room is left goes in with its blobs, even past
+  the limit.
 - **Leaving the replicated feeds.** When the node stops replicating an author, for whatever reason (the user
   unfollows, untrusts or blocks them, a followed key's `untrust` or `block` arrives, the followed key whose `trust`
   carried them is unfollowed), it drops the author's feed at once: every entry of theirs it holds or has recorded,
   whatever its status. An author still replicated another way (followed, or trusted by the user or another followed
   key) keeps everything; the node's identities are always replicated, and so, for this rule and the unknown-author
   cache, are the members of every private group the node is in or was in (§13), whose entries come through the
-  group's node and are stored in their feeds. The node keeps what the user acted on: the
+  group's node and are stored in their feeds. A removed member is replicated only as anyone is (followed or
+  trusted): when it is not, its public feed goes like anyone's, while its group entries stay (§13, validity 6) with
+  its `device` and `revoke` entries, which move to the unknown-author cache and stay there while its group entries
+  do. The node keeps what the user acted on: the
   author's records the user downloads (from the moment the download starts) or holds a track of (in a library folder
   or the download store), with what they need to stay valid and shown: the author's `device` and `revoke` entries,
   active `profile` and `retract`s of those records. They stay from then on, whatever the trust sets (the user acted on
@@ -476,6 +482,9 @@ come from peers, so these checks have fixed limits, far above what a real releas
 A log left out says why (`problem` in the API's answers: "not checked: …"). A record with a log left out has no log
 score; its facts are stored all the same, so the background check does not take it again.
 
+An AccurateRip result the node could not get (the lookup failed, or the `accuraterip` setting was off) counts
+as no match, and is asked again later; no lookup is made for 10 minutes after one failed.
+
 ## 8. DHT and bootstrap
 
 libp2p Kademlia, protocol `/szn/kad/1`, with Sazanami's own SQLite-backed record store. A different DHT
@@ -511,6 +520,9 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 - Spread republishes evenly over the period.
 - A provide whose lookup reached no peer (all timed out or could not be reached) did not happen: the key is provided
   again at the next announce run, within the budget.
+- A key counts as provided across restarts only once its provide was made 10 seconds before (libp2p reports a provide
+  made when it hands the record to the connections, before it is sent): one still queued, running or just made when
+  the node stops is provided again after it starts.
 - Announce budget: at most `announce_per_hour` provides per hour (setting, default 300). As each key is provided again
   every 22 hours, the budget keeps `22 × announce_per_hour` keys. Keys beyond the budget are dropped in this order of
   priority (kept first): the mirror key, the node's own feed, `toc` keys, `version` keys (most recently used first),
@@ -519,8 +531,10 @@ Provider record keys are `BLAKE3(namespace || id)`, the namespace as ASCII bytes
 **Lookups**:
 - Use disjoint query paths and do not stop at the first 20 providers.
 - Peers learned from `Have` responses (§9) are used alongside the DHT.
-- **Orphan lookups**: local database, then connected peers (`Find`), then up to 5 providers of `szn/v1/mirror`
-  (`Find`), then providers of `szn/v1/toc` when a TOC is known.
+- **Orphan lookups**: local database, then connected peers (`Find`, 8 at a time, directly connected ones first;
+  once every track is found, no more peers are asked and the peers already asked get up to 1 s to answer), then up
+  to 5 providers of `szn/v1/mirror` (`Find`), then providers of `szn/v1/toc` when a TOC is known. Each step after the
+  connected peers runs only while a track is still unknown.
 - Single orphan tracks are not announced.
 
 **Bootstrap**: the peer cache from earlier runs and the built-in address list, dialled in parallel. The built-in list
@@ -536,18 +550,24 @@ reachable nodes:
   address peers cannot reach (a firewall on the machine drops what the router forwards) is withdrawn; a configured one
   stays, with the failed test in the status.
 - Public addresses are tested only through peers connected over a public address that is not a public IP of the node
-  itself; private and loopback ones only through peers on a private network or this machine; none through relays. A
-  peer behind the same router reaches the router's public address through hairpin NAT whatever the internet can.
+  itself (one of a confirmed address: a candidate is only what a peer says it sees); private and loopback ones only
+  through peers on a private network or this machine; none through relays. A peer behind the same router reaches the
+  router's public address through hairpin NAT whatever the internet can. A network change (§10, `/api/network`)
+  forgets every verdict: addresses are tested again, through the peers connected from then on.
 - A dial (connection, encryption, multiplexing) times out after 7 s, under the 10 s an AutoNAT server gives a request,
   so that an address behind a firewall that drops packets is found unreachable rather than left untested.
 - A node is *public* when a public IP address or a DNS name of it is confirmed, *private* when AutoNAT found a public
   address of it unreachable and none is confirmed, else *unknown*.
 - Kademlia: a node is a DHT server when an address of it other than a relay circuit is confirmed (on the internet or a
   LAN), or with `assume_reachable`; else a client. Relay circuit addresses never count.
+- With `assume_reachable`, the node's listen addresses are confirmed from the start, but not relay circuits, nor
+  loopback addresses unless `p2p_listen` names a loopback address (a node for this machine only, as in tests): a
+  listener on every interface gets the loopback addresses too, and a peer elsewhere that dials one reaches itself.
 - Relay server: offered only by a public node with `relay_server` on (or with `assume_reachable`).
 - A node with no public IPv4 address or DNS name confirmed listens through up to 2 connected peers that offer a
-  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes. It stops
-  once one is confirmed. A node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
+  relay, one reservation at a time; a relay whose reservation failed or closed is left alone for 2 minutes (not one the
+  node closed itself: on a network change, with serving off, or once public on IPv4). It stops once one is confirmed. A
+  node public on IPv6 only keeps its relays: nearly every peer has IPv4, not every one IPv6,
   and peers on IPv4 only reach it through them. Its circuit
   addresses go out with identify and in its provider records. A circuit address is made of a public address of the
   relay when one is known (the one dialled, else one the relay reported, IPv4 first), even when the connection to the
@@ -582,8 +602,15 @@ reachable nodes:
 **Addresses peers report** (identify, provider records): public addresses, DNS names and relay circuits are kept;
 private ones (RFC 1918, `100.64.0.0/10`, `fc00::/7`) only from a peer connected over a private network or from this
 machine; loopback ones only from this machine; link-local, unspecified, multicast, documentation and reserved ones
-never. Relay circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
+never. An address left out is never dialled (libp2p identify's own cache of reported addresses is off). Relay
+circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
 count against the relay's address (the record store limits above).
+
+A dial of a peer that reaches another peer, or this node, shows that the peer is not at that address: a node restored
+from a backup answers at its address with a new peer ID (§10, Backups), while provider records give its old ones there
+for up to 48 hours. The address leaves the peer's addresses and the Kademlia routing table, and is not taken for it
+again (from provider records, lookups or `Have` answers) for an hour, or until the peer connects. Until then the node
+dials such a peer only at its other addresses, and a provider lookup neither dials nor returns one that has none left.
 
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
@@ -628,13 +655,19 @@ is undecodable: the receiver resets the stream. Semantics:
   - An initiator's session stops reconciling after 10,000 rounds, or once it has learned 400,000 IDs to fetch, and
     fetches what it has learned. It stops after 10 minutes, and when a `Get` answer holds none of the entries asked
     for, with what it has stored. The next sync goes on from there; a node starts it at once when a session stopped
-    at a limit after storing entries.
+    at a limit, or failed, after storing entries. A failed session keeps what it stored. After a peer's session
+    fails, the node skips its other full sessions of the round but still runs its typed ones, unless the peer was
+    dropped or is reachable only through a relay.
   - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
-    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    a round after 30 minutes. A sync with a peer whose last dial failed less than 10 s ago, with no connection since,
+    fails at once as a failed dial: a round's lookups dial the feeds' providers they find, and the round's sessions
+    with one they could not reach, or a round queued behind another's sync with it, do not dial it again (each dial
+    of a peer that is gone waits out the 7 s timeout, §8). A round reports within a minute; the peers still syncing
+    then go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
-    `more: true` when a session stopped at a limit, `error` (with `relay_only: true` when the peer is reachable only
-    through a relay), or only `running: true` for a peer still syncing. `GET /api/status` gives `syncing`: a round
-    or a peer's sync is running.
+    `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
+    `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still
+    syncing. `GET /api/status` gives `syncing`: a round or a peer's sync is running.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it
@@ -663,7 +696,14 @@ is undecodable: the receiver resets the stream. Semantics:
     the length of `S` (or of the blob) and bytes `[offset, offset + len)` of the outboard.
     - The receiver fetches the whole outboard from one peer and checks its root against `id` with that `size`.
     - It then checks `size` against the record (`16 + frames·fs`) or the blob's `size`.
-    - A size mismatch means the record is wrong, not the peer.
+    - The outboard's nodes do not prove `size`, so on a mismatch the receiver asks that peer for the last piece of data
+      of that `size`. A track's piece is decoded as a track of `(size − 16) / fs` frames in the record's format or,
+      since that format may be what is wrong, in another format v1 accepts (§2) at the record's rate whose whole frames
+      make `size` (16-bit stereo, 24-bit stereo, 16-bit mono, 24-bit mono, in that order). If the piece checks out
+      against the outboard, the record is wrong and the download fails. If it fails its checks, or `size` fits no track
+      of those formats, the peer is dropped for the rest of the download and the outboard is fetched from another. If
+      the peer gives no piece (`busy`, `not_found`, a refusal, a failed request), it is dropped and asked again 5
+      minutes later.
   - `PieceAudio {pcm_id, k}` returns `{first_frame, flac}`, a complete FLAC stream such that:
     - `f0 − 65535 ≤ first_frame ≤ f0`;
     - the stream decodes to m frames with `f1 ≤ first_frame + m ≤ f1 + 65535`;
@@ -696,14 +736,18 @@ is undecodable: the receiver resets the stream. Semantics:
   restarted download gives dropped peers a new chance. A request still unanswered a minute past its timeout (one
   waiting for a connection that never comes) fails as a timeout. Requests go only over a direct connection that
   carries the protocol (a group's node: one the group lets it on).
-- An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests `busy` at once while the
-  answers already waiting for the rate take more than 30 s, so that askers hear `busy` rather than time out.
-- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download, and the
-  first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through a relay at a public
-  address; loopback ones only when the answering peer is connected directly over loopback (this machine); never
-  private ones (peers on one LAN find each other through mDNS). An address goes into the address book only for a
-  peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and then 2 a
-  second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the download.
+- The upload rate holds back only `/szn/audio/1` and `/szn/blob/1` answers; answers of the other protocols go at once
+  and do not count against it. An uploader under its upload rate answers `/szn/audio/1` and `/szn/blob/1` requests
+  `busy` at once while the answers already waiting for the rate take more than 30 s, and when an answer would go out
+  only after its request's timeout (counted from the request's arrival) once those and its own bytes are sent, so that
+  askers hear `busy` rather than time out.
+- **Peers from `Have` answers**: a downloader takes at most 30 peers from one answer and 200 per download (those it
+  dropped included), and the first 16 addresses of each. It keeps public addresses, DNS names and relay circuits through
+  a relay at a public address; loopback ones only when the answering peer is connected directly over loopback (this
+  machine); never private ones (peers on one LAN find each other through mDNS). An address goes into the address book
+  only for a peer the node has no address for. First contacts with such peers follow a budget per node, 16 at once and
+  then 2 a second; one that cannot be reached three times in a row (retried after 5 s, then 10 s) is dropped for the
+  download.
 
 **Limits** (fixed, not settings):
 
@@ -715,8 +759,8 @@ is undecodable: the receiver resets the stream. Semantics:
 | timeout, other protocols | 30 s |
 | requests in flight to one peer | 4 per protocol (`/szn/audio/1` and `/szn/blob/1`: 2 after a timeout round, 1 after two) |
 | timeout rounds in a row before a peer is dropped for a download | 3; asked again 5 minutes later |
-| answers waiting for the upload rate | 30 s of sending; past it `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
-| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download |
+| answers waiting for the upload rate | 30 s of sending; past it, or when an answer would go out past its request's timeout, `/szn/audio/1` and `/szn/blob/1` requests are answered busy |
+| peers taken from `Have` answers | 30 per answer, 16 addresses each, 200 per download (dropped ones included) |
 | first contacts with peers from `Have` answers | 16 at once, then 2 a second, per node |
 | inbound requests served at once per peer | 8; more are refused as busy |
 | inbound requests of one peer from their arrival until the answer is sent or fails | 32; more are refused as busy |
@@ -892,7 +936,8 @@ once.
   the pictures embedded in them.
 - Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
   on). It needs at least 2 × the estimate + 1 GiB, plus `download_keep_free`; otherwise the download is refused and
-  nothing is written. The estimate counts only what is fetched:
+  nothing is written. The estimate counts only what is fetched (0 when the node holds every track; the check still
+  applies):
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
@@ -915,8 +960,14 @@ once.
   `failed`, with an error that says so, its staging folder is removed and its pieces are left as for any failed job.
   When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
   download's pieces are deleted. Only unfinished jobs (`running`, `paused`, `rebuilding`) are written to
-  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Job numbers
-  keep counting up while the daemon runs and start again after the highest unfinished one.
+  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Each write is
+  synced before the file is replaced. A job is written when it is added, when its rebuild starts (with its staging
+  folder and `rebuild_starts`) and when its state changes otherwise; its counts of pieces and bytes and the state
+  `rebuilding` are written with its next write (until then the file has it `running`: a restart finds its pieces all
+  there and rebuilds it). A failed job's pieces stay in the download store while it is listed (a new `get` of the
+  release uses them); they are deleted when a new `get` of the release is done, when the job is cancelled (a failed
+  job can be) or cleared, and at start the daemon deletes every download no job has (those of jobs that ended before
+  the stop). Job numbers keep counting up while the daemon runs and start again after the highest unfinished one.
 - The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
   fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
   fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the
@@ -924,9 +975,9 @@ once.
   missing.
 - `get` writes a folder, also of a release published as a ZIP; `--to <dir>` writes elsewhere than the download dir.
   `--zip` writes the release as one ZIP, as published: `<container.zip>` with its top folder `container.root` (or
-  none), or for a folder release `<folder>.zip` with the top folder `<folder>`. A ZIP is written whole: `--zip` with
-  a name template, a choice of tracks, `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the
-  `download_*` settings do not apply to it.
+  none), or for a folder release `<folder>.zip` (the folder name cut at a character boundary to fit in 255 bytes)
+  with the top folder `<folder>`. A ZIP is written whole: `--zip` with a name template, a choice of tracks,
+  `--extras`, `--no-extras`, `--skip` or `--embed-cover` is refused, and the `download_*` settings do not apply to it.
 - The default layout is the original one: the folder `<folder>` (a ZIP release: the record's `folder`, the ZIP's
   name without `.zip`) with the release's paths and file names.
 - `--name '<template>'` (default: the `download_name` setting; `--name ''` gives the original layout) lays the tracks
@@ -949,7 +1000,8 @@ once.
   - `[...]` is an optional part: it is left out when a placeholder directly inside it is empty, so
     `[%label%/]%artist% - %album%/…` leaves no folder when there is no label. Outside brackets an empty value is an
     empty string. Folder names left empty (or only dots and spaces) are dropped; a file name left empty becomes
-    `Track NN`.
+    `Track NN`. A name that starts with `.` has that `.` made full width (`．`), as the library skips hidden names;
+    so have the album folder `<folder>` (or `<artist> - <title>`), the ZIP's name and the image of `--layout image`.
   - Every path is checked by the path rules below, and two files at one path (after case folding) are refused, before
     anything is fetched; for two tracks the message suggests `%disc%` or `%tracknum%`.
 - The **album folder** is the original folder in the default layout, and otherwise the deepest folder that the
@@ -1014,10 +1066,11 @@ once.
   every folder, members in name order. Audio, covers, scans and booklets are stored; logs, cues, playlists and other
   files are deflated.
 - Audio is written as FLAC with the snapshot's vendor string, comments in order, pictures and CUESHEET block
-  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track whose path
-  does not end in `.flac` (a WAV or WavPack rip) is written as FLAC at that path with the extension `.flac`, and the
-  user is told. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER,
-  ALBUM, ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
+  re-embedded. The VORBIS_COMMENT and PICTURE blocks are written directly from the snapshot bytes. A track or image
+  file whose path does not end in `.flac` (a WAV, APE or WavPack rip) is written as FLAC at that path with the
+  extension `.flac`, and the user is told; an image's cue sheet is written as published, so it still names the old
+  file. A file the snapshot has no tags for gets tags made from the record (TITLE, ARTIST, TRACKNUMBER, ALBUM,
+  ALBUMARTIST, DISCNUMBER on releases of several discs, DATE, CATALOGNUMBER, LABEL), and the user is told.
 - The audio read for each track must hash to its `pcm_id`. Each written file is then decoded, and every track's
   `pcm_id` and the file's STREAMINFO MD5 checked, before the download is reported done.
 - Pictures embedded in a FLAC file are held whole while it is written. A picture is embedded only when its PICTURE
@@ -1143,11 +1196,12 @@ Details:
   more than one is refused (400) with the node's identities listed.
 - `library add` scans the new folder in the background; with `--no-scan` it waits for the next full scan
   (`rescan_minutes`) or `library scan`. On a library folder already, it only sets whether the folder is shared (no
-  scan); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
+  scan; on the download folder, `download_dir_shared` too); un-sharing it, like `library remove`, drops the cached copies of its tracks and files (§9). Its answer has `added` (a new folder) and `changed` (a new folder, or its sharing changed). An import refuses
   a `set` it cannot apply before it starts.
-- A file is indexed once, under the deepest library folder holding it. A scan of a library folder leaves out the
-  library folders inside it, and drops what its index still holds below one of them (a folder added inside it since
-  its last scan), even when nothing else is left in it.
+- A file is indexed once, under the deepest library folder holding it. A library folder added inside another takes
+  the index of what it holds at once, with no scan, and a library folder removed gives its index to the folder it is
+  in (unless it sits in a hidden folder there). A scan of a library folder leaves out the library folders inside it,
+  and drops what its index still holds below one of them, even when nothing else is left in it.
 - An import's view has `sharing`, from the library folders as they are when it is read (the deepest library folder
   holding the release decides, as in scans): `null` when that folder is shared; `{folder, library: true}` when it is
   not; `{folder, library: false, others}` when no library folder holds the release, with `folder` the release folder
@@ -1286,7 +1340,8 @@ any order), 0 when `p2p_listen` is empty (any port), `null` for any other list.
 `POST /api/settings` changes one or several settings: `{<key>: <value>, …}` with the keys of the settings table and
 `p2p_port` (0 to 65535; it sets `p2p_listen` to the default list on that port, or empty for 0). Each value is checked
 (type, range, `upload_slots` at least 1, multiaddrs, the name template, the extras kinds); an unknown key, a bad value
-or an empty body is refused (400, the message starts with the key) and nothing is written. The keys given are
+or an empty body is refused (400, the message starts with the key) and nothing is written. `backup_dir: null`
+removes the setting. The keys given are
 written to the settings file the daemon was started with (made if missing; the file's other lines, comments
 included, are kept as they are; a value of several lines is replaced whole; nothing is written unless the file then
 reads back as the same settings with the new values). Settings not in `restart` are used at once: `download_dir`
@@ -1318,9 +1373,10 @@ many network moves were seen. A desktop node gets no report: everything stays on
 
 A new `download_dir` (an absolute path) is made if missing; it may not hold the data folder or be inside it
 (`<data dir>/downloads` excepted). Downloads go there from then on, it becomes a library folder (shared by
-`download_dir_shared`), and the previous download folder stops being a library folder when it holds no files (it
+`download_dir_shared`; a folder already in the library keeps its sharing, and `download_dir_shared` takes it), and the previous download folder stops being a library folder when it holds no files (it
 stays on disk). The answer's `download_dir` and `download_dir_shared` (also at the top level, for `szn download-dir`)
-are the folder in use.
+are the folder in use. At start, a `download_dir` that cannot be made, or one set in the settings whose parent folder
+is missing (a drive not plugged in), is offline and the node starts; the default folder is made with its parents.
 
 For the desktop app:
 - `GET /api/downloads` gives each job `size` (bytes of what is written: estimated from the record until the job is
@@ -1329,10 +1385,11 @@ For the desktop app:
   (bytes per second), `uploaded` (bytes of the job's tracks and blobs sent to peers since the daemon started), `peers`
   (how many sent pieces), `eta_secs`, `added_ms`, `what` (`release`, or `tracks` with `chosen`) and `waiting`.
   `bytes_done` counts the pieces verified (each once), blobs fetched whole, and tracks and blobs the node holds
-  already; it is at most `bytes_total`, and equal to it once the job is `rebuilding` or `done`. `waiting` says why a
-  running job fetches nothing when no request has been out for 10 s: `no_peers` (no peer answered `Have`: none found
-  or none reached; for a group's job, no member connected), `not_held` (the peers that answered hold none of what is
-  missing; for a group's job, no member shares it with the group), `busy` (the peers holding it answer busy),
+  already; it is at most `bytes_total`, and equal to it once every piece has come (the job `rebuilding`, `done`, or
+  `failed` in its rebuild). `waiting` says why a running job fetches nothing when no request has been out for 10 s:
+  `no_peers` (no peer answered `Have`: none found or none reached; for a group's job, no member connected),
+  `not_held` (the peers that answered hold none of what is missing; for a group's job, no member shares it with the
+  group), `busy` (the peers holding it answer busy),
   `not_answering` (they time out, are dropped for timeouts, or went away) or `metered` (downloads are held on a
   metered network: Network, above; at once, not after 10 s); else `null`. The job goes on by itself when
   that changes: a download asks `Have` again every 5 s of each peer that lacks some of what is missing. Rates are
@@ -1349,18 +1406,21 @@ For the desktop app:
   character per piece of 1 MiB of what the job fetches, in the order fetched (tracks, then files): `H` held, `A`
   arriving (asked for; a paused job has none), `M` missing.
 - `POST /api/downloads/{id}/pause` and `/resume` answer the job; pausing a paused job or resuming a running one does
-  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`, `paused`
-  or `rebuilding` job (§10, Downloads) and answers `{cancelled: id}`; a finished job is refused. `POST
-  /api/downloads/clear` drops the finished jobs and answers `{cleared: n}`.
+  nothing; a job `rebuilding` or finished is refused. `POST /api/downloads/{id}/cancel` cancels a `running`,
+  `paused`, `rebuilding` or `failed` job (§10, Downloads; a failed job's kept pieces are deleted) and answers
+  `{cancelled: id}`; a job `done` or `cancelled` is refused. `POST /api/downloads/clear` drops the finished jobs,
+  deleting the pieces failed ones kept, and answers `{cleared: n}`.
 - `GET /api/uploads` gives `{uploads: [{id, version, release: {id, title, artist}, what, tracks, files, size, sent,
   up_rate, state, peers: [{peer, address, key, name, pieces, sent, up_rate, last_ms}], started_ms, last_ms}]}`: what
   peers fetch from this node, one row per version (`id` is the version, or `peer-<peer id>` for pieces asked without a
-  version), newest first. `tracks` and `files` count the tracks and files the peers asked for (by `Have`, else those
-  they fetched pieces of); `what` is `release` when that is every track of the release; `size` is their size as
-  `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload bytes sent;
-  `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after its last
-  piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets a
-  peer's counts 10 minutes after its last piece or request.
+  version), newest first. `tracks` and `files` count the tracks and files the peers asked for that this node holds (by
+  `Have`, else those they fetched pieces of); `what` is `release` when that is every track of the release; `size` is
+  their size as `GET /api/downloads` estimates it (`null` without a record of the version); `sent` is the piece payload
+  bytes sent; `state` is `uploading` while a piece went out in the last 5 seconds, else `idle`. A row goes 30 s after
+  its last piece; a peer that fetches the version again after that starts a new row, counted from zero. The node forgets
+  a peer's counts 10 minutes after its last piece or request, and keeps what `Have` requests named of at most 100,000
+  tracks and files, all peers together, forgetting the oldest requests first (pieces of what they named then count as
+  asked without a version).
 - `GET /api/status` adds `down_rate` (all downloads and previews), `up_rate` (all uploads) and `jobs: {running,
   paused, done, failed, cancelled, uploading}` (`running` counts `rebuilding` jobs; `uploading` the rows of `GET
   /api/uploads` that are `uploading`); without a network the rates and `uploading` are 0. `download_name`,
@@ -1383,8 +1443,8 @@ Playing:
   and the range is sent whole. A track not held that a preview or a download fetches gives the bytes that have
   arrived from `offset` on (the piece holding `offset` and the following ones verified, so fewer than `len`, at least
   1); when none have arrived it waits up to 5 s and answers 204. The header is always there. An `offset` at or past
-  the file's size is refused with 416, a track neither held nor fetched with 404, a preview that failed with 502
-  when nothing from `offset` on has arrived.
+  the file's size is refused with 416, a track neither held nor fetched with 404, a track whose preview failed, or
+  every download fetching it failed, with 502 when nothing from `offset` on has arrived.
 - `GET /api/play/{pcm_id}/state` gives `{held, size, ready, seconds, state, error}`: `size` is the WAV file's size,
   `ready` the bytes from the start that can be read now (the header and the pieces verified from the first on;
   `size` for a held track), `seconds` the track's length; `state` is `held` (in the library), `arriving` (some pieces
@@ -1714,7 +1774,8 @@ copy every n seconds and a second after a change settles.
 
 Local API:
 - `GET /api/backup`: `{auto, dir, keep, last, error, copies, system}`: the three settings, the last copy
-  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed (null), the paths of the copies
+  `{time, path, size, blobs_left_out}` (null when none), why the last attempt failed or, with `backup_auto` on and no
+  `backup_dir` (a settings file edited by hand), that the folder is missing (else null), the paths of the copies
   the daemon keeps, and in the Android app `system: {path, last, error, max}` (null elsewhere).
 - `GET /api/backup/file?blobs=` (default true): the backup of the node now, as `application/octet-stream`, its name
   in `Content-Disposition`. `POST /api/backup/save {path, blobs}` writes it to `path` (absolute) and answers `{path,
@@ -1797,7 +1858,8 @@ be decoded again.
   - The files, with `write_tag_fixes` on: signing first writes the fixes into the files. Only the changed names are
     written: the pictures, the other tags, the FLAC vendor string and cue sheet, and the audio bytes stay as they
     were. Each file is written to a hidden temporary file beside it (`.<name>.<random>.szn-tmp`, which library scans
-    skip), read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
+    skip; `<name>` is cut at a character boundary to keep the whole name within 255 bytes),
+    read back (its tags must read as the ones asked for and its pictures as the old ones) and decoded: every
     track cut from it must keep its `pcm_id`, and its own checksum must still match. Only when every file passes are
     the copies renamed over the originals (on Android by the swap of §10, Rebuilding the release); otherwise the
     copies are deleted and nothing is signed. A file whose tags changed on disk since the import is refused (import
@@ -1822,8 +1884,10 @@ be decoded again.
     written in UTF-8.
   - Files tags are not written into, the review saying why: a FLAC file with more than one VORBIS_COMMENT block; a
     WavPack, APE, TAK or TTA file with an ID3v2 tag at its start or an APEv1 tag; a WAV file that is not RIFF (RF64,
-    Wave64); a WAV or AIFF file whose ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the
-    record takes the fixes.
+    Wave64) or an AIFF file that is not AIFF or AIFF-C; a WAV or AIFF file over 4 GiB, whose chunk sizes do not
+    match its length, or without exactly one audio chunk (`data` in WAV, `SSND` in AIFF); a WAV or AIFF file whose
+    ID3v2 tag would lose frames when rewritten. Such a file stays as it is; the record takes the fixes. For a
+    compressed WAV or AIFF member of a ZIP, the review checks its header only, and the rest on writing.
   - An ID3v2 tag loses nothing when every frame outside the names edited is in the new tag with the same ID (ID3v2.3
     IDs upgraded), group, encryption method and data, setting aside text encodings, a terminating NUL,
     unsynchronisation, compression, the data length indicator, the status flags, the extended header and padding;
@@ -1847,7 +1911,8 @@ be decoded again.
 Other keys keep their name upper-cased. Values are written as UTF-8. A field of several values (NUL-separated in
 ID3v2.4 and APEv2, several data atoms in MP4) gives one comment per value: MusicBrainz Picard's `TXXX:ARTISTS`,
 APEv2 `Artists` and `----:com.apple.iTunes:ARTISTS` give one `ARTISTS` comment per artist (likewise
-`ALBUMARTISTS`).
+`ALBUMARTISTS`). RIFF INFO items and AIFF text chunks that are not UTF-8 are not read; a tag fix that does not
+edit their name keeps their bytes.
 
 ## 13. Private groups
 
@@ -1934,7 +1999,8 @@ invite = {
 
 - One invite per person: an invite admits one identity, once. The founder's node keeps its open invites (the token,
   the name given, when it was made and expires) and refuses a token used before, cancelled, unknown or past
-  `expires`.
+  `expires`. Only the identity a token admitted may present it again, while it is a member and before `expires` (its
+  `Joined` answer may have been lost): a removed member does not come back with its old link.
 - The link is at most 2,048 characters; the CLI and the API also take `<data>` alone. Unknown keys are ignored. A link
   that does not decode, or whose `v` is not 1, is refused.
 - Only the founder makes invites. Members cannot.
@@ -1945,17 +2011,19 @@ invite = {
    peer key. It signs its `peer` entry for the group.
 2. It dials the founder's group node (`peer` and `addrs` of the invite) and, over a direct connection, sends
    `Join {group, token, entries}`: its `peer` entry and its identity's `device` and `revoke` entries.
-3. The founder's node, if the token is open and the identity is not a member, signs a `member` entry for the
-   invitee's identity (with the invite's name), marks the invite used, and answers `Joined {entries}`: the charter,
-   the new certificate, the founder's own `peer` entries, and the founder's `device` and `revoke` entries. It stores
-   the invitee's `peer` entry.
+3. The founder's node checks the entries without storing them (signatures, scope, a `peer` entry that names the
+   node that asks), then the token. If the token is open and the identity is not a member, it stores the invitee's
+   `peer` entry and its identity's `device` and `revoke` entries, signs a `member` entry for the invitee's identity
+   (with the invite's name), marks the invite used, and answers `Joined {entries}`: the charter, the new
+   certificate, the founder's own `peer` entries, and the founder's `device` and `revoke` entries. A refused `Join`
+   stores nothing. A fault on the founder's side (its store cannot write) is answered `Busy`.
 4. The invitee checks that the charter's ID is the group's, its author the founder of the link, the certificate is
    by the founder for its own identity; stores them; the group is `joined`. Both ends then sync the group's entries
    (below), which tells the invitee every member, and the other members the newcomer.
 
-While the founder's node cannot be reached, the invitee's node tries again: after 30 s, doubling to 5 minutes, until
-the invite expires. A refusal (`used`, `expired`, `unknown`, `cancelled`), or the invite expiring, ends the attempt:
-the group stays listed as `refused`, with the reason in `error`, until the user leaves it.
+While the founder's node cannot be reached or answers `Busy`, the invitee's node tries again: after 30 s, doubling to
+5 minutes, until the invite expires. A refusal (`used`, `expired`, `unknown`, `cancelled`), or the invite expiring,
+ends the attempt: the group stays listed as `refused`, with the reason in `error`, until the user leaves it.
 
 ### Group nodes
 
@@ -1974,11 +2042,15 @@ The daemon runs the public node as before and, for each group it is in, one more
   entry for that peer ID that counts (validity 5: the author is a member, the signer a valid device of the author).
   Every other peer gets only identify, ping, hole punching and `/szn/group/1`, over which it may present its
   credentials: `Admit {group, entries}` with its certificate and `peer` entry (and the charter, the founder's `peer`
-  entries and the `device` and `revoke` entries they need). The node stores them if they check out and answers
-  `Admitted {fresh}`; `fresh: true` means the connection was opened before the peer was admitted, and the dialer
-  opens a new one. A peer whose identity was removed is answered `Refused {reason: "removed", entries}` with the
-  `unmember` entry; any other failure `Refused {reason}`, and the connection is closed. A node dialling a group peer
-  sends `Admit` once connected.
+  entries and the `device` and `revoke` entries they need). The node checks them before it stores any; if they
+  make the peer's identity a member, it stores the certificate, the `peer` entry and the `device` and `revoke`
+  entries they need (nothing of a peer it refuses) and answers `Admitted {fresh}`; `fresh: true` means the connection
+  was opened before the peer was admitted, and the dialer opens a new one. A peer whose identity was removed is
+  answered `Refused {reason: "removed", entries}` with the `unmember` entry (the identity of the `peer` entry held
+  for the peer, else of the one it presents, checked but not stored: a removed member's entries are not kept);
+  any other failure `Refused {reason}`.
+  10 s after a `Refused` answer went out (time for the peer to read it), the node closes the peer's connections
+  unless it admitted the peer meanwhile. A node dialling a group peer sends `Admit` once connected.
 - `/szn/group/1` is a request-response protocol (CBOR, as §9) that runs only on direct connections, like the others;
   requests of at most 1 MiB, answers of at most 1 MiB, 30 s timeout. Its messages:
   `Join {group, token, entries}`, `Admit {group, entries}`; answers `Joined {entries}`, `Admitted {fresh}`,
@@ -2033,8 +2105,10 @@ version, TOC or feed, serve a blob that only group entries reference, serve a tr
 | a group node's peer key, peer cache, listen ports and download store | `groups/<group ID in hex>/net/` (private folder) |
 | a group's downloads | the group folder |
 
-Leaving a group (`POST /api/groups/{id}/leave`) stops its node, removes its `groups/<group>/` folder, its rows and its
-entries; the group folder stays a library folder shared with nobody, its files untouched.
+Leaving a group (`POST /api/groups/{id}/leave`) stops its node (its downloads not ended, and one a `get` was preparing,
+become `failed`: "this node left the group <name>"), removes its `groups/<group>/` folder, its rows and its entries;
+the group folder stays a library folder shared with nobody, its files untouched. A node removed from a group stops the
+group's node too; the downloads it was running fail.
 
 ### Local API
 

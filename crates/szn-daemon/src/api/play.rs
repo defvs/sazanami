@@ -65,7 +65,9 @@ async fn read(
                     format!("track {id} is neither held here nor being previewed"),
                 ));
             }
-            Chunk::Failed(e) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("the preview failed: {e}"))),
+            Chunk::Failed(e) => {
+                return Err(ApiError(StatusCode::BAD_GATEWAY, format!("fetching the track failed: {e}")));
+            }
             Chunk::NotYet if Instant::now() >= until => return Ok(StatusCode::NO_CONTENT.into_response()),
             Chunk::NotYet => tokio::time::sleep(POLL).await,
         }

@@ -150,7 +150,7 @@ class LibraryLogicTest {
         assertEquals("Tidewater", t.release.title)
         assertEquals("net", t.cls)
         assertEquals("t1", t.thumb)
-        assertEquals("p1/r1", t.key)
+        assertEquals("p1/r1/1/1", t.key)
         assertEquals(true, p.versions.single().log?.accuraterip)
         assertEquals("Tide", p.notes.single().fields["TITLE"])
         assertTrue(p.job!!.live)

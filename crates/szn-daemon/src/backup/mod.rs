@@ -413,7 +413,14 @@ pub fn apply(node: &Node, b: &Backup, o: &ApplyOptions) -> Result<Applied> {
         };
         let added = node.store.private_group(&g.id)?.is_none();
         if added {
-            let invite = g.invite.as_deref().map(Invite::from_cbor).transpose().map_err(|e| anyhow!("{e}"))?;
+            // An invite this version cannot read is left out, not the rest of the restore.
+            let invite = g.invite.as_deref().and_then(|i| match Invite::from_cbor(i) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    tracing::warn!("restore: group {}: its invite cannot be read: {e}", g.name);
+                    None
+                }
+            });
             let row = PrivateGroup {
                 id: g.id,
                 name: g.name.clone(),
@@ -547,7 +554,13 @@ pub fn apply(node: &Node, b: &Backup, o: &ApplyOptions) -> Result<Applied> {
     for (g, added, state) in &groups {
         let mut restored = 0u64;
         for i in &g.invites {
-            let invite = Invite::from_cbor(&i.invite).map_err(|e| anyhow!("{e}"))?;
+            let invite = match Invite::from_cbor(&i.invite) {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!("restore: group {}: the invite {:?} cannot be read: {e}", g.name, i.name);
+                    continue;
+                }
+            };
             if invite.group != g.id {
                 continue;
             }

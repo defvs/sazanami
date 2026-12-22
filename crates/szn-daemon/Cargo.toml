@@ -45,3 +45,5 @@ tempfile = { workspace = true }
 szn-sys = { workspace = true, features = ["fake-provider"] }
 szn-model = { workspace = true, features = ["test-util"] }
 szn-fixtures = { path = "../../tools/fixtures" }
+# Holds a node's database locked, to make its writes fail.
+rusqlite = { workspace = true }

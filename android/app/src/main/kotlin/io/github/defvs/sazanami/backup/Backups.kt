@@ -23,6 +23,7 @@ import io.github.defvs.sazanami.theme.ThemePrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,6 +72,14 @@ class Backups(context: Context, private val node: NodeController, private val th
 
     /** The last restore's report, while the app runs: its folders to pick again stay on the Backup page. */
     val lastRestore: StateFlow<RestoreReport?> = report.asStateFlow()
+
+    private val restoringNow = MutableStateFlow(false)
+
+    /**
+     * Set while a restore runs, whichever page started it: a page made again (a rotation) still sees it, and it ends
+     * with the node's call even when that page is gone.
+     */
+    val restoring: StateFlow<Boolean> = restoringNow.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val library: SharedPreferences = app.getSharedPreferences(LIBRARY_PREFS, Context.MODE_PRIVATE)
@@ -214,19 +223,30 @@ class Backups(context: Context, private val node: NodeController, private val th
         return r
     }
 
-    /** Restores the opened file; [prefs]: the app's preferences too. The key and the file are wiped once done. */
+    /**
+     * Restores the opened file; [prefs]: the app's preferences too. The key and the file are wiped once done. It runs
+     * here, not in the page's scope: a page that goes while it runs (a rotation) does not stop its end (the report, the
+     * preferences), and the page made again shows the report. Its end is on the main thread, as the page's was.
+     */
     suspend fun restore(settings: Boolean, folders: Boolean, revokeOld: Boolean, prefs: Boolean): Result<RestoreReport> {
-        running()
-        val r = node.backupRestore(settings, folders, revokeOld).mapCatching { RestoreReport.parse(it) }
-        r.onSuccess {
-            restored(it, prefs)
-            picked = null
-            contents = null
-            // The first start's restore step is done: the node writes its own copy for Android's backup again.
-            if (brought.value) dropBroughtBack()
-        }
-        held()
-        return r
+        restoringNow.value = true
+        return scope.async(Dispatchers.Main.immediate) {
+            try {
+                running()
+                val r = node.backupRestore(settings, folders, revokeOld).mapCatching { RestoreReport.parse(it) }
+                r.onSuccess {
+                    restored(it, prefs)
+                    picked = null
+                    contents = null
+                    // The first start's restore step is done: the node writes its own copy for Android's backup again.
+                    if (brought.value) dropBroughtBack()
+                }
+                held()
+                r
+            } finally {
+                restoringNow.value = false
+            }
+        }.await()
     }
 
     /** Drops the restore under way: the root key and the file are wiped. */

@@ -15,13 +15,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use szn_model::refs::SMALL_BLOB_MAX;
 use szn_model::{
-    AccurateRip, BlobHash, BlobStore, CdDisc, CdTrackPosition, CdValues, EntryId, FileRole, Release, ReleaseKind, TocId,
+    AccurateRip, BlobHash, BlobStore, CdDisc, CdTrackPosition, CdValues, EntryId, FileRole, PublicKey, Release,
+    ReleaseKind, TocId,
 };
 use szn_rip::accuraterip::{self, Lookup};
 use szn_rip::bind::{self, Binding, Value as BindValue};
 use szn_rip::log::{self, RipLog};
 use szn_rip::toc::Toc;
-use szn_store::RecordFacts;
+use szn_store::{RecordFacts, Store};
 
 /// One log of a record with what checking it gives.
 pub struct LogCheck {
@@ -350,17 +351,60 @@ pub fn log_json(c: &LogCheck, problem: Option<&str>, with_text: bool) -> Value {
 }
 
 /// The ranking facts of a record: the lowest score of its logs when every log binds to the record's claimed
-/// values, and AccurateRip when `ar` says every track of every disc matches.
+/// values, and [`accurate_rip`] (not known yet is stored as such, and asked again by [`recheck_ar`]).
 pub fn record_facts(blobs: &dyn BlobStore, release: &Release, ar: Option<&ArCache>) -> RecordFacts {
     let logs = LogRun::new(false).logs(blobs, release, None);
     let bound = !logs.is_empty()
         && logs.iter().all(|(c, p)| p.is_none() && c.binding.as_ref().is_some_and(|b| b.ok() && !b.checks.is_empty()));
     let log_score = if bound { logs.iter().filter_map(|(c, _)| c.score).min().map(|s| s.max(0) as u32) } else { None };
-    let accurate_rip = release.kind == ReleaseKind::Cd
-        && ar.is_some_and(|ar| {
-            release.discs.iter().all(|d| ar.disc(release, d.n).is_some_and(|r| r.iter().all(|t| t.accurate)))
-        });
-    RecordFacts { accurate_rip, log_score }
+    let accurate = accurate_rip(release, ar);
+    RecordFacts { accurate_rip: accurate == Some(true), ar_unknown: accurate.is_none(), log_score }
+}
+
+/// Whether AccurateRip matches every track of every disc of a CD record; `None` when not known yet: a lookup failed
+/// or was not made (none is for a while after one failed), or `ar` is `None` (lookups off) while one could be made.
+/// A disc known not to match decides, whatever the other discs give; a track without AccurateRip values does not
+/// match.
+pub fn accurate_rip(release: &Release, ar: Option<&ArCache>) -> Option<bool> {
+    if release.kind != ReleaseKind::Cd || release.discs.iter().any(|d| d.cd.is_none()) {
+        return Some(false);
+    }
+    let ar = ar?;
+    let mut known = true;
+    for d in &release.discs {
+        match ar.disc(release, d.n) {
+            // `disc` gives only the tracks with values.
+            Some(r) if r.len() != d.tracks.iter().filter(|t| t.n >= 1).count() || !r.iter().all(|t| t.accurate) => {
+                return Some(false);
+            }
+            Some(_) => {}
+            None => known = false,
+        }
+    }
+    known.then_some(true)
+}
+
+/// Asks AccurateRip again for the records of these authors whose result was not known yet
+/// ([`RecordFacts::ar_unknown`]) and stores the results now known, reading no log again; nothing is asked while
+/// lookups fail ([`ArCache::failing`]). `load` gives a record's release. Returns how many were set.
+pub fn recheck_ar(
+    store: &Store,
+    ar: &ArCache,
+    authors: &[PublicKey],
+    load: impl Fn(&EntryId) -> anyhow::Result<Option<Release>>,
+) -> anyhow::Result<usize> {
+    let mut n = 0;
+    for id in store.records_ar_unknown(authors, 100_000)? {
+        if ar.failing() {
+            break;
+        }
+        let Some(r) = load(&id)? else { continue };
+        if let Some(accurate) = accurate_rip(&r, Some(ar)) {
+            store.set_record_ar(&id, accurate)?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// The record whose logs the facts worker is checking (`facts.pending` in the data dir, SPEC §7): written before a
@@ -432,30 +476,65 @@ pub struct ArTrack {
     pub accurate: bool,
 }
 
-/// AccurateRip lookups, one per TOC, kept for the daemon's life (the database is asked at most once a second).
-#[derive(Default)]
+/// How long a failed AccurateRip lookup is remembered (the network down, accuraterip.com unreachable or slow): no
+/// lookup is made meanwhile, so that a network dropping the requests costs one timeout, not one per TOC.
+const AR_RETRY: Duration = Duration::from_secs(600);
+
+/// AccurateRip lookups, one per TOC, kept for the daemon's life (the database is asked at most once a second); a
+/// failed one is not kept, and none is made for [`AR_RETRY`] after it.
 pub struct ArCache {
-    seen: Mutex<HashMap<TocId, Option<Lookup>>>,
+    seen: Mutex<HashMap<TocId, Lookup>>,
+    /// When the last lookup failed.
+    failed: Mutex<Option<Instant>>,
+    lookup: fn(&Toc) -> Result<Lookup, accuraterip::ArError>,
+    retry: Duration,
+}
+
+impl Default for ArCache {
+    fn default() -> Self {
+        Self::with_lookup(accuraterip::lookup, AR_RETRY)
+    }
 }
 
 impl ArCache {
+    /// A cache asking `lookup`, which makes no lookup for `retry` after one failed.
+    fn with_lookup(lookup: fn(&Toc) -> Result<Lookup, accuraterip::ArError>, retry: Duration) -> Self {
+        Self { seen: Mutex::default(), failed: Mutex::default(), lookup, retry }
+    }
+
+    /// The database's answer for a TOC: kept, or asked now unless a lookup failed less than `retry` ago.
+    fn lookup(&self, toc: &Toc) -> Option<Lookup> {
+        let id = toc.toc_id();
+        if let Some(l) = self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            return Some(l.clone());
+        }
+        if self.failing() {
+            return None;
+        }
+        match (self.lookup)(toc) {
+            Ok(l) => {
+                self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id, l.clone());
+                Some(l)
+            }
+            Err(e) => {
+                tracing::info!("AccurateRip lookup: {e} (none for {} s)", self.retry.as_secs());
+                *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                None
+            }
+        }
+    }
+
+    /// Whether a lookup failed a short while ago ([`AR_RETRY`]): none is made meanwhile.
+    pub fn failing(&self) -> bool {
+        self.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < self.retry)
+    }
+
     /// The AccurateRip result of every track of a record's disc with claimed AR values; `None` when the disc has no
     /// TOC or the lookup failed.
     pub fn disc(&self, release: &Release, disc: u32) -> Option<Vec<ArTrack>> {
         let d = release.discs.iter().find(|d| d.n == disc)?;
         let toc = toc_of(d.cd.as_ref()?);
-        let id = toc.toc_id();
-        let lookup = {
-            let cached = self.seen.lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
-            match cached {
-                Some(l) => l,
-                None => {
-                    let l = accuraterip::lookup(&toc).ok();
-                    self.seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id, l.clone());
-                    l
-                }
-            }
-        }?;
+        let lookup = self.lookup(&toc)?;
         let tracks: Vec<(u32, u32, u32)> =
             d.tracks.iter().filter(|t| t.n >= 1).filter_map(|t| Some((t.n, t.ar1?, t.ar2?))).collect();
         let records = match lookup {
@@ -489,10 +568,10 @@ pub fn facts_ready(blobs: &dyn BlobStore, release: &Release) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use szn_model::conformance::test_release;
-    use szn_model::{PcmId, Result};
+    use szn_model::conformance::{T0, TestIdentity, id_of, test_release};
+    use szn_model::{EntryBody, EntryStore, InsertOutcome, PcmId, Result};
 
     use super::*;
 
@@ -635,6 +714,115 @@ mod tests {
         let logs = LogRun::new(false).logs(&blobs, &release(&[(FileRole::Log, h, n), (FileRole::Log, h2, n2)]), None);
         assert_eq!(blobs.gets(), 1, "only the log that did not fail is read");
         assert_eq!(problems(&logs), [FAILED_MSG]);
+    }
+
+    // DATA-9.
+    /// A failed AccurateRip lookup (the network down, the site unreachable) was kept for the daemon's life, as if
+    /// the disc were not in the database. It is now forgotten after a while, during which no lookup is made at all
+    /// (a network dropping the requests costs one timeout, not one per TOC); answers of the database are kept.
+    #[test]
+    fn a_failed_accuraterip_lookup_is_tried_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UP: AtomicBool = AtomicBool::new(false);
+        fn lookup(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            match UP.load(Ordering::SeqCst) {
+                true => Ok(Lookup::NotFound),
+                false => Err(accuraterip::ArError::Http("connection refused".into())),
+            }
+        }
+        let calls = || CALLS.load(Ordering::SeqCst);
+        let one = test_release("one", &[PcmId([7; 32])], Some(&[0]), &[]);
+        let two = test_release("two", &[PcmId([8; 32]), PcmId([9; 32])], Some(&[0, 500]), &[]);
+
+        let ar = ArCache::with_lookup(lookup, Duration::ZERO);
+        assert_eq!(ar.disc(&one, 1), None, "the lookup failed");
+        UP.store(true, Ordering::SeqCst);
+        assert_eq!(ar.disc(&one, 1), Some(Vec::new()), "asked again once the failure is old enough");
+        assert_eq!(calls(), 2);
+        UP.store(false, Ordering::SeqCst);
+        assert_eq!(ar.disc(&one, 1), Some(Vec::new()), "the database's answer is kept");
+        assert_eq!(calls(), 2);
+
+        let ar = ArCache::with_lookup(lookup, AR_RETRY);
+        assert_eq!(ar.disc(&one, 1), None);
+        assert_eq!(ar.disc(&two, 1), None);
+        assert_eq!(calls(), 3, "no lookup, of any TOC, for a while after one failed");
+    }
+
+    // DATA-9.
+    /// A record whose AccurateRip lookup failed was stored as not accurate for good. It is now stored as not known
+    /// yet, and the background check asks again once lookups work, with no lookup while they fail.
+    #[test]
+    fn a_record_whose_lookup_failed_is_checked_again() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UP: AtomicBool = AtomicBool::new(false);
+        const CRC: u32 = 0x1234_5678;
+        fn lookup(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            let entry = accuraterip::ArEntry { confidence: 5, crc: CRC, frame450: 0 };
+            match UP.load(Ordering::SeqCst) {
+                true => Ok(Lookup::Found(vec![accuraterip::ArRecord { id1: 0, id2: 0, cddb: 0, tracks: vec![entry] }])),
+                false => Err(accuraterip::ArError::Http("connection refused".into())),
+            }
+        }
+        let calls = || CALLS.load(Ordering::SeqCst);
+        let mut r = test_release("ar", &[PcmId([7; 32])], Some(&[0]), &[]);
+        (r.discs[0].tracks[0].ar1, r.discs[0].tracks[0].ar2) = (Some(CRC), Some(CRC ^ 1));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s.sqlite")).unwrap();
+        let me = TestIdentity::new(10);
+        assert_eq!(store.insert(&me.device_entry(T0)).unwrap(), InsertOutcome::Stored);
+        store.set_identity(&me.key()).unwrap();
+        let signed = me.sign(T0 + 1, EntryBody::Release(Box::new(r.clone())));
+        assert_eq!(store.insert(&signed).unwrap(), InsertOutcome::Stored);
+        let id = id_of(&signed);
+        let load = |x: &EntryId| -> anyhow::Result<Option<Release>> { Ok((*x == id).then(|| r.clone())) };
+        let authors = [me.key()];
+
+        let ar = ArCache::with_lookup(lookup, AR_RETRY);
+        let facts = record_facts(&Blobs::default(), &r, Some(&ar));
+        assert_eq!((facts.accurate_rip, facts.ar_unknown), (false, true), "the lookup failed");
+        store.set_record_facts(&id, facts).unwrap();
+        UP.store(true, Ordering::SeqCst);
+        assert_eq!(recheck_ar(&store, &ar, &authors, load).unwrap(), 0, "not asked while lookups fail");
+        assert_eq!(calls(), 1);
+        *ar.failed.lock().unwrap() = None; // A while later.
+        assert_eq!(recheck_ar(&store, &ar, &authors, load).unwrap(), 1);
+        assert_eq!(calls(), 2);
+        let stored = store.facts_of(&id, &szn_model::version_id(&r)).unwrap().unwrap();
+        assert_eq!((stored.accurate_rip, stored.ar_unknown), (true, false));
+        assert_eq!(recheck_ar(&store, &ar, &authors, load).unwrap(), 0, "nothing left to ask");
+        assert_eq!(calls(), 2);
+
+        // Lookups off: not known yet either (asked once they are on). No CD, or no TOC: known not to match.
+        assert_eq!(accurate_rip(&r, None), None);
+        assert_eq!(accurate_rip(&test_release("d", &[PcmId([8; 32])], None, &[]), Some(&ar)), Some(false));
+        r.discs[0].cd = None;
+        assert_eq!(accurate_rip(&r, None), Some(false));
+    }
+
+    // DATA-49.
+    /// A CD record with no AccurateRip values, or values on some tracks only, counted as a match on every track
+    /// whenever a lookup worked, even for a disc not in the database.
+    #[test]
+    fn a_track_without_accuraterip_values_does_not_match() {
+        fn found(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            let entry = accuraterip::ArEntry { confidence: 5, crc: 1, frame450: 0 };
+            Ok(Lookup::Found(vec![accuraterip::ArRecord { id1: 0, id2: 0, cddb: 0, tracks: vec![entry; 2] }]))
+        }
+        fn not_found(_: &Toc) -> std::result::Result<Lookup, accuraterip::ArError> {
+            Ok(Lookup::NotFound)
+        }
+        let mut r = test_release("two", &[PcmId([7; 32]), PcmId([8; 32])], Some(&[0, 500]), &[]);
+        let not_in_db = ArCache::with_lookup(not_found, AR_RETRY);
+        assert_eq!(accurate_rip(&r, Some(&not_in_db)), Some(false), "not in the database, no values");
+        let ar = ArCache::with_lookup(found, AR_RETRY);
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(false), "no values");
+        (r.discs[0].tracks[0].ar1, r.discs[0].tracks[0].ar2) = (Some(1), Some(1));
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(false), "values on track 1 only");
+        (r.discs[0].tracks[1].ar1, r.discs[0].tracks[1].ar2) = (Some(1), Some(1));
+        assert_eq!(accurate_rip(&r, Some(&ar)), Some(true));
     }
 
     /// Security review H9: a record during which the daemon died (twice) is not checked a third time.

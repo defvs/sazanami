@@ -180,8 +180,9 @@ def check_unfollow_leftovers(t):
     t.api.token = Path(t.bob["token_file"]).read_text().strip()
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
     try:
-        left, loose = c.execute("SELECT count(*), coalesce(sum(kept = 0 AND cached = 0), 0) FROM entries "
-                                "WHERE author = ?", (raw,)).fetchone()
+        # Her public feed: her group entries stay (SPEC §13 validity 6) when groups_remove removed her before.
+        left, loose = c.execute("SELECT count(*), coalesce(sum(kept = 0 AND cached = 0 AND grp IS NULL), 0) "
+                                "FROM entries WHERE author = ?", (raw,)).fetchone()
     finally:
         c.close()
     need(loose == 0, f"{loose} of alice's feed entries not kept after the start")
@@ -196,5 +197,5 @@ def check_unfollow_leftovers(t):
     alice_page(t.app, t)
     t.shoot("unfollow-leftovers", views=VIEWS)
     home(t.app)
-    return (f"{stored} entries of alice's left with no follow; after the start {left} (all kept): "
+    return (f"{stored} entries of alice's left with no follow; after the start {left} (kept, cached or her group's): "
             f"{', '.join(held)} in the Library, {len(rels) - len(held)} gone; logged: {logged[-1].strip()[-90:]}")

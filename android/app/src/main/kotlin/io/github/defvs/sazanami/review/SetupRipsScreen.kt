@@ -292,18 +292,26 @@ fun SetupReviewScreen(nav: Navigator, paths: List<String>) {
 }
 
 @Composable
-private fun SetupReviewPage(nav: Navigator, vm: ReviewVm, onDone: () -> Unit) {
+internal fun SetupReviewPage(nav: Navigator, vm: ReviewVm, onDone: () -> Unit) {
     val scope = rememberCoroutineScope()
     var editing by rememberSaveable { mutableStateOf(false) }
     val v = vm.v
+    if (vm.signedPlain) {
+        LaunchedEffect(Unit) {
+            vm.signedShown()
+            onDone()
+        }
+    }
     SetupPage(buttons = {
         OutlinedButton(onClick = { scope.launch { vm.discard(); onDone() } }, enabled = !vm.signing, modifier = Modifier.testTag("setup-review-skip")) {
             Text(stringResource(R.string.rev_skip))
         }
         Spacer(Modifier.weight(1f))
+        // Not while the editor is open: its values are signed once saved. The signing runs in the view model (a
+        // rotation does not cut it short); the setup moves on once it is done.
         Button(
-            onClick = { scope.launch { if (vm.signPlain()) onDone() } },
-            enabled = vm.ready && !vm.signing && !vm.blocked,
+            onClick = vm::signPlainHere,
+            enabled = vm.ready && !vm.signing && !vm.blocked && !editing,
             modifier = Modifier.testTag("setup-review-sign"),
         ) { Text(stringResource(R.string.rev_sign)) }
     }) {

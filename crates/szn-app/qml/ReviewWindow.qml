@@ -252,9 +252,10 @@ Win {
         raise();
         requestActivate();
     }
+    // Changes typed and not sent yet are sent as the window closes.
     onClosing: {
-        fieldTimer.stop();
-        tagTimer.stop();
+        w.flushFields();
+        w.flushTags();
     }
 
     // ---- The node's answers ----

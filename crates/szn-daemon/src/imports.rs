@@ -5,6 +5,7 @@
 //! import of one of the node's own records is an edit of it, signed as a record superseding it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use szn_model::validity::check_release;
 use szn_model::{
-    AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, GroupId, ReleaseDraft,
-    ReleaseIds, ReleaseKind, Severity, version_id,
+    AudioAnalyzer, BlobSource, BlobStore, Digital, EntryBody, EntryId, FileRef, FileRole, FindingKind, GroupId,
+    ReleaseDraft, ReleaseIds, ReleaseKind, ReviewFinding, Severity, version_id,
 };
 use szn_store::LibraryRoot;
 
@@ -249,17 +250,18 @@ impl Imports {
         check_set(node, &req.set)?;
         let given = (!req.path.as_os_str().is_empty()).then_some(req.path.as_path());
         let mut fix = crate::tagfix::Fix::default();
-        let (path, set) = match &req.record {
+        let (path, set, from_record) = match &req.record {
             // An edit: the record's fields, then the ones asked for.
             Some(text) => {
                 let (of, path, mut set) = crate::tagfix::open_record(node, text, given)?;
+                let from_record = set.keys().filter(|k| !req.set.contains_key(*k)).cloned().collect();
                 set.extend(req.set);
                 fix.edit_of = Some(of);
-                (path, set)
+                (path, set, from_record)
             }
             None => {
                 let p = given.ok_or_else(|| anyhow!("give the folder or ZIP to import (path), or a record to edit"))?;
-                (szn_sys::path::canonical(p).with_context(|| format!("{}", p.display()))?, req.set)
+                (szn_sys::path::canonical(p).with_context(|| format!("{}", p.display()))?, req.set, BTreeSet::new())
             }
         };
         let id = node.imports.next.fetch_add(1, Ordering::Relaxed) + 1;
@@ -279,26 +281,11 @@ impl Imports {
         );
         let node = node.clone();
         std::thread::Builder::new().name(format!("import-{id}")).spawn(move || {
-            let res = szn_rip::import::import(&path, &node.analyzer);
-            let texts = res.as_ref().map(|d| texts(&node.analyzer, d)).unwrap_or_default();
-            let audio = res.as_ref().map(|d| crate::tagfix::audio_files(&node, d)).unwrap_or_default();
-            let mut jobs = node.imports.lock();
-            let Some(job) = jobs.get_mut(&id) else { return };
-            match res {
-                Ok(mut d) => {
-                    let ready = job.fix.ready(&node, &mut d, &mut job.dropped, audio);
-                    job.draft = Some(d);
-                    job.texts = texts;
-                    job.state = State::Ready;
-                    if let Err(err) = ready {
-                        job.state = State::Failed(format!("{err:#}"));
-                    } else if let Some(e) = job.pending.take()
-                        && let Err(err) = edit_job(&node, job, &e)
-                    {
-                        job.state = State::Failed(format!("{err:#}"));
-                    }
-                }
-                Err(e) => job.state = State::Failed(e.to_string()),
+            // A panic (a bug) fails the job instead of leaving it running for good.
+            if catch_unwind(AssertUnwindSafe(|| run_import(&node, id, &path, &from_record))).is_err()
+                && let Some(job) = node.imports.lock().get_mut(&id)
+            {
+                job.state = State::Failed(PANICKED.into());
             }
         })?;
         Ok(id)
@@ -338,9 +325,7 @@ impl Imports {
         let groups = node.store.root_groups()?;
         let mut jobs = self.lock();
         let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
-        if j.fix.signing {
-            bail!("the import is being signed");
-        }
+        editable(j)?;
         edit_job(node, j, e)?;
         Ok(view(id, j, &roots, &groups))
     }
@@ -357,21 +342,21 @@ impl Imports {
     pub fn set_tags(&self, node: &Node, id: u64, req: &crate::tagfix::TagsRequest) -> Result<Value> {
         let mut jobs = self.lock();
         let j = jobs.get_mut(&id).ok_or_else(|| anyhow!("no import {id}"))?;
-        match &j.state {
-            State::Ready if !j.fix.signing => {}
-            State::Ready => bail!("the import is being signed"),
-            State::Running => bail!("the import is still running"),
-            State::Failed(e) => bail!("the import failed: {e}"),
-            State::Signed(e) => bail!("already signed as {}", e.to_hex()),
-        }
+        editable(j)?;
         let d = j.draft.as_mut().ok_or_else(|| anyhow!("the draft is not ready"))?;
         j.fix.set(d, req)?;
         Ok(j.fix.view(d, crate::tagfix::write_on(node)))
     }
 
-    /// Forgets a job.
+    /// Forgets a job; not while it is being signed (it would be signed all the same).
     pub fn discard(&self, id: u64) -> Result<()> {
-        self.lock().remove(&id).map(|_| ()).ok_or_else(|| anyhow!("no import {id}"))
+        let mut jobs = self.lock();
+        let j = jobs.get(&id).ok_or_else(|| anyhow!("no import {id}"))?;
+        if j.fix.signing {
+            bail!("the import is being signed");
+        }
+        jobs.remove(&id);
+        Ok(())
     }
 
     /// Signs a ready draft: writes its tag fixes into the files (with the setting `write_tag_fixes`), stores its
@@ -387,11 +372,17 @@ impl Imports {
             }
             j.fix.signing = true;
         }
-        let res = Self::sign_ready(node, id, as_, group);
-        if let Some(j) = node.imports.lock().get_mut(&id) {
-            j.fix.signing = false;
+        // Cleared however signing ends, a panic included: a job left "being signed" could never be discarded.
+        struct Signing<'a>(&'a Node, u64);
+        impl Drop for Signing<'_> {
+            fn drop(&mut self) {
+                if let Some(j) = self.0.imports.lock().get_mut(&self.1) {
+                    j.fix.signing = false;
+                }
+            }
         }
-        res
+        let _signing = Signing(node, id);
+        Self::sign_ready(node, id, as_, group)
     }
 
     fn sign_ready(node: &Arc<Node>, id: u64, as_: Option<&str>, group: Option<&str>) -> Result<Value> {
@@ -512,6 +503,107 @@ impl Imports {
     }
 }
 
+/// How a failed import says that the importer panicked.
+const PANICKED: &str = "reading the files failed (internal error)";
+
+/// The import thread's work: the importer, then the draft made ready and the edits asked for applied.
+fn run_import(node: &Arc<Node>, id: u64, path: &Path, from_record: &BTreeSet<String>) {
+    let res = szn_rip::import::import(path, &node.analyzer);
+    let texts = res.as_ref().map(|d| texts(&node.analyzer, d)).unwrap_or_default();
+    let audio = res.as_ref().map(|d| crate::tagfix::audio_files(node, d)).unwrap_or_default();
+    let mut jobs = node.imports.lock();
+    let Some(job) = jobs.get_mut(&id) else { return };
+    match res {
+        Ok(mut d) => {
+            let ready = job.fix.ready(node, &mut d, &mut job.dropped, audio);
+            let mut pending = job.pending.take().unwrap_or_default();
+            if ready.is_ok() {
+                fit_record_kind(&mut d, &mut pending.set, from_record, &mut job.dropped);
+            }
+            refresh_collisions(&mut d, &job.dropped);
+            job.draft = Some(d);
+            job.texts = texts;
+            job.state = State::Ready;
+            if let Err(err) = ready.and_then(|()| edit_job(node, job, &pending)) {
+                job.state = State::Failed(format!("{err:#}"));
+            }
+        }
+        Err(e) => job.state = State::Failed(e.to_string()),
+    }
+}
+
+/// The kind words the apps show.
+fn kind_word(k: &str) -> &str {
+    match k {
+        "cd" => "CD",
+        "digital" => "Digital",
+        "vinyl" => "Vinyl",
+        "cassette" => "Cassette",
+        "other" => "Other",
+        k => k,
+    }
+}
+
+/// An edit of a record whose kind no longer fits its folder: a log added since makes a record of another kind a CD,
+/// and a CD record whose log is gone (or no longer usable) is of another kind. The record's kind and store fields
+/// (`from_record`: not asked for again in the edit) are then not carried over, and a finding says so. With a log
+/// added, the release's logs are no longer left out (a file the record lacks counts as left out): a CD record needs
+/// its log.
+fn fit_record_kind(
+    d: &mut ReleaseDraft,
+    set: &mut BTreeMap<String, String>,
+    from_record: &BTreeSet<String>,
+    dropped: &mut BTreeSet<String>,
+) {
+    let Some(was) = set.get("kind").filter(|_| from_record.contains("kind")).cloned() else { return };
+    let toc = d.release.discs.iter().all(|x| x.cd.is_some());
+    if (was == "cd") == toc {
+        return;
+    }
+    for k in ["kind", "store", "url", "as_downloaded"] {
+        if from_record.contains(k) {
+            set.remove(k);
+        }
+    }
+    let message = if toc {
+        for f in d.release.files.iter().filter(|f| f.role == FileRole::Log) {
+            if let Some(p) = &f.path {
+                dropped.remove(p);
+            }
+        }
+        format!("The record said {}; with the log added, it is signed as a CD.", kind_word(&was))
+    } else {
+        let now = if d.release.kind == ReleaseKind::Digital { "Digital" } else { "Other" };
+        format!("The record said CD; with no usable log, it is signed as {now}.")
+    };
+    d.findings.push(ReviewFinding {
+        severity: Severity::Info,
+        kind: FindingKind::Other,
+        file: None,
+        span: None,
+        message,
+    });
+}
+
+/// Makes the draft's finding of colliding paths again for the files kept: dropping one of two colliding files
+/// unblocks signing.
+fn refresh_collisions(d: &mut ReleaseDraft, dropped: &BTreeSet<String>) {
+    d.findings.retain(|f| !szn_rip::import::is_collision(f));
+    let paths = szn_model::paths::release_paths(&d.release).into_iter().filter(|p| !dropped_by(dropped, p));
+    d.findings.extend(szn_rip::import::collision(paths));
+}
+
+/// Whether a job's draft can be edited (fields, files or tags): ready, and not being signed.
+fn editable(j: &Job) -> Result<()> {
+    match &j.state {
+        State::Ready if !j.fix.signing => Ok(()),
+        State::Ready => bail!("the import is being signed"),
+        State::Running => bail!("the import is still running"),
+        State::Failed(e) => bail!("the import failed: {e}"),
+        State::Signed(e) => bail!("already signed as {}", e.to_hex()),
+    }
+}
+
 /// Applies an edit to a job, all of it or (on an error) none of it.
 fn edit_job(node: &Node, j: &mut Job, e: &Edit) -> Result<()> {
     let d = j.draft.as_mut().ok_or_else(|| anyhow!("the draft is not ready"))?;
@@ -536,6 +628,7 @@ fn edit_job(node: &Node, j: &mut Job, e: &Edit) -> Result<()> {
     }
     let mut copy = d.clone();
     apply_set(node, &mut copy, &e.set)?;
+    refresh_collisions(&mut copy, &dropped);
     *d = copy;
     j.dropped = dropped;
     Ok(())
@@ -669,4 +762,35 @@ fn track_path(r: &szn_model::Release, disc: u32, n: u32) -> Option<String> {
 /// Whether `path` lies in one of the node's library folders.
 pub fn in_library(node: &Node, path: &Path) -> Result<bool> {
     Ok(node.store.roots()?.iter().any(|r| path.starts_with(&r.path)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // DATA-19.
+    /// A job being signed is not discarded: signing would go on and publish the record the page says was discarded.
+    #[test]
+    fn no_discard_while_signing() {
+        let imports = Imports::default();
+        let mut fix = crate::tagfix::Fix::default();
+        fix.signing = true;
+        let job = Job {
+            path: PathBuf::from("/music/Album"),
+            state: State::Ready,
+            draft: None,
+            dropped: BTreeSet::new(),
+            texts: BTreeMap::new(),
+            pending: None,
+            started: 0,
+            fix,
+        };
+        imports.lock().insert(1, job);
+        let e = imports.discard(1).unwrap_err();
+        assert_eq!(e.to_string(), "the import is being signed");
+        assert!(imports.lock().contains_key(&1));
+        imports.lock().get_mut(&1).unwrap().fix.signing = false;
+        imports.discard(1).unwrap();
+        assert!(imports.lock().is_empty());
+    }
 }

@@ -75,16 +75,11 @@ object LibSync {
     }
 }
 
-/**
- * Downloads of chosen tracks. The download page (ui-dl's `Route.DownloadPage`) takes a release only.
- *
- * TODO(ui-dl): a download page for chosen tracks (of one release, or of several, as the desktop's download window
- * takes them); until then the release's download page opens, with all its tracks.
- */
+/** Downloads of chosen tracks: the download page for those tracks (of one release, or of several). */
 object LibDownloads {
     fun openTracks(nav: Navigator, tracks: List<TrackRow>) {
-        val rel = tracks.firstOrNull()?.release?.id ?: return
-        nav.navigate(Route.DownloadPage(rel))
+        if (tracks.isEmpty()) return
+        nav.navigate(Route.DownloadTracks(tracks.map { Route.DownloadTracks.Pick(it.release.id, it.pcmId) }.distinct()))
     }
 }
 

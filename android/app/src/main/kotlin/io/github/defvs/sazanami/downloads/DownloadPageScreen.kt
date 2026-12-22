@@ -52,7 +52,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -305,13 +304,25 @@ class DownloadPageVm(
     val canStart: Boolean
         get() = !busy && !loading && picked.isNotEmpty() && (to.isNotBlank() || group != null)
 
-    /** One `get` per release; true when every one started. */
+    /**
+     * One `get` per release; true when every one started. The releases that started are unticked: Download again asks
+     * only for the others.
+     */
     suspend fun start(): Boolean {
         if (!canStart) return false
         error = ""
         busy = true
+        try {
+            return startAll()
+        } finally {
+            busy = false
+        }
+    }
+
+    private suspend fun startAll(): Boolean {
         val ids = releaseIds
         val failed = mutableListOf<String>()
+        val went = mutableListOf<String>()
         for (id in ids) {
             val rel = rels[id]
             val (t, record) = target(id)
@@ -328,11 +339,29 @@ class DownloadPageVm(
                 embedCover = if (zip) null else embed,
             )
             val r = api.post<JsonObject, GetAsk>("/api/get", ask)
-            if (r is ApiResult.Failure) failed += (if (ids.size > 1 && rel != null) "${rel.title}: " else "") + r.message
+            if (r is ApiResult.Failure) {
+                failed += (if (ids.size > 1 && rel != null) "${rel.title}: " else "") + r.message
+            } else {
+                went += id
+            }
         }
-        busy = false
         error = failed.joinToString("\n")
+        if (failed.isNotEmpty()) picked.filter { it.release in went }.forEach { checked[it.key] = false }
         return failed.isEmpty()
+    }
+
+    /** Every release asked for started, and the page has not gone back yet ([leftPage]). */
+    var started by mutableStateOf(false)
+        private set
+
+    /** [start] in the view model's scope, which a rotation does not cut short (the screen's does). */
+    fun startHere() {
+        if (busy) return
+        viewModelScope.launch { if (start()) started = true }
+    }
+
+    fun leftPage() {
+        started = false
     }
 }
 
@@ -344,7 +373,13 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
     val vm: DownloadPageVm = viewModel(key = "dl-page:$single:${asked.hashCode()}") {
         DownloadPageVm(services.api, single, asked)
     }
-    val scope = rememberCoroutineScope()
+    // Every release started (in the view model): back to where the page was opened from.
+    if (vm.started) {
+        LaunchedEffect(Unit) {
+            vm.leftPage()
+            nav.back()
+        }
+    }
 
     // The example follows the form, 250 ms after it settles.
     LaunchedEffect(vm) {
@@ -434,7 +469,7 @@ fun DownloadPageScreen(nav: Navigator, single: String?, asked: List<Route.Downlo
                         TextButton(onClick = { nav.back() }) { Text(stringResource(R.string.dl_cancel)) }
                         Spacer(Modifier.width(8.dp))
                         Button(
-                            onClick = { scope.launch { if (vm.start()) nav.back() } },
+                            onClick = vm::startHere,
                             enabled = vm.canStart,
                             modifier = Modifier.testTag("dl-page-download"),
                         ) {

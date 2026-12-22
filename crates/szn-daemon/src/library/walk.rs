@@ -95,6 +95,11 @@ pub(crate) struct Walk {
     pub errors: Vec<(PathBuf, String)>,
     /// The scope's folder does not exist.
     pub missing: bool,
+    /// Folders (relative) found with nothing in them, or gone with their folders above up to an empty one, each with
+    /// the modification time (Unix ms) of that empty folder: maybe a mount point no longer mounted.
+    pub empty: Vec<(PathBuf, u64)>,
+    /// The walk was stopped ([`WalkOpts::stop`]): what it gives is not all there is.
+    pub stopped: bool,
 }
 
 /// How a walk goes.
@@ -106,14 +111,37 @@ pub(crate) struct WalkOpts<'a> {
     pub quick: Option<&'a Dirs>,
     /// Called with each file found (relative), for the progress.
     pub seen: &'a dyn Fn(&Path),
+    /// Whether to stop (the scan was cancelled or stopped): looked at for each name listed.
+    pub stop: &'a dyn Fn() -> bool,
 }
 
 /// Lists the files of a scope: regular files and symbolic links to files, not following links to folders, leaving
 /// out hidden names and the folders in `opts.skip`.
 pub(crate) fn walk(root: &Path, scope: &Scope, opts: &WalkOpts, out: &mut Walk) {
+    if (opts.stop)() {
+        out.stopped = true;
+        return;
+    }
     let start = root.join(&scope.dir);
     match vfs::symlink_metadata(&start) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => out.missing = true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            out.missing = true;
+            // The nearest folder above that is there: when empty, the gone one may be below a mount point.
+            let mut up = scope.dir.as_path();
+            while let Some(p) = up.parent() {
+                up = p;
+                match vfs::symlink_metadata(&root.join(p)) {
+                    Ok(m) if m.is_dir() => {
+                        if vfs::list(&root.join(p)).is_ok_and(|l| l.iter().all(|e| hidden(&e.name))) {
+                            out.empty.push((scope.dir.clone(), mtime_ms(&m)));
+                        }
+                        break;
+                    }
+                    Ok(_) => break,
+                    Err(_) => {}
+                }
+            }
+        }
         Err(e) => {
             out.unreadable.push(scope.dir.clone());
             out.errors.push((scope.dir.clone(), e.to_string()));
@@ -146,10 +174,16 @@ fn walk_dir(abs: &Path, rel: &Path, mtime: u64, recursive: bool, opts: &WalkOpts
     };
     let mut dirs = Vec::new();
     let mut held_dirs = false;
+    let mut held = false;
     for e in list {
+        if (opts.stop)() {
+            out.stopped = true;
+            return;
+        }
         if hidden(&e.name) {
             continue;
         }
+        held = true;
         let (a, r) = (abs.join(&e.name), rel.join(&e.name));
         match e.kind {
             Kind::Dir => {
@@ -160,16 +194,26 @@ fn walk_dir(abs: &Path, rel: &Path, mtime: u64, recursive: bool, opts: &WalkOpts
                     }
                 }
             }
-            // A link to a folder is not followed; a link to a file is read as the file.
-            Kind::File | Kind::Symlink => {
-                if let Some(m) = e.meta.filter(|m| m.is_file()) {
+            // A link to a folder is not followed; a link to a file is read as the file. When the listing gave no
+            // details, they are asked again: a file whose details cannot be read keeps what the index has of it.
+            Kind::File | Kind::Symlink => match e.meta.map_or_else(|| vfs::metadata(&a), Ok) {
+                Ok(m) if m.is_file() => {
                     let f = Found { rel: r, size: m.len(), mtime_ms: mtime_ms(&m) };
                     (opts.seen)(&f.rel);
                     out.files.push(f);
                 }
-            }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    out.unreadable.push(r.clone());
+                    out.errors.push((r, e.to_string()));
+                }
+            },
             Kind::Other => {}
         }
+    }
+    if !held {
+        out.empty.push((rel.to_path_buf(), mtime));
     }
     out.dirs.insert(rel.to_path_buf(), (mtime, held_dirs));
     for (a, r, m) in dirs {
@@ -180,6 +224,9 @@ fn walk_dir(abs: &Path, rel: &Path, mtime: u64, recursive: bool, opts: &WalkOpts
             continue;
         }
         walk_dir(&a, &r, m, recursive, opts, out);
+        if out.stopped {
+            return;
+        }
     }
 }
 

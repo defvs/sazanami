@@ -33,6 +33,11 @@ fn dropping_a_colliding_file_unblocks_signing() {
     let rip = write_rip(&d.dir("rips").join("Tidewater Glass"), &digital()).unwrap();
     std::fs::write(rip.dir.join("notes.txt"), b"one").unwrap();
     std::fs::write(rip.dir.join("NOTES.txt"), b"two").unwrap();
+    if std::fs::read(rip.dir.join("notes.txt")).unwrap() == b"two" {
+        eprintln!("skipped: this file system folds case, so the two names are one file");
+        d.stop();
+        return;
+    }
     let (id, v) = d.import(&rip.dir);
     assert_eq!(v["state"], "ready", "{v}");
     assert_eq!(v["blocked"], true, "the collision blocks: {}", v["findings"]);

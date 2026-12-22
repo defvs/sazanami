@@ -199,10 +199,11 @@ fn a_private_download_folder_inside_a_shared_one_empties_the_caches() {
     state::init(&Paths::new(&data), RootSource::New { out: t.path().join("root.key"), passphrase: None }, None)
         .unwrap();
     let config = data.join("config.toml");
+    // A TOML string, so a Windows path's backslashes are escaped.
     let settings = format!(
-        "accuraterip = false\nmdns = false\nupnp = false\nwatch = false\ndownload_dir = \"{}\"\n\
+        "accuraterip = false\nmdns = false\nupnp = false\nwatch = false\ndownload_dir = {}\n\
          download_dir_shared = false\n",
-        dl.display()
+        toml::Value::String(dl.display().to_string())
     );
     std::fs::write(&config, settings).unwrap();
     let node = Node::open(Paths::new(&data), Config::load(&config).unwrap(), config).unwrap();

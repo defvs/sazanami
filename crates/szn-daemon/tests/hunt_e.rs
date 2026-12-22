@@ -294,6 +294,8 @@ fn file_whose_details_cannot_be_read_keeps_its_row() {
     let rep = rep.unwrap();
     eprintln!("removed {}, errors {:?}", rep.removed, rep.errors);
     assert_eq!(store.files(root).unwrap(), before, "the rows of the files whose details cannot be read are kept");
+    // Errors name the library's canonical path (on macOS the temp folder /var is a link to /private/var).
+    let album = szn_sys::path::canonical(&album).unwrap();
     assert!(rep.errors.iter().any(|e| e.path.starts_with(&album)), "an error says why");
 
     let rep = lib.scan(root).unwrap();
@@ -303,7 +305,8 @@ fn file_whose_details_cannot_be_read_keeps_its_row() {
 /// DATA-46: below a folder of a library folder that lists nothing at all and did not change since its files were
 /// indexed (a drive or share mounted there and not mounted now), the index rows were dropped, so every file was
 /// decoded again when it came back. They are now kept, with an error; a folder emptied by deleting its files (it
-/// changes) still loses them.
+/// changes) still loses them. Unix only: setting a folder's time through `File::open` does not work on Windows.
+#[cfg(unix)]
 #[test]
 fn unmounted_subfolder_keeps_its_rows() {
     if !have("flac") {
@@ -333,7 +336,8 @@ fn unmounted_subfolder_keeps_its_rows() {
     let rep = lib.scan(root).unwrap();
     eprintln!("not mounted: removed {}, errors {:?}", rep.removed, rep.errors);
     assert_eq!(ids_where(&store, root, on_nas), held, "the rows below the empty folder are kept");
-    assert!(rep.errors.iter().any(|e| e.path == nas), "an error says why");
+    let canonical_nas = szn_sys::path::canonical(&nas).unwrap();
+    assert!(rep.errors.iter().any(|e| e.path == canonical_nas), "an error says why");
 
     // Mounted again: nothing is decoded.
     std::fs::remove_dir(&nas).unwrap();

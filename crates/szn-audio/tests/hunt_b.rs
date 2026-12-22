@@ -4,7 +4,7 @@
 //! `cargo test -p szn-audio --test hunt_b -- --test-threads=1`
 //!
 //! The memory tests read the process's peak RSS (VmHWM), reset first through `/proc/self/clear_refs`: run them one
-//! at a time (`--test-threads=1`). Linux only.
+//! at a time (`--test-threads=1`). They run on Linux only.
 
 #![allow(clippy::disallowed_methods, reason = "tests: plain files on the host")]
 
@@ -82,16 +82,19 @@ fn with_added(a: &Analyzer, src: &Path, comment: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// Resets the process's peak RSS to its current RSS and answers that RSS, in bytes.
+#[cfg(target_os = "linux")]
 fn reset_peak() -> u64 {
     std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM (Linux only)");
     status_kib("VmRSS") * 1024
 }
 
 /// The process's peak RSS since the last reset, in bytes.
+#[cfg(target_os = "linux")]
 fn peak() -> u64 {
     status_kib("VmHWM") * 1024
 }
 
+#[cfg(target_os = "linux")]
 fn status_kib(field: &str) -> u64 {
     let s = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = s.lines().find(|l| l.starts_with(field)).unwrap();
@@ -100,6 +103,7 @@ fn status_kib(field: &str) -> u64 {
 
 /// An ID3v2.4 tag holding one PRIV frame stored compressed (with its data length indicator), whose data inflates
 /// to `inflated` bytes; the compressed bytes are made in a stream.
+#[cfg(target_os = "linux")]
 fn id3_with_compressed_priv(inflated: u64) -> Vec<u8> {
     let synchsafe = |n: u64| -> [u8; 4] {
         assert!(n < 1 << 28);
@@ -156,6 +160,7 @@ fn b1_wav_info_item_not_utf8_is_kept_when_another_tag_is_written() {
 /// bound when its tags were read: a 128 KiB file took the reader past 128 MiB; a file of a few MiB took the node
 /// down. lofty reads every frame with `read_to_end` on a zlib decoder; `id3keep::frame` did the same. A tag whose
 /// frames inflate past a bound is now not read.
+#[cfg(target_os = "linux")]
 #[test]
 fn b2_compressed_id3_frame_inflates_within_a_bound() {
     let a = Analyzer::new(AudioConfig::default());
@@ -174,6 +179,7 @@ fn b2_compressed_id3_frame_inflates_within_a_bound() {
 /// file into a Vec and splice it), so memory grew with the file: a 24-bit/96 kHz disc image of 2 GB needed 2 GB or
 /// more. WAV and AIFF files are now copied through in one pass (MP4 files still go through lofty). Here a 96 MiB WAV
 /// with a RIFF INFO title.
+#[cfg(target_os = "linux")]
 #[test]
 fn b3_writing_wav_tags_does_not_hold_the_file_in_memory() {
     let a = Analyzer::new(AudioConfig::default());

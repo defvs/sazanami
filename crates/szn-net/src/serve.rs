@@ -1034,11 +1034,11 @@ mod tests {
         book.add(q, a.clone());
         assert!(!book.has_moved(&p));
         book.moved(p, a.clone().with(Protocol::P2p(p)));
-        assert_eq!(book.get(&p), [b.clone()]);
+        assert_eq!(book.get(&p), std::slice::from_ref(&b));
         assert!(book.has_moved(&p));
         book.add(p, a.clone());
-        assert_eq!(book.get(&p), [b.clone()], "a provider record or a lookup gives it again");
-        assert_eq!(book.get(&q), [a.clone()], "the peer found there keeps it");
+        assert_eq!(book.get(&p), std::slice::from_ref(&b), "a provider record or a lookup gives it again");
+        assert_eq!(book.get(&q), std::slice::from_ref(&a), "the peer found there keeps it");
         assert!(!book.has_moved(&q));
         book.connected(&p);
         assert!(!book.has_moved(&p));

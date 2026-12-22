@@ -670,11 +670,13 @@ is undecodable: the receiver resets the stream. Semantics:
     fails at once as a failed dial: a round's lookups dial the feeds' providers they find, and the round's sessions
     with one they could not reach, or a round queued behind another's sync with it, do not dial it again (each dial
     of a peer that is gone waits out the 7 s timeout, §8). A round reports within a minute; the peers still syncing
-    then go on. `POST /api/sync`
+    then go on. A provider the round's lookups found that is not connected is waited for until it connects, up to
+    2 s after it was found (it is dialled then): one not connected by then is reported as still syncing, and its dial
+    and sync go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
     `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
     `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still
-    syncing. `GET /api/status` gives `syncing`: a round or a peer's sync is running.
+    syncing (or still being dialled). `GET /api/status` gives `syncing`: a round or a peer's sync is running.
   - A receiver stores only what it asked for: the asked entries, the `device` and `revoke` entries of their authors
     (at most 1,000 per author per answer, inserted first), and the small blobs those reference, each once the entry
     that references it is held (a keep list also when its `revoke` already was), never for an entry whose signer it

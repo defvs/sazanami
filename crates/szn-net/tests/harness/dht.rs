@@ -414,12 +414,13 @@ async fn a_lookup_takes_what_came_within_its_grace_and_keeps_the_rest() {
 
     let (wait, grace) = (Duration::from_secs(10), Duration::from_millis(100));
     let t0 = Instant::now();
-    let first = f.node.find_providers_soon(key, wait, wait, grace).await;
+    let ids = |found: Vec<(PeerId, _)>| found.into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+    let first = ids(f.node.find_providers_soon(key, wait, wait, grace).await);
     let took = t0.elapsed();
     // K's answer comes meanwhile.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let t1 = Instant::now();
-    let second = f.node.find_providers_soon(key, wait, wait, grace).await;
+    let second = ids(f.node.find_providers_soon(key, wait, wait, grace).await);
     let took2 = t1.elapsed();
     eprintln!("first lookup {took:?}: {first:?}; second {took2:?}: {second:?}; P1 {} P2 {}", p1.id(), p2.id());
     assert_eq!(first, vec![p1.id()], "within the grace, only F's own record");

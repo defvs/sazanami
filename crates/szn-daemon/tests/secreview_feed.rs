@@ -804,7 +804,14 @@ fn h5_a_slow_peer_holds_up_nothing() {
             }
         };
         let started = Instant::now();
-        let out: Vec<Value> = rt.block_on(syncs.round(&[slow, fast], times, sync, |t| tokio::spawn(t)));
+        let out: Vec<Value> = rt.block_on(syncs.round(
+            &[slow, fast],
+            &HashMap::new(),
+            times,
+            sync,
+            |t| tokio::spawn(t),
+            |_| async { false },
+        ));
         let took = started.elapsed();
         println!("H5: round {n} in {took:?}: {out:?}");
         (out, took)

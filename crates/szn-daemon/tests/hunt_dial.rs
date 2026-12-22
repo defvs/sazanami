@@ -141,3 +141,44 @@ fn a_gone_dht_node_does_not_hold_up_a_sync() {
     assert!(with_a.is_some_and(|p| p.get("error").is_none()), "synced with A: {v:#}");
     assert!(took < Duration::from_secs(5), "the lookups wait 2 s for more providers, the dial of G took 7 s: {took:?}");
 }
+
+/// NODES-7, option 2: a followed author's node that is gone holds up one `szn sync` for the lookups' grace (2 s), not
+/// for its dial (7 s): the round waits for a provider it found, not connected, until 2 s after it was found (the node
+/// dials it then), then reports it still syncing, and the dial goes on. A follows F, so both of F's lookups find A at
+/// once, in F's own records. F syncs only when asked and announces at the default tick, and the sync comes after
+/// the 10 s for which a failed dial of A (at its stop) fails sessions with it at once: the session joins the lookups'
+/// dial of A, as for an author gone a while. Before, the round waited for that dial: 7 s.
+#[test]
+fn a_gone_author_does_not_hold_up_a_sync() {
+    let port = free_port();
+    let a = Daemon::start_net_on(
+        &format!("/ip4/127.0.0.1/tcp/{port}"),
+        "assume_reachable = true\nannounce_tick_secs = 1\n",
+    );
+    let f = Daemon::start_net_every("/ip4/127.0.0.1/tcp/0", 3600, "assume_reachable = true\n");
+    let addr = a.get("/api/status")["net"]["listen"][0].as_str().unwrap().to_owned();
+    let v = f.post("/api/peers/connect", json!({ "addr": addr }));
+    assert!(v.get("error").is_none(), "connect: {v}");
+    a.post("/api/follow", json!({ "key": identity(&f) }));
+    let announced = wait_for(LONG, || {
+        let s = &a.get("/api/status")["net"]["announce"];
+        s["provided"].as_u64().unwrap_or(0) >= 2 && s["in_flight"] == 0
+    });
+    assert!(announced.is_some(), "A announces its feed and F's: {}", a.get("/api/status")["net"]["announce"]);
+    let key = identity(&a);
+    let a_peer = a.get("/api/status")["net"]["peer_id"].as_str().unwrap().to_owned();
+    a.stop();
+    let held = blackhole(port);
+    assert!(wait_for(LONG, || f.get("/api/status")["net"]["connected"] == 0).is_some(), "F sees A gone");
+    std::thread::sleep(Duration::from_secs(11));
+
+    f.post("/api/follow", json!({ "key": key }));
+    let t0 = Instant::now();
+    let v = f.post("/api/sync", json!({}));
+    let took = t0.elapsed();
+    let dials = held.lock().unwrap().len();
+    eprintln!("sync with A gone: {took:?}, {dials} connections to A's address\n{v:#}");
+    let with_a = v["peers"].as_array().unwrap().iter().find(|p| p["peer"].as_str() == Some(a_peer.as_str()));
+    assert!(with_a.is_some_and(|p| p["running"] == true), "A is still being dialled: {v:#}");
+    assert!(took < Duration::from_secs(5), "2 s for the lookups and for A to connect; the dial takes 7 s: {took:?}");
+}

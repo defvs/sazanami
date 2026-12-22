@@ -2944,30 +2944,32 @@ impl Node {
         }
     }
 
-    /// Providers of a DHT key for a sync round (SPEC §8, Lookups): those found until `grace` after the first one
-    /// came, or until the lookup ends, or none when none came within `first`; then those an earlier lookup of the key
-    /// found after its grace. The lookup goes on meanwhile, up to `wait`, and what it finds from then on is kept for
-    /// the next lookup of the key (for up to [`LATE_FOR`]).
+    /// Providers of a DHT key for a sync round (SPEC §8, Lookups), each with when it was found (the node dials it
+    /// then): those found until `grace` after the first one came, or until the lookup ends, or none when none came
+    /// within `first`; then those an earlier lookup of the key found after its grace (found now: they were not
+    /// dialled for this lookup). The lookup goes on meanwhile, up to `wait`, and what it finds from then on is kept
+    /// for the next lookup of the key (for up to [`LATE_FOR`]).
     pub async fn find_providers_soon(
         &self,
         key: DhtKey,
         wait: Duration,
         first: Duration,
         grace: Duration,
-    ) -> Vec<PeerId> {
+    ) -> Vec<(PeerId, tokio::time::Instant)> {
         let mut rx = self.req.providers(key);
         let start = tokio::time::Instant::now();
         let end = start + wait;
         let mut until = end.min(start + first);
-        let mut out: Vec<PeerId> = Vec::new();
+        let mut out: Vec<(PeerId, tokio::time::Instant)> = Vec::new();
         let ended = loop {
             match tokio::time::timeout_at(until, rx.recv()).await {
                 Ok(Some(p)) => {
+                    let now = tokio::time::Instant::now();
                     if out.is_empty() {
-                        until = end.min(tokio::time::Instant::now() + grace);
+                        until = end.min(now + grace);
                     }
-                    if !out.contains(&p) {
-                        out.push(p);
+                    if !out.iter().any(|(q, _)| *q == p) {
+                        out.push((p, now));
                     }
                 }
                 Ok(None) => break true,
@@ -2976,7 +2978,7 @@ impl Node {
         };
         let earlier = self.inner.late.take(&key);
         if !ended && tokio::time::Instant::now() < end {
-            let (inner, found) = (self.inner.clone(), out.clone());
+            let (inner, found): (_, Vec<PeerId>) = (self.inner.clone(), out.iter().map(|(p, _)| *p).collect());
             tokio::spawn(async move {
                 let _ = tokio::time::timeout_at(end, async {
                     while let Some(p) = rx.recv().await {
@@ -2988,9 +2990,10 @@ impl Node {
                 .await;
             });
         }
+        let now = tokio::time::Instant::now();
         for p in earlier {
-            if !out.contains(&p) {
-                out.push(p);
+            if !out.iter().any(|(q, _)| *q == p) {
+                out.push((p, now));
             }
         }
         out

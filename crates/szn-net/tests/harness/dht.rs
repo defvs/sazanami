@@ -313,3 +313,48 @@ async fn restored_providers_old_id_is_not_dialled_again() {
     new.stop().await;
     k.stop().await;
 }
+
+/// Many-node hunt NODES-10: the same restore, seen from a node that does not hold the old ID's record itself but looks
+/// the key up (a feed it replicates, every sync round). The record comes in another node's answer, with the address
+/// the restored node now answers at, and Kademlia's query asks the providers it lists as peers of the query, at those
+/// addresses, which live in the query only. Once a dial there found the new ID, the later lookups no longer dial it.
+/// Before, every lookup dialled the old ID once: the moved mark was in the address book and the routing table only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_id_in_others_answers_is_not_dialled_again() {
+    let net = Net::Tcp4;
+    let k = TestNode::builder(net, "moved2-k").kad_server().start().await;
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut ob = TestNode::builder(net, "moved2-old").kad_client();
+    ob.cfg.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let old = ob.start().await;
+    let author = PublicKey([8; 32]);
+    *old.announces.announces.lock().unwrap() = vec![Announce::Feed { author, class: FeedClass::Own }];
+    old.connect(&k).await;
+    let key = DhtKey::feed(&author);
+    let old_id = old.id();
+    until("the old ID's record", Duration::from_secs(60), || async {
+        k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == old_id)).await.unwrap()
+    })
+    .await;
+    old.stop().await;
+    let new = TestNode::start(net, "moved2-new").await;
+    let dials = proxy(port, tcp_port(&new.addr()));
+    let f = TestNode::builder(net, "moved2-f").kad_client().start().await;
+    f.connect(&k).await;
+    until("F's routing table", Duration::from_secs(10), || async { f.node.routing_peers().await.unwrap() > 0 }).await;
+
+    let mut each = Vec::new();
+    for _ in 0..5 {
+        let before = dials.load(Ordering::Relaxed);
+        let found = f.node.find_providers(key, Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        each.push((dials.load(Ordering::Relaxed) - before, found.contains(&old_id)));
+    }
+    let n = dials.load(Ordering::Relaxed);
+    eprintln!("per lookup (dials of the old ID, returned it): {each:?}; {n} dials in all");
+    assert!(each.iter().skip(1).all(|(_, r)| !r), "only the first lookup returns the old ID: {each:?}");
+    assert!(n <= 2, "{n} dials of the old ID in 5 lookups: {each:?}");
+    f.stop().await;
+    new.stop().await;
+    k.stop().await;
+}

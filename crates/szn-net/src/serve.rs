@@ -246,6 +246,11 @@ impl AddressBook {
         self.moved.get(peer).is_some_and(|l| l.iter().any(|(_, t)| t.elapsed() < MOVED_FOR))
     }
 
+    /// Whether `addr` (with or without a trailing `/p2p/` of the peer) is a moved address of `peer`.
+    pub fn is_moved_addr(&self, peer: &PeerId, addr: &Multiaddr) -> bool {
+        self.is_moved(peer, &strip_peer(addr.clone(), peer))
+    }
+
     fn is_moved(&self, peer: &PeerId, addr: &Multiaddr) -> bool {
         self.moved.get(peer).is_some_and(|l| l.iter().any(|(a, t)| a == addr && t.elapsed() < MOVED_FOR))
     }

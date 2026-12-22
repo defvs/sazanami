@@ -55,6 +55,7 @@ use crate::limits::{
     STREAMS_PER_CONNECTION, UNSENT_BUDGET,
 };
 use crate::mobile::{LanGate, SwitchState, Switchable, Switches, Timers};
+use crate::moved::Unmoved;
 use crate::origin::{AddrKey, Origin, Origins, first_ip};
 use crate::punch::HolePunch;
 use crate::reach::{self, PathKind, Reachability};
@@ -546,7 +547,9 @@ struct Behaviour {
     autonat_client: DirectOnly<crate::autonat::Autonat>,
     autonat_server: Toggle<DirectOnly<autonat::v2::server::Behaviour<StdRng>>>,
     upnp: Switchable<Upnp>,
-    kad: kad::Behaviour<ProviderStore>,
+    /// The addresses of its dials leave out moved ones: a lookup's own list of a provider's addresses is not the
+    /// address book (SPEC §8).
+    kad: Unmoved<kad::Behaviour<ProviderStore>>,
     feed: DirectOnly<rr::Behaviour<Codec<FeedRequest, FeedResponse>>>,
     recs: DirectOnly<rr::Behaviour<Codec<RecsRequest, RecsResponse>>>,
     have: DirectOnly<rr::Behaviour<Codec<HaveRequest, HaveResponse>>>,
@@ -2318,6 +2321,7 @@ fn build_swarm(
     store: ProviderStore,
     refused: Arc<AtomicU64>,
     switches: &Switches,
+    book: &Arc<Mutex<AddressBook>>,
 ) -> Result<Swarm<Behaviour>, NodeError> {
     let err = |e: &dyn std::fmt::Display| NodeError::Libp2p(e.to_string());
     let (mdns_on, upnp_on, relay_on, kad_mode, dcutr_on) =
@@ -2422,7 +2426,7 @@ fn build_swarm(
                     })
                     .into(),
                 upnp,
-                kad,
+                kad: Unmoved::new(kad, book.clone()),
                 feed: rr_behaviour(crate::wire::FEED, OTHER_TIMEOUT, &refused, gate.as_ref()),
                 recs: rr_behaviour(crate::wire::RECS, OTHER_TIMEOUT, &refused, gate.as_ref()),
                 have: rr_behaviour(crate::wire::HAVE, OTHER_TIMEOUT, &refused, gate.as_ref()),
@@ -2573,7 +2577,8 @@ impl Node {
         let serve_stats = Arc::new(ServeStats::default());
         let switches = Arc::new(Switches::new(cfg.switches));
         tracing::debug!("timers {:?}; QUIC migration {}; switches {:?}", cfg.timers, cfg.quic_migration, cfg.switches);
-        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone(), &switches)?;
+        let book = Arc::new(Mutex::new(AddressBook::default()));
+        let mut swarm = build_swarm(&cfg, key, store, serve_stats.refused_requests.clone(), &switches, &book)?;
         let mut reach = ReachState::new(&cfg);
         for a in &cfg.listen {
             let id = swarm.listen_on(a.clone()).map_err(|e| NodeError::Libp2p(format!("listen on {a}: {e}")))?;
@@ -2589,7 +2594,6 @@ impl Node {
         for a in &cfg.external {
             swarm.add_external_address(a.clone());
         }
-        let book = Arc::new(Mutex::new(AddressBook::default()));
         for (p, addrs) in &cached {
             let mut b = book.lock().unwrap();
             addrs.iter().for_each(|a| b.add(*p, a.clone()));

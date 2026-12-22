@@ -571,7 +571,7 @@ impl Net {
             };
             if let Some(s) = p2p.download_stats(did) {
                 let resumed = s.resumed_pieces;
-                let _ = me.jobs.update(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
+                let _ = me.jobs.note(id, |j| j.resumed_pieces = j.resumed_pieces.max(resumed));
             }
             let st = p2p.wait_download(did).await;
             me.keep_stats(&p2p, id, did);
@@ -582,7 +582,8 @@ impl Net {
             };
             match st {
                 Ok(DownloadState::Complete) => {
-                    let _ = me.jobs.update(id, |j| {
+                    // Saved as the rebuild starts.
+                    let _ = me.jobs.note(id, |j| {
                         j.state = "rebuilding".into();
                         j.fetched_ms = Some(now_ms());
                     });
@@ -633,10 +634,11 @@ impl Net {
         (!same).then(|| format!("this node left the group {}", g.name))
     }
 
-    /// Keeps a download's counters in its job (they go when the download store forgets it).
+    /// Keeps a download's counters in its job (they go when the download store forgets it), saved with the job's next
+    /// change.
     fn keep_stats(&self, p2p: &szn_net::Node, id: u64, did: i64) {
         if let Some(s) = p2p.download_stats(did) {
-            let _ = self.jobs.update(id, |j| {
+            let _ = self.jobs.note(id, |j| {
                 j.resumed_pieces = j.resumed_pieces.max(s.resumed_pieces);
                 for (peer, ps) in &s.peers {
                     let e = j.sources.entry(peer_text(peer)).or_insert((0, 0));
@@ -943,12 +945,13 @@ impl NetApi for Net {
             tags = jobs::load_tags(&*self.node.store, &release)?;
         }
         let mut plan = jobs::plan(&self.node, job.clone(), &release, tags.as_ref())?;
-        if let Some(spec) = &plan.spec {
-            // Refused for space before anything is fetched.
+        // Refused for space before anything is fetched or written; also when the node holds every track, as the
+        // rebuild writes the release all the same.
+        if plan.spec.is_some() {
             szn_sys::vfs::create_dir_all(&job.out_dir)
                 .with_context(|| format!("creating {}", job.out_dir.display()))?;
-            jobs::check_space(&self.node, &job.out_dir, spec)?;
         }
+        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref())?;
         if !plan.sizeless.is_empty() {
             // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
             // found in time are listed as missing by the rebuild.
@@ -970,7 +973,7 @@ impl NetApi for Net {
             Some(mut spec) => {
                 szn_sys::vfs::create_dir_all(&job.out_dir)
                     .with_context(|| format!("creating {}", job.out_dir.display()))?;
-                jobs::check_space(&self.node, &job.out_dir, &spec)?;
+                jobs::check_space(&self.node, &job.out_dir, Some(&spec))?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
                 job.bytes_total = spec.estimate();

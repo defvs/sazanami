@@ -936,7 +936,8 @@ once.
   the pictures embedded in them.
 - Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
   on). It needs at least 2 × the estimate + 1 GiB, plus `download_keep_free`; otherwise the download is refused and
-  nothing is written. The estimate counts only what is fetched:
+  nothing is written. The estimate counts only what is fetched (0 when the node holds every track; the check still
+  applies):
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
@@ -959,11 +960,14 @@ once.
   `failed`, with an error that says so, its staging folder is removed and its pieces are left as for any failed job.
   When the rebuild is done, the folders written to (or the ZIP) are scanned into the library and the
   download's pieces are deleted. Only unfinished jobs (`running`, `paused`, `rebuilding`) are written to
-  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. A failed job's
-  pieces stay in the download store while it is listed (a new `get` of the release uses them); they are deleted when
-  a new `get` of the release is done, when the job is cancelled (a failed job can be) or cleared, and at start the
-  daemon deletes every download no job has (those of jobs that ended before the stop). Job numbers keep counting up
-  while the daemon runs and start again after the highest unfinished one.
+  `downloads.json`; finished ones stay in memory until `POST /api/downloads/clear` or the daemon stops. Each write is
+  synced before the file is replaced. A job is written when it is added, when its rebuild starts (with its staging
+  folder and `rebuild_starts`) and when its state changes otherwise; its counts of pieces and bytes and the state
+  `rebuilding` are written with its next write (until then the file has it `running`: a restart finds its pieces all
+  there and rebuilds it). A failed job's pieces stay in the download store while it is listed (a new `get` of the
+  release uses them); they are deleted when a new `get` of the release is done, when the job is cancelled (a failed
+  job can be) or cleared, and at start the daemon deletes every download no job has (those of jobs that ended before
+  the stop). Job numbers keep counting up while the daemon runs and start again after the highest unfinished one.
 - The tags snapshot normally arrives with the record (it is a small blob, §9). When the node does not hold it, `get`
   fetches it first (waiting up to 2 minutes; without it, names come from the record's fields and the download
   fetches it). Pictures embedded in the chosen tracks that are not among the release's files have no size in the

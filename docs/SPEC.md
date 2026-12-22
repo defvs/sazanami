@@ -606,6 +606,12 @@ never. An address left out is never dialled (libp2p identify's own cache of repo
 circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
 count against the relay's address (the record store limits above).
 
+A dial of a peer that reaches another peer, or this node, shows that the peer is not at that address: a node restored
+from a backup answers at its address with a new peer ID (§10, Backups), while provider records give its old ones there
+for up to 48 hours. The address leaves the peer's addresses and the Kademlia routing table, and is not taken for it
+again (from provider records, lookups or `Have` answers) for an hour, or until the peer connects. Until then the node
+dials such a peer only at its other addresses, and a provider lookup neither dials nor returns one that has none left.
+
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
 that opens while a relayed or hole-punched connection to it is open, or within 10 s of a hole punch with it or of the
@@ -653,7 +659,11 @@ is undecodable: the receiver resets the stream. Semantics:
     fails, the node skips its other full sessions of the round but still runs its typed ones, unless the peer was
     dropped or is reachable only through a relay.
   - A node syncs with each peer in a task of its own, one sync at a time with each peer, and stops a peer's syncs of
-    a round after 30 minutes. A round reports within a minute; the peers still syncing then go on. `POST /api/sync`
+    a round after 30 minutes. A sync with a peer whose last dial failed less than 10 s ago, with no connection since,
+    fails at once as a failed dial: a round's lookups dial the feeds' providers they find, and the round's sessions
+    with one they could not reach, or a round queued behind another's sync with it, do not dial it again (each dial
+    of a peer that is gone waits out the 7 s timeout, §8). A round reports within a minute; the peers still syncing
+    then go on. `POST /api/sync`
     answers `{at_ms, authors, peers, stored, quota_warnings}`, `peers` with `{peer, stored, invalid, need, have}`,
     `more: true` when a session stopped at a limit or failed after storing entries, `error` (the first one; with
     `relay_only: true` when the peer is reachable only through a relay), or only `running: true` for a peer still

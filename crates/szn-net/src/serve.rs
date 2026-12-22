@@ -137,14 +137,25 @@ impl Response {
     }
 }
 
-/// Addresses of peers: from identify, Kademlia, `Have` responses, download specs and dials.
+/// Addresses of peers: from identify, Kademlia, `Have` responses, download specs and dials. An address where a dial of
+/// a peer reached another peer, or this node, is *moved* (SPEC §8): it is not taken for the peer again for
+/// [`MOVED_FOR`], or until the peer connects.
 #[derive(Default)]
 pub struct AddressBook {
     addrs: HashMap<PeerId, Vec<Multiaddr>>,
+    /// Each peer's moved addresses, most recent first, with when.
+    moved: HashMap<PeerId, Vec<(Multiaddr, Instant)>>,
 }
 
 /// Addresses kept per peer.
 const ADDRS_PER_PEER: usize = 16;
+
+/// How long an address where a dial of a peer found another peer is not dialled for it (SPEC §8). A restored node's
+/// old peer IDs stay in provider records for up to 48 hours, at the address the node now answers at with its new ID.
+pub const MOVED_FOR: Duration = Duration::from_secs(3600);
+
+/// Peers whose moved addresses are kept: those with the most recent.
+const MOVED_PEERS: usize = 1024;
 
 /// Whether an address goes through a relay.
 pub fn is_relayed(a: &Multiaddr) -> bool {
@@ -174,10 +185,10 @@ pub fn strip_peer(mut a: Multiaddr, peer: &PeerId) -> Multiaddr {
 }
 
 impl AddressBook {
-    /// Adds an address (without a trailing `/p2p/` of the peer).
+    /// Adds an address (without a trailing `/p2p/` of the peer), unless it is moved.
     pub fn add(&mut self, peer: PeerId, addr: Multiaddr) {
         let addr = strip_peer(addr, &peer);
-        if addr.is_empty() {
+        if addr.is_empty() || self.is_moved(&peer, &addr) {
             return;
         }
         let list = self.addrs.entry(peer).or_default();
@@ -193,6 +204,50 @@ impl AddressBook {
     /// The addresses of a peer, most recent first.
     pub fn get(&self, peer: &PeerId) -> Vec<Multiaddr> {
         self.addrs.get(peer).cloned().unwrap_or_default()
+    }
+
+    /// A dial of `peer` at `addr` reached another peer, or this node: `peer` is not there. The address goes, and is
+    /// not taken for it again for [`MOVED_FOR`].
+    pub fn moved(&mut self, peer: PeerId, addr: Multiaddr) {
+        self.moved_at(peer, addr, Instant::now());
+    }
+
+    fn moved_at(&mut self, peer: PeerId, addr: Multiaddr, at: Instant) {
+        let addr = strip_peer(addr, &peer);
+        if let Some(list) = self.addrs.get_mut(&peer) {
+            list.retain(|a| *a != addr);
+            if list.is_empty() {
+                self.addrs.remove(&peer);
+            }
+        }
+        self.moved.retain(|_, list| {
+            list.retain(|(_, t)| t.elapsed() < MOVED_FOR);
+            !list.is_empty()
+        });
+        let list = self.moved.entry(peer).or_default();
+        list.retain(|(a, _)| *a != addr);
+        list.insert(0, (addr, at));
+        list.truncate(ADDRS_PER_PEER);
+        if self.moved.len() > MOVED_PEERS
+            && let Some(oldest) = self.moved.iter().min_by_key(|(_, l)| l[0].1).map(|(p, _)| *p)
+        {
+            self.moved.remove(&oldest);
+        }
+    }
+
+    /// `peer` connected: its moved addresses are forgotten.
+    pub fn connected(&mut self, peer: &PeerId) {
+        self.moved.remove(peer);
+    }
+
+    /// Whether a dial of `peer` found another peer at one of its addresses within [`MOVED_FOR`], with no connection
+    /// since: what other sources give of its addresses (the Kademlia query or routing table) may be moved ones too.
+    pub fn has_moved(&self, peer: &PeerId) -> bool {
+        self.moved.get(peer).is_some_and(|l| l.iter().any(|(_, t)| t.elapsed() < MOVED_FOR))
+    }
+
+    fn is_moved(&self, peer: &PeerId, addr: &Multiaddr) -> bool {
+        self.moved.get(peer).is_some_and(|l| l.iter().any(|(a, t)| a == addr && t.elapsed() < MOVED_FOR))
     }
 }
 
@@ -964,6 +1019,38 @@ mod tests {
         let relayed: Multiaddr = format!("/ip4/127.0.0.1/tcp/1/p2p/{}/p2p-circuit", PeerId::random()).parse().unwrap();
         assert!(is_relayed(&relayed));
         assert_eq!(ip_of(&relayed), None);
+    }
+
+    /// Many-node hunt NODES-6: an address where a dial of a peer found another peer is not taken for it again, until
+    /// the peer connects or [`MOVED_FOR`] has passed; the peer's other addresses, and other peers there, stay.
+    #[test]
+    fn moved_addresses() {
+        let (p, q) = (PeerId::random(), PeerId::random());
+        let mut book = AddressBook::default();
+        let (a, b): (Multiaddr, Multiaddr) =
+            ("/ip4/10.0.0.1/tcp/4001".parse().unwrap(), "/ip4/10.0.0.2/tcp/1".parse().unwrap());
+        book.add(p, a.clone());
+        book.add(p, b.clone());
+        book.add(q, a.clone());
+        assert!(!book.has_moved(&p));
+        book.moved(p, a.clone().with(Protocol::P2p(p)));
+        assert_eq!(book.get(&p), std::slice::from_ref(&b));
+        assert!(book.has_moved(&p));
+        book.add(p, a.clone());
+        assert_eq!(book.get(&p), std::slice::from_ref(&b), "a provider record or a lookup gives it again");
+        assert_eq!(book.get(&q), std::slice::from_ref(&a), "the peer found there keeps it");
+        assert!(!book.has_moved(&q));
+        book.connected(&p);
+        assert!(!book.has_moved(&p));
+        book.add(p, a.clone());
+        assert_eq!(book.get(&p), [a.clone(), b.clone()], "connected: the peer gave it");
+
+        // An hour later.
+        let long_ago = Instant::now().checked_sub(MOVED_FOR + Duration::from_secs(1)).unwrap();
+        book.moved_at(p, a.clone(), long_ago);
+        assert!(!book.has_moved(&p));
+        book.add(p, a.clone());
+        assert_eq!(book.get(&p), [a, b]);
     }
 
     #[test]

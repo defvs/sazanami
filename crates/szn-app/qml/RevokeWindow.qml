@@ -115,6 +115,14 @@ Win {
         RowLayout {
             Layout.alignment: Qt.AlignRight
             spacing: 6
+            BusyIndicator {
+                objectName: "revoke-busy"
+                visible: w.busy
+                running: visible
+                padding: 0
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+            }
             PButton { objectName: "revoke-cancel"; enabled: !w.busy; text: "Cancel"; onClicked: w.close() }
             PButton {
                 objectName: "revoke-ok"

@@ -944,11 +944,18 @@ once.
   record does not have is an error. Only the chosen tracks' pieces are fetched, with their tags (the snapshot) and
   the pictures embedded in them.
 - Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
-  on). It needs at least 2 × the estimate + 1 GiB, plus `download_keep_free`; otherwise the download is refused and
-  nothing is written. The estimate counts only what is fetched (0 when the node holds every track; the check still
-  applies):
+  on). It needs at least 2 × the estimate + what the rebuild writes from what the node holds + 1 GiB, plus
+  `download_keep_free`; otherwise the download is refused and nothing is written. So a release the node holds whole
+  needs its own size + 1 GiB. A ZIP download needs the estimate + what is written from the library once more, as its
+  files are written before they are copied into the ZIP beside them. The estimate counts what is fetched (0 when the
+  node holds every track):
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
+
+  What the rebuild writes from what the node holds is counted per file, as the job's `size` is (a file's blob size,
+  a one-track file's `orig.size`, else 0.6 × its PCM bytes): the audio files of the tracks the library holds (a file
+  with fetched tracks too, by the held tracks' share of its frames), and the extras the node holds that the rebuild
+  writes (not those left as they are at the destination).
 - Piece state is kept in SQLite and the download store on disk. A restarted daemon resumes without fetching verified
   pieces again.
 - `szn downloads` lists downloads with progress (and `waiting`, in words); `szn downloads cancel <id>` stops one and

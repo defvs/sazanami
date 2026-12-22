@@ -309,6 +309,9 @@ pub struct Plan {
     pub job: Job,
     /// What to fetch; `None` when the node holds everything.
     pub spec: Option<DownloadSpec>,
+    /// The estimated bytes of the files the rebuild writes from what the node holds (each file by [`file_size`]; a
+    /// file with tracks fetched too, its held tracks' share by frames), which `spec` does not count (SPEC §10).
+    pub held_size: u64,
     /// Pictures to embed whose size the record does not give (pictures embedded in the tracks that are not among
     /// the release's files), not held: fetched whole, as blobs of at most 1 MiB, before the download.
     pub sizeless: Vec<BlobHash>,
@@ -560,12 +563,14 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
     let tracks_by_id: BTreeMap<PcmId, &szn_model::Track> =
         release.discs.iter().flat_map(|d| &d.tracks).map(|t| (t.pcm_id, t)).collect();
     let sizes: BTreeMap<BlobHash, u64> = release.files.iter().map(|f| (f.blob, f.size)).collect();
-    let mut seen = HashSet::new();
+    // Whether the library holds each track (in a file still on disk).
+    let mut held: BTreeMap<PcmId, bool> = BTreeMap::new();
     let mut tracks = Vec::new();
     let mut seen_blobs = HashSet::new();
     let mut blobs = Vec::new();
     let mut sizeless = Vec::new();
     let (mut n_tracks, mut n_files) = (0, 0);
+    let mut held_size = 0u64;
     job.size = planned.files.iter().map(|f| file_size(f, &tracks_by_id)).sum();
     let mut need = |hash: BlobHash, size: Option<u64>| -> Result<()> {
         if seen_blobs.insert(hash) && node.store.size(&hash)?.is_none() {
@@ -577,18 +582,39 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         Ok(())
     };
     for f in &planned.files {
+        // The file's frames, and those of its tracks the library holds.
+        let (mut frames, mut held_frames) = (0u64, 0u64);
         for id in &f.tracks {
-            if seen.insert(*id) {
-                n_tracks += 1;
-                if !crate::library::held(&node.store, id)? {
-                    let t = tracks_by_id[id];
-                    tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
+            let here = match held.get(id) {
+                Some(&h) => h,
+                None => {
+                    n_tracks += 1;
+                    let h = crate::library::held(&node.store, id)?;
+                    if !h {
+                        let t = tracks_by_id[id];
+                        tracks.push(TrackSpec { shape: shape(t), orig_size: t.orig.as_ref().map(|o| o.size) });
+                    }
+                    held.insert(*id, h);
+                    h
                 }
+            };
+            let n = tracks_by_id.get(id).map_or(0, |t| t.frames);
+            frames = frames.saturating_add(n);
+            if here {
+                held_frames = held_frames.saturating_add(n);
             }
+        }
+        if frames > 0 {
+            let share = u128::from(file_size(f, &tracks_by_id)) * u128::from(held_frames) / u128::from(frames);
+            held_size = held_size.saturating_add(share as u64);
         }
         if let Some((hash, size)) = f.blob {
             n_files += 1;
             if job.zip || !same_file(&szn_sys::path::join_rel(&job.out_dir, &f.path), &hash) {
+                // Written by the rebuild: from the node's store when it holds the blob, else fetched.
+                if node.store.size(&hash)?.is_some() {
+                    held_size = held_size.saturating_add(size);
+                }
                 need(hash, Some(size))?;
             }
         }
@@ -617,7 +643,7 @@ pub fn plan(node: &Node, mut job: Job, release: &Release, tags: Option<&TagsSnap
         peers: Vec::new(),
         preview: false,
     });
-    Ok(Plan { job, spec, sizeless })
+    Ok(Plan { job, spec, held_size, sizeless })
 }
 
 /// The estimated size of a planned file: the blob's, or the track's `orig.size` for a file of one track, else 0.6 ×
@@ -647,19 +673,40 @@ fn free_space_at(dir: &Path) -> Result<u64> {
     }
 }
 
-/// Refuses a download that does not fit (SPEC §10: 2 × the estimate + 1 GiB, and the `download_keep_free` setting).
-/// `spec` is what is fetched: `None` when the node holds everything (an estimate of 0; the rebuild still writes).
-pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>) -> Result<()> {
+/// Refuses a download that does not fit (SPEC §10: 2 × the estimate + what the rebuild writes from what the node
+/// holds + 1 GiB, and the `download_keep_free` setting; a ZIP once more the estimate and what is written from the
+/// library, as its files are written before they are copied into it). `spec` is what is fetched: `None` when the
+/// node holds everything (an estimate of 0); `held_size` is [`Plan::held_size`].
+pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>, held_size: u64, zip: bool) -> Result<()> {
     let free = free_space_at(out_dir)?;
     let keep_free = node.settings().download_keep_free;
-    let needed = spec.map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed).saturating_add(keep_free);
+    let estimate = spec.map_or(0, DownloadSpec::estimate);
+    let zip_size = if zip { estimate.saturating_add(held_size) } else { 0 };
+    let needed = spec
+        .map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed)
+        .saturating_add(held_size)
+        .saturating_add(zip_size)
+        .saturating_add(keep_free);
     if free < needed {
+        let mut parts = Vec::new();
+        if estimate > 0 || held_size == 0 {
+            parts.push(format!("2 × the estimate of {}", gib(estimate)));
+        }
+        if held_size > 0 {
+            parts.push(format!("{} written from the library", gib(held_size)));
+        }
+        if zip {
+            parts.push(format!("{} for the ZIP", gib(zip_size)));
+        }
+        parts.push("1 GiB".to_string());
+        if keep_free > 0 {
+            parts.push(format!("{} kept free by the settings", gib(keep_free)));
+        }
         bail!(
-            "not enough free space in {}: the download needs {} (2 × the estimate of {} + 1 GiB{}), {} are free",
+            "not enough free space in {}: the download needs {} ({}), {} are free",
             out_dir.display(),
             gib(needed),
-            gib(spec.map_or(0, DownloadSpec::estimate)),
-            if keep_free > 0 { format!(" + {} kept free by the settings", gib(keep_free)) } else { String::new() },
+            parts.join(" + "),
             gib(free)
         );
     }

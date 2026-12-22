@@ -1492,9 +1492,16 @@ impl Task {
 
     /// Dials `peer` for its waiting requests; they go once a connection opens, or fail with the dial.
     fn dial_for(&mut self, peer: PeerId) {
-        let addrs = self.book.lock().unwrap().get(&peer);
-        let opts = DialOpts::peer_id(peer).addresses(addrs).extend_addresses_through_behaviour().build();
-        match self.swarm.dial(opts) {
+        let (addrs, moved) = {
+            let book = self.book.lock().unwrap();
+            (book.get(&peer), book.has_moved(&peer))
+        };
+        // Not the addresses the behaviours hold for a peer a dial found elsewhere: moved ones among them (SPEC §8).
+        let mut opts = DialOpts::peer_id(peer).addresses(addrs);
+        if !moved {
+            opts = opts.extend_addresses_through_behaviour();
+        }
+        match self.swarm.dial(opts.build()) {
             // Already dialling (or connecting): the requests go with that connection.
             Ok(()) | Err(DialError::DialPeerConditionFalse(_)) => {}
             Err(e) => {
@@ -1636,8 +1643,12 @@ impl Task {
                 self.failed_dials.remove(&peer_id);
                 let addr = endpoint.get_remote_address().clone();
                 let dialer = endpoint.is_dialer();
-                if dialer {
-                    self.book.lock().unwrap().add(peer_id, addr.clone());
+                {
+                    let mut book = self.book.lock().unwrap();
+                    book.connected(&peer_id);
+                    if dialer {
+                        book.add(peer_id, addr.clone());
+                    }
                 }
                 // On the listening end of a circuit the remote address is only `/p2p/<peer>`: the circuit shows in
                 // the local address.
@@ -1718,6 +1729,16 @@ impl Task {
             SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
                 if let Some(w) = self.dials.remove(&connection_id) {
                     let _ = w.send(Err(error.to_string()));
+                }
+                // The dial reached another peer, or this node: the peer is not at that address (a restored node's old
+                // peer IDs in provider records, an address now another machine's). It is not dialled there again,
+                // whatever gives it (SPEC §8).
+                if let Some(p) = peer_id
+                    && let DialError::WrongPeerId { address, .. } | DialError::LocalPeerId { address } = &error
+                {
+                    tracing::debug!(peer = %p, "not at {address}: {error}");
+                    self.book.lock().unwrap().moved(p, address.clone());
+                    self.kad().remove_address(&p, address);
                 }
                 // The dial for waiting requests (or the one under way when they came) failed. A failed hole punch
                 // dial leaves the relayed connection: that is DCUtR's event; or, the relayed connection closed, the
@@ -2009,18 +2030,26 @@ impl Task {
                         if p == local {
                             continue;
                         }
-                        if let Some((_, addrs)) = stored.iter().find(|(q, _)| *q == p) {
+                        let (addrs, moved) = {
                             let mut book = self.book.lock().unwrap();
-                            addrs.iter().for_each(|a| book.add(p, a.clone()));
+                            if let Some((_, addrs)) = stored.iter().find(|(q, _)| *q == p) {
+                                addrs.iter().for_each(|a| book.add(p, a.clone()));
+                            }
+                            (book.get(&p), book.has_moved(&p))
+                        };
+                        // A provider a dial found another peer at the address of, with no other address left: it is
+                        // not there (a restored node's old peer ID), so it is neither dialled nor returned (SPEC §8).
+                        if moved && addrs.is_empty() {
+                            continue;
                         }
-                        // Dial now: the addresses a lookup found live only as long as the query.
-                        let addrs = self.book.lock().unwrap().get(&p);
-                        let opts = DialOpts::peer_id(p)
-                            .condition(PeerCondition::DisconnectedAndNotDialing)
-                            .addresses(addrs)
-                            .extend_addresses_through_behaviour()
-                            .build();
-                        let _ = self.swarm.dial(opts);
+                        // Dial now: the addresses a lookup found live only as long as the query (not those the query
+                        // holds for a provider with moved ones).
+                        let mut opts =
+                            DialOpts::peer_id(p).condition(PeerCondition::DisconnectedAndNotDialing).addresses(addrs);
+                        if !moved {
+                            opts = opts.extend_addresses_through_behaviour();
+                        }
+                        let _ = self.swarm.dial(opts.build());
                         if let Some((tx, t0, n)) = self.queries.get_mut(&id) {
                             if *n == 0 {
                                 tracing::debug!("lookup {id:?}: first provider after {:?}", t0.elapsed());

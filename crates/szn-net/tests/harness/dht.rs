@@ -3,13 +3,19 @@
 //!
 //! One node runs Kademlia in server mode; the providers run in client mode, so their `AddProvider` goes to it.
 
+use std::io::Write;
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use libp2p::PeerId;
+use libp2p::multiaddr::Protocol;
+use libp2p::{Multiaddr, PeerId};
 use szn_model::{Announce, FeedClass, PublicKey, TocId, VersionId};
-use szn_net::DhtKey;
 use szn_net::limits::{KEYS_PER_IP, KEYS_PER_PEER, PROVIDERS_PER_KEY};
 use szn_net::records::StoreStats;
+use szn_net::wire::HaveRequest;
+use szn_net::{DhtKey, Request};
 
 use crate::common::*;
 use crate::over_all_nets;
@@ -236,4 +242,74 @@ async fn missed_scenario(net: Net) {
     assert_eq!(settle(&k2, &p, 20, before).await, 20);
     p.stop().await;
     k2.stop().await;
+}
+
+/// Forwards every TCP connection to `port` on 127.0.0.1 to `to`; returns how many came.
+fn proxy(port: u16, to: u16) -> Arc<AtomicUsize> {
+    let l = TcpListener::bind(("127.0.0.1", port)).expect("the old node's port is free");
+    let n = Arc::new(AtomicUsize::new(0));
+    let count = n.clone();
+    std::thread::spawn(move || {
+        for a in l.incoming().flatten() {
+            count.fetch_add(1, Ordering::Relaxed);
+            let Ok(b) = TcpStream::connect(("127.0.0.1", to)) else { continue };
+            for (mut from, mut into) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut into);
+                    let _ = into.flush();
+                    let _ = into.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    n
+}
+
+fn tcp_port(a: &Multiaddr) -> u16 {
+    a.iter().find_map(|p| if let Protocol::Tcp(port) = p { Some(port) } else { None }).unwrap()
+}
+
+/// Many-node hunt NODES-6: a node restored from a backup answers at its old address with a new peer ID (the peer key
+/// is not in the backup), while provider records give its old ID there for up to 48 h. Once a dial of the old ID gets
+/// the new one, lookups no longer return the old ID nor dial it, and a feed sync with it fails without a dial. Before,
+/// every lookup (each feed of each sync round) returned the old ID and dialled it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_providers_old_id_is_not_dialled_again() {
+    let net = Net::Tcp4;
+    let k = TestNode::builder(net, "moved-k").kad_server().start().await;
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut ob = TestNode::builder(net, "moved-old").kad_client();
+    ob.cfg.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let old = ob.start().await;
+    let author = PublicKey([7; 32]);
+    *old.announces.announces.lock().unwrap() = vec![Announce::Feed { author, class: FeedClass::Own }];
+    old.connect(&k).await;
+    let key = DhtKey::feed(&author);
+    let old_id = old.id();
+    until("the old ID's record", Duration::from_secs(60), || async {
+        k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == old_id)).await.unwrap()
+    })
+    .await;
+    old.stop().await;
+    let new = TestNode::start(net, "moved-new").await;
+    let dials = proxy(port, tcp_port(&new.addr()));
+
+    // The lookups of a few sync rounds, each with the time its dials take.
+    let mut returned = Vec::new();
+    for _ in 0..5 {
+        returned.push(k.node.find_providers(key, Duration::from_secs(5)).await.contains(&old_id));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let before_sync = dials.load(Ordering::Relaxed);
+    let have = Request::Have(HaveRequest::Have { version: None, pcm_ids: vec![], blobs: None });
+    let r = k.node.request(old_id, have).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let after = dials.load(Ordering::Relaxed);
+    eprintln!("lookups returned the old ID: {returned:?}; {before_sync} dials of it, {after} after a request");
+    assert!(r.is_err(), "{r:?}");
+    assert!(returned.iter().skip(1).all(|r| !r), "only the first lookup returns the old ID: {returned:?}");
+    assert!(before_sync <= 2, "{before_sync} dials of the old ID in 5 lookups");
+    assert_eq!(after, before_sync, "a request to the old ID dials it again");
+    new.stop().await;
+    k.stop().await;
 }

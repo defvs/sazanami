@@ -606,6 +606,12 @@ never. An address left out is never dialled (libp2p identify's own cache of repo
 circuits do not go into the Kademlia routing table. Provider records that come over a relayed connection
 count against the relay's address (the record store limits above).
 
+A dial of a peer that reaches another peer, or this node, shows that the peer is not at that address: a node restored
+from a backup answers at its address with a new peer ID (§10, Backups), while provider records give its old ones there
+for up to 48 hours. The address leaves the peer's addresses and the Kademlia routing table, and is not taken for it
+again (from provider records, lookups or `Have` answers) for an hour, or until the peer connects. Until then the node
+dials such a peer only at its other addresses, and a provider lookup neither dials nor returns one that has none left.
+
 The UI shows the path of each connection (direct, relayed, hole punched) and when a peer is reachable only through a
 relay ("Blocked by NAT"). Both ends of a hole punch dial, and both dials may connect: a direct connection to a peer's public address
 that opens while a relayed or hole-punched connection to it is open, or within 10 s of a hole punch with it or of the

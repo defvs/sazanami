@@ -313,3 +313,121 @@ async fn restored_providers_old_id_is_not_dialled_again() {
     new.stop().await;
     k.stop().await;
 }
+
+/// Many-node hunt NODES-10: the same restore, seen from a node that does not hold the old ID's record itself but looks
+/// the key up (a feed it replicates, every sync round). The record comes in another node's answer, with the address
+/// the restored node now answers at, and Kademlia's query asks the providers it lists as peers of the query, at those
+/// addresses, which live in the query only. Once a dial there found the new ID, the later lookups no longer dial it.
+/// Before, every lookup dialled the old ID once: the moved mark was in the address book and the routing table only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_id_in_others_answers_is_not_dialled_again() {
+    let net = Net::Tcp4;
+    let k = TestNode::builder(net, "moved2-k").kad_server().start().await;
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut ob = TestNode::builder(net, "moved2-old").kad_client();
+    ob.cfg.listen = vec![format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap()];
+    let old = ob.start().await;
+    let author = PublicKey([8; 32]);
+    *old.announces.announces.lock().unwrap() = vec![Announce::Feed { author, class: FeedClass::Own }];
+    old.connect(&k).await;
+    let key = DhtKey::feed(&author);
+    let old_id = old.id();
+    until("the old ID's record", Duration::from_secs(60), || async {
+        k.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == old_id)).await.unwrap()
+    })
+    .await;
+    old.stop().await;
+    let new = TestNode::start(net, "moved2-new").await;
+    let dials = proxy(port, tcp_port(&new.addr()));
+    let f = TestNode::builder(net, "moved2-f").kad_client().start().await;
+    f.connect(&k).await;
+    until("F's routing table", Duration::from_secs(10), || async { f.node.routing_peers().await.unwrap() > 0 }).await;
+
+    let mut each = Vec::new();
+    for _ in 0..5 {
+        let before = dials.load(Ordering::Relaxed);
+        let found = f.node.find_providers(key, Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        each.push((dials.load(Ordering::Relaxed) - before, found.contains(&old_id)));
+    }
+    let n = dials.load(Ordering::Relaxed);
+    eprintln!("per lookup (dials of the old ID, returned it): {each:?}; {n} dials in all");
+    assert!(each.iter().skip(1).all(|(_, r)| !r), "only the first lookup returns the old ID: {each:?}");
+    assert!(n <= 2, "{n} dials of the old ID in 5 lookups: {each:?}");
+    f.stop().await;
+    new.stop().await;
+    k.stop().await;
+}
+
+/// Forwards every TCP connection to `to` on 127.0.0.1, each chunk `delay` late (a slow path); returns the port.
+fn slow_proxy(to: u16, delay: Duration) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for a in l.incoming().flatten() {
+            let Ok(b) = TcpStream::connect(("127.0.0.1", to)) else { continue };
+            for (mut from, mut into) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        let n = match std::io::Read::read(&mut from, &mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        std::thread::sleep(delay);
+                        if into.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = into.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        }
+    });
+    port
+}
+
+/// Many-node hunt NODES-7, the owner's option (a): a sync round's lookup takes the providers found until a grace after
+/// the first, without waiting for the rest of the query, which goes on; the providers it finds later come with the
+/// next lookup of the key. F holds P1's record; P2's is at K, which answers F 300 ms late (each chunk, a slow path).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_takes_what_came_within_its_grace_and_keeps_the_rest() {
+    let net = Net::Tcp4;
+    let f = TestNode::builder(net, "grace-f").kad_server().start().await;
+    let k = TestNode::builder(net, "grace-k").kad_server().start().await;
+    let author = PublicKey([9; 32]);
+    let key = DhtKey::feed(&author);
+    let feed = vec![Announce::Feed { author, class: FeedClass::Own }];
+    let p1 = provider(net, "grace-p1", &f, 100, feed.clone()).await;
+    let p2 = provider(net, "grace-p2", &k, 100, feed).await;
+    for (n, p) in [(&f, p1.id()), (&k, p2.id())] {
+        until("the record", Duration::from_secs(60), || async {
+            n.node.with_record_store(move |s| s.remote_providers(&key.0).iter().any(|(q, _)| *q == p)).await.unwrap()
+        })
+        .await;
+    }
+    let slow = slow_proxy(tcp_port(&k.addr()), Duration::from_millis(300));
+    let via: Multiaddr = format!("/ip4/127.0.0.1/tcp/{slow}/p2p/{}", k.id()).parse().unwrap();
+    assert_eq!(f.node.connect(via).await.expect("connects through the slow path"), k.id());
+    until("K in F's routing table", Duration::from_secs(30), || async { f.node.routing_peers().await.unwrap() > 0 })
+        .await;
+
+    let (wait, grace) = (Duration::from_secs(10), Duration::from_millis(100));
+    let t0 = Instant::now();
+    let ids = |found: Vec<(PeerId, _)>| found.into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+    let first = ids(f.node.find_providers_soon(key, wait, wait, grace).await);
+    let took = t0.elapsed();
+    // K's answer comes meanwhile.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let t1 = Instant::now();
+    let second = ids(f.node.find_providers_soon(key, wait, wait, grace).await);
+    let took2 = t1.elapsed();
+    eprintln!("first lookup {took:?}: {first:?}; second {took2:?}: {second:?}; P1 {} P2 {}", p1.id(), p2.id());
+    assert_eq!(first, vec![p1.id()], "within the grace, only F's own record");
+    assert!(took < Duration::from_secs(1), "the first lookup waited for K: {took:?}");
+    assert!(second.contains(&p1.id()) && second.contains(&p2.id()), "the late provider comes next: {second:?}");
+    assert!(took2 < Duration::from_secs(1), "the second lookup waited for K: {took2:?}");
+    for n in [p1, p2, k, f] {
+        n.stop().await;
+    }
+}

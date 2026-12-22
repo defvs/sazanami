@@ -1,7 +1,8 @@
 """Checks of the desktop app's bug-hunt findings (APPS-…), one step each; run with `--only hunt_6,hunt_16,…`.
 
 - hunt_6: Next on a peer's release keeps the tracks its preview already fetched.
-- hunt_16: the Restore and Revoke windows can't be cancelled or closed while they work, and show their outcome.
+- hunt_16: the Restore and Revoke windows show a busy sign and can't be cancelled or closed while they work, and show
+  their outcome.
 - hunt_18: a late preview or release answer doesn't start the previous queue's track.
 - hunt_26: the "connected, loading" screen's error has a Try again button that loads again.
 - hunt_30: after a partly failed download of several releases, Download again doesn't start the others twice.
@@ -17,7 +18,7 @@ import urllib.parse
 from pathlib import Path
 
 import checks_review as review
-from checks_backup import open_restore, restore_window, section
+from checks_backup import ONE, open_restore, restore_window, section
 from checks_downloads import following, jobs, ready, wait_api, window
 from checks_setup import words_of
 from driver import App, Fail, need
@@ -93,6 +94,11 @@ def alice_backup(t):
     return f
 
 
+def busy_sign(app, sign):
+    """Whether the window's busy sign shows and turns."""
+    return app.js(f"const b = d.find({js_str(sign)}); return !!b && d.shown(b) && b.running;")
+
+
 def busy_checks(app, w, cancel, problems, what):
     """While the window works: Cancel is off and the window does not close. True when it is still open."""
     need(app.js(f"return {w}.busy;"), f"{what}: not busy after the click")
@@ -158,6 +164,10 @@ def check_hunt_16(t):
         w = restore_window(app)
         app.fill("restore-words", " ".join(words))
         app.click("restore-ok")
+        app.frame()
+        if not busy_sign(app, "restore-busy"):
+            problems.append("Restore: no busy sign while it works")
+        t.shoot("restore-busy", app=app, window="restore", views=ONE[:1])
         restore_open = busy_checks(app, w, "restore-cancel", problems, "Restore")
         if restore_open:
             app.wait("the restore's outcome", f"const w = {w}; return !w.busy && (w.error !== '' || !!w.report);", SLOW + 60)
@@ -167,6 +177,7 @@ def check_hunt_16(t):
             need(app.js("const e = d.find('restore-error'); return !!e && d.shown(e);") or err in app.texts(),
                  "Restore: the error is not shown")
             need(app.js("return d.find('restore-cancel').enabled;"), "Restore: Cancel stays off after the outcome")
+            need(not busy_sign(app, "restore-busy"), "Restore: the busy sign stays after the outcome")
             app.js(f"{w}.close(); return true;")
             app.wait("the restore window closed", f"return !{w}.visible;", 10)
         else:
@@ -179,6 +190,10 @@ def check_hunt_16(t):
         app.fill("revoke-file", str(root))
         need(not app.js(f"return {rw}.locked;"), "bob's root key file has a passphrase")
         app.click("revoke-ok")
+        app.frame()
+        if not busy_sign(app, "revoke-busy"):
+            problems.append("Revoke: no busy sign while it works")
+        t.shoot("revoke-busy", app=app, window="revoke", views=ONE[:1])
         revoke_open = busy_checks(app, rw, "revoke-cancel", problems, "Revoke")
         if revoke_open:
             app.wait("the revoke's outcome", f"return !{rw}.busy;", SLOW + 60)
@@ -187,13 +202,15 @@ def check_hunt_16(t):
             need(err != "", "Revoke of a device that does not exist: no error")
             need(app.js("const e = d.find('revoke-error'); return !!e && d.shown(e);"), "Revoke: the error is not shown")
             need(app.js("return d.find('revoke-cancel').enabled;"), "Revoke: Cancel stays off after the outcome")
+            need(not busy_sign(app, "revoke-busy"), "Revoke: the busy sign stays after the outcome")
             app.js(f"{rw}.close(); return true;")
         else:
             time.sleep(SLOW + 2)
         need(not problems, "; ".join(problems))
     finally:
         t.close(app)
-    return f"Restore and Revoke ({SLOW} s each): Cancel off and closing refused while they work; their errors shown"
+    return (f"Restore and Revoke ({SLOW} s each): a busy sign, Cancel off and closing refused while they work; their "
+            f"errors shown, the sign gone")
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -289,16 +306,18 @@ def check_hunt_30(t):
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     try:
-        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts. A release held whole
-        # needs 1 GiB over the setting, one fetched 2 × its estimate more (NODES-5): the setting leaves half of
-        # Collected Tides' track over the first.
+        # Collected Tides is refused for space; Morning Static (held: rebuilt here) starts. Over the setting, a track
+        # held needs 1 GiB and its size (what the rebuild writes, NODES-11), one fetched 1 GiB and 2 × its estimate
+        # (NODES-5): the setting leaves the room halfway between the two.
+        held, fetched = ms_rows[0]["size"], 2 * tides_rows[0]["size"]
+        need(0 < held < fetched, f"Morning Static's track {held} bytes, 2 × Collected Tides' {fetched}")
         app.js(f"d.closePopups(); Nav.reset(); Nav.downloadTracks({json.dumps(rows)}); return true;")
         window(app)
         app.fill("download-to", str(out))
         st = os.statvfs(out)
         free = st.f_bavail * st.f_frsize
         need(free > (1 << 30) + (64 << 20), f"{out}: {free} bytes free")
-        t.api("/api/settings", {"download_keep_free": free - (1 << 30) - tides_rows[0]["size"] // 2})
+        t.api("/api/settings", {"download_keep_free": free - (1 << 30) - (held + fetched) // 2})
         app.click("download-ok")
         app.wait("the first answers", f"const w = {w}; return !w.busy && w.error !== '';", 60)
         first = new_jobs()

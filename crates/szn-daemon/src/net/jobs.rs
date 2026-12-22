@@ -674,23 +674,29 @@ fn free_space_at(dir: &Path) -> Result<u64> {
 }
 
 /// Refuses a download that does not fit (SPEC §10: 2 × the estimate + what the rebuild writes from what the node
-/// holds + 1 GiB, and the `download_keep_free` setting). `spec` is what is fetched: `None` when the node holds
-/// everything (an estimate of 0); `held_size` is [`Plan::held_size`].
-pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>, held_size: u64) -> Result<()> {
+/// holds + 1 GiB, and the `download_keep_free` setting; a ZIP once more the estimate and what is written from the
+/// library, as its files are written before they are copied into it). `spec` is what is fetched: `None` when the
+/// node holds everything (an estimate of 0); `held_size` is [`Plan::held_size`].
+pub fn check_space(node: &Node, out_dir: &Path, spec: Option<&DownloadSpec>, held_size: u64, zip: bool) -> Result<()> {
     let free = free_space_at(out_dir)?;
     let keep_free = node.settings().download_keep_free;
+    let estimate = spec.map_or(0, DownloadSpec::estimate);
+    let zip_size = if zip { estimate.saturating_add(held_size) } else { 0 };
     let needed = spec
         .map_or(szn_net::limits::FREE_SPACE_MARGIN, DownloadSpec::space_needed)
         .saturating_add(held_size)
+        .saturating_add(zip_size)
         .saturating_add(keep_free);
     if free < needed {
-        let estimate = spec.map_or(0, DownloadSpec::estimate);
         let mut parts = Vec::new();
         if estimate > 0 || held_size == 0 {
             parts.push(format!("2 × the estimate of {}", gib(estimate)));
         }
         if held_size > 0 {
             parts.push(format!("{} written from the library", gib(held_size)));
+        }
+        if zip {
+            parts.push(format!("{} for the ZIP", gib(zip_size)));
         }
         parts.push("1 GiB".to_string());
         if keep_free > 0 {

@@ -105,9 +105,14 @@ fn audio_size(rip: &Rip, ns: &[u8]) -> u64 {
 /// Sets `download_keep_free` so that `room` bytes are left in `out` over the 1 GiB margin, gets `entry` into `out`,
 /// and returns the answer's status and body.
 fn get_with_room(a: &Daemon, entry: &str, out: &Path, room: u64) -> (u16, Value) {
+    get_with_room_as(a, json!({ "target": entry, "to": out }), out, room)
+}
+
+/// [`get_with_room`] with the get's body (`target`, `to` and its options).
+fn get_with_room_as(a: &Daemon, body: Value, out: &Path, room: u64) -> (u16, Value) {
     let keep = free_at(out) - GIB - room;
     a.post("/api/settings", json!({ "download_keep_free": keep }));
-    let body = json!({ "target": entry, "to": out }).to_string();
+    let body = body.to_string();
     let r =
         a.raw("POST", "/api/get", &[("Authorization", &a.bearer()), ("Content-Type", "application/json")], Some(&body));
     (r.status, r.json())
@@ -141,6 +146,33 @@ fn a_get_of_a_release_held_whole_needs_room_for_the_rebuild() {
     assert_eq!(job["tracks_fetched"], 0, "{job:#}");
     let job = wait_end(&a, &job);
     assert_eq!(job["state"], "done", "{job:#}");
+}
+
+/// A ZIP `get` writes the release's files, then copies them into the ZIP beside them: twice the release at its
+/// peak. With room for the release and a half (enough for the same get as files), the ZIP get is refused up front and
+/// nothing is written; with room for twice the release and a half, it is done. Before, the check counted one copy.
+#[test]
+fn a_zip_get_needs_room_for_the_zip_too() {
+    let (a, entry, rip) = holding_an_album();
+    let size = audio_size(&rip, &[1, 2, 3, 4]);
+    let out = quiet_dir();
+    let zip = |room| get_with_room_as(&a, json!({ "target": entry, "to": out.path(), "zip": true }), out.path(), room);
+
+    let (status, v) = zip(size + size / 2);
+    eprintln!("room for the release's {size} bytes and a half: {status} {v}");
+    assert_eq!(status, 400, "the ZIP get is refused: {v}");
+    let e = v["error"].as_str().unwrap();
+    assert!(e.contains("not enough free space") && e.contains("for the ZIP"), "{e}");
+    assert_eq!(a.get("/api/downloads")["downloads"], json!([]), "no job");
+    assert!(listed(out.path()).is_empty(), "nothing written: {:?}", listed(out.path()));
+
+    let (status, job) = zip(2 * size + size / 2);
+    assert_eq!(status, 200, "room for twice the release and a half: {job}");
+    let job = wait_end(&a, &job);
+    assert_eq!(job["state"], "done", "{job:#}");
+    let written: Vec<_> =
+        listed(out.path()).into_iter().filter(|p| p.extension().is_some_and(|x| x == "zip")).collect();
+    assert_eq!(written.len(), 1, "one ZIP: {:?}", listed(out.path()));
 }
 
 /// A `get` of a release the node holds in part (tracks 1 and 2 here; 3 and 4 to fetch) needs 2 × the estimate of what

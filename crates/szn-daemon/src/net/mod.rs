@@ -951,7 +951,7 @@ impl NetApi for Net {
             szn_sys::vfs::create_dir_all(&job.out_dir)
                 .with_context(|| format!("creating {}", job.out_dir.display()))?;
         }
-        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref(), plan.held_size)?;
+        jobs::check_space(&self.node, &job.out_dir, plan.spec.as_ref(), plan.held_size, job.zip)?;
         if !plan.sizeless.is_empty() {
             // Embedded pictures whose size the record does not give: each fetched whole (at most 1 MiB); those not
             // found in time are listed as missing by the rebuild.
@@ -974,7 +974,7 @@ impl NetApi for Net {
             Some(mut spec) => {
                 szn_sys::vfs::create_dir_all(&job.out_dir)
                     .with_context(|| format!("creating {}", job.out_dir.display()))?;
-                jobs::check_space(&self.node, &job.out_dir, Some(&spec), held_size)?;
+                jobs::check_space(&self.node, &job.out_dir, Some(&spec), held_size, job.zip)?;
                 let peers = self.rt.block_on(p2p.connected()).unwrap_or_default();
                 spec.peers = peers.into_iter().map(|p| (p.peer, p.addrs)).collect();
                 job.bytes_total = spec.estimate();

@@ -937,7 +937,9 @@ once.
 - Before starting, the daemon checks free space on the output folder's disk (on Android, the volume the folder is
   on). It needs at least 2 × the estimate + what the rebuild writes from what the node holds + 1 GiB, plus
   `download_keep_free`; otherwise the download is refused and nothing is written. So a release the node holds whole
-  needs its own size + 1 GiB. The estimate counts what is fetched (0 when the node holds every track):
+  needs its own size + 1 GiB. A ZIP download needs the estimate + what is written from the library once more, as its
+  files are written before they are copied into the ZIP beside them. The estimate counts what is fetched (0 when the
+  node holds every track):
   - the sum of the fetched tracks' `orig.size` when all are present, else 0.7 × their PCM bytes;
   - plus the sizes of the files fetched (the extras written, the tags snapshot, embedded pictures).
 

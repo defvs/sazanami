@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Fills a release-notes template (nightly-notes.md): {sha} becomes the commit's short hash, and {file:<pattern>} the
-# name of the one download in <dist> that matches the pattern. Fails when a pattern matches none or several, so the
-# notes never name a file that is not there.
+# Fills a release-notes template (nightly-notes.md, or the one release.yml builds from it): {sha} becomes the
+# commit's short hash, and {file:<pattern>} the name of the one download in <dist> that matches the pattern. Fails
+# when a pattern matches none or several, so the notes never name a file that is not there.
 # Usage: packaging/fill-notes.sh <template> <sha> <dist>
 set -euo pipefail
 shopt -s nullglob

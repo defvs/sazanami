@@ -31,7 +31,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      # The release notes start with the list of downloads.
+      # The release notes: the nightly's, with this tag's changes (packaging/changes/<tag>.md) above the downloads.
       - uses: actions/checkout@v7
         with:
           sparse-checkout: packaging
@@ -47,6 +47,14 @@ jobs:
           ls -l dist
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          # The notes given come first, then GitHub's list of changes.
+          tpl=$RUNNER_TEMP/release-notes.md
+          {
+            printf 'Sazanami `%s` release, commit `{sha}`\n\n' "$GITHUB_REF_NAME"
+            changes=packaging/changes/$GITHUB_REF_NAME.md
+            if [ -f "$changes" ]; then cat "$changes"; echo; fi
+            sed -n '/^## Downloads/,$p' packaging/nightly-notes.md
+          } > "$tpl"
+          bash packaging/fill-notes.sh "$tpl" "$GITHUB_SHA" dist > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$GITHUB_REF_NAME" --notes-file packaging/release-notes.md --generate-notes $pre
+            --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md" $pre
